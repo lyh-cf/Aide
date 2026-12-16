@@ -24,3 +24,5 @@
 - US9 · 作为用户，我希望在重要操作指向不明时得到确认，以免误停、误删或误改其他工作。
 
 2026-12-16 · npm run verify 通过 31 项 Vitest、17 项 Chromium 与依赖检查。5 项委托场景不使用真实模型。[回归](../../../e2e/agreement.spec.ts) · [决策与边界](../../../docs/adr/009.md)
+
+2026-12-16 · [交互修订与复跑证据](../../../docs/adr/040.md) · [专项 Chromium 测试](../../../e2e/delegation-ux.spec.ts) 已通过。

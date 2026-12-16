@@ -22,3 +22,5 @@
 - US43 · 作为维护者，我希望按需查看执行尝试、用量、上下文组成和恢复记录，以便定位故障且不暴露无关隐私。
 
 2026-12-16 · npm run verify 通过 44 项 Vitest、23 项 Chromium 与依赖检查。[重连回归](../../../e2e/agreement.spec.ts) · [执行详情](../../../e2e/research.spec.ts) · [复跑及限制](../../../docs/adr/012.md)
+
+2026-12-16 · [交互修订与复跑证据](../../../docs/adr/040.md) · [专项 Chromium 测试](../../../e2e/delegation-ux.spec.ts) 已通过。

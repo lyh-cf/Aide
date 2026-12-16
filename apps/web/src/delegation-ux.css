@@ -1,0 +1,82 @@
+.delegation-browser,
+.delegation-details,
+.delegation-index,
+.delegation-links {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0.65rem;
+}
+.delegations-page .delegation-item-wrap[hidden],
+.delegation-browser:empty {
+  display: none;
+}
+.delegation-links {
+  max-height: 30dvh;
+  overflow: auto;
+  gap: 0.3rem;
+}
+.delegation-links button {
+  display: grid;
+  gap: 0.4rem;
+  grid-template-columns: minmax(0, 1fr);
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 0.7rem;
+}
+.delegation-links span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 0.9rem;
+}
+.delegation-links small {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.delegation-origin-row {
+  justify-content: start;
+}
+.delegations-page .agreement {
+  scroll-margin-top: 11rem;
+}
+.delegations-page .agreement:focus {
+  outline: 2px solid var(--border-strong);
+}
+@media (min-width: 1000px) {
+  .delegations-page.with-index {
+    grid-template-columns: minmax(15rem, 27%) minmax(0, 1fr);
+    max-width: 76rem;
+    align-items: start;
+    gap: 1.75rem;
+  }
+  .with-index .delegation-browser {
+    position: sticky;
+    top: 6rem;
+    max-height: calc(100dvh - 7rem);
+    overflow: auto;
+  }
+  .with-index .delegation-links {
+    max-height: none;
+    overflow: visible;
+  }
+  .with-index .delegations-toolbar {
+    border: none;
+    padding: 0;
+  }
+  .delegations-page .agreement {
+    scroll-margin-top: 6rem;
+  }
+}
+.agreement-controls .danger-quiet {
+  margin-inline-start: auto;
+  background: transparent;
+  color: var(--err-fg);
+  border-color: transparent;
+}

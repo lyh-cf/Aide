@@ -4,6 +4,8 @@ import {
   Credentials,
   Profile,
   ModelConfig,
+  ModelListRequest,
+  ModelList,
   normalizeModelBase,
 } from '@aide/contracts'
 import type { Account } from '../modules/account/index.js'
@@ -71,6 +73,17 @@ export function accountRoutes(account: Account) {
     return c.body(null, 204)
   })
   routes.get('/private/model', (c) => c.json(account.model.info()))
+  routes.post('/private/model/list', async (c) => {
+    const input = ModelListRequest.safeParse(
+      await c.req.json().catch(() => null),
+    )
+    if (!input.success) return c.body(null, 400)
+    const result = await account.model.list(input.data)
+    if (!account.valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
+    return typeof result === 'number'
+      ? c.body(null, result)
+      : c.json(ModelList.parse(result))
+  })
   routes.post('/private/model', async (c) => {
     const raw = await c.req.json().catch(() => null)
     if (

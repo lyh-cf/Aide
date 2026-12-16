@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { ReportFollowupResult, ResearchReport } from '@aide/contracts'
 import Markdown from 'react-markdown'
+import './reader-ux.css'
 import gfm from 'remark-gfm'
 
 export function ReportReader({
@@ -14,7 +15,15 @@ export function ReportReader({
   delegation: string
   onChecked?: () => void
 }) {
-  const [quote, setQuote] = useState('')
+  const [quote, setQuote] = useState<{ index: number; text: string } | null>(
+    null,
+  )
+  const evidenceRequest = useRef<AbortController | null>(null)
+  const draftVersion = useRef('')
+  const body = useRef<HTMLDivElement>(null)
+  const sources = useRef<HTMLElement>(null)
+  const questionBox = useRef<HTMLTextAreaElement>(null)
+  const [actionFailed, setActionFailed] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
   const [file, setFile] = useState<typeof ResearchReport._output>()
   const [error, setError] = useState(false)
@@ -30,7 +39,8 @@ export function ReportReader({
   async function open(versionOverride?: string) {
     if (openBusy.current) return
     openBusy.current = true
-    setQuote('')
+    evidenceRequest.current?.abort()
+    setQuote(null)
     setError(false)
     setAnswer('')
     setActionNote('')
@@ -38,7 +48,15 @@ export function ReportReader({
     try {
       const res = await fetch(path + (selected ? '?version=' + selected : ''))
       if (!res.ok) throw Error()
-      setFile(ResearchReport.parse(await res.json()))
+      const next = ResearchReport.parse(await res.json())
+      if (draftVersion.current !== next.id) {
+        draftVersion.current = next.id
+        setSelection('')
+        setQuestion('')
+        setTarget('original')
+      }
+      setFile(next)
+      dialog.current?.scrollTo(0, 0)
       if (!dialog.current?.open) dialog.current?.showModal()
       onChecked?.()
     } catch {
@@ -69,6 +87,7 @@ export function ReportReader({
     if (!selection.trim() || !question.trim()) return
     followupBusy.current = true
     setActionBusy(action)
+    setActionFailed(false)
     setAnswer('')
     setActionNote('')
     try {
@@ -83,7 +102,9 @@ export function ReportReader({
           target,
         }),
       }).catch(() => null)
+      if (draftVersion.current !== file.id) return
       if (!res?.ok) {
+        setActionFailed(true)
         setActionNote(
           action === 'ask'
             ? '追问失败，请检查选区、模型配置或剩余预算'
@@ -93,6 +114,7 @@ export function ReportReader({
       }
       if (action === 'ask') {
         const value = ReportFollowupResult.parse(await res.json())
+        if (draftVersion.current !== file.id) return
         setAnswer(value.answer)
         setActionNote('已绑定此报告版本与选区')
       } else {
@@ -100,6 +122,7 @@ export function ReportReader({
           delegation?: string
           run?: string
         }
+        if (draftVersion.current !== file.id) return
         setActionNote(
           target === 'new'
             ? '已另建依赖此版本的委托草稿'
@@ -108,6 +131,8 @@ export function ReportReader({
         onChecked?.()
       }
     } catch {
+      if (draftVersion.current !== file.id) return
+      setActionFailed(true)
       setActionNote(
         action === 'ask'
           ? '追问失败，请检查选区、模型配置或剩余预算'
@@ -117,6 +142,54 @@ export function ReportReader({
       followupBusy.current = false
       setActionBusy('')
     }
+  }
+
+  async function toggleEvidence(index: number) {
+    if (!file) return
+    evidenceRequest.current?.abort()
+    if (quote?.index === index) {
+      setQuote(null)
+      return
+    }
+    const request = new AbortController()
+    evidenceRequest.current = request
+    setQuote({ index, text: '正在读取快照…' })
+    const text = await fetch(path + '/' + file.id + '/evidence/' + index, {
+      signal: request.signal,
+    })
+      .then((res) => (res.ok ? res.text() : null))
+      .catch(() => null)
+    if (!request.signal.aborted)
+      setQuote({
+        index,
+        text:
+          text === null
+            ? '引用不可用，请检查授权、路径与符号'
+            : file.citations[index]?.path + '\n' + text,
+      })
+  }
+
+  function useSelection() {
+    if (followupBusy.current) return
+    const range = window.getSelection()
+    const text = range?.toString().trim()
+    if (
+      text &&
+      body.current?.contains(range?.anchorNode ?? null) &&
+      body.current.contains(range?.focusNode ?? null)
+    ) {
+      if (text.length > 8000) {
+        setActionFailed(true)
+        setActionNote('请缩短选区，最多 8000 个字符。')
+        setSelection('')
+      } else {
+        setSelection(text)
+        setAnswer('')
+        setActionNote('')
+      }
+    }
+    questionBox.current?.focus({ preventScroll: true })
+    questionBox.current?.scrollIntoView({ block: 'center' })
   }
 
   function downloadReport() {
@@ -147,16 +220,37 @@ export function ReportReader({
         ref={dialog}
         aria-label="研究报告"
         className="reader"
-        onClose={() => setFile(undefined)}
+        onClose={() => {
+          evidenceRequest.current?.abort()
+          setFile(undefined)
+        }}
       >
         <header>
-          <div className="reader-header-meta">
-            <strong>源码研究报告</strong>
-            {file && (
-              <small>
-                报告版本 {file.id} · 委托约定 v{file.revision}
-              </small>
+          <div className="reader-shortcuts">
+            <button
+              type="button"
+              className="quiet btn-sm"
+              onClick={() => dialog.current?.scrollTo(0, 0)}
+            >
+              回到目录
+            </button>
+            {file && file.citations.length > 0 && (
+              <button
+                type="button"
+                className="quiet btn-sm"
+                onClick={() => sources.current?.focus()}
+              >
+                核验源码
+              </button>
             )}
+            <button
+              type="button"
+              className="quiet btn-sm"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={useSelection}
+            >
+              追问或返工
+            </button>
           </div>
           <div className="controls">
             {file && (
@@ -179,41 +273,48 @@ export function ReportReader({
         </header>
         {file && (
           <div className="reader-body">
-            <Markdown
-              skipHtml
-              remarkPlugins={[gfm]}
-              components={{
-                h2: ({ children }) => (
-                  <h2 tabIndex={-1} id={file.id + String(children)}>
-                    {children}
-                  </h2>
-                ),
-                ul: ({ children }) => (
-                  <nav aria-label="目录" className="report-toc">
-                    <ul>{children}</ul>
-                  </nav>
-                ),
-                a: ({ children }) => (
-                  <button
-                    type="button"
-                    className="quiet btn-sm"
-                    onClick={() =>
-                      document
-                        .getElementById(file.id + String(children))
-                        ?.focus()
-                    }
-                  >
-                    {children}
-                  </button>
-                ),
-                img: () => null,
-              }}
-            >
-              {file.markdown}
-            </Markdown>
+            <div ref={body} className="reader-content">
+              <Markdown
+                skipHtml
+                remarkPlugins={[gfm]}
+                components={{
+                  table: ({ children }) => (
+                    <div className="reader-table">
+                      <table>{children}</table>
+                    </div>
+                  ),
+                  h2: ({ children }) => (
+                    <h2 tabIndex={-1} id={file.id + String(children)}>
+                      {children}
+                    </h2>
+                  ),
+                  ul: ({ children }) => (
+                    <nav aria-label="目录" className="report-toc">
+                      <ul>{children}</ul>
+                    </nav>
+                  ),
+                  a: ({ children }) => (
+                    <button
+                      type="button"
+                      className="quiet btn-sm"
+                      onClick={() =>
+                        document
+                          .getElementById(file.id + String(children))
+                          ?.focus()
+                      }
+                    >
+                      {children}
+                    </button>
+                  ),
+                  img: () => null,
+                }}
+              >
+                {file.markdown}
+              </Markdown>
+            </div>
 
             {file.citations.length > 0 && (
-              <section className="citations-panel">
+              <section className="citations-panel" ref={sources} tabIndex={-1}>
                 <h4>源码定位核验（点击展开快照原文）</h4>
                 <div className="citations-list">
                   {file.citations.map((ref, i) => (
@@ -222,26 +323,21 @@ export function ReportReader({
                       <button
                         type="button"
                         className="quiet btn-sm"
-                        onClick={async () => {
-                          const res = await fetch(
-                            path + '/' + file.id + '/evidence/' + i,
-                          ).catch(() => null)
-                          setQuote(
-                            res?.ok
-                              ? ref.path + '\n' + (await res.text())
-                              : '引用不可用，请检查授权、路径与符号',
-                          )
-                        }}
+                        aria-expanded={quote?.index === i}
+                        onClick={() => void toggleEvidence(i)}
                       >
                         {ref.owner} · {ref.path}:{ref.line} · {ref.symbol}
                       </button>
+                      {quote?.index === i && (
+                        <pre aria-label="引用原文" aria-live="polite">
+                          {quote.text}
+                        </pre>
+                      )}
                     </div>
                   ))}
                 </div>
               </section>
             )}
-
-            {quote && <pre aria-label="引用原文">{quote}</pre>}
 
             <section className="followup" aria-label="报告追问与返工">
               <div className="card-header-row">
@@ -250,11 +346,7 @@ export function ReportReader({
                   type="button"
                   className="quiet btn-sm"
                   onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    const selected =
-                      window.getSelection()?.toString().trim() ?? ''
-                    if (selected) setSelection(selected)
-                  }}
+                  onClick={useSelection}
                 >
                   填入页面选区
                 </button>
@@ -264,6 +356,7 @@ export function ReportReader({
                   选中内容
                   <textarea
                     maxLength={8000}
+                    disabled={actionBusy !== ''}
                     rows={3}
                     className="bordered-textarea"
                     value={selection}
@@ -274,8 +367,10 @@ export function ReportReader({
                   追问或修订要求
                   <textarea
                     maxLength={8000}
+                    disabled={actionBusy !== ''}
                     rows={3}
                     className="bordered-textarea"
+                    ref={questionBox}
                     value={question}
                     onChange={(e) => setQuestion(e.target.value)}
                   />
@@ -285,12 +380,13 @@ export function ReportReader({
                 修订目标
                 <select
                   aria-label="修订目标"
+                  disabled={actionBusy !== ''}
                   value={target}
                   onChange={(e) =>
                     setTarget(e.target.value as 'original' | 'new')
                   }
                 >
-                  <option value="original">原委托新建返工 Run</option>
+                  <option value="original">在原委托中生成新版，保留原版</option>
                   <option value="new">另建委托草稿</option>
                 </select>
               </label>
@@ -303,7 +399,7 @@ export function ReportReader({
                   }
                   onClick={() => void followup('ask')}
                 >
-                  追问此版本
+                  {actionBusy === 'ask' ? '正在追问…' : '追问此版本'}
                 </button>
                 <button
                   type="button"
@@ -312,11 +408,16 @@ export function ReportReader({
                   }
                   onClick={() => void followup('rework')}
                 >
-                  要求返工
+                  {actionBusy === 'rework' ? '正在提交…' : '要求返工'}
                 </button>
               </div>
               {actionNote && (
-                <div role="status" className="inline-feedback ok">
+                <div
+                  role={actionFailed ? 'alert' : 'status'}
+                  className={
+                    'inline-feedback ' + (actionFailed ? 'error' : 'ok')
+                  }
+                >
                   {actionNote}
                 </div>
               )}
@@ -324,6 +425,9 @@ export function ReportReader({
             </section>
 
             <footer>
+              <div>
+                报告版本 {file.id} · 委托约定 v{file.revision}
+              </div>
               SHA-256 <code>{file.digest}</code>
             </footer>
           </div>

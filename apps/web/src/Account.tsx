@@ -1,3 +1,5 @@
+import { ModelPicker } from './ModelPicker.js'
+import './settings.css'
 import { DelegationList } from './Agreement.js'
 import { Chat, useDraft } from './Chat.js'
 import React, { useEffect, useState } from 'react'
@@ -361,29 +363,32 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
           <div className="settings-layout">
             <aside className="settings-sidebar" aria-label="设置目录">
               <div className="sidebar-card">
-                <strong className="sidebar-heading">工作台设置</strong>
+                <strong className="sidebar-heading">设置</strong>
                 <div className="sidebar-links">
                   {(
                     [
-                      ['settings-profile', '助手身份与会话'],
-                      ['settings-model', '模型服务连接'],
-                      ['settings-materials', '个人资料版本'],
-                      ['settings-memories', '个人记忆管理'],
-                      ['settings-diagnostics', '开发与运行诊断'],
+                      ['settings-model', '连接模型'],
+                      ['settings-profile', '助手身份'],
+                      ['settings-materials', '个人资料'],
+                      ['settings-memories', '记忆'],
+                      ['settings-diagnostics', '诊断'],
                     ] as const
                   ).map(([id, label]) => (
                     <button
                       key={id}
                       type="button"
                       className="quiet sidebar-link"
-                      onClick={() =>
-                        document
-                          .getElementById(id)
-                          ?.scrollIntoView({
-                            behavior: 'smooth',
-                            block: 'start',
-                          })
-                      }
+                      onClick={() => {
+                        const node = document.getElementById(id)
+                        if (id === 'settings-diagnostics')
+                          node
+                            ?.querySelector('details')
+                            ?.setAttribute('open', '')
+                        node?.scrollIntoView({ block: 'start' })
+                        node
+                          ?.querySelector<HTMLElement>('input,summary')
+                          ?.focus({ preventScroll: true })
+                      }}
                     >
                       {label}
                     </button>
@@ -393,6 +398,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
             </aside>
             <div className="settings-main">
               <div className="settings-top-grid">
+                <ModelSettings />
                 <ProfileSettings
                   profile={profile}
                   onSaved={async () => {
@@ -400,7 +406,6 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
                   }}
                   onLogout={() => void handleLogout()}
                 />
-                <ModelSettings />
               </div>
               <div id="settings-materials">
                 <Materials />
@@ -581,6 +586,17 @@ function ModelSettings() {
   const [base, setBase] = useState('')
   const [model, setModel] = useState('')
   const [key, setKey] = useState('')
+  const [revision, resetList] = React.useReducer((n) => n + 1, 0)
+  function changeBase(next: string) {
+    if (normalizeModelBase(next) !== normalizeModelBase(base)) {
+      setKey('')
+      setModel('')
+      setModelHint('输入服务商提供的模型 ID')
+    }
+    setBase(next)
+    resetList()
+    setFeedback(null)
+  }
   const [modelHint, setModelHint] = useState('输入服务商提供的模型 ID')
 
   const config = useQuery({
@@ -603,6 +619,8 @@ function ModelSettings() {
   const data = config.data
   useEffect(() => {
     if (!data) return
+    resetList()
+    setKey('')
     setBase(data.base)
     setModel(data.model ?? '')
   }, [data?.base, data?.model])
@@ -615,6 +633,10 @@ function ModelSettings() {
 
   return (
     <form
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && e.target instanceof HTMLInputElement)
+          e.preventDefault()
+      }}
       id="settings-model"
       className="settings-card"
       onSubmit={async (e) => {
@@ -623,6 +645,7 @@ function ModelSettings() {
         const submittedBase = base.trim()
         const submittedModel = model.trim()
         const submittedKey = key.trim()
+        resetList()
         setKey('')
         if (!normalizeModelBase(submittedBase)) {
           setFeedback({
@@ -704,6 +727,7 @@ function ModelSettings() {
         {MODEL_PRESETS.map((preset) => (
           <button
             key={preset.label}
+            disabled={busy}
             type="button"
             className={
               normalizedInputBase === preset.base
@@ -711,7 +735,7 @@ function ModelSettings() {
                 : 'quiet preset-chip'
             }
             onClick={() => {
-              setBase(preset.base)
+              changeBase(preset.base)
               setModelHint(preset.hint)
               setFeedback(null)
             }}
@@ -725,55 +749,72 @@ function ModelSettings() {
         服务地址
         <input
           name="base"
+          disabled={busy}
           required
           value={base}
           onChange={(e) => {
-            setBase(e.target.value)
+            changeBase(e.target.value)
             setFeedback(null)
           }}
           placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1"
         />
       </label>
 
-      <div className="form-grid-2">
-        <label>
-          模型名称
-          <input
-            name="model"
-            required
-            value={model}
-            onChange={(e) => {
-              setModel(e.target.value)
-              setFeedback(null)
-            }}
-            placeholder={modelHint}
-          />
-        </label>
-        <label>
-          API 密钥
-          <input
-            name="key"
-            type="password"
-            value={key}
-            required={!canReuseSavedKey}
-            autoComplete="off"
-            onChange={(e) => {
-              setKey(e.target.value)
-              setFeedback(null)
-            }}
-            placeholder={
-              canReuseSavedKey ? '已保存密钥（留空可复用）' : '输入 API 密钥'
-            }
-          />
-        </label>
-      </div>
-
+      <label>
+        API 密钥
+        <input
+          name="key"
+          disabled={busy}
+          type="password"
+          value={key}
+          required={!canReuseSavedKey}
+          autoComplete="off"
+          onChange={(e) => {
+            resetList()
+            setKey(e.target.value)
+            setFeedback(null)
+          }}
+          placeholder={
+            canReuseSavedKey ? '已保存密钥（留空可复用）' : '输入 API 密钥'
+          }
+        />
+      </label>
+      <ModelPicker
+        key={revision}
+        busy={busy}
+        value={model}
+        base={normalizedInputBase}
+        secret={key}
+        reuse={canReuseSavedKey}
+        hint={modelHint}
+        onChange={(id) => {
+          setModel(id)
+          setFeedback(null)
+        }}
+      />
+      {data.model &&
+        !busy &&
+        (normalizedInputBase !== data.base ||
+          model.trim() !== data.model ||
+          key.trim()) && (
+          <div className="pending-model">
+            <span>尚未切换，仍在使用 {data.model}</span>
+            <button
+              type="button"
+              className="quiet btn-sm"
+              onClick={() => {
+                changeBase(data.base)
+                setKey('')
+                setModel(data.model ?? '')
+              }}
+            >
+              恢复当前配置
+            </button>
+          </div>
+        )}
       <span className="card-desc">
-        支持兼容 Chat Completions 的 HTTPS 服务或本机回环服务（127.0.0.1 /
-        localhost）。验证仅发送固定测试语句 Reply
-        OK；切换服务地址后须重新验证密钥并重新确认资料外发接收方。
+        验证会发送 “Reply OK”，可能产生费用。换服务后需重新授权资料。
       </span>
-
       {feedback && (
         <div
           role={feedback.kind === 'error' ? 'alert' : 'status'}

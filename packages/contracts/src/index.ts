@@ -61,6 +61,12 @@ export const ModelConfig = z.object({
     .refine((v) => v === '' || /^[!-~]{1,1024}$/.test(v))
     .optional(),
 })
+export const ModelListRequest = ModelConfig.pick({
+  base: true,
+  key: true,
+}).required({ base: true })
+export const ModelList = z.object({ models: z.array(ModelConfig.shape.model) })
+
 export const ModelInfo = z.object({
   base: z.string(),
   model: z.string().nullable(),

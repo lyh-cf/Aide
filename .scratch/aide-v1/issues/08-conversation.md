@@ -23,3 +23,5 @@
 2026-12-16 · npm run verify 通过 31 项 Vitest、12 项 Chromium 与依赖检查。其中对话 6 项使用模拟模型。[浏览器验收](../../../e2e/chat.spec.ts) · [复跑记录与局限](../../../docs/adr/008.md)
 
 2026-12-16 · [对话首页、跨页草稿与窄屏回归](../../../docs/adr/039.md) · [受控旅程证据](../../../docs/experiments/39-results.json)。131 项 Vitest、51 项 Chromium 和五条技能旅程通过。
+
+2026-12-16 · [交互修订与复跑证据](../../../docs/adr/040.md) · [专项 Chromium 测试](../../../e2e/daily-ux.spec.ts) 已通过。

@@ -187,6 +187,11 @@ const server = createServer(async (req, res) => {
     : url.startsWith('/provider-b/')
       ? 'Bearer verify-key-b'
       : ''
+  if (expectedKey && req.method === 'GET' && url.endsWith('/models') && req.headers.authorization === expectedKey) {
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({data: [{id: 'model-a1'}, {id: 'model-a2'}]}))
+    return
+  }
   if (!expectedKey || !url.endsWith('/chat/completions')) {
     res.writeHead(404)
     res.end('not found')
@@ -488,7 +493,10 @@ async function driveAccountAndModel(page, meta) {
   }
 
   // Same base URL key reuse
-  await page.getByLabel('模型名称').fill('model-a2')
+  await page.getByRole('button', {name: '获取模型', exact: true}).click()
+  await page.getByLabel('筛选模型').fill('a2')
+  await page.getByLabel('模型名称').selectOption('model-a2')
+  await page.screenshot({ path: join(meta.evidenceDir, 'model-selection.png') })
   await page.getByRole('button', { name: '验证并保存' }).click()
   await page.getByText('已验证 · model-a2').waitFor()
 
@@ -536,6 +544,7 @@ async function driveAccountAndModel(page, meta) {
     feature: 'account-and-model',
     profileSavedFeedbackBox: savedBox,
     modelSavedFeedbackBox: modelSavedBox,
+    selectedFromCatalog: true,
     persistedBase: await page.getByLabel('服务地址').inputValue(),
     persistedAssistantName: await page.getByLabel('助手名称').inputValue(),
     secretFileModeOctal: secretMode.toString(8),

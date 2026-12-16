@@ -1962,3 +1962,8 @@ table {
 .turn-footer-actions .controls {
   align-items: flex-start;
 }
+
+.primary-nav .nav-tab.active:hover {
+  color: var(--accent-fg);
+  background: var(--accent-hover);
+}

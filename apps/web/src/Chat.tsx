@@ -1,3 +1,4 @@
+import './daily-ux.css'
 import { Agreement, useDelegations, command } from './Agreement.js'
 import React, { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -41,6 +42,22 @@ function focusElement(id: string) {
   if (!el) return
   el.scrollIntoView({ behavior: 'smooth', block: 'center' })
   el.focus({ preventScroll: true })
+}
+
+function searchSnippet(text: string, term: string) {
+  const index = text.toLowerCase().indexOf(term.toLowerCase())
+  if (index < 0) return text.slice(0, 64)
+  const start = Math.max(0, index - 24)
+  const end = index + term.length
+  return (
+    <>
+      {start > 0 && '…'}
+      {text.slice(start, index)}
+      <mark>{text.slice(index, end)}</mark>
+      {text.slice(end, end + 40)}
+      {text.length > end + 40 && '…'}
+    </>
+  )
 }
 
 const STARTER_PROMPTS = [
@@ -225,9 +242,17 @@ export function Chat({
     }
     return undefined
   })()
-  const selectedReference =
-    references.data?.find((item) => item.key === referenceKey)?.reference ??
-    fallbackReference
+  const referenceInput = useRef<HTMLSelectElement>(null)
+  const selectedItem = references.data?.find(
+    (item) => item.key === referenceKey,
+  )
+  const selectedReference = selectedItem?.reference ?? fallbackReference
+  function exitHistory() {
+    setHistoryMode(false)
+    setReferenceKey('')
+    setTemporal('now')
+  }
+  const [changingTopic, setChangingTopic] = useState(false)
   const trimmedQuestion = question.trim()
   const maxQuestionLength = historyMode ? 8000 : 16000
   const overLimit = trimmedQuestion.length > maxQuestionLength
@@ -269,8 +294,9 @@ export function Chat({
               <button
                 type="button"
                 className="quiet"
-                disabled={!!writing}
+                disabled={!!writing || sending || changingTopic}
                 onClick={async () => {
+                  setChangingTopic(true)
                   try {
                     const result = await fetch(api + '/topic', {
                       method: 'POST',
@@ -278,11 +304,16 @@ export function Chat({
                       body: '{}',
                     })
                     if (result.status === 401) return notifyExpiredSession()
-                    setNote(
-                      result.ok ? '已开始新话题' : '切换失败，请检查连接后重试',
-                    )
+                    if (!result.ok) return setNote('切换失败，请检查连接后重试')
+                    exitHistory()
+                    setSearch('')
+                    setId(crypto.randomUUID())
+                    setNote('已开始新话题')
+                    textarea.current?.focus()
                   } catch {
                     setNote('切换失败，请检查连接后重试')
+                  } finally {
+                    setChangingTopic(false)
                   }
                 }}
               >
@@ -306,11 +337,11 @@ export function Chat({
                         focusElement(t.id)
                       }}
                     >
-                      <strong>{t.question.slice(0, 64)}</strong>
+                      <strong>
+                        {searchSnippet(t.question, search.trim())}
+                      </strong>
                       {t.answer && (
-                        <small>
-                          {t.answer.slice(0, 72).replace(/\s+/g, ' ')}
-                        </small>
+                        <small>{searchSnippet(t.answer, search.trim())}</small>
                       )}
                     </button>
                   ))
@@ -324,7 +355,9 @@ export function Chat({
                   <input
                     type="checkbox"
                     checked={historyMode}
-                    onChange={(e) => setHistoryMode(e.target.checked)}
+                    onChange={(e) =>
+                      e.target.checked ? setHistoryMode(true) : exitHistory()
+                    }
                   />
                   <span>启用历史提问</span>
                 </label>
@@ -339,6 +372,7 @@ export function Chat({
                   <label>
                     引用对象
                     <select
+                      ref={referenceInput}
                       value={referenceKey}
                       onChange={(e) => setReferenceKey(e.target.value)}
                     >
@@ -631,7 +665,7 @@ export function Chat({
           className="chat-composer"
           onSubmit={async (e) => {
             e.preventDefault()
-            if (sending) return
+            if (sending || changingTopic) return
             if (overLimit)
               return setNote(`消息不能超过 ${maxQuestionLength} 个字符`)
             setNote('')
@@ -673,9 +707,7 @@ export function Chat({
             }
             setQuestion('')
             setTemporary(false)
-            setHistoryMode(false)
-            setReferenceKey('')
-            setTemporal('now')
+            exitHistory()
             setNote('')
             await Promise.all([
               refetch(),
@@ -686,7 +718,7 @@ export function Chat({
         >
           {(awayFromTools || historyMode) && (
             <div className="conversation-tools">
-              {awayFromTools && (
+              {awayFromTools && !historyMode && (
                 <button
                   type="button"
                   className="quiet btn-sm"
@@ -701,17 +733,25 @@ export function Chat({
                 </button>
               )}
               {historyMode && (
-                <button
-                  type="button"
-                  className="quiet btn-sm"
-                  onClick={() => {
-                    setHistoryMode(false)
-                    setReferenceKey('')
-                    setTemporal('now')
-                  }}
-                >
-                  退出历史提问 ×
-                </button>
+                <div className="history-context">
+                  <button
+                    type="button"
+                    className="quiet btn-sm"
+                    onClick={() => referenceInput.current?.focus()}
+                  >
+                    {temporalLabels[temporal]} ·{' '}
+                    {selectedItem?.label ??
+                      (referenceKey ? '检查所选引用' : '自动查找历史')}
+                  </button>
+                  <button
+                    type="button"
+                    className="quiet btn-sm"
+                    aria-label="退出历史提问"
+                    onClick={exitHistory}
+                  >
+                    ×
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -777,7 +817,13 @@ export function Chat({
               )}
               <button
                 type="submit"
-                disabled={sending || !!writing || !trimmedQuestion || overLimit}
+                disabled={
+                  sending ||
+                  changingTopic ||
+                  !!writing ||
+                  !trimmedQuestion ||
+                  overLimit
+                }
               >
                 {sending ? '发送中…' : '发送'}
               </button>

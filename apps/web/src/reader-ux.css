@@ -1,0 +1,84 @@
+.reader header {
+  gap: 0.45rem;
+  padding: 0.7rem 1rem;
+}
+.reader .reader-shortcuts {
+  display: flex;
+  gap: 0.4rem;
+}
+.reader .reader-body {
+  max-width: 54rem;
+  margin-inline: auto;
+}
+.reader-content > h1 + p {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+.reader .reader-table {
+  overflow-x: auto;
+}
+.reader .reader-table td {
+  min-width: 5rem;
+}
+.reader .reader-table td:nth-child(4) {
+  min-width: 15rem;
+  font: 0.79rem/1.5 monospace;
+}
+.reader .citations-panel,
+.reader h2 {
+  scroll-margin-top: 7rem;
+}
+.reader .citation-card pre {
+  width: 100%;
+  margin: 0;
+}
+.reader .citation-card button {
+  white-space: normal;
+  text-align: left;
+}
+.reader .citation-card:has([aria-expanded='true']) {
+  border-color: var(--accent);
+}
+.reader .followup,
+.reader .citations-panel,
+.reader .citations-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+.reader [aria-label='追问回答'] {
+  white-space: pre-wrap;
+}
+@media (max-width: 680px) {
+  dialog.reader {
+    width: 100%;
+    max-width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: none;
+  }
+  .reader header {
+    justify-content: center;
+    padding: 0.4rem 0.25rem;
+  }
+  .reader header button,
+  .reader header .download-link-btn {
+    font-size: 0.8rem;
+    padding: 0.4rem 0.55rem;
+  }
+  .reader .reader-body {
+    padding: 1rem;
+  }
+  .reader .followup {
+    padding: 0.75rem;
+  }
+  .reader .followup select {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .reader .reader-content h1 {
+    font-size: 1.4rem;
+  }
+  .reader h2 {
+    font-size: 1.1rem;
+  }
+}

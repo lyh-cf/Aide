@@ -1,0 +1,97 @@
+.settings-layout .settings-top-grid {
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+}
+.settings-layout .sidebar-card {
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+}
+.settings-layout .sidebar-heading {
+  font-size: 1.4rem;
+  color: var(--text);
+  padding-inline: 0.65rem;
+}
+.settings-layout .sidebar-link {
+  background: transparent;
+  border: 0;
+  font-size: 0.94rem;
+  padding: 0.7rem;
+}
+.settings-layout .sidebar-link:is(:hover, :focus-visible) {
+  background: var(--surface-tint);
+}
+.settings-layout :is(.settings-top-grid > *, .settings-main > div) {
+  min-width: 0;
+  scroll-margin-top: 9rem;
+}
+.settings-card .status-badge {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#settings-model {
+  gap: 0.75rem;
+}
+.model-key-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+.model-key-actions small {
+  color: var(--text-muted);
+}
+.model-toggle {
+  justify-self: start;
+}
+@media (max-width: 1150px) {
+  .settings-layout .settings-top-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 900px) {
+  .settings-layout {
+    gap: 0.65rem;
+  }
+  .settings-layout .sidebar-heading {
+    display: none;
+  }
+  .settings-layout .sidebar-links {
+    gap: 2px;
+    justify-content: space-between;
+  }
+  .settings-layout .sidebar-link {
+    font-size: 0.8rem;
+    padding: 0.45rem 0.24rem;
+  }
+  .settings-layout .settings-card {
+    padding: 1rem;
+  }
+}
+.diagnostics .rail-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.6rem;
+}
+.diagnostics .metric-tile {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.65rem;
+  background: var(--surface-subtle);
+  border-radius: 0.75rem;
+}
+.diagnostics .metric-tile small {
+  color: var(--text-muted);
+}
+.diagnostic-row {
+  overflow-wrap: anywhere;
+}
+.pending-model {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}

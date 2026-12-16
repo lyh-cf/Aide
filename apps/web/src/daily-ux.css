@@ -1,0 +1,34 @@
+.chat .search-hit-btn {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.search-hit-btn mark {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-radius: 3px;
+}
+
+.history-context {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.history-context button:first-child {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.history-context button:last-child {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 1rem;
+}

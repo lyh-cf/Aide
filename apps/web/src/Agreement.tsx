@@ -1,3 +1,4 @@
+import './delegation-ux.css'
 import { Access } from './Resources.js'
 import { defaultSchedule, ScheduleFields, SchedulePanel } from './Schedule.js'
 import { ObservationPanel } from './Observations.js'
@@ -8,7 +9,7 @@ import { Delegation, Delegations, DeletionImpact } from '@aide/contracts'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 const base = '/api/private/delegations'
-type AgreementTerms = typeof Delegation._output['terms']
+type AgreementTerms = (typeof Delegation._output)['terms']
 const maxClause = 16000
 const maxSource = 512
 const maxBudget = 1000000
@@ -22,8 +23,7 @@ function termsIssue(terms: AgreementTerms, confirm: boolean) {
   ] as const) {
     const value = terms[key].trim()
     if (!value) return `请填写${label}`
-    if (value.length > maxClause)
-      return `${label}不能超过 ${maxClause} 个字符`
+    if (value.length > maxClause) return `${label}不能超过 ${maxClause} 个字符`
   }
   if (terms.source.trim().length > maxSource)
     return `项目与版本不能超过 ${maxSource} 个字符`
@@ -164,8 +164,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirm: true }),
       }).catch(() => null)
-      if (!response?.ok)
-        return setError('删除失败，请先停止当前 Run 后重试')
+      if (!response?.ok) return setError('删除失败，请先停止当前 Run 后重试')
       dialog.current?.close()
       setImpact(undefined)
       await refresh()
@@ -233,11 +232,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
   }
 
   return (
-    <section
-      className="agreement"
-      id={'delegation-' + item.id}
-      tabIndex={-1}
-    >
+    <section className="agreement" id={'delegation-' + item.id} tabIndex={-1}>
       <div className="agreement-header">
         <div className="agreement-status-line">
           <small>当前状态</small>
@@ -251,13 +246,73 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
 
       <h3>{item.terms.goal}</h3>
 
-      {item.schedule && (
-        <SchedulePanel delegation={item.id} schedule={item.schedule} />
+      <div className="controls agreement-controls">
+        {(item.state === 'Active' || item.state === 'Paused') &&
+          !item.pending &&
+          !editing && (
+            <button
+              type="button"
+              className="quiet btn-sm"
+              onClick={() => setEditing(true)}
+            >
+              提出修订
+            </button>
+          )}
+        {item.state === 'Active' && live && !item.control && (
+          <button
+            type="button"
+            className="quiet btn-sm"
+            disabled={busy}
+            onClick={() => void act('pause')}
+          >
+            暂停
+          </button>
+        )}
+        {item.state === 'Paused' && !item.control && (
+          <button
+            type="button"
+            className="btn-sm"
+            disabled={busy}
+            onClick={() => void act('resume')}
+          >
+            恢复
+          </button>
+        )}
+        {item.state !== 'Cancelled' && item.control !== 'cancel' && (
+          <button
+            type="button"
+            className="quiet btn-sm"
+            disabled={busy}
+            onClick={() => void act('cancel')}
+          >
+            取消委托
+          </button>
+        )}
+        {!item.futureStopped && !item.control && hasFuture && (
+          <button
+            type="button"
+            className="quiet btn-sm"
+            disabled={busy}
+            onClick={() => void act('stop_future')}
+          >
+            只停未来
+          </button>
+        )}
+        <button
+          type="button"
+          className="quiet btn-sm danger-quiet"
+          disabled={busy}
+          onClick={() => void openDelete()}
+        >
+          删除委托
+        </button>
+      </div>
+
+      {error && (
+        <span role="alert" className="inline-feedback error">
+          {error}
+        </span>
       )}
-      <ObservationPanel delegation={item.id} />
-      <JobPanel delegation={item.id} />
-      <TrackingPanel delegation={item.id} />
-      <Access delegation={item.id} />
 
       <div className="agreement-disclosures">
         <details className="nested-disclosure">
@@ -440,79 +495,15 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
         </section>
       )}
 
-      <div className="controls agreement-controls">
-        {(item.state === 'Active' || item.state === 'Paused') &&
-          !item.pending &&
-          !editing && (
-            <button
-              type="button"
-              className="quiet btn-sm"
-              onClick={() => setEditing(true)}
-            >
-              提出修订
-            </button>
-          )}
-        {item.state === 'Active' && live && !item.control && (
-          <button
-            type="button"
-            className="quiet btn-sm"
-            disabled={busy}
-            onClick={() => void act('pause')}
-          >
-            暂停
-          </button>
-        )}
-        {item.state === 'Paused' && !item.control && (
-          <button
-            type="button"
-            className="btn-sm"
-            disabled={busy}
-            onClick={() => void act('resume')}
-          >
-            恢复
-          </button>
-        )}
-        {item.state !== 'Cancelled' && item.control !== 'cancel' && (
-          <button
-            type="button"
-            className="quiet btn-sm"
-            disabled={busy}
-            onClick={() => void act('cancel')}
-          >
-            取消委托
-          </button>
-        )}
-        {!item.futureStopped && !item.control && hasFuture && (
-          <button
-            type="button"
-            className="quiet btn-sm"
-            disabled={busy}
-            onClick={() => void act('stop_future')}
-          >
-            只停未来
-          </button>
-        )}
-        <button
-          type="button"
-          className="quiet btn-sm danger-quiet"
-          disabled={busy}
-          onClick={() => void openDelete()}
-        >
-          删除委托
-        </button>
-      </div>
-
-      {error && (
-        <span role="alert" className="inline-feedback error">
-          {error}
-        </span>
+      <Access delegation={item.id} />
+      {item.schedule && (
+        <SchedulePanel delegation={item.id} schedule={item.schedule} />
       )}
+      <ObservationPanel delegation={item.id} />
+      <JobPanel delegation={item.id} />
+      <TrackingPanel delegation={item.id} />
 
-      <dialog
-        ref={dialog}
-        aria-label="删除委托确认"
-        className="confirm-dialog"
-      >
+      <dialog ref={dialog} aria-label="删除委托确认" className="confirm-dialog">
         {impact && (
           <>
             <h3>删除“{item.terms.goal}”</h3>
@@ -751,6 +742,32 @@ function DraftAgreement({ item }: { item: typeof Delegation._output }) {
   )
 }
 
+function workLabel(item: typeof Delegation._output) {
+  if (item.control) return '处理操作中'
+  if (item.state === 'Draft') return '草稿'
+  if (item.state === 'Cancelled') return '已取消'
+  if (item.pending) return '待确认修订'
+  if (item.state === 'Paused') return '已暂停'
+  switch (item.runState) {
+    case 'waiting_for_input':
+      return '等你补充'
+    case 'queued':
+      return '排队中'
+    case 'running':
+      return '执行中'
+    case 'retry_scheduled':
+      return '等待重试'
+    case 'cancelled':
+      return '本次已取消'
+    case 'succeeded':
+      return '本次已完成'
+    case 'failed':
+      return '本次未成功'
+    default:
+      return '已生效'
+  }
+}
+
 export function DelegationList({
   locate,
   onStartInChat,
@@ -758,7 +775,8 @@ export function DelegationList({
   locate: (id: string) => void
   onStartInChat?: () => void
 }) {
-  const { data } = useDelegations()
+  const { data, isError, refetch } = useDelegations()
+  const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<'all' | 'active' | 'draft' | 'inactive'>(
     'all',
   )
@@ -772,81 +790,150 @@ export function DelegationList({
     return true
   })
 
-  return (
-    <section className="delegations-page">
-      {items.length > 0 && (
-        <div className="delegations-toolbar">
-          <div className="filter-pills" role="group" aria-label="委托筛选">
-            {(
-              [
-                ['all', `全部 (${items.length})`],
-                [
-                  'active',
-                  `执行与待处理 (${items.filter((d) => d.state === 'Active').length})`,
-                ],
-                [
-                  'draft',
-                  `草稿 (${items.filter((d) => d.state === 'Draft').length})`,
-                ],
-                [
-                  'inactive',
-                  `已暂停或取消 (${items.filter((d) => d.state === 'Paused' || d.state === 'Cancelled').length})`,
-                ],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                className={
-                  filter === key ? 'preset-chip active' : 'quiet preset-chip'
-                }
-                onClick={() => setFilter(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+  const query = items.length > 1 ? search.trim().toLowerCase() : ''
+  const matches = filtered.filter(({ terms }) =>
+    [terms.goal, terms.source].some((value) =>
+      value.toLowerCase().includes(query),
+    ),
+  )
+  const matchingIds = new Set(matches.map((item) => item.id))
+  const showIndex = items.length > 1
 
-      {items.length === 0 && (
-        <div className="empty-welcome">
-          <div>
-            <strong>还没有委托。在助手里说说想交给我的事。</strong>
-            <span>
-              你可以交代异步源码研究、报告结论版本追踪或简历岗位持续筛选，确认约定后关闭网页也会继续推进。
-            </span>
+  if (!data)
+    return isError ? (
+      <div role="alert">
+        委托读取失败 <button onClick={() => void refetch()}>重新读取</button>
+      </div>
+    ) : (
+      <p role="status">正在读取委托…</p>
+    )
+
+  return (
+    <section className={'delegations-page' + (showIndex ? ' with-index' : '')}>
+      <div className="delegation-browser">
+        {items.length > 0 && (
+          <div className="delegations-toolbar">
+            <div className="filter-pills" role="group" aria-label="委托筛选">
+              {(
+                [
+                  ['all', `全部 (${items.length})`],
+                  [
+                    'active',
+                    `执行与待处理 (${items.filter((d) => d.state === 'Active').length})`,
+                  ],
+                  [
+                    'draft',
+                    `草稿 (${items.filter((d) => d.state === 'Draft').length})`,
+                  ],
+                  [
+                    'inactive',
+                    `已暂停或取消 (${items.filter((d) => d.state === 'Paused' || d.state === 'Cancelled').length})`,
+                  ],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={
+                    filter === key ? 'preset-chip active' : 'quiet preset-chip'
+                  }
+                  aria-pressed={key === filter}
+                  onClick={() => setFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
-          {onStartInChat && (
-            <div className="form-actions">
-              <button type="button" onClick={onStartInChat}>
-                去助手交代任务
+        )}
+
+        {showIndex && (
+          <nav className="delegation-index" aria-label="委托目录">
+            <input
+              type="search"
+              aria-label="搜索委托"
+              placeholder="搜索目标、项目或版本"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {filtered.length > 0 && !matches.length && (
+              <small role="status">没有匹配的委托</small>
+            )}
+            <div className="delegation-links">
+              {matches.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="quiet"
+                  aria-label={
+                    '打开委托 ' +
+                    item.terms.goal +
+                    ' ' +
+                    item.terms.source +
+                    ' ' +
+                    workLabel(item)
+                  }
+                  onClick={() => {
+                    const el = document.getElementById('delegation-' + item.id)
+                    el?.focus({ preventScroll: true })
+                    el?.scrollIntoView({ block: 'start' })
+                  }}
+                >
+                  <span>{item.terms.goal}</span>
+                  <small>
+                    {workLabel(item)}
+                    {item.terms.source && ' · ' + item.terms.source}
+                  </small>
+                </button>
+              ))}
+            </div>
+          </nav>
+        )}
+      </div>
+      <div className="delegation-details">
+        {items.length === 0 && (
+          <div className="empty-welcome">
+            <div>
+              <strong>还没有委托。在助手里说说想交给我的事。</strong>
+              <span>
+                你可以交代异步源码研究、报告结论版本追踪或简历岗位持续筛选，确认约定后关闭网页也会继续推进。
+              </span>
+            </div>
+            {onStartInChat && (
+              <div className="form-actions">
+                <button type="button" onClick={onStartInChat}>
+                  去助手交代任务
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {items.length > 0 && filtered.length === 0 && (
+          <div className="empty-welcome">
+            <span>当前筛选条件下没有委托。</span>
+          </div>
+        )}
+
+        {items.map((item) => (
+          <div
+            key={item.id}
+            hidden={!matchingIds.has(item.id)}
+            className="delegation-item-wrap"
+          >
+            <div className="delegation-origin-row">
+              <button
+                type="button"
+                className="quiet btn-sm"
+                onClick={() => locate(item.origin)}
+              >
+                查看原消息
               </button>
             </div>
-          )}
-        </div>
-      )}
-
-      {items.length > 0 && filtered.length === 0 && (
-        <div className="empty-welcome">
-          <span>当前筛选条件下没有委托。</span>
-        </div>
-      )}
-
-      {filtered.map((item) => (
-        <div key={item.id} className="delegation-item-wrap">
-          <Agreement item={item} />
-          <div className="delegation-origin-row">
-            <button
-              type="button"
-              className="quiet btn-sm"
-              onClick={() => locate(item.origin)}
-            >
-              查看原消息
-            </button>
+            <Agreement item={item} />
           </div>
-        </div>
-      ))}
+        ))}
+      </div>
     </section>
   )
 }
