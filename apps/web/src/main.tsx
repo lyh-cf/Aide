@@ -10,7 +10,7 @@ import {
 } from '@tanstack/react-query'
 import { ServiceStatus } from '@aide/contracts'
 
-function Status() {
+function App() {
   const query = useQuery({
     queryKey: ['status'],
     queryFn: async () => {
@@ -23,10 +23,9 @@ function Status() {
     retry: false,
     refetchInterval: (q) => (q.state.status === 'error' ? false : 2000),
   })
-  return (
-    <main>
-      <h1>Aide</h1>
-      <p role="status" data-state={query.status}>
+  const statusBadge = (
+    <div className="service-status-wrap">
+      <p className="service-pill" role="status" data-state={query.status}>
         {query.isError
           ? '连接失败'
           : query.isSuccess
@@ -34,15 +33,21 @@ function Status() {
             : '正在连接…'}
       </p>
       {query.isError && (
-        <button onClick={() => query.refetch()}>重新连接</button>
+        <button
+          type="button"
+          className="reconnect-btn"
+          onClick={() => void query.refetch()}
+        >
+          重新连接
+        </button>
       )}
-      <Account />
-    </main>
+    </div>
   )
+  return <Account statusBadge={statusBadge} />
 }
 
 createRoot(document.getElementById('root')!).render(
   <QueryClientProvider client={new QueryClient()}>
-    <Status />
+    <App />
   </QueryClientProvider>,
 )

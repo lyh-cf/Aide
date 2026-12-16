@@ -30,15 +30,24 @@ test('停服后原页面提示断线，重启后可立即重查', async ({ page 
   }
 })
 
-test('初始化后设置自己的助手，刷新仍然保留', async ({ page }) => {
+test('初始化后设置自己的助手，保存反馈就近可见且刷新仍然保留', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 })
   const server = await start()
   try {
     await setup(page, server.address)
+    await page.getByLabel('助手名称').fill('   ')
+    await page.getByRole('button', { name: '保存资料' }).click()
+    await expect(page.getByText(/请填写助手名称/)).toBeVisible()
     await page.getByLabel('助手名称').fill('栗子')
     await page.getByLabel('头像').selectOption('🌰')
     await page.getByLabel('如何称呼我').fill('小林')
-    await page.getByText('保存资料').click()
-    await expect(page.getByText('资料已保存')).toBeVisible()
+    await page.getByRole('button', { name: '保存资料' }).click()
+    const saved = page.getByText('资料已保存')
+    await expect(saved).toBeVisible()
+    const box = await saved.boundingBox()
+    expect(box).not.toBeNull()
+    expect(box!.y).toBeGreaterThanOrEqual(0)
+    expect(box!.y + box!.height).toBeLessThanOrEqual(900)
     await page.reload()
     await expect(page.getByLabel('助手名称')).toHaveValue('栗子')
     await expect(page.getByLabel('头像')).toHaveValue('🌰')
@@ -155,5 +164,96 @@ test('损坏的密钥文件不会把内容写入日志，用户可重新配置',
     expect(server.logs()).not.toContain('invalid-secret')
   } finally {
     await server.stop()
+  }
+})
+
+test('用户可在网页自定义和切换模型服务地址，同地址切模型可复用密钥且换地址须重填密钥', async ({
+  page,
+}) => {
+  const seenA: { auth: string; model: string }[] = []
+  const seenB: { auth: string; model: string }[] = []
+  const makeProvider = (
+    bucket: { auth: string; model: string }[],
+    expectedSecret: string,
+  ) =>
+    createServer(async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const parsed = JSON.parse(body || '{}')
+      bucket.push({
+        auth: String(req.headers.authorization ?? ''),
+        model: String(parsed.model ?? ''),
+      })
+      if (req.headers.authorization !== 'Bearer ' + expectedSecret) {
+        res.writeHead(401)
+        res.end('unauthorized')
+        return
+      }
+      res.setHeader('content-type', 'application/json')
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'OK' } }],
+        }),
+      )
+    })
+  const providerA = makeProvider(seenA, 'secret-a')
+  const providerB = makeProvider(seenB, 'secret-b')
+  providerA.listen(0, '127.0.0.1')
+  providerB.listen(0, '127.0.0.1')
+  await Promise.all([once(providerA, 'listening'), once(providerB, 'listening')])
+  const addrA = providerA.address()
+  const addrB = providerB.address()
+  if (!addrA || typeof addrA === 'string' || !addrB || typeof addrB === 'string')
+    throw Error('mock provider')
+  const baseA = `http://127.0.0.1:${addrA.port}/v1`
+  const baseB = `http://127.0.0.1:${addrB.port}/v1`
+
+  // 不设置 AIDE_MODEL_BASE，完全由用户在界面上配置服务地址
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    await expect(page.getByLabel('服务地址')).toHaveValue('https://api.openai.com/v1')
+
+    await page.getByLabel('服务地址').fill('http://external.example.com/v1')
+    await page.getByLabel('模型名称').fill('model-a1')
+    await page.getByLabel('API 密钥').fill('secret-a')
+    await page.getByRole('button', { name: '验证并保存' }).click()
+    await expect(page.getByText(/服务地址无效/)).toBeVisible()
+
+    // 支持用户粘贴完整 /chat/completions 地址并自动规范化
+    await page.getByLabel('服务地址').fill(baseA + '/chat/completions/')
+    await page.getByLabel('模型名称').fill('model-a1')
+    await page.getByLabel('API 密钥').fill('secret-a')
+    await page.getByRole('button', { name: '验证并保存' }).click()
+    await expect(page.getByText('已验证 · model-a1')).toBeVisible()
+    await expect(page.getByLabel('服务地址')).toHaveValue(baseA)
+    await expect(page.getByLabel('API 密钥')).toHaveValue('')
+
+    // 同一服务地址下切换模型，无需重复粘贴密钥
+    await page.getByLabel('模型名称').fill('model-a2')
+    await page.getByRole('button', { name: '验证并保存' }).click()
+    await expect(page.getByText('已验证 · model-a2')).toBeVisible()
+    expect(seenA).toEqual([
+      { auth: 'Bearer secret-a', model: 'model-a1' },
+      { auth: 'Bearer secret-a', model: 'model-a2' },
+    ])
+
+    // 切换到另一个服务地址后，必须提供新密钥，旧密钥绝不发送到新地址
+    await page.getByLabel('服务地址').fill(baseB)
+    await page.getByLabel('模型名称').fill('model-b1')
+    await page.getByLabel('API 密钥').fill('secret-b')
+    await page.getByRole('button', { name: '验证并保存' }).click()
+    await expect(page.getByText('已验证 · model-b1')).toBeVisible()
+    expect(seenB).toEqual([{ auth: 'Bearer secret-b', model: 'model-b1' }])
+
+    await page.reload()
+    await expect(page.getByLabel('服务地址')).toHaveValue(baseB)
+    await expect(page.getByText('已验证 · model-b1')).toBeVisible()
+  } finally {
+    await server.stop()
+    providerA.closeAllConnections()
+    providerA.close()
+    providerB.closeAllConnections()
+    providerB.close()
   }
 })

@@ -2,30 +2,37 @@ import OpenAI from 'openai'
 import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { ModelConfig } from '@aide/contracts'
+import { z } from 'zod'
+import { ModelConfig, normalizeModelBase } from '@aide/contracts'
+
+const StoredSecret = z.object({
+  base: z.string(),
+  model: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._:@/-]{1,128}$/),
+  key: z
+    .string()
+    .trim()
+    .regex(/^[!-~]{1,1024}$/),
+})
 
 export function modelAccess(home: string) {
-  const url = new URL(
+  const defaultBase = normalizeModelBase(
     process.env.AIDE_MODEL_BASE ?? 'https://api.openai.com/v1',
   )
-  if (
-    url.username ||
-    url.password ||
-    url.hash ||
-    url.search ||
-    !(
-      url.protocol === 'https:' ||
-      (url.protocol === 'http:' && url.hostname === '127.0.0.1')
-    )
-  )
-    throw Error('模型服务地址无效')
-  const base = url.toString().replace(/\/$/, '')
+  if (!defaultBase) throw Error('模型服务地址无效')
   const file = join(home, 'model.secret')
   function current() {
     if (!existsSync(file)) return null
     try {
-      const saved = JSON.parse(readFileSync(file, 'utf8'))
-      return saved.base === base ? ModelConfig.parse(saved) : null
+      const saved = StoredSecret.safeParse(
+        JSON.parse(readFileSync(file, 'utf8')),
+      )
+      if (!saved.success) return null
+      const validBase = normalizeModelBase(saved.data.base)
+      if (!validBase) return null
+      return { ...saved.data, base: validBase }
     } catch {
       return null
     }
@@ -36,7 +43,7 @@ export function modelAccess(home: string) {
       if (!config) throw Error('模型未配置')
       const client = new OpenAI({
         apiKey: config.key,
-        baseURL: base,
+        baseURL: config.base,
         maxRetries: 0,
         fetchOptions: { redirect: 'error' },
       })
@@ -52,21 +59,35 @@ export function modelAccess(home: string) {
       throw Error('回答未完成')
     },
     connection() {
-      const config = current()
-      return config ? { ...config, base } : null
+      return current()
     },
-    info: () => ({ base, model: current()?.model ?? null }),
+    info: () => {
+      const saved = current()
+      return { base: saved?.base ?? defaultBase, model: saved?.model ?? null }
+    },
     async verify(config: typeof ModelConfig._output, valid: () => boolean) {
+      const saved = current()
+      const targetBase =
+        config.base !== undefined
+          ? normalizeModelBase(config.base)
+          : (saved?.base ?? defaultBase)
+      if (!targetBase) return 422
+      const key = config.key
+        ? config.key
+        : saved && saved.base === targetBase
+          ? saved.key
+          : ''
+      if (!key) return 400
       const signal = AbortSignal.timeout(
         Number(process.env.AIDE_MODEL_TIMEOUT ?? 15000),
       )
       try {
-        const result = await fetch(base + '/chat/completions', {
+        const result = await fetch(targetBase + '/chat/completions', {
           method: 'POST',
           redirect: 'error',
           signal,
           headers: {
-            Authorization: 'Bearer ' + config.key,
+            Authorization: 'Bearer ' + key,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -90,11 +111,15 @@ export function modelAccess(home: string) {
       }
       if (!valid()) return 401
       const tmp = file + '.' + randomUUID()
-      writeFileSync(tmp, JSON.stringify({ ...config, base }), {
-        mode: 0o600,
-        flag: 'wx',
-        flush: true,
-      })
+      writeFileSync(
+        tmp,
+        JSON.stringify({ base: targetBase, model: config.model, key }),
+        {
+          mode: 0o600,
+          flag: 'wx',
+          flush: true,
+        },
+      )
       renameSync(tmp, file)
       return 204
     },

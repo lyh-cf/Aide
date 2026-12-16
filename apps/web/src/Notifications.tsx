@@ -1,11 +1,42 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { NotificationOverview } from '@aide/contracts'
 
 export function Notifications() {
   const client = useQueryClient()
+  const detailsRef = useRef<HTMLDetailsElement>(null)
   const [note, setNote] = useState('')
   const [continueNote, setContinueNote] = useState('')
+
+  useEffect(() => {
+    const closeIfOutside = (event: MouseEvent) => {
+      if (
+        detailsRef.current?.open &&
+        event.target instanceof Node &&
+        !detailsRef.current.contains(event.target)
+      ) {
+        detailsRef.current.open = false
+      }
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && detailsRef.current?.open) {
+        detailsRef.current.open = false
+      }
+    }
+    const closeOnNav = () => {
+      if (detailsRef.current?.open) detailsRef.current.open = false
+    }
+    document.addEventListener('mousedown', closeIfOutside)
+    document.addEventListener('keydown', closeOnEscape)
+    window.addEventListener('hashchange', closeOnNav)
+    window.addEventListener('aide:view', closeOnNav)
+    return () => {
+      document.removeEventListener('mousedown', closeIfOutside)
+      document.removeEventListener('keydown', closeOnEscape)
+      window.removeEventListener('hashchange', closeOnNav)
+      window.removeEventListener('aide:view', closeOnNav)
+    }
+  }, [])
   const query = useQuery({
     queryKey: ['notifications'],
     queryFn: async () =>
@@ -18,121 +49,196 @@ export function Notifications() {
   async function refresh() {
     await client.invalidateQueries({ queryKey: ['notifications'] })
   }
+  const totalCount = (data?.items.length ?? 0) + (data?.pending ?? 0)
   return (
-    <details className="notifications">
-      <summary>
-        站内通知{data?.pending ? ` · ${data.pending} 条待发送` : ''}
+    <div className="notifications-host">
+      {continueNote && (
+        <span role="status" className="status-badge badge-ok">
+          {continueNote}
+        </span>
+      )}
+      <details ref={detailsRef} className="notifications">
+      <summary className="topbar-chip quiet">
+        <span>站内通知</span>
+        {totalCount > 0 && (
+          <span className="notif-badge" aria-hidden="true">
+            {data?.pending ? `${data.pending} 待发` : data?.items.length}
+          </span>
+        )}
       </summary>
-      {data && (
-        <>
-          <form
-            onSubmit={async (event) => {
-              event.preventDefault()
-              const fd = new FormData(event.currentTarget)
-              const response = await fetch('/api/private/notifications/preferences', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  timezone: fd.get('timezone'),
-                  dndStart: fd.get('dndStart'),
-                  dndEnd: fd.get('dndEnd'),
-                  digestMinutes: Number(fd.get('digestMinutes')),
-                }),
-              }).catch(() => null)
-              setNote(
-                response?.ok
-                  ? '通知设置已保存'
-                  : response?.status === 422
-                    ? '通知设置失败，请检查时区'
-                    : '通知设置失败',
-              )
-              await refresh()
+      <div className="notifications-drawer">
+        <div className="drawer-header">
+          <div>
+            <strong>站内消息中心</strong>{' '}
+            {data?.pending ? (
+              <small>{data.pending} 条待合并发送</small>
+            ) : (
+              <small>低打扰异步反馈</small>
+            )}
+          </div>
+          <button
+            type="button"
+            className="quiet btn-sm"
+            onClick={() => {
+              if (detailsRef.current) detailsRef.current.open = false
             }}
           >
-            <label>
-              时区
-              <input name="timezone" defaultValue={data.preferences.timezone} />
-            </label>
-            <label>
-              免打扰开始
-              <input name="dndStart" type="time" defaultValue={data.preferences.dndStart} />
-            </label>
-            <label>
-              免打扰结束
-              <input name="dndEnd" type="time" defaultValue={data.preferences.dndEnd} />
-            </label>
-            <label>
-              摘要间隔（分钟）
-              <input
-                name="digestMinutes"
-                type="number"
-                min={0}
-                max={1440}
-                defaultValue={data.preferences.digestMinutes}
-              />
-            </label>
-            <button>保存通知设置</button>
-            {note && <span role="status">{note}</span>}
-          </form>
-          {continueNote && <span role="status">{continueNote}</span>}
-          {data.pending > 0 && (
-            <button
-              type="button"
-              className="quiet"
-              onClick={async () => {
-                const response = await fetch('/api/private/notifications/summary', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: '{}',
-                }).catch(() => null)
-                setNote(response?.ok ? '已生成待发送摘要' : '生成摘要失败')
-                await refresh()
-              }}
-            >
-              立即生成摘要
-            </button>
-          )}
-          {data.items.length === 0 && <p>暂无站内通知。</p>}
-          {data.items.map((item) => (
-            <section key={item.id} className="notification-item" aria-label="站内通知项">
-              <strong>{item.title}</strong>
-              <div>{item.body}</div>
-              <small>{new Date(item.created).toLocaleString()}</small>
-              {item.action?.startsWith('continue:') && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const response = await fetch(
-                      '/api/private/tracking/continue/' + item.id,
-                      {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: '{}',
-                      },
-                    ).catch(() => null)
-                    if (!response?.ok) return setContinueNote('无法继续研究')
-                    const result = await response.json()
-                    setContinueNote('已创建后续研究草稿')
-                    await Promise.all([
-                      client.invalidateQueries({ queryKey: ['chat'] }),
-                      client.invalidateQueries({ queryKey: ['delegations'] }),
-                      client.invalidateQueries({ queryKey: ['research'] }),
-                    ])
-                    window.location.hash = 'chat'
-                    window.dispatchEvent(new CustomEvent('aide:view', { detail: '助手' }))
-                    setTimeout(
-                      () => document.getElementById(result.origin)?.focus(),
-                      100,
-                    )
-                  }}
-                >
-                  继续研究
-                </button>
+            收起
+          </button>
+        </div>
+        {data && (
+          <>
+            {data.pending > 0 && (
+              <button
+                type="button"
+                className="quiet full-width-btn"
+                onClick={async () => {
+                  const response = await fetch(
+                    '/api/private/notifications/summary',
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: '{}',
+                    },
+                  ).catch(() => null)
+                  setNote(response?.ok ? '已生成待发送摘要' : '生成摘要失败')
+                  await refresh()
+                }}
+              >
+                立即生成摘要
+              </button>
+            )}
+            <div className="notification-list">
+              {data.items.length === 0 && (
+                <p className="muted-hint">暂无站内通知。助手只在有重要结果或需你决定时提醒。</p>
               )}
-            </section>
-          ))}
-        </>
-      )}
-    </details>
+              {data.items.map((item) => (
+                <section
+                  key={item.id}
+                  className="notification-item"
+                  aria-label="站内通知项"
+                >
+                  <strong>{item.title}</strong>
+                  <div>{item.body}</div>
+                  <small>{new Date(item.created).toLocaleString()}</small>
+                  {item.action?.startsWith('continue:') && (
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={async () => {
+                        const response = await fetch(
+                          '/api/private/tracking/continue/' + item.id,
+                          {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: '{}',
+                          },
+                        ).catch(() => null)
+                        if (!response?.ok) return setContinueNote('无法继续研究')
+                        const result = await response.json()
+                        setContinueNote('已创建后续研究草稿')
+                        if (detailsRef.current) detailsRef.current.open = false
+                        await Promise.all([
+                          client.invalidateQueries({ queryKey: ['chat'] }),
+                          client.invalidateQueries({ queryKey: ['delegations'] }),
+                          client.invalidateQueries({ queryKey: ['research'] }),
+                        ])
+                        window.location.hash = 'chat'
+                        window.dispatchEvent(
+                          new CustomEvent('aide:view', { detail: '助手' }),
+                        )
+                        setTimeout(() => {
+                          const el = document.getElementById(result.origin)
+                          el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                          el?.focus({ preventScroll: true })
+                        }, 100)
+                      }}
+                    >
+                      继续研究
+                    </button>
+                  )}
+                </section>
+              ))}
+            </div>
+            <details className="notif-prefs-disclosure">
+              <summary>免打扰与摘要合并设置</summary>
+              <form
+                className="compact-form"
+                onSubmit={async (event) => {
+                  event.preventDefault()
+                  const fd = new FormData(event.currentTarget)
+                  const response = await fetch(
+                    '/api/private/notifications/preferences',
+                    {
+                      method: 'PUT',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        timezone: fd.get('timezone'),
+                        dndStart: fd.get('dndStart'),
+                        dndEnd: fd.get('dndEnd'),
+                        digestMinutes: Number(fd.get('digestMinutes')),
+                      }),
+                    },
+                  ).catch(() => null)
+                  setNote(
+                    response?.ok
+                      ? '通知设置已保存'
+                      : response?.status === 422
+                        ? '通知设置失败，请检查时区'
+                        : '通知设置失败',
+                  )
+                  await refresh()
+                }}
+              >
+                <div className="form-grid-2">
+                  <label>
+                    时区
+                    <input
+                      name="timezone"
+                      defaultValue={data.preferences.timezone}
+                    />
+                  </label>
+                  <label>
+                    摘要间隔（分钟）
+                    <input
+                      name="digestMinutes"
+                      type="number"
+                      min={0}
+                      max={1440}
+                      defaultValue={data.preferences.digestMinutes}
+                    />
+                  </label>
+                </div>
+                <div className="form-grid-2">
+                  <label>
+                    免打扰开始
+                    <input
+                      name="dndStart"
+                      type="time"
+                      defaultValue={data.preferences.dndStart}
+                    />
+                  </label>
+                  <label>
+                    免打扰结束
+                    <input
+                      name="dndEnd"
+                      type="time"
+                      defaultValue={data.preferences.dndEnd}
+                    />
+                  </label>
+                </div>
+                <button type="submit">保存通知设置</button>
+                {note && (
+                  <span role="status" className="inline-feedback ok">
+                    {note}
+                  </span>
+                )}
+              </form>
+            </details>
+          </>
+        )}
+      </div>
+      </details>
+    </div>
   )
 }

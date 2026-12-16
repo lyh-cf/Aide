@@ -1,12 +1,20 @@
 import React, { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  Delegations,
   MemoryDeletionImpact,
   Memories as MemoriesSchema,
+  Timeline,
 } from '@aide/contracts'
 
 const scopeLabel = (scope: 'exchange' | 'delegation' | 'global') =>
   scope === 'global' ? '长期' : scope === 'delegation' ? '委托' : '交流'
+
+const statusLabel: Record<'active' | 'superseded' | 'forgotten', string> = {
+  active: '生效中',
+  superseded: '已取代',
+  forgotten: '已遗忘',
+}
 
 export function Memories() {
   const client = useQueryClient()
@@ -14,23 +22,49 @@ export function Memories() {
     queryKey: ['memories-all'],
     gcTime: 0,
     queryFn: async () =>
-      MemoriesSchema.parse(await (await fetch('/api/private/memories/all')).json()),
+      MemoriesSchema.parse(
+        await (await fetch('/api/private/memories/all')).json(),
+      ),
   })
+  const delegations = useQuery({
+    queryKey: ['delegations'],
+    gcTime: 0,
+    queryFn: async () =>
+      Delegations.parse(
+        await (await fetch('/api/private/delegations')).json(),
+      ),
+  })
+  const timeline = useQuery({
+    queryKey: ['chat'],
+    gcTime: 0,
+    queryFn: async () =>
+      Timeline.parse(await (await fetch('/api/private/chat')).json()),
+  })
+
+  const [text, setText] = useState('')
+  const [quote, setQuote] = useState('')
+  const [scope, setScope] = useState<'' | 'global' | 'delegation' | 'exchange'>(
+    '',
+  )
+  const [delegationId, setDelegationId] = useState('')
+  const [exchangeId, setExchangeId] = useState('')
   const [note, setNote] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
   const [impact, setImpact] = useState<
     ReturnType<typeof MemoryDeletionImpact.parse> | undefined
   >()
   const dialog = useRef<HTMLDialogElement>(null)
+
   async function refresh() {
     await client.invalidateQueries({ queryKey: ['memories-all'] })
   }
+
   async function openDelete(
-    scope: 'exchange' | 'delegation' | 'global',
+    targetScope: 'exchange' | 'delegation' | 'global',
     scopeRef: string | null,
   ) {
     setNote('')
-    const query = new URLSearchParams({ scope })
+    const query = new URLSearchParams({ scope: targetScope })
     if (scopeRef) query.set('scopeRef', scopeRef)
     const response = await fetch(
       '/api/private/memories/delete-impact?' + query.toString(),
@@ -39,6 +73,7 @@ export function Memories() {
     setImpact(MemoryDeletionImpact.parse(await response.json()))
     dialog.current?.showModal()
   }
+
   async function confirmDelete() {
     if (!impact) return
     const response = await fetch('/api/private/memories/delete', {
@@ -58,74 +93,198 @@ export function Memories() {
     setNote(`已永久删除 ${count} 条${label}记忆`)
     await refresh()
   }
+
   return (
-    <section>
-      <h2>个人记忆</h2>
-      <p>
-        只有用户明确陈述才能形成记忆；一次拒绝、点击、他人简历和模型建议不会自动成为长期偏好。每条记忆保留原话、作用范围、来源和有效时间。遗忘会阻止后续使用与自动重建；删除按范围清除当前存储的记忆原文，并保留来源对话和其他范围。
-      </p>
+    <section className="settings-section">
       <form
+        className="settings-card"
         onSubmit={async (e) => {
           e.preventDefault()
-          const fd = new FormData(e.currentTarget)
-          const scope = String(fd.get('scope')) || undefined
+          const chosenScope = scope || undefined
           const response = await fetch('/api/private/memories/consider', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              text: fd.get('text'),
-              quote: fd.get('quote'),
+              text: text.trim(),
+              quote: quote.trim(),
               source: 'user',
-              scope,
-              delegation: scope === 'delegation' ? fd.get('delegation') : undefined,
-              exchange: scope === 'exchange' ? fd.get('exchange') : undefined,
+              scope: chosenScope,
+              delegation:
+                chosenScope === 'delegation' ? delegationId.trim() : undefined,
+              exchange:
+                chosenScope === 'exchange' ? exchangeId.trim() : undefined,
             }),
           }).catch(() => null)
           const result = response?.ok ? await response.json() : null
-          setNote(result?.status === 'stored' ? '已记住' : result?.reason ?? '保存失败')
+          if (result?.status === 'stored') {
+            setText('')
+            setQuote('')
+            setNote('已记住')
+          } else {
+            setNote(result?.reason ?? '保存失败')
+          }
           await refresh()
         }}
       >
-        <label>记忆内容<input name="text" required /></label>
-        <label>用户原话<input name="quote" required /></label>
-        <label>
-          作用范围
-          <select name="scope">
-            <option value="">自动判断／不确定时确认</option>
-            <option value="global">长期</option>
-            <option value="delegation">当前委托</option>
-            <option value="exchange">当前交流</option>
-          </select>
-        </label>
-        <label>委托 ID（仅委托范围）<input name="delegation" /></label>
-        <label>交流 ID（仅当前交流）<input name="exchange" /></label>
-        <button>请求记住</button>
+        <div>
+          <h2>个人记忆</h2>
+          <span className="card-desc">
+            只有用户明确陈述才能形成记忆；一次拒绝、点击、他人简历和模型建议不会自动成为长期偏好。遗忘会阻止后续使用与自动重建；删除按范围清除当前存储的记忆原文。
+          </span>
+        </div>
+
+        <div className="form-grid-2">
+          <label>
+            记忆内容
+            <input
+              name="text"
+              required
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder="如：偏好上海的 Agent 工程岗位"
+            />
+          </label>
+          <label>
+            用户原话
+            <input
+              name="quote"
+              required
+              value={quote}
+              onChange={(e) => setQuote(e.target.value)}
+              placeholder="如：以后我只找上海的 Agent 岗位"
+            />
+          </label>
+        </div>
+
+        <div
+          className={
+            scope === 'delegation' || scope === 'exchange'
+              ? 'form-grid-2'
+              : undefined
+          }
+        >
+          <label>
+            作用范围
+            <select
+              name="scope"
+              value={scope}
+              onChange={(e) =>
+                setScope(
+                  e.target.value as '' | 'global' | 'delegation' | 'exchange',
+                )
+              }
+            >
+              <option value="">自动判断／不确定时确认</option>
+              <option value="global">长期</option>
+              <option value="delegation">当前委托</option>
+              <option value="exchange">当前交流</option>
+            </select>
+          </label>
+
+          {scope === 'delegation' && (
+            <label>
+              委托 ID（仅委托范围）
+              {delegations.data && delegations.data.length > 0 ? (
+                <select
+                  name="delegation"
+                  value={delegationId}
+                  onChange={(e) => setDelegationId(e.target.value)}
+                >
+                  <option value="">请选择委托…</option>
+                  {delegations.data.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {(d.terms.source || d.terms.goal.slice(0, 32)) +
+                        ` (${d.id.slice(0, 8)})`}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  name="delegation"
+                  value={delegationId}
+                  onChange={(e) => setDelegationId(e.target.value)}
+                  placeholder="输入目标委托 ID"
+                />
+              )}
+            </label>
+          )}
+
+          {scope === 'exchange' && (
+            <label>
+              交流 ID（仅当前交流）
+              {timeline.data && timeline.data.length > 0 ? (
+                <select
+                  name="exchange"
+                  value={exchangeId}
+                  onChange={(e) => setExchangeId(e.target.value)}
+                >
+                  <option value="">请选择对话消息…</option>
+                  {timeline.data.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.question.slice(0, 36) + ` (${t.id.slice(0, 8)})`}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  name="exchange"
+                  value={exchangeId}
+                  onChange={(e) => setExchangeId(e.target.value)}
+                  placeholder="输入目标对话消息 ID"
+                />
+              )}
+            </label>
+          )}
+        </div>
+
+        {note && (
+          <div
+            role="status"
+            className={
+              note.startsWith('已')
+                ? 'inline-feedback ok'
+                : 'inline-feedback warn'
+            }
+          >
+            {note}
+          </div>
+        )}
+
+        <div className="form-actions">
+          <button type="submit">请求记住</button>
+        </div>
       </form>
-      {note && <div role="status">{note}</div>}
+
       {data.data?.map((item) => (
         <section
           key={item.id}
-          className="agreement"
+          className="agreement memory-card"
           aria-label={'记忆 ' + item.text}
         >
-          <small>
-            {item.scope} · {item.status} · 有效自{' '}
-            {new Date(item.validFrom).toLocaleString()}
-            {item.validUntil
-              ? ' 至 ' + new Date(item.validUntil).toLocaleString()
-              : ''}
-          </small>
+          <div className="card-header-row">
+            <small className="meta-line">
+              {scopeLabel(item.scope)} ({item.scope}) ·{' '}
+              {statusLabel[item.status]} ({item.status}) · 有效自{' '}
+              {new Date(item.validFrom).toLocaleString()}
+              {item.validUntil
+                ? ' 至 ' + new Date(item.validUntil).toLocaleString()
+                : ''}
+            </small>
+          </div>
           <h3>{item.text}</h3>
           <div>原话：{item.quote}</div>
-          <small>
+          <small className="meta-line">
             来源 {item.source}
             {item.scopeRef ? ` · 范围标识 ${item.scopeRef}` : ''}
             {item.sourceTurn ? ` · 对话 ${item.sourceTurn}` : ''}
             {item.materialVersion ? ` · 资料版本 ${item.materialVersion}` : ''}
           </small>
-          {item.supersedes && <small>取代 {item.supersedes}</small>}
+          {item.supersedes && (
+            <small className="meta-line">取代 {item.supersedes}</small>
+          )}
           {editing === item.id ? (
             <form
+              className="compact-form"
               onSubmit={async (e) => {
                 e.preventDefault()
                 const fd = new FormData(e.currentTarget)
@@ -140,19 +299,23 @@ export function Memories() {
                     }),
                   },
                 ).catch(() => null)
-                setNote(response?.ok ? '已纠正，旧版本保留历史时间' : '纠正失败')
+                setNote(
+                  response?.ok ? '已纠正，旧版本保留历史时间' : '纠正失败',
+                )
                 if (response?.ok) setEditing(null)
                 await refresh()
               }}
             >
-              <label>
-                纠正后的记忆内容
-                <input name="text" required defaultValue={item.text} />
-              </label>
-              <label>
-                纠正依据的用户原话
-                <input name="quote" required defaultValue={item.quote} />
-              </label>
+              <div className="form-grid-2">
+                <label>
+                  纠正后的记忆内容
+                  <input name="text" required defaultValue={item.text} />
+                </label>
+                <label>
+                  纠正依据的用户原话
+                  <input name="quote" required defaultValue={item.quote} />
+                </label>
+              </div>
               <div className="controls">
                 <button type="submit">保存纠正</button>
                 <button
@@ -171,7 +334,7 @@ export function Memories() {
                   {item.status === 'active' && (
                     <button
                       type="button"
-                      className="quiet"
+                      className="quiet btn-sm"
                       onClick={() => setEditing(item.id)}
                     >
                       纠正
@@ -179,7 +342,7 @@ export function Memories() {
                   )}
                   <button
                     type="button"
-                    className="quiet"
+                    className="quiet btn-sm"
                     onClick={async () => {
                       const res = await fetch(
                         '/api/private/memories/' + item.id + '/forget',
@@ -203,7 +366,7 @@ export function Memories() {
               )}
               <button
                 type="button"
-                className="quiet"
+                className="quiet btn-sm"
                 onClick={() => void openDelete(item.scope, item.scopeRef)}
               >
                 彻底删除此范围
@@ -212,10 +375,11 @@ export function Memories() {
           )}
         </section>
       ))}
+
       <dialog
         ref={dialog}
         aria-label="删除记忆范围确认"
-        className="reader"
+        className="confirm-dialog"
       >
         {impact && (
           <>
@@ -229,7 +393,11 @@ export function Memories() {
                 <li key={effect}>{effect}</li>
               ))}
             </ul>
-            {!impact.canDelete && <p role="alert">{impact.reason}</p>}
+            {!impact.canDelete && (
+              <div role="alert" className="inline-feedback error">
+                {impact.reason}
+              </div>
+            )}
             <div className="controls">
               <button
                 type="button"

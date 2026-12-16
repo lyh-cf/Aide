@@ -1,4 +1,4 @@
-import {ReportReader} from './ReportReader.js'
+import { ReportReader } from './ReportReader.js'
 import React, { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -22,6 +22,7 @@ function post(path: string, body: object) {
     body: JSON.stringify(body),
   }).catch(() => null)
 }
+
 export function Access({ delegation }: { delegation: string }) {
   const { data: recipient } = useQuery({
     queryKey: ['model'],
@@ -38,12 +39,19 @@ export function Access({ delegation }: { delegation: string }) {
   })
   const [note, setNote] = useState('')
   return (
-    <section>
+    <section className="resource-access-block">
       <Research
         delegation={delegation}
         ids={data?.filter((g) => g.recipient).map((g) => g.id) ?? []}
       />
-      <h4>研究资料</h4>
+      <div className="resource-section-header">
+        <h4>研究资料</h4>
+        <small className="recipient-tag">
+          {recipient?.model
+            ? '接收方 · ' + recipient.base + ' · ' + recipient.model
+            : '尚未验证模型，仅可本地搜索'}
+        </small>
+      </div>
       {data?.map((item) => (
         <Source
           key={item.id}
@@ -53,6 +61,7 @@ export function Access({ delegation }: { delegation: string }) {
         />
       ))}
       <form
+        className="compact-form resource-grant-form"
         onSubmit={async (e) => {
           e.preventDefault()
           const form = e.currentTarget
@@ -80,13 +89,25 @@ export function Access({ delegation }: { delegation: string }) {
           await refetch()
         }}
       >
-        <label>
-          资料来源
-          <select value={kind} onChange={(e) => setKind(e.target.value)}>
-            <option value="file">上传文件</option>
-            <option value="directory">主机目录</option>
-          </select>
-        </label>
+        <div className="form-grid-2">
+          <label>
+            资料来源
+            <select value={kind} onChange={(e) => setKind(e.target.value)}>
+              <option value="file">上传文件</option>
+              <option value="directory">主机目录</option>
+            </select>
+          </label>
+          <label>
+            授权范围
+            <select name="scope">
+              {Object.entries(scopes).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
         {kind === 'file' ? (
           <label>
             上传文本文件
@@ -99,49 +120,38 @@ export function Access({ delegation }: { delegation: string }) {
               <input
                 required
                 name="directory"
-                placeholder="例如 projects/alpha"
+                placeholder="例如 projects/alpha（相对于 AIDE_SOURCE_ROOT）"
               />
             </label>
-            <span>
-              相对于
-              AIDE_SOURCE_ROOT，保存授权时的代码和文档快照。排除隐藏文件、链接、依赖与构建目录，单文件至多
-              512 KiB。请先移除私密内容。
-            </span>
+            <small className="card-desc">
+              保存授权时的代码与文档只读快照，自动排除隐藏文件、符号链接、依赖与构建目录（单文件上限
+              512 KiB）。
+            </small>
           </>
         )}
-        <label>
-          授权范围
-          <select name="scope">
-            {Object.entries(scopes).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <span>
-          {recipient?.model
-            ? '接收方 · ' + recipient.base + ' · ' + recipient.model
-            : '尚未验证模型，仅可本地搜索'}
-        </span>
-        <label className="consent">
-          <input
-            key={JSON.stringify(recipient)}
-            disabled={!recipient?.model}
-            name="model"
-            type="checkbox"
-          />
-          允许外部模型处理
-        </label>
-        <span>
-          本次绑定首次使用的执行。委托授权可跨执行，用途授权可跨源码研究委托。仅限当前模型接收文件名、相对路径和相关原文片段。不会授权其他服务。撤销后停止后续访问，无法收回已发送内容。
-        </span>
-        <button>授予只读访问</button>
-        {note && <span>{note}</span>}
+        <div className="grant-consent-row">
+          <label className="consent">
+            <input
+              key={JSON.stringify(recipient)}
+              disabled={!recipient?.model}
+              name="model"
+              type="checkbox"
+            />
+            <span>允许外部模型处理</span>
+          </label>
+          <button type="submit" className="btn-sm">
+            授予只读访问
+          </button>
+        </div>
+        <small className="card-desc">
+          仅限当前已验证模型接收文件名、相对路径与相关原文片段；撤销后立即停止后续访问。
+        </small>
+        {note && <span className="inline-feedback error">{note}</span>}
       </form>
     </section>
   )
 }
+
 function Source({
   item,
   delegation,
@@ -155,6 +165,7 @@ function Source({
   const [note, setNote] = useState('')
   return (
     <form
+      className="compact-form granted-source-card"
       onSubmit={async (e) => {
         e.preventDefault()
         const response = await post('/' + item.id + '/search', {
@@ -165,34 +176,46 @@ function Source({
         setNote(response?.ok ? '' : '资料已不可用')
       }}
     >
-      <strong>{item.label}</strong>
-      <small>
-        {scopes[item.scope]} · {item.recipient ? '允许模型处理' : '仅本地'} ·{' '}
-        {item.count} 个文件
-      </small>
-      <label>
-        查找资料
-        <input name="query" required />
-      </label>
-      <button>查找原文</button>
+      <div className="card-header-row">
+        <div>
+          <strong>{item.label}</strong>
+          <small className="meta-line">
+            {' '}
+            · {scopes[item.scope]} ·{' '}
+            {item.recipient ? '允许模型处理' : '仅本地'} · {item.count} 个文件
+          </small>
+        </div>
+        <button
+          type="button"
+          className="quiet btn-sm"
+          onClick={async () => {
+            const response = await post('/' + item.id + '/revoke', {})
+            if (!response?.ok) setNote('撤销失败')
+            refresh()
+          }}
+        >
+          撤销授权
+        </button>
+      </div>
+      <div className="inline-search-row">
+        <label className="flex-1">
+          查找资料
+          <input name="query" required placeholder="输入关键词查找快照原文" />
+        </label>
+        <button type="submit" className="quiet btn-sm">
+          查找原文
+        </button>
+      </div>
       {hits?.map((hit) => (
-        <div key={hit.file + ':' + hit.line}>
-          {hit.file} L{hit.line}　{hit.text}
+        <div key={hit.file + ':' + hit.line} className="source-hit-line">
+          <code>
+            {hit.file} L{hit.line}
+          </code>
+          　{hit.text}
         </div>
       ))}
-      {hits?.length === 0 && <small>未找到匹配原文</small>}
-      <button
-        type="button"
-        className="quiet"
-        onClick={async () => {
-          const response = await post('/' + item.id + '/revoke', {})
-          if (!response?.ok) setNote('撤销失败')
-          refresh()
-        }}
-      >
-        撤销授权
-      </button>
-      {note && <small>{note}</small>}
+      {hits?.length === 0 && <small className="muted-hint">未找到匹配原文</small>}
+      {note && <small className="inline-feedback error">{note}</small>}
     </form>
   )
 }
@@ -240,10 +263,35 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
           : data.state === 'cancelled'
             ? '已取消'
             : '等待研究资料')
-  const checkStatus = { passed: '通过', failed: '未通过', manual: '需人工核对' }
+  const checkStatus = {
+    passed: '通过',
+    failed: '未通过',
+    manual: '需人工核对',
+  }
   return (
-    <section>
-      <div>{heading}</div>
+    <section className="research-progress-panel">
+      <div className="research-heading-bar">
+        <span className="status-badge badge-muted">{heading}</span>
+        {!data.submitted && ids.length > 0 && (
+          <button
+            type="button"
+            onClick={async () => {
+              const res = await fetch(path, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids }),
+              })
+              setNotice(res.ok ? '已提交研究' : '请检查授权与模型配置')
+              await refetch()
+            }}
+          >
+            资料已备齐，开始研究
+          </button>
+        )}
+      </div>
+
+      {notice && <div className="inline-feedback ok">{notice}</div>}
+
       {data.acceptance && (
         <section
           className={'acceptance acceptance-' + data.acceptance.status}
@@ -266,11 +314,15 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
           </small>
         </section>
       )}
+
       {data.decision && (
         <section className="decision" aria-label="待决定">
           <h4>需要你的决定</h4>
           <p>{data.decision.reason}</p>
-          <p><strong>所需：</strong>{data.decision.needed}</p>
+          <p>
+            <strong>所需：</strong>
+            {data.decision.needed}
+          </p>
           <div className="controls">
             {data.decision.options.map((option) => (
               <button
@@ -300,83 +352,106 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
               </button>
             ))}
           </div>
-          {decisionNote && <div role="alert">{decisionNote}</div>}
+          {decisionNote && (
+            <div role="alert" className="inline-feedback warn">
+              {decisionNote}
+            </div>
+          )}
         </section>
       )}
+
       {data.notices.map((item, index) => (
         <div className="notice" role="status" key={index}>
           {item.text}
         </div>
       ))}
-      {!data.decision && !data.submitted && ids.length > 0 && (
-        <button
-          onClick={async () => {
-            const res = await fetch(path, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ids }),
-            })
-            setNotice(res.ok ? '已提交研究' : '请检查授权与模型配置')
-            await refetch()
-          }}
-        >
-          资料已备齐，开始研究
-        </button>
-      )}
-      {notice && <div>{notice}</div>}
-      <details>
-        <summary>执行记录</summary>
-        <div>创建于 {new Date(data.created).toLocaleString()}</div>
-        <div>执行尝试 · {data.attempt ?? '尚未开始'}</div>
-        <div>
-          模型请求 {data.calls} 次 · 估算上界{' '}
-          {(data.reserved / 1000000).toFixed(2)} 美元（非实际账单）
-          {data.actual !== null &&
-            ` · 实际 ${(data.actual / 1000000).toFixed(2)} 美元`}
-        </div>
-        <div>实际费用：{data.actual === null ? '未知（未取得供应商账单）' : `${(data.actual / 1000000).toFixed(2)} 美元`}</div>
-        {data.retries > 0 && <div>技术重试 {data.retries} 次</div>}
-        {data.retryAt && <div>下次重试 {new Date(data.retryAt).toLocaleString()}</div>}
-        {data.lastError && <div>最近错误：{data.lastError}</div>}
-      </details>
-      {data.draft && (
-        <button onClick={() => draft.current?.focus()}>查看草稿</button>
-      )}
-      {data.versions.length > 1 && (
-        <div className="controls" aria-label="报告版本">
-          {[...data.versions].reverse().map((item, index) => (
+
+      <div className="research-actions-row">
+        {data.versions.length > 0 && (
+          <ReportReader
+            path={path + '/report'}
+            version={reportVersion}
+            delegation={delegation}
+            onChecked={() => void refetch()}
+          />
+        )}
+        {data.versions.length > 1 && (
+          <div className="controls" aria-label="报告版本">
+            {[...data.versions].reverse().map((item, index) => (
+              <button
+                key={item.id}
+                type="button"
+                className={reportVersion === item.id ? 'btn-sm' : 'quiet btn-sm'}
+                onClick={() => setReportVersion(item.id)}
+              >
+                报告 v{index + 1}
+              </button>
+            ))}
             <button
-              key={item.id}
               type="button"
-              className={reportVersion === item.id ? 'quiet' : ''}
-              onClick={() => setReportVersion(item.id)}
+              className={!reportVersion ? 'btn-sm' : 'quiet btn-sm'}
+              onClick={() => setReportVersion(undefined)}
             >
-              报告 v{index + 1}
+              最新
             </button>
-          ))}
-          <button type="button" className="quiet" onClick={() => setReportVersion(undefined)}>
-            最新
+          </div>
+        )}
+        {data.draft && (
+          <button
+            type="button"
+            className="quiet btn-sm"
+            onClick={() => draft.current?.focus()}
+          >
+            查看草稿
           </button>
+        )}
+      </div>
+
+      <details className="nested-disclosure">
+        <summary>执行记录</summary>
+        <div className="exec-log-grid">
+          <div>创建于 {new Date(data.created).toLocaleString()}</div>
+          <div>执行尝试 · {data.attempt ?? '尚未开始'}</div>
+          <div>
+            模型请求 {data.calls} 次 · 估算上界{' '}
+            {(data.reserved / 1000000).toFixed(2)} 美元（非实际账单）
+            {data.actual !== null &&
+              ` · 实际 ${(data.actual / 1000000).toFixed(2)} 美元`}
+          </div>
+          <div>
+            实际费用：
+            {data.actual === null
+              ? '未知（未取得供应商账单）'
+              : `${(data.actual / 1000000).toFixed(2)} 美元`}
+          </div>
+          {data.retries > 0 && <div>技术重试 {data.retries} 次</div>}
+          {data.retryAt && (
+            <div>下次重试 {new Date(data.retryAt).toLocaleString()}</div>
+          )}
+          {data.lastError && <div>最近错误：{data.lastError}</div>}
         </div>
-      )}
-      {data.versions.length > 0 && (
-        <ReportReader
-          path={path + '/report'}
-          version={reportVersion}
-          delegation={delegation}
-          onChecked={() => void refetch()}
-        />
-      )}
+      </details>
+
       {data.evidence.length > 0 && (
-        <h4>已读取 {data.evidence.length} 个源码片段</h4>
-      )}
-      {data.evidence.map((e, i) => (
-        <div key={i}>
-          {e.path} L{e.line}–{e.end}
+        <div className="evidence-summary-box">
+          <h4>已读取 {data.evidence.length} 个源码片段</h4>
+          <div className="evidence-chip-list">
+            {data.evidence.map((e, i) => (
+              <span key={i} className="evidence-chip">
+                {e.path} L{e.line}–{e.end}
+              </span>
+            ))}
+          </div>
         </div>
-      ))}
+      )}
+
       {data.draft && (
-        <div tabIndex={-1} ref={draft} style={{ whiteSpace: 'pre-wrap' }}>
+        <div
+          tabIndex={-1}
+          ref={draft}
+          className="draft-preview-box"
+          style={{ whiteSpace: 'pre-wrap' }}
+        >
           {data.draft}
         </div>
       )}

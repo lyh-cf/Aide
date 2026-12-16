@@ -1,6 +1,11 @@
 import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
-import { Credentials, Profile, ModelConfig } from '@aide/contracts'
+import {
+  Credentials,
+  Profile,
+  ModelConfig,
+  normalizeModelBase,
+} from '@aide/contracts'
 import type { Account } from '../modules/account/index.js'
 
 export function accountRoutes(account: Account) {
@@ -67,7 +72,16 @@ export function accountRoutes(account: Account) {
   })
   routes.get('/private/model', (c) => c.json(account.model.info()))
   routes.post('/private/model', async (c) => {
-    const data = ModelConfig.safeParse(await c.req.json().catch(() => null))
+    const raw = await c.req.json().catch(() => null)
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      'base' in raw &&
+      typeof (raw as { base?: unknown }).base === 'string' &&
+      !normalizeModelBase((raw as { base: string }).base)
+    )
+      return c.body(null, 422)
+    const data = ModelConfig.safeParse(raw)
     if (!data.success) return c.body(null, 400)
     const status = await account.model.verify(data.data, () =>
       account.valid(getCookie(c, 'aide') ?? ''),

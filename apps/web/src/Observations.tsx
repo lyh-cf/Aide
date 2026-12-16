@@ -54,6 +54,7 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
         {note && <span role="status">{note}</span>}
       </div>
       <form
+        className="compact-form"
         onSubmit={async (event) => {
           event.preventDefault()
           const form = event.currentTarget
@@ -81,36 +82,42 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
           await refresh()
         }}
       >
-        <label>
-          来源类型
-          <select name="kind">
-            <option value="jobs">公开招聘岗位 JSON</option>
-            <option value="releases">公开版本发布 JSON</option>
-          </select>
-        </label>
+        <div className="form-grid-2">
+          <label>
+            来源类型
+            <select name="kind">
+              <option value="jobs">公开招聘岗位 JSON</option>
+              <option value="releases">公开版本发布 JSON</option>
+            </select>
+          </label>
+          <label>
+            来源名称
+            <input name="label" required placeholder="如：Stripe 招聘 / Runtime 发布" />
+          </label>
+        </div>
         <label>
           来源地址
           <input name="url" required placeholder="https://..." />
         </label>
-        <label>
-          来源名称
-          <input name="label" required />
-        </label>
-        <label>
-          首次行为
-          <select name="firstBehavior">
-            <option value="baseline">静默建立基准</option>
-            <option value="notify">展示已有内容</option>
-          </select>
-        </label>
-        <label>
-          通知策略
-          <select name="notifyPolicy">
-            <option value="generic">通用变化通知</option>
-            <option value="manual">仅保留供匹配或追踪</option>
-          </select>
-        </label>
-        <button>添加来源</button>
+        <div className="form-grid-2">
+          <label>
+            首次行为
+            <select name="firstBehavior">
+              <option value="baseline">静默建立基准</option>
+              <option value="notify">展示已有内容</option>
+            </select>
+          </label>
+          <label>
+            通知策略
+            <select name="notifyPolicy">
+              <option value="generic">通用变化通知</option>
+              <option value="manual">仅保留供匹配或追踪</option>
+            </select>
+          </label>
+        </div>
+        <div className="form-actions">
+          <button type="submit" className="btn-sm">添加来源</button>
+        </div>
       </form>
       {data?.sources.map((source) => (
         <section key={source.id} aria-label={'观察来源 ' + source.label}>

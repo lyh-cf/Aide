@@ -2,180 +2,218 @@ import { DelegationList } from './Agreement.js'
 import { Chat } from './Chat.js'
 import React, { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Session, Profile, ModelInfo } from '@aide/contracts'
+import {
+  Session,
+  Profile,
+  ModelInfo,
+  normalizeModelBase,
+} from '@aide/contracts'
 import { Materials } from './Materials.js'
 import { Memories } from './Memories.js'
 import { Notifications } from './Notifications.js'
 import { Diagnostics } from './Diagnostics.js'
 
-export function Account() {
-  const [view, setView] = useState(
-    location.hash === '#chat'
-      ? '助手'
-      : location.hash === '#delegations'
-        ? '我的委托'
-        : '设置',
-  )
+type ViewName = '助手' | '我的委托' | '设置'
+type ThemeMode = 'auto' | 'light' | 'dark'
+
+function viewFromHash(hash: string): ViewName {
+  return hash === '#chat'
+    ? '助手'
+    : hash === '#delegations'
+      ? '我的委托'
+      : '设置'
+}
+
+const MODEL_PRESETS = [
+  {
+    label: 'OpenAI',
+    base: 'https://api.openai.com/v1',
+    hint: '如 gpt-4o-mini',
+  },
+  {
+    label: 'DeepSeek',
+    base: 'https://api.deepseek.com/v1',
+    hint: '如 deepseek-chat',
+  },
+  {
+    label: 'OpenRouter',
+    base: 'https://openrouter.ai/api/v1',
+    hint: '如 openai/gpt-4o-mini',
+  },
+  {
+    label: 'SiliconFlow',
+    base: 'https://api.siliconflow.cn/v1',
+    hint: '如 deepseek-ai/DeepSeek-V3',
+  },
+  {
+    label: 'Ollama 本地',
+    base: 'http://127.0.0.1:11434/v1',
+    hint: '如 qwen2.5:7b',
+  },
+] as const
+
+export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
+  const [view, setView] = useState<ViewName>(() => viewFromHash(location.hash))
   const [origin, setOrigin] = useState('')
-  const [note, setNote] = useState('')
-  const client = useQueryClient()
-  useEffect(() => {
-    const handler = (event: Event) => {
-      const next = (event as CustomEvent<string>).detail
-      if (next) setView(next)
+  const [authNote, setAuthNote] = useState('')
+  const [authBusy, setAuthBusy] = useState(false)
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem('aide-theme')
+      return saved === 'light' || saved === 'dark' ? saved : 'auto'
+    } catch {
+      return 'auto'
     }
-    window.addEventListener('aide:view', handler)
-    return () => window.removeEventListener('aide:view', handler)
+  })
+  const client = useQueryClient()
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    try {
+      localStorage.setItem('aide-theme', theme)
+    } catch {}
+  }, [theme])
+
+  useEffect(() => {
+    document.title = `Aide · ${view}`
+  }, [view])
+
+  useEffect(() => {
+    const onView = (event: Event) => {
+      const detail = (event as CustomEvent<string | { view: ViewName; target?: string }>).detail
+      if (typeof detail === 'string' && detail) {
+        setView(detail as ViewName)
+      } else if (detail && typeof detail === 'object' && detail.view) {
+        setView(detail.view)
+        if (detail.target) {
+          setTimeout(() => {
+            document
+              .getElementById(detail.target!)
+              ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+          }, 60)
+        }
+      }
+    }
+    const onHash = () => setView(viewFromHash(location.hash))
+    window.addEventListener('aide:view', onView)
+    window.addEventListener('hashchange', onHash)
+    return () => {
+      window.removeEventListener('aide:view', onView)
+      window.removeEventListener('hashchange', onHash)
+    }
   }, [])
+
   const session = useQuery({
     queryKey: ['session'],
     queryFn: async () =>
       Session.parse(await (await fetch('/api/session')).json()),
   })
+
+  const modelSummary = useQuery({
+    queryKey: ['model'],
+    enabled: Boolean(session.data?.profile),
+    gcTime: 0,
+    queryFn: async () => {
+      const response = await fetch('/api/private/model')
+      if (!response.ok) return null
+      return ModelInfo.parse(await response.json())
+    },
+  })
+
   useEffect(() => {
     const handler = (event: Event) => {
       const message =
         (event as CustomEvent<string>).detail || '登录已过期，请重新登录'
-      setNote(message)
+      setAuthNote(message)
       void client.invalidateQueries({ queryKey: ['session'] })
     }
     window.addEventListener('aide:unauthorized', handler)
     return () => window.removeEventListener('aide:unauthorized', handler)
   }, [client])
+
   const data = session.data
   if (!data) return null
   const profile = data.profile
-  async function post(path: string, body: object, message: string) {
-    setNote('')
-    const response = await fetch('/api/' + path, {
+
+  function switchView(next: ViewName, targetId?: string) {
+    setOrigin('')
+    setView(next)
+    location.hash =
+      next === '助手' ? 'chat' : next === '我的委托' ? 'delegations' : 'settings'
+    if (targetId) {
+      setTimeout(() => {
+        document
+          .getElementById(targetId)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }, 60)
+    } else {
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior })
+    }
+  }
+
+  async function handleAuth(path: 'login' | 'setup', password: string) {
+    setAuthNote('')
+    setAuthBusy(true)
+    try {
+      const response = await fetch('/api/' + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      }).catch(() => null)
+      if (response?.ok) {
+        await session.refetch()
+        setAuthNote('')
+      } else {
+        setAuthNote(
+          response?.status === 401
+            ? '密码不正确'
+            : response?.status === 409
+              ? '账户已初始化，请使用已有密码登录'
+              : '操作失败，请检查输入或刷新页面',
+        )
+      }
+    } finally {
+      setAuthBusy(false)
+    }
+  }
+
+  async function handleLogout() {
+    await fetch('/api/private/logout', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: '{}',
     }).catch(() => null)
-    if (response?.ok) {
-      await session.refetch()
-      setNote(message)
-    } else if (path === 'private/logout' && response?.status === 401) {
-      await session.refetch()
-      setNote('')
-    } else if (response?.status === 401 && profile) {
-      setNote('登录已过期，请重新登录')
-      await session.refetch()
-    } else
-      setNote(
-        response?.status === 401
-          ? '密码不正确'
-          : '操作失败，请检查输入或刷新页面',
-      )
+    setAuthNote('')
+    await session.refetch()
   }
-  return (
-    <section>
-      {profile && (
-        <nav>
-          {['助手', '我的委托', '设置'].map((item) => (
-            <button
-              className={view === item ? '' : 'quiet'}
-              key={item}
-              onClick={() => {
-                setOrigin('')
-                setView(item)
-                location.hash =
-                  item === '助手'
-                    ? 'chat'
-                    : item === '我的委托'
-                      ? 'delegations'
-                      : 'settings'
-                setNote('')
-              }}
-            >
-              {item}
-            </button>
-          ))}
-        </nav>
-      )}
-      {profile && view === '助手' ? (
-        <Chat origin={origin} />
-      ) : profile && view === '我的委托' ? (
-        <DelegationList
-          locate={(id) => {
-            setOrigin(id)
-            setView('助手')
-            location.hash = 'chat'
-          }}
-        />
-      ) : profile ? (
+
+  if (!profile) {
+    return (
+      <main className="auth-shell">
+        <div className="auth-brand">
+          <h1>Aide</h1>
+          <div className="auth-tagline">单用户自托管 · 持续性委托私人助手</div>
+          {statusBadge}
+        </div>
         <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            void post(
-              'private/profile',
-              Object.fromEntries(new FormData(e.currentTarget)),
-              '资料已保存',
-            )
-          }}
-        >
-          <h2>
-            {profile.avatar} {profile.name}
-          </h2>
-          <label>
-            助手名称
-            <input
-              required
-              maxLength={40}
-              name="name"
-              defaultValue={profile.name}
-            />
-          </label>
-          <label>
-            头像
-            <select name="avatar" defaultValue={profile.avatar}>
-              {Profile.shape.avatar.options.map((icon) => (
-                <option key={icon}>{icon}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            如何称呼我
-            <input
-              name="nickname"
-              maxLength={40}
-              defaultValue={profile.nickname}
-            />
-          </label>
-          <button>保存资料</button>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => post('private/logout', {}, '')}
-          >
-            退出登录
-          </button>
-        </form>
-      ) : (
-        <form
+          className="auth-card"
           onSubmit={(e) => {
             e.preventDefault()
             const values = Object.fromEntries(new FormData(e.currentTarget))
-            if (
-              !data.initialized &&
-              !String(values.password ?? '').trim()
-            ) {
-              setNote('密码不能只有空白字符')
+            const pwd = String(values.password ?? '')
+            if (!data.initialized && !pwd.trim()) {
+              setAuthNote('密码不能只有空白字符')
               return
             }
-            void post(
-              data.initialized ? 'login' : 'setup',
-              values,
-              '',
-            )
+            void handleAuth(data.initialized ? 'login' : 'setup', pwd)
           }}
         >
           <h2>{data.initialized ? '欢迎回来' : '建立私人空间'}</h2>
-          {!data.initialized && (
-            <span>
-              这台服务只保留一个账户。设置密码后即可开始，无需上传资料。
-            </span>
-          )}
+          <span className="card-desc">
+            {data.initialized
+              ? '输入本机私人空间密码继续访问你的对话、委托与研究报告。'
+              : '这台服务只保留一个账户。设置密码后即可开始，无需上传资料。'}
+          </span>
           <label>
             密码
             <input
@@ -190,19 +228,333 @@ export function Account() {
               placeholder="至少 12 个字符"
             />
           </label>
-          <button>{data.initialized ? '登录' : '创建账户'}</button>
+          {authNote && (
+            <div role="alert" className="inline-feedback error">
+              {authNote}
+            </div>
+          )}
+          <button disabled={authBusy}>
+            {authBusy
+              ? '正在验证…'
+              : data.initialized
+                ? '登录'
+                : '创建账户'}
+          </button>
         </form>
+      </main>
+    )
+  }
+
+  const nextTheme: Record<ThemeMode, ThemeMode> = {
+    auto: 'light',
+    light: 'dark',
+    dark: 'auto',
+  }
+  const themeText: Record<ThemeMode, string> = {
+    auto: '外观：自动',
+    light: '外观：浅色',
+    dark: '外观：深色',
+  }
+
+  return (
+    <div className="workspace-shell">
+      <header className="app-topbar">
+        <div className="topbar-brand">
+          <span className="brand-avatar" aria-hidden="true">
+            {profile.avatar}
+          </span>
+          <div className="brand-meta">
+            <div className="brand-title-row">
+              <h1>Aide</h1>
+              <span className="assistant-pill">
+                {profile.name}
+                {profile.nickname ? ` · ${profile.nickname}` : ''}
+              </span>
+            </div>
+            {statusBadge}
+          </div>
+        </div>
+
+        <nav className="primary-nav" aria-label="主导航">
+          {(['助手', '我的委托', '设置'] as const).map((item) => (
+            <button
+              type="button"
+              className={view === item ? 'nav-tab active' : 'nav-tab quiet'}
+              aria-current={view === item ? 'page' : undefined}
+              key={item}
+              onClick={() => switchView(item)}
+            >
+              {item}
+            </button>
+          ))}
+        </nav>
+
+        <div className="topbar-actions">
+          <button
+            type="button"
+            className={
+              modelSummary.data?.model
+                ? 'quiet topbar-chip model-ready'
+                : 'quiet topbar-chip model-missing'
+            }
+            onClick={() => switchView('设置', 'settings-model')}
+          >
+            {modelSummary.data?.model
+              ? `模型：${modelSummary.data.model}`
+              : '去配置模型'}
+          </button>
+          <button
+            type="button"
+            className="quiet topbar-chip"
+            onClick={() => setTheme(nextTheme[theme])}
+          >
+            {themeText[theme]}
+          </button>
+          <Notifications />
+        </div>
+      </header>
+
+      <main className="workspace-main">
+        {view === '助手' ? (
+          <Chat
+            origin={origin}
+            profile={profile}
+            modelConnected={Boolean(modelSummary.data?.model)}
+            onOpenSettings={(target) => switchView('设置', target)}
+            onOpenDelegations={() => switchView('我的委托')}
+          />
+        ) : view === '我的委托' ? (
+          <DelegationList
+            locate={(id) => {
+              setOrigin(id)
+              setView('助手')
+              location.hash = 'chat'
+            }}
+            onStartInChat={() => switchView('助手')}
+          />
+        ) : (
+          <div className="settings-layout">
+            <aside className="settings-sidebar" aria-label="设置目录">
+              <div className="sidebar-card">
+                <strong className="sidebar-heading">工作台设置</strong>
+                <div className="sidebar-links">
+                  {(
+                    [
+                      ['settings-profile', '助手身份与会话'],
+                      ['settings-model', '模型服务连接'],
+                      ['settings-materials', '个人资料版本'],
+                      ['settings-memories', '个人记忆管理'],
+                      ['settings-diagnostics', '开发与运行诊断'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className="quiet sidebar-link"
+                      onClick={() =>
+                        document
+                          .getElementById(id)
+                          ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </aside>
+            <div className="settings-main">
+              <div className="settings-top-grid">
+                <ProfileSettings
+                  profile={profile}
+                  onSaved={async () => {
+                    await session.refetch()
+                  }}
+                  onLogout={() => void handleLogout()}
+                />
+                <ModelSettings />
+              </div>
+              <div id="settings-materials">
+                <Materials />
+              </div>
+              <div id="settings-memories">
+                <Memories />
+              </div>
+              <div id="settings-diagnostics">
+                <Diagnostics />
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  )
+}
+
+function ProfileSettings({
+  profile,
+  onSaved,
+  onLogout,
+}: {
+  profile: typeof Profile._output
+  onSaved: () => Promise<void>
+  onLogout: () => void
+}) {
+  const [name, setName] = useState(profile.name)
+  const [avatar, setAvatar] = useState(profile.avatar)
+  const [nickname, setNickname] = useState(profile.nickname)
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState<{
+    kind: 'ok' | 'error'
+    text: string
+  } | null>(null)
+
+  useEffect(() => {
+    setName(profile.name)
+    setAvatar(profile.avatar)
+    setNickname(profile.nickname)
+  }, [profile.name, profile.avatar, profile.nickname])
+
+  return (
+    <form
+      id="settings-profile"
+      className="settings-card"
+      onSubmit={async (e) => {
+        e.preventDefault()
+        if (busy) return
+        const trimmedName = name.trim()
+        if (!trimmedName) {
+          setFeedback({
+            kind: 'error',
+            text: '请填写助手名称（不能只有空白字符）',
+          })
+          return
+        }
+        setBusy(true)
+        setFeedback(null)
+        try {
+          const response = await fetch('/api/private/profile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: trimmedName,
+              avatar,
+              nickname: nickname.trim(),
+            }),
+          }).catch(() => null)
+          if (response?.ok) {
+            await onSaved()
+            setFeedback({ kind: 'ok', text: '资料已保存' })
+          } else if (response?.status === 401) {
+            window.dispatchEvent(
+              new CustomEvent('aide:unauthorized', {
+                detail: '登录已过期，请重新登录',
+              }),
+            )
+          } else {
+            setFeedback({
+              kind: 'error',
+              text: '保存失败，请检查输入长度或刷新后重试',
+            })
+          }
+        } finally {
+          setBusy(false)
+        }
+      }}
+    >
+      <div className="card-header-row">
+        <div>
+          <h2>
+            {avatar} {name.trim() || profile.name}
+          </h2>
+          <span className="card-desc">
+            {nickname.trim()
+              ? `日常交流中将称呼你为「${nickname.trim()}」`
+              : '设置助手名称、头像与对你的称呼，随时可改。'}
+          </span>
+        </div>
+      </div>
+
+      <div className="form-grid-2">
+        <label>
+          助手名称
+          <input
+            required
+            maxLength={40}
+            name="name"
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value)
+              setFeedback(null)
+            }}
+          />
+        </label>
+        <label>
+          头像
+          <select
+            name="avatar"
+            value={avatar}
+            onChange={(e) => {
+              setAvatar(e.target.value as typeof Profile._output['avatar'])
+              setFeedback(null)
+            }}
+          >
+            {Profile.shape.avatar.options.map((icon) => (
+              <option key={icon} value={icon}>
+                {icon}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <label>
+        如何称呼我
+        <input
+          name="nickname"
+          maxLength={40}
+          value={nickname}
+          placeholder="例如：老罗、小林（可选）"
+          onChange={(e) => {
+            setNickname(e.target.value)
+            setFeedback(null)
+          }}
+        />
+      </label>
+
+      {feedback && (
+        <div
+          role={feedback.kind === 'error' ? 'alert' : 'status'}
+          className={'inline-feedback ' + feedback.kind}
+        >
+          {feedback.text}
+        </div>
       )}
-      {profile && <Notifications />}
-      {profile && view === '设置' && <><ModelSettings /><Materials /><Memories /><Diagnostics /></>}
-      {note && <div role="alert">{note}</div>}
-    </section>
+
+      <div className="form-actions">
+        <button type="submit" disabled={busy}>
+          {busy ? '正在保存…' : '保存资料'}
+        </button>
+        <button type="button" className="quiet" onClick={onLogout}>
+          退出登录
+        </button>
+      </div>
+    </form>
   )
 }
 
 function ModelSettings() {
-  const [note, setNote] = useState('')
+  const client = useQueryClient()
+  const [feedback, setFeedback] = useState<{
+    kind: 'ok' | 'error'
+    text: string
+  } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [base, setBase] = useState('')
+  const [model, setModel] = useState('')
+  const [key, setKey] = useState('')
+  const [modelHint, setModelHint] = useState('输入服务商提供的模型 ID')
+
   const config = useQuery({
     queryKey: ['model'],
     gcTime: 0,
@@ -219,65 +571,197 @@ function ModelSettings() {
       return ModelInfo.parse(await response.json())
     },
   })
+
   const data = config.data
-  if (!data) return <div>正在读取模型配置…</div>
+  useEffect(() => {
+    if (!data) return
+    setBase(data.base)
+    setModel(data.model ?? '')
+  }, [data?.base, data?.model])
+
+  if (!data) return <div className="settings-card">正在读取模型配置…</div>
+
+  const normalizedInputBase = normalizeModelBase(base)
+  const canReuseSavedKey =
+    Boolean(data.model) && normalizedInputBase === data.base
+
   return (
     <form
+      id="settings-model"
+      className="settings-card"
       onSubmit={async (e) => {
         e.preventDefault()
-        const form = e.currentTarget
-        const body = JSON.stringify(Object.fromEntries(new FormData(form)))
-        const input = form.elements.namedItem('key') as HTMLInputElement
-        input.value = ''
-        setNote('')
+        if (busy) return
+        const submittedBase = base.trim()
+        const submittedModel = model.trim()
+        const submittedKey = key.trim()
+        setKey('')
+        if (!normalizeModelBase(submittedBase)) {
+          setFeedback({
+            kind: 'error',
+            text: '服务地址无效：请填写 https:// 服务地址，或本机 http://127.0.0.1 / localhost 地址（不含账号密码与查询参数）',
+          })
+          return
+        }
+        if (!submittedModel) {
+          setFeedback({ kind: 'error', text: '请填写模型名称' })
+          return
+        }
+        if (!submittedKey && !canReuseSavedKey) {
+          setFeedback({
+            kind: 'error',
+            text: '首次连接或切换服务地址时必须填写新的 API 密钥',
+          })
+          return
+        }
+        setFeedback(null)
         setBusy(true)
-        const response = await fetch('/api/private/model', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body,
-        }).catch(() => null)
-        if (response?.ok) {
-          await config.refetch()
-          setNote('配置已保存')
-        } else if (response?.status === 401)
-          window.dispatchEvent(
-            new CustomEvent('aide:unauthorized', {
-              detail: '登录已过期，请重新登录',
+        try {
+          const response = await fetch('/api/private/model', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              base: submittedBase,
+              model: submittedModel,
+              key: submittedKey,
             }),
-          )
-        else
-          setNote(
-            response?.status === 403
-              ? '认证失败，请更换密钥'
-              : response?.status === 504
-                ? '连接超时，请稍后重试'
-                : '验证失败，请检查模型和服务地址',
-          )
-        setBusy(false)
+          }).catch(() => null)
+          if (response?.ok) {
+            const refreshed = await config.refetch()
+            if (refreshed.data) {
+              setBase(refreshed.data.base)
+              setModel(refreshed.data.model ?? submittedModel)
+            }
+            await client.invalidateQueries({ queryKey: ['resources'] })
+            setFeedback({ kind: 'ok', text: '配置已保存' })
+          } else if (response?.status === 401) {
+            window.dispatchEvent(
+              new CustomEvent('aide:unauthorized', {
+                detail: '登录已过期，请重新登录',
+              }),
+            )
+          } else {
+            setFeedback({
+              kind: 'error',
+              text:
+                response?.status === 422
+                  ? '服务地址无效：请填写 https:// 服务地址，或本机 http://127.0.0.1 / localhost 地址'
+                  : response?.status === 400
+                    ? '请检查模型名称，首次连接或切换服务地址时需填写 API 密钥'
+                    : response?.status === 403
+                      ? '认证失败，请更换密钥'
+                      : response?.status === 504
+                        ? '连接超时，请稍后重试'
+                        : '验证失败，请检查模型和服务地址',
+            })
+          }
+        } finally {
+          setBusy(false)
+        }
       }}
     >
-      <h2>模型服务</h2>
-      <strong>{data.model ? '已验证 · ' + data.model : '尚未连接'}</strong>
-      <span>服务地址　{data.base}</span>
-      <span>
-        验证时只发送模型名、密钥和固定测试语句 Reply
-        OK，可能产生费用。成功后密钥保存在本机。对话内容将发往该服务，个人资料需另行授权。验证不会授权其他外部服务。
-      </span>
+      <div className="card-header-row">
+        <h2>模型服务</h2>
+        <strong
+          className={
+            data.model ? 'status-badge badge-ok' : 'status-badge badge-muted'
+          }
+        >
+          {data.model ? '已验证 · ' + data.model : '尚未连接'}
+        </strong>
+      </div>
+
+      <div className="preset-bar" aria-label="常用模型服务预设">
+        <small>快捷填入：</small>
+        {MODEL_PRESETS.map((preset) => (
+          <button
+            key={preset.label}
+            type="button"
+            className={
+              normalizedInputBase === preset.base
+                ? 'preset-chip active'
+                : 'quiet preset-chip'
+            }
+            onClick={() => {
+              setBase(preset.base)
+              setModelHint(preset.hint)
+              setFeedback(null)
+            }}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
+
       <label>
-        模型名称
+        服务地址
         <input
-          name="model"
+          name="base"
           required
-          defaultValue={data.model ?? ''}
-          placeholder="输入服务商提供的模型 ID"
+          value={base}
+          onChange={(e) => {
+            setBase(e.target.value)
+            setFeedback(null)
+          }}
+          placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1"
         />
       </label>
-      <label>
-        API 密钥
-        <input name="key" type="password" required autoComplete="off" />
-      </label>
-      <button disabled={busy}>{busy ? '正在验证…' : '验证并保存'}</button>
-      {note && <div role="alert">{note}</div>}
+
+      <div className="form-grid-2">
+        <label>
+          模型名称
+          <input
+            name="model"
+            required
+            value={model}
+            onChange={(e) => {
+              setModel(e.target.value)
+              setFeedback(null)
+            }}
+            placeholder={modelHint}
+          />
+        </label>
+        <label>
+          API 密钥
+          <input
+            name="key"
+            type="password"
+            value={key}
+            required={!canReuseSavedKey}
+            autoComplete="off"
+            onChange={(e) => {
+              setKey(e.target.value)
+              setFeedback(null)
+            }}
+            placeholder={
+              canReuseSavedKey
+                ? '已保存密钥（留空可复用）'
+                : '输入 API 密钥'
+            }
+          />
+        </label>
+      </div>
+
+      <span className="card-desc">
+        支持兼容 Chat Completions 的 HTTPS 服务或本机回环服务（127.0.0.1 /
+        localhost）。验证仅发送固定测试语句 Reply
+        OK；切换服务地址后须重新验证密钥并重新确认资料外发接收方。
+      </span>
+
+      {feedback && (
+        <div
+          role={feedback.kind === 'error' ? 'alert' : 'status'}
+          className={'inline-feedback ' + feedback.kind}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      <div className="form-actions">
+        <button type="submit" disabled={busy}>
+          {busy ? '正在验证…' : '验证并保存'}
+        </button>
+      </div>
     </form>
   )
 }

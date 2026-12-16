@@ -1,8 +1,8 @@
 # Aide 首版验收记录
 
-2026-12-16 · [开发索引](Aide-Tickets.md) · [决策索引](Decisions.md) · [ADR 036](adr/036.md) · [ADR 037](adr/037.md)
+2026-12-16 · [开发索引](Aide-Tickets.md) · [决策索引](Decisions.md) · [ADR 036](adr/036.md) · [ADR 037](adr/037.md) · [ADR 038](adr/038.md)
 
-2026-12-16 最终门禁：`npm run verify` 通过 129 项 Vitest、47 项 Chromium、依赖检查 69 个模块 / 212 条依赖且 0 违规。
+2026-12-16 最终门禁：`npm run verify` 通过 130 项 Vitest、50 项 Chromium、依赖检查 69 个模块 / 215 条依赖且 0 违规。
 
 ## 场景与自动化证据
 
@@ -16,12 +16,13 @@
 | C1 报告追踪 | `e2e/continuous.spec.ts`、`docs/experiments/34-results.json` | 无关更新安静，重要更新通知旧结论/新证据，继续研究创建草稿；真实 GitHub 两轮覆盖 5/5、重复 0 |
 | 真实招聘来源 | `docs/experiments/32-results.json` | Stripe Greenhouse 735/735 带链接岗位 complete；脱敏简历本地匹配 30 个、705 个不匹配；来源请求不含简历 |
 | 全项目 empirical fuzz | `docs/adr/037.md`、`experiments/empirical/real-model-smoke.ts`、各组回归 | 四个隔离子 Agent 从登录页用真实浏览器与真实 DeepSeek 模型做模糊测试；修复 20 余项状态、外键、授权、安全与体验缺陷；真实源码研究验收 complete（4 条引用、5 次调用、版本下载摘要一致） |
+| 产品形态重构与 `verify-aide` 模糊测试 | `docs/adr/038.md`、`.agents/skills/verify-aide/`、`e2e/product-ux.spec.ts` | 双栏工作台、顶栏消息抽屉与手动外观切换；网页可配置模型服务地址（同地址复用密钥、跨地址隔离密钥与资料接收方、拦截 IPv6 映射元数据地址）；保存反馈视口内坐标断言（`y=355px` 对比修复前 `y=2834px`）；`verify-aide` 五大旅程与 142 项对抗模糊测试 0 异常、360–1440px 零横向溢出 |
 
 ## 界面与主题
 
 | 矩阵 | 测试 |
 |---|---|
-| 桌面浅色：对话、委托控制、待办、报告阅读与返工 | 全量 47 项 Chromium（默认浅色桌面） |
+| 桌面浅色：对话、委托控制、待办、报告阅读与返工 | 全量 50 项 Chromium（默认浅色桌面，含 `e2e/product-ux.spec.ts`） |
 | 移动深色：报告阅读、下载、委托控制与验收 | `e2e/research.spec.ts`（390px、dark） |
 | 移动深色/浅色：对话、历史、待决定、取消/删除、设置 | `e2e/responsive.spec.ts`（390px，主题切换，无横向溢出） |
 
@@ -97,12 +98,16 @@
 - Pi 原生承担模型/工具循环与恢复能力（ADR 004–005、021）；应用侧承担权限、状态所有权、幂等提交、报告验收、删除/遗忘、调度、观察、通知、岗位匹配与恢复校验。
 - 真实失败修复证据：延迟提取绕过遗忘、重试布尔字段类型回归、E02 开发集污染留出时间窗、A1 岗位评估整批事务导致无法中途恢复、继续研究后聊天查询未刷新，以及本轮从登录页实证发现的全空白密码、会话误报、历史回灌、临时记忆绕过、删除外键、观察源 SSRF、调度快照竞态、报告引用漏解析、预算绕过和通知摘要丢动作等。
 - 仍未知：真实模型语义质量、真实 embedding 质量、真实用户价值与介入/核验耗时、长期上游传播、供应商实际费用、真实设备迁移、DNS rebinding 理论窗口与真实 HTML 变体覆盖。不得把上述模拟或开发者实证结果写成真实用户成绩。
-- 本轮全项目 empirical 与形式化证据见 [ADR 037](adr/037.md)、[ADR 028](adr/028.md) 与 [项目形式化技能](../.agents/skills/aide-scheduler-control/SKILL.md)。
+- 本轮全项目 empirical、产品形态重构验证与形式化证据见 [ADR 037](adr/037.md)、[ADR 038](adr/038.md)、[ADR 028](adr/028.md)、[产品验收技能](../.agents/skills/verify-aide/SKILL.md) 与 [项目形式化技能](../.agents/skills/aide-scheduler-control/SKILL.md)。
 
 ## 复跑
 
 ```sh
 npm run verify
+./.agents/skills/verify-aide/scripts/control-aide.mjs launch --run-id local-check --evidence-dir /tmp/aide-proof
+./.agents/skills/verify-aide/scripts/control-aide.mjs doctor --run-id local-check
+./.agents/skills/verify-aide/scripts/control-aide.mjs drive --run-id local-check --feature all
+./.agents/skills/verify-aide/scripts/control-aide.mjs cleanup --run-id local-check
 npm run formal:scheduler-control
 # 修复后回放脚本退出 1 表示缺陷不再复现
 npm run formal:scheduler-control:repro

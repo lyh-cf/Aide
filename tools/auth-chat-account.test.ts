@@ -170,4 +170,126 @@ describe('账户与普通对话边界', () => {
       }),
     ).toBe(409)
   })
+
+  it('支持用户配置模型服务地址、同地址复用密钥、跨地址隔离密钥并拦截不安全地址', async () => {
+    const providerA = await scriptedServer(() => undefined)
+    const providerB = await scriptedServer(() => undefined)
+    const home = mkdtempSync(join(tmpdir(), 'aide-model-base-'))
+    let db = openDatabase(home)
+    cleanups.push(() => {
+      providerA.close()
+      providerB.close()
+      try {
+        db.close()
+      } catch {}
+      rmSync(home, { recursive: true, force: true })
+    })
+    let app = accountRoutes(openAccount(home, db))
+    const cookie = await setupAccount(app)
+
+    for (const badBase of [
+      'http://api.example.com/v1',
+      'https://user:pass@api.example.com/v1',
+      'https://api.example.com/v1?token=1',
+      'https://api.example.com/v1#frag',
+      'https://169.254.169.254/v1',
+      'https://169.254.170.2/v1',
+      'https://[::ffff:169.254.169.254]/v1',
+      'https://[fe80::1]/v1',
+      'http://0.0.0.0:11434/v1',
+      'ftp://127.0.0.1/v1',
+    ]) {
+      const rejected = await app.request('http://127.0.0.1/private/model', {
+        method: 'POST',
+        headers: {
+          cookie,
+          origin: 'http://127.0.0.1',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          base: badBase,
+          model: 'deepseek-chat',
+          key: 'sk-test-secret',
+        }),
+      })
+      expect(rejected.status, badBase).toBe(422)
+    }
+
+    const verified = await app.request('http://127.0.0.1/private/model', {
+      method: 'POST',
+      headers: {
+        cookie,
+        origin: 'http://127.0.0.1',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        base: providerA.base + '/chat/completions/',
+        model: 'model-a1',
+        key: 'sk-provider-a',
+      }),
+    })
+    expect(verified.status).toBe(204)
+
+    const infoA1 = await (
+      await app.request('http://127.0.0.1/private/model', { headers: { cookie } })
+    ).json()
+    expect(infoA1).toEqual({ base: providerA.base, model: 'model-a1' })
+
+    // 同地址切换模型时允许留空密钥复用已保存凭证
+    const switchedModel = await app.request('http://127.0.0.1/private/model', {
+      method: 'POST',
+      headers: {
+        cookie,
+        origin: 'http://127.0.0.1',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        base: providerA.base,
+        model: 'model-a2',
+        key: '',
+      }),
+    })
+    expect(switchedModel.status).toBe(204)
+
+    // 切换服务地址但未重填密钥时拒绝复用旧密钥，防止密钥外发到新地址
+    const crossHostWithoutKey = await app.request('http://127.0.0.1/private/model', {
+      method: 'POST',
+      headers: {
+        cookie,
+        origin: 'http://127.0.0.1',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        base: providerB.base,
+        model: 'model-b1',
+        key: '',
+      }),
+    })
+    expect(crossHostWithoutKey.status).toBe(400)
+    expect(providerB.requests).toHaveLength(0)
+
+    // 提供新密钥后可切换到新服务地址，且重启后保留该服务地址（不依赖 AIDE_MODEL_BASE）
+    const switchedHost = await app.request('http://127.0.0.1/private/model', {
+      method: 'POST',
+      headers: {
+        cookie,
+        origin: 'http://127.0.0.1',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        base: providerB.base,
+        model: 'model-b1',
+        key: 'sk-provider-b',
+      }),
+    })
+    expect(switchedHost.status).toBe(204)
+
+    db.close()
+    db = openDatabase(home)
+    const restartedAccount = openAccount(home, db)
+    expect(restartedAccount.model.info()).toEqual({
+      base: providerB.base,
+      model: 'model-b1',
+    })
+  })
 })

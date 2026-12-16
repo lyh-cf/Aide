@@ -1,0 +1,963 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { chromium } from '@playwright/test'
+
+const repoRoot = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../../..',
+)
+
+function parseArgs(argv) {
+  const [subcommand = '', ...rest] = argv
+  const flags = {}
+  for (let i = 0; i < rest.length; i++) {
+    const key = rest[i]
+    if (key?.startsWith('--')) {
+      flags[key.slice(2)] = rest[i + 1] ?? 'true'
+      i++
+    }
+  }
+  return { subcommand, flags }
+}
+
+function pathsFor(runId, customEvidence) {
+  if (!runId || !/^[a-zA-Z0-9._-]+$/.test(runId)) {
+    throw new Error('Provide a safe --run-id (letters, digits, ., _, -)')
+  }
+  const home = join(tmpdir(), `aide-verify-${runId}`)
+  const sourceRoot = join(tmpdir(), `aide-src-${runId}`)
+  const evidenceDir = resolve(
+    customEvidence ?? join(tmpdir(), `aide-verify-evidence-${runId}`),
+  )
+  return {
+    home,
+    sourceRoot,
+    evidenceDir,
+    metaFile: join(home, 'instance.json'),
+    serverLog: join(home, 'server.log'),
+    mockLog: join(home, 'mock.log'),
+  }
+}
+
+function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return Boolean(err && typeof err === 'object' && err.code === 'EPERM')
+  }
+}
+
+async function waitForLine(file, pattern, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (existsSync(file)) {
+      const content = readFileSync(file, 'utf8')
+      const match = pattern.exec(content)
+      if (match) return match[0].trim()
+    }
+    await new Promise((r) => setTimeout(r, 80))
+  }
+  throw new Error(`Timed out waiting for ${pattern} in ${file}`)
+}
+
+const MOCK_SERVER_SOURCE = `
+import { createServer } from 'node:http'
+import { randomUUID } from 'node:crypto'
+
+let releases = [
+  {
+    id: 1,
+    tag_name: 'v1.0.0',
+    body: '常规文档更新，不影响循环设计。',
+    html_url: 'https://example.test/releases/1',
+    published_at: '2026-12-15T00:00:00Z',
+  },
+]
+
+const jobsPayload = {
+  jobs: [
+    {
+      id: 501,
+      title: 'AI Agent Runtime Engineer',
+      location: { name: '上海' },
+      absolute_url: 'https://example.test/jobs/501',
+      content: 'TypeScript SQLite Agent Loop runtime architecture',
+      updated_at: '2026-12-16T00:00:00Z',
+    },
+    {
+      id: 502,
+      title: 'AI Agent Runtime Engineer',
+      location: { name: '深圳' },
+      absolute_url: 'https://example.test/jobs/502',
+      content: 'TypeScript SQLite Agent Loop runtime architecture',
+      updated_at: '2026-12-16T00:00:00Z',
+    },
+  ],
+  meta: { total: 2 },
+}
+
+function sseReply(res, content, toolCall) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' })
+  if (toolCall) {
+    const chunk = {
+      id: 'chatcmpl-' + randomUUID(),
+      object: 'chat.completion.chunk',
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_' + randomUUID().slice(0, 8),
+                type: 'function',
+                function: {
+                  name: toolCall.name,
+                  arguments: JSON.stringify(toolCall.args),
+                },
+              },
+            ],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+    }
+    res.write('data: ' + JSON.stringify(chunk) + '\\n\\n')
+    res.end('data: [DONE]\\n\\n')
+    return
+  }
+  const chunk = {
+    id: 'chatcmpl-' + randomUUID(),
+    object: 'chat.completion.chunk',
+    choices: [{ index: 0, delta: { content }, finish_reason: 'stop' }],
+  }
+  res.write('data: ' + JSON.stringify(chunk) + '\\n\\n')
+  res.end('data: [DONE]\\n\\n')
+}
+
+const server = createServer(async (req, res) => {
+  const url = req.url || '/'
+  if (url === '/fixtures/jobs') {
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(jobsPayload))
+    return
+  }
+  if (url === '/fixtures/releases' && req.method === 'GET') {
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(releases))
+    return
+  }
+  if (url === '/fixtures/releases/bump' && req.method === 'POST') {
+    releases = [
+      ...releases,
+      {
+        id: 2,
+        tag_name: 'v2.0.0 breaking change',
+        body: 'breaking change 调整工具调用循环接口。',
+        html_url: 'https://example.test/releases/2',
+        published_at: '2026-12-16T08:00:00Z',
+      },
+    ]
+    res.writeHead(204)
+    res.end()
+    return
+  }
+
+  const expectedKey = url.startsWith('/provider-a/')
+    ? 'Bearer verify-key-a'
+    : url.startsWith('/provider-b/')
+      ? 'Bearer verify-key-b'
+      : ''
+  if (!expectedKey || !url.endsWith('/chat/completions')) {
+    res.writeHead(404)
+    res.end('not found')
+    return
+  }
+  if (req.headers.authorization !== expectedKey) {
+    res.writeHead(401)
+    res.end('invalid key')
+    return
+  }
+  let raw = ''
+  for await (const part of req) raw += part
+  const body = JSON.parse(raw || '{}')
+  if (!body.stream) {
+    res.setHeader('content-type', 'application/json')
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'OK' } }],
+      }),
+    )
+    return
+  }
+  const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+  if (hasTools) {
+    const toolResults = (body.messages || []).filter((m) => m.role === 'tool')
+    const nextFile = ['package-lock.json', 'main.ts', 'sdk.ts'][toolResults.length]
+    if (nextFile) {
+      sseReply(res, '', { name: 'read_source', args: { path: nextFile, line: 1 } })
+      return
+    }
+    sseReply(
+      res,
+      '研究结论：应用层持有授权与状态，SDK 负责驱动工具循环。\\n[应用] main.ts:2 runAgentLoop 应用入口调用研究循环\\n[SDK] sdk.ts:1 runAgentLoop SDK 执行工具批次',
+    )
+    return
+  }
+  if (raw.includes('只回答用户问题')) {
+    sseReply(res, '选区追问核实：SDK 仅负责循环调度，权限校验由应用完成。')
+    return
+  }
+  sseReply(
+    res,
+    '### 架构建议：采用薄适配层隔离 SDK\\n\\n1. **短事务边界**：模型流式调用不占用 SQLite 写锁。\\n2. **不可变快照**：按 \`SHA-256\` 锁定授权文件。\\n\\n\`\`\`ts\\nconst isolated = true\\n\`\`\`',
+  )
+})
+
+server.listen(0, '127.0.0.1', () => {
+  const addr = server.address()
+  console.log('http://127.0.0.1:' + addr.port)
+})
+`
+
+async function cmdLaunch(flags) {
+  const p = pathsFor(flags['run-id'], flags['evidence-dir'])
+  if (existsSync(p.metaFile)) {
+    throw new Error(
+      `Instance ${flags['run-id']} already exists; run cleanup first`,
+    )
+  }
+  if (
+    !existsSync(join(repoRoot, 'apps/server/dist/main.js')) ||
+    !existsSync(join(repoRoot, 'apps/web/dist/index.html'))
+  ) {
+    throw new Error('Build artifacts missing; run `npm run build` first')
+  }
+  mkdirSync(p.home, { recursive: true, mode: 0o700 })
+  mkdirSync(join(p.sourceRoot, 'sample'), { recursive: true, mode: 0o700 })
+  mkdirSync(p.evidenceDir, { recursive: true })
+
+  writeFileSync(
+    join(p.sourceRoot, 'sample/package-lock.json'),
+    '{"version":"1.0.0","entry":"ENTRY=main.ts"}',
+  )
+  writeFileSync(
+    join(p.sourceRoot, 'sample/main.ts'),
+    'import {runAgentLoop} from "./sdk" // ENTRY=sdk.ts\nrunAgentLoop()',
+  )
+  writeFileSync(
+    join(p.sourceRoot, 'sample/sdk.ts'),
+    'export function runAgentLoop(){ executeTool() }',
+  )
+
+  const mockScript = join(p.home, 'mock-fixture.mjs')
+  writeFileSync(mockScript, MOCK_SERVER_SOURCE)
+  const mockOut = openSync(p.mockLog, 'a')
+  const mockProc = spawn(process.execPath, [mockScript], {
+    cwd: repoRoot,
+    detached: true,
+    stdio: ['ignore', mockOut, mockOut],
+  })
+  mockProc.unref()
+  closeSync(mockOut)
+  const mockOrigin = await waitForLine(p.mockLog, /http:\/\/127\.0\.0\.1:\d+/)
+
+  const srvOut = openSync(p.serverLog, 'a')
+  const srvProc = spawn(
+    process.execPath,
+    [join(repoRoot, 'apps/server/dist/main.js')],
+    {
+      cwd: repoRoot,
+      detached: true,
+      env: {
+        ...process.env,
+        PORT: '0',
+        AIDE_HOME: p.home,
+        AIDE_SOURCE_ROOT: p.sourceRoot,
+        AIDE_CALL_MAX_USD: '0.20',
+        AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1',
+      },
+      stdio: ['ignore', srvOut, srvOut],
+    },
+  )
+  srvProc.unref()
+  closeSync(srvOut)
+  const url = await waitForLine(p.serverLog, /http:\/\/127\.0\.0\.1:\d+/)
+
+  const statusRes = await fetch(url + '/api/status')
+  const sessionRes = await fetch(url + '/api/session')
+  if (!statusRes.ok || !sessionRes.ok) {
+    throw new Error('Aide process answered stdout but HTTP readiness failed')
+  }
+
+  const meta = {
+    runId: flags['run-id'],
+    pid: srvProc.pid,
+    mockPid: mockProc.pid,
+    url,
+    mockOrigin,
+    mockBaseA: mockOrigin + '/provider-a/v1',
+    mockBaseB: mockOrigin + '/provider-b/v1',
+    jobsUrl: mockOrigin + '/fixtures/jobs',
+    releasesUrl: mockOrigin + '/fixtures/releases',
+    home: p.home,
+    sourceRoot: p.sourceRoot,
+    evidenceDir: p.evidenceDir,
+    startedAt: new Date().toISOString(),
+  }
+  writeFileSync(p.metaFile, JSON.stringify(meta, null, 2))
+  console.log(JSON.stringify({ status: 'launched', ...meta }, null, 2))
+}
+
+async function cmdDoctor(flags) {
+  const p = pathsFor(flags['run-id'], flags['evidence-dir'])
+  if (!existsSync(p.metaFile)) {
+    throw new Error(`No instance metadata at ${p.metaFile}`)
+  }
+  const meta = JSON.parse(readFileSync(p.metaFile, 'utf8'))
+  const checks = {
+    serverPidAlive: isAlive(meta.pid),
+    mockPidAlive: isAlive(meta.mockPid),
+    serverDistExists: existsSync(join(repoRoot, 'apps/server/dist/main.js')),
+    webDistExists: existsSync(join(repoRoot, 'apps/web/dist/index.html')),
+    sqliteExists: existsSync(join(meta.home, 'aide.sqlite')),
+    statusOk: false,
+    sessionOk: false,
+    secretsLeakedInLogs: false,
+  }
+  const statusRes = await fetch(meta.url + '/api/status', {
+    signal: AbortSignal.timeout(3000),
+  }).catch(() => null)
+  const sessionRes = await fetch(meta.url + '/api/session', {
+    signal: AbortSignal.timeout(3000),
+  }).catch(() => null)
+  checks.statusOk = Boolean(statusRes?.ok)
+  checks.sessionOk = Boolean(sessionRes?.ok)
+  const logs = existsSync(p.serverLog) ? readFileSync(p.serverLog, 'utf8') : ''
+  checks.secretsLeakedInLogs =
+    logs.includes('verify-key-a') || logs.includes('verify-key-b')
+
+  const healthy =
+    checks.serverPidAlive &&
+    checks.mockPidAlive &&
+    checks.serverDistExists &&
+    checks.webDistExists &&
+    checks.sqliteExists &&
+    checks.statusOk &&
+    checks.sessionOk &&
+    !checks.secretsLeakedInLogs
+  console.log(JSON.stringify({ healthy, url: meta.url, checks }, null, 2))
+  if (!healthy) process.exitCode = 1
+  return meta
+}
+
+async function assertInViewport(locator, viewport, label) {
+  await locator.waitFor({ state: 'visible', timeout: 8000 })
+  const box = await locator.boundingBox()
+  if (!box) throw new Error(`${label}: missing boundingBox`)
+  if (box.y < 0 || box.y + box.height > viewport.height) {
+    throw new Error(
+      `${label}: rendered outside viewport (y=${box.y}, h=${box.height}, viewportH=${viewport.height})`,
+    )
+  }
+  return box
+}
+
+async function assertNoHorizontalOverflow(page, label) {
+  const delta = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  )
+  if (delta > 1) {
+    throw new Error(`${label}: horizontal overflow detected (${delta}px)`)
+  }
+  return delta
+}
+
+async function ensureAuthenticatedAndConfigured(page, meta) {
+  await page.goto(meta.url)
+  const session = await (await page.request.get(meta.url + '/api/session')).json()
+  if (!session.initialized) {
+    await page.getByLabel('密码').fill('verify-passphrase-1234')
+    await page.getByRole('button', { name: '创建账户' }).click()
+    await page.getByLabel('助手名称').waitFor()
+  } else if (!session.profile) {
+    await page.getByLabel('密码').fill('verify-passphrase-1234')
+    await page.getByRole('button', { name: '登录' }).click()
+    await page.getByRole('button', { name: '设置', exact: true }).waitFor()
+  }
+  const model = await (
+    await page.request.get(meta.url + '/api/private/model')
+  ).json()
+  if (!model.model) {
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByLabel('服务地址').fill(meta.mockBaseB)
+    await page.getByLabel('模型名称').fill('verify-model-b')
+    await page.getByLabel('API 密钥').fill('verify-key-b')
+    await page.getByRole('button', { name: '验证并保存' }).click()
+    await page.getByText('已验证 · verify-model-b').waitFor()
+  }
+}
+
+async function driveAccountAndModel(page, meta) {
+  const viewport = { width: 1280, height: 900 }
+  await page.setViewportSize(viewport)
+  await page.goto(meta.url)
+
+  const session = await (await page.request.get(meta.url + '/api/session')).json()
+  if (!session.initialized) {
+    await page.getByLabel('密码').fill(' '.repeat(12))
+    await page.getByRole('button', { name: '创建账户' }).click()
+    await assertInViewport(
+      page.getByText('密码不能只有空白字符'),
+      viewport,
+      'whitespace-password-alert',
+    )
+    await page.getByLabel('密码').fill('verify-passphrase-1234')
+    await page.getByRole('button', { name: '创建账户' }).click()
+  } else if (!session.profile) {
+    await page.getByLabel('密码').fill('verify-passphrase-1234')
+    await page.getByRole('button', { name: '登录' }).click()
+  }
+
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByLabel('助手名称').fill('   ')
+  await page.getByRole('button', { name: '保存资料' }).click()
+  await assertInViewport(
+    page.getByText(/请填写助手名称/),
+    viewport,
+    'empty-name-alert',
+  )
+
+  await page.getByLabel('助手名称').fill('知微')
+  await page.getByLabel('头像').selectOption('🌿')
+  await page.getByLabel('如何称呼我').fill('老罗')
+  await page.getByRole('button', { name: '保存资料' }).click()
+  const savedBox = await assertInViewport(
+    page.getByText('资料已保存'),
+    viewport,
+    'profile-saved-feedback',
+  )
+
+  await page.getByRole('button', { name: 'DeepSeek', exact: true }).click()
+  const presetVal = await page.getByLabel('服务地址').inputValue()
+  if (presetVal !== 'https://api.deepseek.com/v1') {
+    throw new Error('Preset button did not populate DeepSeek base URL')
+  }
+
+  await page.getByLabel('服务地址').fill('http://external.example.com/v1')
+  await page.getByLabel('模型名称').fill('model-a1')
+  await page.getByLabel('API 密钥').fill('verify-key-a')
+  await page.getByRole('button', { name: '验证并保存' }).click()
+  await assertInViewport(
+    page.getByText(/服务地址无效/),
+    viewport,
+    'invalid-base-alert',
+  )
+
+  await page
+    .getByLabel('服务地址')
+    .fill(meta.mockBaseA + '/chat/completions/')
+  await page.getByLabel('模型名称').fill('model-a1')
+  await page.getByLabel('API 密钥').fill('verify-key-a')
+  await page.getByRole('button', { name: '验证并保存' }).click()
+  await page.getByText('已验证 · model-a1').waitFor()
+  if ((await page.getByLabel('服务地址').inputValue()) !== meta.mockBaseA) {
+    throw new Error('Base URL trailing /chat/completions/ was not normalized')
+  }
+  if ((await page.getByLabel('API 密钥').inputValue()) !== '') {
+    throw new Error('API key field was not cleared after save')
+  }
+
+  // Same base URL key reuse
+  await page.getByLabel('模型名称').fill('model-a2')
+  await page.getByRole('button', { name: '验证并保存' }).click()
+  await page.getByText('已验证 · model-a2').waitFor()
+
+  // Switch base URL requires fresh key
+  await page.getByLabel('服务地址').fill(meta.mockBaseB)
+  await page.getByLabel('模型名称').fill('verify-model-b')
+  const blockedCross = await page.request.post(meta.url + '/api/private/model', {
+    headers: { origin: meta.url },
+    data: { base: meta.mockBaseB, model: 'verify-model-b', key: '' },
+  })
+  if (blockedCross.status() !== 400) {
+    throw new Error('Expected 400 when switching base URL with empty key')
+  }
+  await page.getByLabel('API 密钥').fill('verify-key-b')
+  await page.getByRole('button', { name: '验证并保存' }).click()
+  const modelSavedBox = await assertInViewport(
+    page.getByText('配置已保存'),
+    viewport,
+    'model-saved-feedback',
+  )
+
+  // Logout & relogin second-view persistence check
+  await page.getByRole('button', { name: '退出登录' }).click()
+  await page.getByLabel('密码').fill('wrong-passphrase-0000')
+  await page.getByRole('button', { name: '登录' }).click()
+  await assertInViewport(
+    page.getByText('密码不正确'),
+    viewport,
+    'wrong-password-alert',
+  )
+  await page.getByLabel('密码').fill('verify-passphrase-1234')
+  await page.getByRole('button', { name: '登录' }).click()
+  await page.getByLabel('助手名称').waitFor()
+  await page.reload()
+
+  const secretMode = statSync(join(meta.home, 'model.secret')).mode & 0o777
+  if (secretMode !== 0o600) {
+    throw new Error(`Expected model.secret mode 0600, got ${secretMode.toString(8)}`)
+  }
+  const overflow = await assertNoHorizontalOverflow(page, 'account-and-model')
+  await page.screenshot({
+    path: join(meta.evidenceDir, 'account-and-model.png'),
+  })
+  return {
+    feature: 'account-and-model',
+    profileSavedFeedbackBox: savedBox,
+    modelSavedFeedbackBox: modelSavedBox,
+    persistedBase: await page.getByLabel('服务地址').inputValue(),
+    persistedAssistantName: await page.getByLabel('助手名称').inputValue(),
+    secretFileModeOctal: secretMode.toString(8),
+    horizontalOverflowPx: overflow,
+  }
+}
+
+async function driveChatAndHistory(page, meta) {
+  const viewport = { width: 1280, height: 900 }
+  await page.setViewportSize(viewport)
+  await ensureAuthenticatedAndConfigured(page, meta)
+  await page.getByRole('button', { name: '助手', exact: true }).click()
+
+  const input = page.getByLabel('输入消息')
+  await input.fill('架构选型建议第一行')
+  await input.press('Shift+Enter')
+  await input.type('第二行补充条件')
+  if ((await input.inputValue()) !== '架构选型建议第一行\n第二行补充条件') {
+    throw new Error('Shift+Enter did not insert newline')
+  }
+  await input.press('Enter')
+
+  const firstTurn = page.getByRole('article').first()
+  await firstTurn.locator('h3', { hasText: '架构建议' }).waitFor()
+  await firstTurn.locator('pre code').waitFor()
+
+  // Record decision as rejected
+  await firstTurn.getByText('记录这条建议的决定').click()
+  await firstTurn.getByLabel('决定', { exact: true }).selectOption('rejected')
+  await firstTurn.getByLabel('决定说明').fill('压测后改用独立适配方案')
+  await firstTurn.getByRole('button', { name: '保存决定' }).click()
+  await page.getByRole('status').filter({ hasText: '已记录决定' }).waitFor()
+
+  // Query history compare then vs now
+  await firstTurn.getByRole('button', { name: '引用此消息' }).click()
+  await page.getByLabel('时间范围').selectOption('compare')
+  await input.fill('这条建议现在还被采纳吗？')
+  await input.press('Enter')
+  await page.getByText(/该建议已被否决/).first().waitFor()
+
+  // New topic + temporary exchange + search jump
+  await page.getByRole('button', { name: '新话题' }).click()
+  await page.getByLabel('临时交流（禁止写入记忆）').check()
+  await input.fill('临时帮朋友看一段配置')
+  await input.press('Enter')
+  await page.getByText('临时交流', { exact: true }).first().waitFor()
+
+  await page.getByLabel('搜索记录').fill('架构选型建议第一行')
+  await page.getByRole('button', { name: '定位消息' }).first().click()
+
+  const overflow = await assertNoHorizontalOverflow(page, 'chat-and-history')
+  await page.screenshot({
+    path: join(meta.evidenceDir, 'chat-and-history.png'),
+  })
+  return {
+    feature: 'chat-and-history',
+    markdownRendered: true,
+    decisionRecordedAndQueried: true,
+    temporaryExchangeTagged: true,
+    horizontalOverflowPx: overflow,
+  }
+}
+
+async function driveDelegationAndResearch(page, meta) {
+  const viewport = { width: 1280, height: 900 }
+  await page.setViewportSize(viewport)
+  await ensureAuthenticatedAndConfigured(page, meta)
+  await page.getByRole('button', { name: '助手', exact: true }).click()
+
+  const input = page.getByLabel('输入消息')
+  await input.fill(
+    '请研究源码，解释 Agent Loop 怎样调用工具并把 SDK 与应用分开。',
+  )
+  await input.press('Enter')
+  await page.getByText('委托草稿').first().waitFor()
+  await page.getByLabel('项目与版本').fill('sample@1.0')
+  await page.getByLabel('费用上限').fill('3')
+  await page.getByRole('button', { name: '确认委托' }).click()
+  await page.getByText('约定已生效').first().waitFor()
+
+  // Wait > 1.1s deliberately to verify start-research button remains available after scan tick!
+  await page.waitForTimeout(1150)
+  await page.getByLabel('资料来源').selectOption('directory')
+  await page.getByLabel('主机子目录').fill('sample')
+  await page.getByLabel('允许外部模型处理').check()
+  await page.getByRole('button', { name: '授予只读访问' }).click()
+  await page.getByText('sample', { exact: true }).waitFor()
+
+  await page.getByRole('button', { name: '资料已备齐，开始研究' }).click()
+  await page.getByRole('heading', { name: '验收完成' }).waitFor({ timeout: 15000 })
+
+  await page.getByRole('button', { name: '阅读报告' }).click()
+  const reader = page.getByRole('dialog', { name: '研究报告' })
+  await reader.waitFor()
+  await reader.getByRole('button', { name: /SDK · sdk\.ts:1/ }).click()
+  await reader.getByLabel('引用原文').waitFor()
+
+  const dlPromise = page.waitForEvent('download')
+  await reader.getByText('下载 Markdown').click()
+  const dl = await dlPromise
+  const dlBytes = readFileSync(await dl.path())
+  const dlSha = createHash('sha256').update(dlBytes).digest('hex')
+  await reader.getByText(dlSha).waitFor()
+
+  const follow = reader.getByRole('region', { name: '报告追问与返工' })
+  await follow.getByLabel('选中内容').fill('[SDK] sdk.ts:1 runAgentLoop')
+  await follow.getByLabel('追问或修订要求').fill('核实 SDK 边界')
+  await follow.getByRole('button', { name: '追问此版本' }).click()
+  await reader.getByLabel('追问回答').waitFor()
+
+  await follow.getByLabel('追问或修订要求').fill('补充错误恢复章节')
+  await follow.getByRole('button', { name: '要求返工' }).click()
+  await reader.getByText('关闭报告').click()
+  await page.getByRole('button', { name: '报告 v2' }).waitFor({ timeout: 15000 })
+
+  await page.getByRole('button', { name: '我的委托', exact: true }).click()
+  const overflow = await assertNoHorizontalOverflow(
+    page,
+    'delegation-and-research',
+  )
+  await page.screenshot({
+    path: join(meta.evidenceDir, 'delegation-and-research.png'),
+  })
+  return {
+    feature: 'delegation-and-research',
+    reportV1DigestVerified: dlSha,
+    reworkVersionV2Created: true,
+    horizontalOverflowPx: overflow,
+  }
+}
+
+async function driveMaterialsAndMemory(page, meta) {
+  const viewport = { width: 1280, height: 900 }
+  await page.setViewportSize(viewport)
+  await ensureAuthenticatedAndConfigured(page, meta)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+
+  await page
+    .locator('#settings-materials input[type="file"]')
+    .setInputFiles({
+      name: 'candidate-profile.md',
+      mimeType: 'text/markdown',
+      buffer: Buffer.from(
+        '熟悉 TypeScript、SQLite 与 Agent Loop 运行时工程（上海）',
+      ),
+    })
+  await page.locator('#settings-materials').getByLabel('允许已授权模型处理').first().check()
+  await page.getByRole('button', { name: '保存个人资料' }).click()
+  await page.getByText('已保存个人资料新版本').waitFor()
+  if ((await page.getByLabel('资料名称').inputValue()) !== '') {
+    throw new Error('Material form did not reset after save')
+  }
+
+  const card = page.getByRole('region', { name: '资料 candidate-profile' })
+  await card.getByText('更新为新版本').click()
+  const updateForm = card.locator('details form')
+  await updateForm
+    .getByLabel('新内容')
+    .fill('熟悉 TypeScript、SQLite 与 Agent Loop 运行时工程 v2（上海）')
+  await updateForm.getByLabel('来源').fill('candidate-profile-v2.md')
+  await updateForm.getByLabel('用途').fill('求职匹配')
+  await updateForm.getByLabel('允许已授权模型处理').check()
+  await updateForm.getByRole('button', { name: '创建新版本' }).click()
+  await card.getByText(/当前版本 v2/).waitFor()
+
+  // Scoped memory lifecycle
+  await page.getByLabel('记忆内容').fill('只关注上海自托管 Agent 岗位')
+  await page.getByLabel('用户原话').fill('以后我只关注上海自托管 Agent 岗位')
+  await page.getByLabel('作用范围').selectOption('global')
+  await page.getByRole('button', { name: '请求记住' }).click()
+  await page.getByText('已记住').waitFor()
+  if ((await page.getByLabel('记忆内容').inputValue()) !== '') {
+    throw new Error('Memory form did not reset after save')
+  }
+
+  const memCard = page.getByRole('region', {
+    name: '记忆 只关注上海自托管 Agent 岗位',
+  })
+  await memCard.getByRole('button', { name: '纠正' }).click()
+  await page
+    .getByLabel('纠正后的记忆内容')
+    .fill('关注上海与杭州自托管 Agent 岗位')
+  await page
+    .getByLabel('纠正依据的用户原话')
+    .fill('以后关注上海与杭州自托管 Agent 岗位')
+  await page.getByRole('button', { name: '保存纠正' }).click()
+  const corrected = page.getByRole('region', {
+    name: '记忆 关注上海与杭州自托管 Agent 岗位',
+  })
+  await corrected.waitFor()
+  await corrected.getByRole('button', { name: '遗忘' }).click()
+  await corrected.getByText(/forgotten/).waitFor()
+
+  const overflow = await assertNoHorizontalOverflow(
+    page,
+    'materials-and-memory',
+  )
+  await page.screenshot({
+    path: join(meta.evidenceDir, 'materials-and-memory.png'),
+  })
+  return {
+    feature: 'materials-and-memory',
+    materialVersionsCreated: 2,
+    memoryCorrectedAndForgotten: true,
+    horizontalOverflowPx: overflow,
+  }
+}
+
+async function driveContinuousAndResponsive(page, meta) {
+  const viewport = { width: 1280, height: 900 }
+  await page.setViewportSize(viewport)
+  await ensureAuthenticatedAndConfigured(page, meta)
+
+  // Ensure a completed research delegation & a resume material exist
+  const mats = await (
+    await page.request.get(meta.url + '/api/private/materials')
+  ).json()
+  if (!mats.length) {
+    await page.request.post(meta.url + '/api/private/materials', {
+      headers: { origin: meta.url },
+      data: {
+        name: '简历',
+        text: 'TypeScript SQLite Agent Loop runtime architecture',
+        source: 'seed',
+        purpose: '求职匹配',
+        allowModel: true,
+      },
+    })
+  }
+  const dels = await (
+    await page.request.get(meta.url + '/api/private/delegations')
+  ).json()
+  if (!dels.some((d) => d.state === 'Active')) {
+    await driveDelegationAndResearch(page, meta)
+  }
+
+  await page.getByRole('button', { name: '我的委托', exact: true }).click()
+  const firstAgreement = page.locator('.agreement').first()
+  await firstAgreement.getByText('持续观察来源').click()
+  await firstAgreement.getByLabel('来源类型').selectOption('jobs')
+  await firstAgreement.getByLabel('来源名称').fill('模拟招聘源')
+  await firstAgreement.getByLabel('来源地址').fill(meta.jobsUrl)
+  await firstAgreement.getByLabel('通知策略').selectOption('manual')
+  await firstAgreement.getByRole('button', { name: '添加来源' }).click()
+  await firstAgreement.getByText('来源已配置').waitFor()
+
+  await firstAgreement.getByLabel('来源类型').selectOption('releases')
+  await firstAgreement.getByLabel('来源名称').fill('模拟版本源')
+  await firstAgreement.getByLabel('来源地址').fill(meta.releasesUrl)
+  await firstAgreement.getByLabel('通知策略').selectOption('manual')
+  await firstAgreement.getByRole('button', { name: '添加来源' }).click()
+  await firstAgreement.getByRole('button', { name: '立即检查来源' }).click()
+  await firstAgreement.getByText(/覆盖：完整/).first().waitFor()
+
+  await firstAgreement.getByText(/岗位匹配结果/).click()
+  await firstAgreement.getByLabel('岗位城市').fill('上海')
+  await firstAgreement.getByLabel('岗位方向').fill('Agent')
+  await firstAgreement.getByRole('button', { name: '保存匹配条件' }).click()
+  await firstAgreement.getByRole('button', { name: '重新匹配' }).click()
+  const matchedJob = firstAgreement
+    .getByRole('region', { name: '岗位匹配 AI Agent Runtime Engineer' })
+    .filter({ hasText: '上海' })
+  await matchedJob.getByRole('button', { name: '不感兴趣' }).click()
+  await matchedJob.getByText(/不匹配/).waitFor()
+
+  await firstAgreement.getByText(/报告影响追踪/).click()
+  await firstAgreement
+    .getByLabel('需要守住的原结论')
+    .fill('SDK 仅负责驱动工具循环')
+  await firstAgreement.getByLabel('关注词').fill('breaking change')
+  await firstAgreement
+    .getByRole('button', { name: '以后影响这个设计再告诉我' })
+    .click()
+  await firstAgreement.getByText('已建立报告影响追踪').waitFor()
+
+  await fetch(meta.mockOrigin + '/fixtures/releases/bump', { method: 'POST' })
+  await firstAgreement.getByRole('button', { name: '立即检查来源' }).click()
+  await page.waitForTimeout(1200)
+
+  await page.getByText('站内通知', { exact: true }).click()
+  const notice = page
+    .getByRole('region', { name: '站内通知项' })
+    .filter({ hasText: '可能影响旧结论' })
+  await notice.waitFor()
+  await notice.getByRole('button', { name: '继续研究' }).click()
+  await page.getByLabel('研究目标').first().waitFor()
+
+  // Theme toggle & mobile 390px zero-overflow audit across all 3 views
+  await page.getByRole('button', { name: /^外观：/ }).click()
+  await page.getByRole('button', { name: /^外观：/ }).click()
+  await page.setViewportSize({ width: 390, height: 844 })
+  const mobileOverflows = {}
+  for (const tab of ['助手', '我的委托', '设置']) {
+    await page.getByRole('button', { name: tab, exact: true }).click()
+    mobileOverflows[tab] = await assertNoHorizontalOverflow(
+      page,
+      `mobile-390-${tab}`,
+    )
+  }
+  await page.screenshot({
+    path: join(meta.evidenceDir, 'continuous-and-responsive.png'),
+  })
+  return {
+    feature: 'continuous-and-responsive',
+    jobFeedbackIsolated: true,
+    trackingNotificationContinuedToDraft: true,
+    mobile390OverflowsPx: mobileOverflows,
+  }
+}
+
+async function cmdDrive(flags) {
+  const meta = await cmdDoctor(flags)
+  if (process.exitCode) return
+  const target = flags.feature ?? 'all'
+  const drivers = {
+    'account-and-model': driveAccountAndModel,
+    'chat-and-history': driveChatAndHistory,
+    'delegation-and-research': driveDelegationAndResearch,
+    'materials-and-memory': driveMaterialsAndMemory,
+    'continuous-and-responsive': driveContinuousAndResponsive,
+  }
+  const selected =
+    target === 'all' ? Object.keys(drivers) : [target]
+  for (const name of selected) {
+    if (!drivers[name]) {
+      throw new Error(`Unknown --feature ${name}`)
+    }
+  }
+
+  const browser = await chromium.launch()
+  const results = []
+  try {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    const pageErrors = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+    for (const name of selected) {
+      const outcome = await drivers[name](page, meta)
+      const logs = readFileSync(join(meta.home, 'server.log'), 'utf8')
+      if (
+        logs.includes('verify-key-a') ||
+        logs.includes('verify-key-b')
+      ) {
+        throw new Error(`Secret leaked to server.log during ${name}`)
+      }
+      if (pageErrors.length > 0) {
+        throw new Error(
+          `Uncaught pageerror during ${name}: ${pageErrors.join('; ')}`,
+        )
+      }
+      const proof = {
+        ...outcome,
+        pageErrors: 0,
+        secretsInLogs: false,
+        verifiedAt: new Date().toISOString(),
+      }
+      writeFileSync(
+        join(meta.evidenceDir, `${name}.proof.json`),
+        JSON.stringify(proof, null, 2),
+      )
+      results.push(proof)
+    }
+  } finally {
+    await browser.close()
+  }
+  console.log(JSON.stringify({ status: 'verified', results }, null, 2))
+}
+
+async function cmdCleanup(flags) {
+  const p = pathsFor(flags['run-id'], flags['evidence-dir'])
+  let evidenceDir = p.evidenceDir
+  const killed = []
+  if (existsSync(p.metaFile)) {
+    const meta = JSON.parse(readFileSync(p.metaFile, 'utf8'))
+    evidenceDir = meta.evidenceDir || evidenceDir
+    for (const pid of [meta.pid, meta.mockPid]) {
+      if (isAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGTERM')
+          killed.push(pid)
+        } catch (err) {
+          if (err && typeof err === 'object' && err.code === 'EPERM') {
+            throw new Error(
+              `Cannot terminate PID ${pid} (EPERM); preserving ${p.metaFile} until rerun in the launch permission domain`,
+            )
+          }
+        }
+      }
+    }
+  }
+  await new Promise((r) => setTimeout(r, 250))
+  rmSync(p.home, { recursive: true, force: true })
+  rmSync(p.sourceRoot, { recursive: true, force: true })
+  const surviving = existsSync(evidenceDir) ? readdirSync(evidenceDir) : []
+  console.log(
+    JSON.stringify(
+      {
+        status: 'cleaned',
+        killedPids: killed,
+        homeRemoved: !existsSync(p.home),
+        sourceRootRemoved: !existsSync(p.sourceRoot),
+        evidenceDir,
+        survivingArtifacts: surviving,
+      },
+      null,
+      2,
+    ),
+  )
+}
+
+const { subcommand, flags } = parseArgs(process.argv.slice(2))
+try {
+  if (subcommand === 'launch') await cmdLaunch(flags)
+  else if (subcommand === 'doctor') await cmdDoctor(flags)
+  else if (subcommand === 'drive') await cmdDrive(flags)
+  else if (subcommand === 'cleanup') await cmdCleanup(flags)
+  else {
+    console.error(
+      'Usage: control-aide.mjs <launch|doctor|drive|cleanup> --run-id <id> [--evidence-dir <dir>] [--feature <name|all>]',
+    )
+    process.exitCode = 2
+  }
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err))
+  process.exitCode = 1
+}

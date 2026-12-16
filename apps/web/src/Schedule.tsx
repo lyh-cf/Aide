@@ -291,20 +291,29 @@ export function SchedulePanel({
   }
   return (
     <section className="schedule-panel" aria-label="持续运行计划">
-      <div aria-label="下一次执行">
-        下次执行：{formatTime(schedule.nextRun, schedule.timezone)} · 状态：{schedule.status}
-        {schedule.missed > 0 ? ` · 已跳过漏跑 ${schedule.missed} 次` : ''}
+      <div className="schedule-summary-row">
+        <div aria-label="下一次执行" className="meta-line">
+          下次执行：{formatTime(schedule.nextRun, schedule.timezone)} · 状态：
+          {schedule.status}
+          {schedule.missed > 0 ? ` · 已跳过漏跑 ${schedule.missed} 次` : ''}
+        </div>
       </div>
-      <small>
-        轮询间隔约 1 秒；时间按所选 IANA 时区计算，漏跑不补发多次，只推进到下一个未来时间。暂停、取消或只停未来后不会启动新工作；观察、岗位与追踪用途仅检查后台来源，不创建模型 Run。
-      </small>
       <details>
         <summary>设置持续运行计划</summary>
+        <small className="card-desc">
+          轮询间隔约 1 秒；时间按所选 IANA 时区计算，漏跑不补发多次，只推进到下一个未来时间。暂停、取消或只停未来后不会启动新工作；观察、岗位与追踪用途仅检查后台来源，不创建模型 Run。
+        </small>
         <ScheduleFields value={plan} onChange={setPlan} />
-        <button type="button" onClick={() => void save()}>
-          保存计划
-        </button>
-        {note && <span role="status">{note}</span>}
+        <div className="form-actions">
+          <button type="button" className="btn-sm" onClick={() => void save()}>
+            保存计划
+          </button>
+          {note && (
+            <span role="status" className="inline-feedback ok">
+              {note}
+            </span>
+          )}
+        </div>
       </details>
     </section>
   )

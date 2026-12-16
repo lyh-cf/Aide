@@ -21,7 +21,6 @@ async function startServer(home: string) {
       ...process.env,
       PORT: '0',
       AIDE_HOME: home,
-      AIDE_MODEL_BASE: MODEL_BASE,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -57,6 +56,7 @@ async function main() {
     await page.goto(server.address)
     await page.getByLabel('密码').fill('empirical-login-passphrase')
     await page.getByRole('button', { name: '创建账户' }).click()
+    await page.getByLabel('服务地址').fill(MODEL_BASE)
     await page.getByLabel('模型名称').fill(MODEL)
     await page.getByLabel('API 密钥').fill(secret)
     await page.getByRole('button', { name: '验证并保存' }).click()

@@ -13,15 +13,53 @@ export const Session = z.object({
   profile: Profile.nullable(),
 })
 
+export function normalizeModelBase(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 512) return null
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (url.username || url.password || url.hash || url.search) return null
+  const host = url.hostname.toLowerCase()
+  const bareHost = host.replace(/^\[|\]$/g, '')
+  if (
+    !bareHost ||
+    bareHost === '::' ||
+    bareHost === 'metadata.google.internal' ||
+    /^0(?:\.\d{1,3}){3}$/.test(bareHost) ||
+    /^169\.254(?:\.\d{1,3}){2}$/.test(bareHost) ||
+    /^::ffff:(?:a9fe:[0-9a-f]{1,4}|0+:0*)$/i.test(bareHost) ||
+    /^fe[89ab][0-9a-f]:/i.test(bareHost)
+  )
+    return null
+  const loopback =
+    host === '127.0.0.1' || host === 'localhost' || host === '[::1]'
+  if (url.protocol === 'http:' && !loopback) return null
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+  let normalized = url.toString().replace(/\/+$/, '')
+  if (normalized.endsWith('/chat/completions')) {
+    normalized = normalized
+      .slice(0, -'/chat/completions'.length)
+      .replace(/\/+$/, '')
+  }
+  return normalized
+}
+
 export const ModelConfig = z.object({
+  base: z.string().trim().min(1).max(512).optional(),
   model: z
     .string()
     .trim()
-    .regex(/^[a-zA-Z0-9._:/-]{1,128}$/),
+    .regex(/^[a-zA-Z0-9._:@/-]{1,128}$/),
   key: z
     .string()
     .trim()
-    .regex(/^[!-~]{1,1024}$/),
+    .max(1024)
+    .refine((v) => v === '' || /^[!-~]{1,1024}$/.test(v))
+    .optional(),
 })
 export const ModelInfo = z.object({
   base: z.string(),

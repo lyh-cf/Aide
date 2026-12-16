@@ -61,6 +61,7 @@ export function JobPanel({ delegation }: { delegation: string }) {
       </div>
       {sources.length > 0 && (materials.data?.length ?? 0) > 0 && (
         <form
+          className="compact-form"
           onSubmit={async (event) => {
             event.preventDefault()
             const fd = new FormData(event.currentTarget)
@@ -85,35 +86,41 @@ export function JobPanel({ delegation }: { delegation: string }) {
             await refresh()
           }}
         >
-          <label>
-            岗位来源
-            <select name="source">
-              {sources.map((source) => (
-                <option key={source.id} value={source.id}>
-                  {source.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            简历版本
-            <select name="material">
-              {materials.data?.map((material) => (
-                <option key={material.id} value={material.id}>
-                  {material.name} · v{material.current?.version ?? 0}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            岗位城市
-            <input name="cities" placeholder="上海,杭州" />
-          </label>
-          <label>
-            岗位方向
-            <input name="directions" placeholder="Agent,TypeScript" />
-          </label>
-          <button>保存匹配条件</button>
+          <div className="form-grid-2">
+            <label>
+              岗位来源
+              <select name="source">
+                {sources.map((source) => (
+                  <option key={source.id} value={source.id}>
+                    {source.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              简历版本
+              <select name="material">
+                {materials.data?.map((material) => (
+                  <option key={material.id} value={material.id}>
+                    {material.name} · v{material.current?.version ?? 0}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="form-grid-2">
+            <label>
+              岗位城市
+              <input name="cities" placeholder="上海,杭州" />
+            </label>
+            <label>
+              岗位方向
+              <input name="directions" placeholder="Agent,TypeScript" />
+            </label>
+          </div>
+          <div className="form-actions">
+            <button type="submit" className="btn-sm">保存匹配条件</button>
+          </div>
         </form>
       )}
       {jobs.data?.map((match) => (
