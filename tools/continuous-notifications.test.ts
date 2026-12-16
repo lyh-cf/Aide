@@ -132,3 +132,30 @@ test('通知设置拒绝非法 IANA 时区并返回 422', async () => {
     fixture.close()
   }
 })
+
+test('按上海时间跨夜免打扰，随机入队后到点只投递一次', () => {
+  const fixture = setup()
+  try {
+    const notifications = openNotifications(fixture.db)
+    let seed = 1216
+    for (let i = 0; i < 128; i++) {
+      seed = (seed * 16807) % 2147483647
+      const minute = [419, 420, 1319, 1320][i] ?? seed % 1440
+      const day = Date.parse('2026-12-16T00:00:00+08:00') + i * 86400000
+      const at = day + minute * 60000
+      const due = day + (minute < 420 ? 420 : minute >= 1320 ? 1860 : minute) * 60000
+      notifications.enqueue({
+        delegation: fixture.delegation,
+        kind: 'tracking-impact',
+        title: '变更',
+        body: String(i),
+        dedupeKey: 'clock:' + i,
+      }, at)
+      if (due > at) expect(notifications.dispatch(due - 1)).toBe(0)
+      expect(notifications.dispatch(due)).toBe(1)
+      expect(notifications.dispatch(due)).toBe(0)
+    }
+  } finally {
+    fixture.close()
+  }
+})

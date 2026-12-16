@@ -1,0 +1,644 @@
+{
+  "delegation-and-research.proof.json": {
+    "feature": "delegation-and-research",
+    "reportV1DigestVerified": "21ab297ec01806921c00b53a1ea9a33723495745565c4c9ebd7743e4068e4e02",
+    "reworkVersionV2Created": true,
+    "horizontalOverflowPx": 0,
+    "pageErrors": 0,
+    "secretsInLogs": false,
+    "verifiedAt": "2026-12-16T14:14:36.532Z"
+  },
+  "continuous-and-responsive.proof.json": {
+    "feature": "continuous-and-responsive",
+    "jobFeedbackIsolated": true,
+    "trackingNotificationContinuedToDraft": true,
+    "mobile390OverflowsPx": {
+      "助手": 0,
+      "我的委托": 0,
+      "设置": 0
+    },
+    "layouts": [
+      {
+        "name": "助手",
+        "width": 1280,
+        "height": 850,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 1280,
+        "height": 850,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 1280,
+        "height": 850,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 320,
+        "height": 880,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 320,
+        "height": 880,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 320,
+        "height": 880,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 390,
+        "height": 979,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 390,
+        "height": 979,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 390,
+        "height": 979,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 900,
+        "height": 890,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 900,
+        "height": 890,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 900,
+        "height": 890,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 901,
+        "height": 817,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 901,
+        "height": 817,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 901,
+        "height": 817,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 391,
+        "height": 718,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 391,
+        "height": 718,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 391,
+        "height": 718,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 1145,
+        "height": 941,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 1145,
+        "height": 941,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 1145,
+        "height": 941,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 666,
+        "height": 720,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 666,
+        "height": 720,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 666,
+        "height": 720,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 658,
+        "height": 951,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 658,
+        "height": 951,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 658,
+        "height": 951,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 1122,
+        "height": 966,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 1122,
+        "height": 966,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 1122,
+        "height": 966,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 657,
+        "height": 1048,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 657,
+        "height": 1048,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 657,
+        "height": 1048,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 1200,
+        "height": 709,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 1200,
+        "height": 709,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 1200,
+        "height": 709,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 1058,
+        "height": 853,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 1058,
+        "height": 853,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 1058,
+        "height": 853,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 539,
+        "height": 827,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 539,
+        "height": 827,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 539,
+        "height": 827,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 1212,
+        "height": 723,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 1212,
+        "height": 723,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 1212,
+        "height": 723,
+        "overflow": 0
+      },
+      {
+        "name": "助手",
+        "width": 964,
+        "height": 1016,
+        "overflow": 0
+      },
+      {
+        "name": "我的委托",
+        "width": 964,
+        "height": 1016,
+        "overflow": 0
+      },
+      {
+        "name": "设置",
+        "width": 964,
+        "height": 1016,
+        "overflow": 0
+      }
+    ],
+    "pageErrors": 0,
+    "secretsInLogs": false,
+    "verifiedAt": "2026-12-16T14:14:41.828Z"
+  },
+  "chat-and-history.proof.json": {
+    "feature": "chat-and-history",
+    "markdownRendered": true,
+    "decisionRecordedAndQueried": true,
+    "temporaryExchangeTagged": true,
+    "horizontalOverflowPx": 0,
+    "pageErrors": 0,
+    "secretsInLogs": false,
+    "verifiedAt": "2026-12-16T14:14:32.911Z"
+  },
+  "account-and-model.proof.json": {
+    "feature": "account-and-model",
+    "profileSavedFeedbackBox": {
+      "x": 382.59375,
+      "y": 355.03125,
+      "width": 392.8125,
+      "height": 40.234375
+    },
+    "modelSavedFeedbackBox": {
+      "x": 840.59375,
+      "y": 498.109375,
+      "width": 392.8125,
+      "height": 40.234375
+    },
+    "persistedAssistantName": "知微",
+    "secretFileModeOctal": "600",
+    "horizontalOverflowPx": 0,
+    "pageErrors": 0,
+    "secretsInLogs": false,
+    "verifiedAt": "2026-12-16T14:14:32.418Z"
+  },
+  "materials-and-memory.proof.json": {
+    "feature": "materials-and-memory",
+    "materialVersionsCreated": 2,
+    "memoryCorrectedAndForgotten": true,
+    "horizontalOverflowPx": 0,
+    "pageErrors": 0,
+    "secretsInLogs": false,
+    "verifiedAt": "2026-12-16T14:14:37.088Z"
+  },
+  "light": [
+    {
+      "name": "助手",
+      "width": 1280,
+      "height": 850,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 1280,
+      "height": 850,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 1280,
+      "height": 850,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 320,
+      "height": 880,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 320,
+      "height": 880,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 320,
+      "height": 880,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 390,
+      "height": 979,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 390,
+      "height": 979,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 390,
+      "height": 979,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 900,
+      "height": 890,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 900,
+      "height": 890,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 900,
+      "height": 890,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 901,
+      "height": 817,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 901,
+      "height": 817,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 901,
+      "height": 817,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 391,
+      "height": 718,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 391,
+      "height": 718,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 391,
+      "height": 718,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 1145,
+      "height": 941,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 1145,
+      "height": 941,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 1145,
+      "height": 941,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 666,
+      "height": 720,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 666,
+      "height": 720,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 666,
+      "height": 720,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 658,
+      "height": 951,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 658,
+      "height": 951,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 658,
+      "height": 951,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 1122,
+      "height": 966,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 1122,
+      "height": 966,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 1122,
+      "height": 966,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 657,
+      "height": 1048,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 657,
+      "height": 1048,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 657,
+      "height": 1048,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 1200,
+      "height": 709,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 1200,
+      "height": 709,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 1200,
+      "height": 709,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 1058,
+      "height": 853,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 1058,
+      "height": 853,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 1058,
+      "height": 853,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 539,
+      "height": 827,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 539,
+      "height": 827,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 539,
+      "height": 827,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 1212,
+      "height": 723,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 1212,
+      "height": 723,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 1212,
+      "height": 723,
+      "overflow": 0
+    },
+    {
+      "name": "助手",
+      "width": 964,
+      "height": 1016,
+      "overflow": 0
+    },
+    {
+      "name": "我的委托",
+      "width": 964,
+      "height": 1016,
+      "overflow": 0
+    },
+    {
+      "name": "设置",
+      "width": 964,
+      "height": 1016,
+      "overflow": 0
+    }
+  ]
+}

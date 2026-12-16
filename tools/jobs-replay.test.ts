@@ -40,6 +40,7 @@ test('A1 五岗位在真实子进程中分析两个后被杀，重启补齐剩�
     allowModel: true,
   })
   const notifications = openNotifications(db)
+  notifications.configure({ ...notifications.preferences(), dndStart: '00:00', dndEnd: '00:00' })
   const observations = openObservations(db, { notifications })
   const jobs = openJobs(db, { materials, observations, notifications })
   let snapshot: FetchResult = { state: 'complete', items: [] }

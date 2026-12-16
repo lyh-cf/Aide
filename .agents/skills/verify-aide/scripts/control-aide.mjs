@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { auditLayout } from './layout-audit.mjs'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -580,7 +581,7 @@ async function driveChatAndHistory(page, meta) {
   await page.getByLabel('临时交流（禁止写入记忆）').check()
   await input.fill('临时帮朋友看一段配置')
   await input.press('Enter')
-  await page.getByText('临时交流', { exact: true }).first().waitFor()
+  await page.getByRole('article').last().getByText('临时交流', { exact: true }).waitFor()
 
   await page.getByLabel('搜索记录').fill('架构选型建议第一行')
   await page.getByRole('button', { name: '定位消息' }).first().click()
@@ -748,6 +749,14 @@ async function driveContinuousAndResponsive(page, meta) {
   await page.setViewportSize(viewport)
   await ensureAuthenticatedAndConfigured(page, meta)
 
+  // Verify immediate delivery independently of the host clock.
+  await page.getByText('站内通知', { exact: true }).click()
+  await page.getByText('免打扰与摘要合并设置').click()
+  await page.getByLabel('免打扰开始').fill('00:00')
+  await page.getByLabel('免打扰结束').fill('00:00')
+  await page.getByRole('button', { name: '保存通知设置' }).click()
+  await page.getByText('通知设置已保存').waitFor()
+  await page.getByText('站内通知', { exact: true }).click()
   // Ensure a completed research delegation & a resume material exist
   const mats = await (
     await page.request.get(meta.url + '/api/private/materials')
@@ -842,6 +851,7 @@ async function driveContinuousAndResponsive(page, meta) {
     jobFeedbackIsolated: true,
     trackingNotificationContinuedToDraft: true,
     mobile390OverflowsPx: mobileOverflows,
+    layouts: await auditLayout(page, meta.evidenceDir),
   }
 }
 

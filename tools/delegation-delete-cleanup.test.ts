@@ -17,6 +17,7 @@ test('删除委托会清理观察、岗位、追踪、通知与其他外键关�
     const tasks = openDelegations(db)
     const materials = openMaterials(db, home)
     const notifications = openNotifications(db)
+    notifications.configure({ ...notifications.preferences(), dndStart: '00:00', dndEnd: '00:00' })
     const observations = openObservations(db, { notifications })
     const jobs = openJobs(db, { materials, observations, notifications })
 

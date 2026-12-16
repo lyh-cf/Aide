@@ -156,6 +156,14 @@ test('从报告结论建立追踪，收到重要更新后从通知发起后续�
   try {
     await setup(page, server.address)
     await model(page)
+    // Verify immediate delivery independently of the host clock.
+    await page.getByText('站内通知', { exact: true }).click()
+    await page.getByText('免打扰与摘要合并设置').click()
+    await page.getByLabel('免打扰开始').fill('00:00')
+    await page.getByLabel('免打扰结束').fill('00:00')
+    await page.getByRole('button', { name: '保存通知设置' }).click()
+    await page.getByText('通知设置已保存').waitFor()
+    await page.getByText('站内通知', { exact: true }).click()
     const reportDelegation = await delegation(page, server.address, '请研究源码里的 Agent Loop')
     const modelInfo = await (await page.request.get(server.address + '/api/private/model')).json()
     for (const [name, text] of [

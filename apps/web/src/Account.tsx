@@ -1,5 +1,5 @@
 import { DelegationList } from './Agreement.js'
-import { Chat } from './Chat.js'
+import { Chat, useDraft } from './Chat.js'
 import React, { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -17,11 +17,11 @@ type ViewName = '助手' | '我的委托' | '设置'
 type ThemeMode = 'auto' | 'light' | 'dark'
 
 function viewFromHash(hash: string): ViewName {
-  return hash === '#chat'
-    ? '助手'
+  return hash === '#settings'
+    ? '设置'
     : hash === '#delegations'
       ? '我的委托'
-      : '设置'
+      : '助手'
 }
 
 const MODEL_PRESETS = [
@@ -80,7 +80,9 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
 
   useEffect(() => {
     const onView = (event: Event) => {
-      const detail = (event as CustomEvent<string | { view: ViewName; target?: string }>).detail
+      const detail = (
+        event as CustomEvent<string | { view: ViewName; target?: string }>
+      ).detail
       if (typeof detail === 'string' && detail) {
         setView(detail as ViewName)
       } else if (detail && typeof detail === 'object' && detail.view) {
@@ -131,6 +133,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
     return () => window.removeEventListener('aide:unauthorized', handler)
   }, [client])
 
+  const draft = useDraft(Boolean(session.data?.profile))
   const data = session.data
   if (!data) return null
   const profile = data.profile
@@ -139,7 +142,11 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
     setOrigin('')
     setView(next)
     location.hash =
-      next === '助手' ? 'chat' : next === '我的委托' ? 'delegations' : 'settings'
+      next === '助手'
+        ? 'chat'
+        : next === '我的委托'
+          ? 'delegations'
+          : 'settings'
     if (targetId) {
       setTimeout(() => {
         document
@@ -161,6 +168,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
         body: JSON.stringify({ password }),
       }).catch(() => null)
       if (response?.ok) {
+        if (path === 'setup') switchView('设置')
         await session.refetch()
         setAuthNote('')
       } else {
@@ -234,11 +242,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
             </div>
           )}
           <button disabled={authBusy}>
-            {authBusy
-              ? '正在验证…'
-              : data.initialized
-                ? '登录'
-                : '创建账户'}
+            {authBusy ? '正在验证…' : data.initialized ? '登录' : '创建账户'}
           </button>
         </form>
       </main>
@@ -284,6 +288,27 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
               key={item}
               onClick={() => switchView(item)}
             >
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <path
+                  d={
+                    {
+                      助手: 'M21 11a9 8 0 0 1-9 8q-2 0-4-.7L3 21l1.6-5.5A9 8 0 1 1 21 11ZM8 10h8M8 14h4',
+                      我的委托: 'M8 5H5v16h14V5h-3M8 3h8v4H8zM8 14l3 3 5-6',
+                      设置: 'M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
+                    }[item]
+                  }
+                />
+              </svg>
               {item}
             </button>
           ))}
@@ -321,7 +346,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
             profile={profile}
             modelConnected={Boolean(modelSummary.data?.model)}
             onOpenSettings={(target) => switchView('设置', target)}
-            onOpenDelegations={() => switchView('我的委托')}
+            draft={draft}
           />
         ) : view === '我的委托' ? (
           <DelegationList
@@ -354,7 +379,10 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
                       onClick={() =>
                         document
                           .getElementById(id)
-                          ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                          ?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'start',
+                          })
                       }
                     >
                       {label}
@@ -495,7 +523,7 @@ function ProfileSettings({
             name="avatar"
             value={avatar}
             onChange={(e) => {
-              setAvatar(e.target.value as typeof Profile._output['avatar'])
+              setAvatar(e.target.value as (typeof Profile._output)['avatar'])
               setFeedback(null)
             }}
           >
@@ -734,9 +762,7 @@ function ModelSettings() {
               setFeedback(null)
             }}
             placeholder={
-              canReuseSavedKey
-                ? '已保存密钥（留空可复用）'
-                : '输入 API 密钥'
+              canReuseSavedKey ? '已保存密钥（留空可复用）' : '输入 API 密钥'
             }
           />
         </label>
