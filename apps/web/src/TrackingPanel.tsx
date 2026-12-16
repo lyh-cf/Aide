@@ -1,0 +1,80 @@
+import React, { useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { ReportTrack, ResearchStatus } from '@aide/contracts'
+
+export function TrackingPanel({ delegation }: { delegation: string }) {
+  const [note, setNote] = useState('')
+  const client = useQueryClient()
+  const status = useQuery({
+    queryKey: ['research', delegation],
+    queryFn: async () =>
+      ResearchStatus.parse(
+        await (await fetch('/api/private/research/' + delegation)).json(),
+      ),
+  })
+  const track = useQuery({
+    queryKey: ['tracking', delegation],
+    queryFn: async () => {
+      const response = await fetch('/api/private/tracking/' + delegation)
+      return response.ok ? ReportTrack.parse(await response.json()) : null
+    },
+  })
+  const versions = status.data?.versions ?? []
+  if (!versions.length) return null
+  return (
+    <details className="tracking-panel">
+      <summary>
+        报告影响追踪{track.data ? ' · 已建立' : ''}
+      </summary>
+      {track.data && (
+        <div>
+          跟踪报告版本 {track.data.reportVersion} · 关注词：{track.data.keywords.join('、')}
+        </div>
+      )}
+      <form
+        onSubmit={async (event) => {
+          event.preventDefault()
+          const fd = new FormData(event.currentTarget)
+          const response = await fetch('/api/private/tracking', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              delegation,
+              reportDelegation: delegation,
+              reportVersion: fd.get('version'),
+              conclusion: fd.get('conclusion'),
+              keywords: String(fd.get('keywords') ?? '')
+                .split(/[,，]/)
+                .map((item) => item.trim())
+                .filter(Boolean),
+            }),
+          }).catch(() => null)
+          setNote(response?.ok ? '已建立报告影响追踪' : '建立追踪失败')
+          if (response?.ok)
+            await client.invalidateQueries({ queryKey: ['tracking', delegation] })
+        }}
+      >
+        <label>
+          追踪报告版本
+          <select name="version">
+            {[...versions].reverse().map((version, index) => (
+              <option key={version.id} value={version.id}>
+                报告 v{index + 1}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          需要守住的原结论
+          <textarea name="conclusion" required />
+        </label>
+        <label>
+          关注词
+          <input name="keywords" required placeholder="breaking change,runtime" />
+        </label>
+        <button>以后影响这个设计再告诉我</button>
+        {note && <span role="status">{note}</span>}
+      </form>
+    </details>
+  )
+}

@@ -1,0 +1,33 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Test and Playwright output
+test-results/
+playwright-report/
+playwright/.cache/
+
+# Local environment, runtime data and secrets
+.env
+.env.*
+!.env.example
+model.secret
+model.secret.*
+*.sqlite
+*.sqlite-*
+aide.sqlite
+aide.sqlite-*
+
+# Editor and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Logs and local caches
+*.log
+.cache/

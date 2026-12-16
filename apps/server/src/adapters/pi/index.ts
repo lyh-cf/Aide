@@ -1,0 +1,132 @@
+import { runAgentLoop, type AgentTool } from '@earendil-works/pi-agent-core'
+import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
+import type { Model } from '@earendil-works/pi-ai'
+import { obj, str, num } from '@earendil-works/pi-schema'
+import { compactContext } from './context.js'
+
+export interface ResearchTask {
+  prompt: string
+  check: () => void
+  signal: AbortSignal
+  authorize: () => { model: string; key: string; base: string }
+  read: (path: string, line: number, query?: string) => string
+  record: (kind: string, payload: unknown) => void
+  fail: (reason: string) => void
+  initialProgress?: string[]
+}
+export async function investigate(task: ResearchTask) {
+  const progress: string[] = [...(task.initialProgress ?? [])]
+  const recordRead = (path: string, query: string | undefined, line: number, text: string) => {
+    if (text.startsWith('无法读取') || text.startsWith('未找到') || text.startsWith('关键词无效') || text.startsWith('超出文件范围')) return
+    const first = text.split('\n')[0]?.split(' ')[0]
+    const label = query === undefined ? `${path}:${line}` : `${path}:${first ?? line}（搜索 ${query}）`
+    if (!progress.includes(label)) progress.push(label)
+    if (progress.length > 20) progress.shift()
+  }
+  const schema = obj({ path: str(), line: num() })
+  const read: AgentTool<typeof schema> = {
+    name: 'read_source',
+    label: '只读源码',
+    description: '读取清单中指定文件，line 从 1 开始，返回最多 60 行。',
+    parameters: schema,
+    async execute(_id, { path, line }) {
+      const text = task.read(path, line)
+      recordRead(path, undefined, line, text)
+      return {
+        content: [{ type: 'text', text }],
+        details: {},
+      }
+    },
+  }
+  const searchSchema = obj({ path: str(), query: str() })
+  const search: AgentTool<typeof searchSchema> = {
+    name: 'search_source',
+    label: '查找符号',
+    description: '在指定文件内按字面查找符号，返回首次匹配行及后续原文。',
+    parameters: searchSchema,
+    async execute(_id, { path, query }) {
+      const text = task.read(path, 1, query)
+      recordRead(path, query, 1, text)
+      return {
+        content: [{ type: 'text', text }],
+        details: {},
+      }
+    },
+  }
+  const config = task.authorize()
+  const model: Model<'openai-completions'> = {
+    api: 'openai-completions',
+    provider: 'aide',
+    baseUrl: config.base,
+    id: config.model,
+    name: config.model,
+    reasoning: false,
+    input: ['text'],
+    contextWindow: 32768,
+    maxTokens: 2048,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+  let first = true,
+    answer = ''
+  await runAgentLoop(
+    [{ role: 'user', timestamp: Date.now(), content: task.prompt }],
+    { messages: [], tools: [read, search] },
+    {
+      model,
+      convertToLlm: (messages) => messages,
+      toolExecution: 'sequential',
+      transformContext: async (messages) => {
+        try {
+          const summary = [
+            '结构化进度（应用按已成功读取记录维护，不是模型判断）：',
+            progress.length
+              ? progress.map((item) => `- 已读取 ${item}`).join('\n')
+              : '- 尚未完成读取',
+            '原始约定、资料清单和输出格式要求见首条用户消息，始终有效。',
+            '旧工具输出如已卸载，可调用 read_source 或 search_source 重新找回原文。',
+          ].join('\n')
+          const result = compactContext(messages, summary)
+          if (result.stats.reason === 'threshold')
+            task.record('context', result.stats)
+          return result.messages
+        } catch {
+          return messages
+        }
+      },
+    },
+    (event) => {
+      if (event.type === 'message_end' && event.message.role === 'assistant') {
+        const message = event.message
+        if (message.stopReason === 'error' || message.stopReason === 'aborted')
+          task.fail(message.errorMessage || message.stopReason)
+        if (message.stopReason === 'toolUse')
+          task.record(
+            'decision',
+            message.content.filter((c) => c.type === 'toolCall'),
+          )
+        if (message.stopReason === 'stop')
+          answer = message.content
+            .map((c) => (c.type === 'text' ? c.text : ''))
+            .join('')
+      }
+      if (event.type === 'tool_execution_end')
+        task.record('receipt', { id: event.toolCallId, error: event.isError })
+    },
+    task.signal,
+    (_model, context, options) => {
+      if (!first) task.authorize()
+      first = false
+      return streamSimple(model, context, {
+        ...options,
+        apiKey: config.key,
+        maxRetries: 0,
+        maxTokens: 2048,
+        fetch: (url, init) => {
+          task.check()
+          return fetch(url, { ...init, redirect: 'error' })
+        },
+      })
+    },
+  )
+  return answer.trim()
+}

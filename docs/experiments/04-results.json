@@ -1,0 +1,4167 @@
+{
+  "node": "v22.23.2",
+  "records": [
+    {
+      "mode": "turn",
+      "fault": "none",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "write",
+          "value": "turn-toolUse"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "write",
+          "value": "turn-stop"
+        },
+        {
+          "type": "core",
+          "value": "agent_end"
+        }
+      ],
+      "writes": 2,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "turn",
+      "fault": "stream",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "kill",
+          "value": "stream"
+        },
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "write",
+          "value": "turn-toolUse"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "write",
+          "value": "turn-stop"
+        },
+        {
+          "type": "core",
+          "value": "agent_end"
+        }
+      ],
+      "writes": 2,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "turn",
+      "fault": "decision",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "kill",
+          "value": "decision"
+        },
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "write",
+          "value": "turn-toolUse"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "write",
+          "value": "turn-stop"
+        },
+        {
+          "type": "core",
+          "value": "agent_end"
+        }
+      ],
+      "writes": 2,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "turn",
+      "fault": "receipt",
+      "finished": [
+        "B",
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "kill",
+          "value": "receipt"
+        },
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "write",
+          "value": "turn-toolUse"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "write",
+          "value": "turn-stop"
+        },
+        {
+          "type": "core",
+          "value": "agent_end"
+        }
+      ],
+      "writes": 2,
+      "starts": [
+        "A",
+        "B",
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "hooks",
+      "fault": "none",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "write",
+          "value": "decision"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "write",
+          "value": "id-B"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "write",
+          "value": "id-A"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        },
+        {
+          "type": "write",
+          "value": "answer"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "core",
+          "value": "agent_end"
+        }
+      ],
+      "writes": 4,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "hooks",
+      "fault": "stream",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "kill",
+          "value": "stream"
+        },
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "write",
+          "value": "decision"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "write",
+          "value": "id-B"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "write",
+          "value": "id-A"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        },
+        {
+          "type": "write",
+          "value": "answer"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "core",
+          "value": "agent_end"
+        }
+      ],
+      "writes": 4,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "hooks",
+      "fault": "decision",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "write",
+          "value": "decision"
+        },
+        {
+          "type": "kill",
+          "value": "decision"
+        },
+        {
+          "type": "before",
+          "value": [
+            "decision"
+          ]
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": "id-B"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": "id-A"
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        },
+        {
+          "type": "write",
+          "value": "answer"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "core",
+          "value": "agent_end"
+        }
+      ],
+      "writes": 4,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "hooks",
+      "fault": "receipt",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "write",
+          "value": "decision"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_start"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "core",
+          "value": "tool_execution_end"
+        },
+        {
+          "type": "write",
+          "value": "id-B"
+        },
+        {
+          "type": "kill",
+          "value": "receipt"
+        },
+        {
+          "type": "before",
+          "value": [
+            "decision",
+            "id-B"
+          ]
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": "id-A"
+        },
+        {
+          "type": "core",
+          "value": "agent_start"
+        },
+        {
+          "type": "core",
+          "value": "turn_start"
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "input",
+          "value": [
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult",
+            "system"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "core",
+          "value": "message_start"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_update"
+        },
+        {
+          "type": "core",
+          "value": "message_end"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        },
+        {
+          "type": "write",
+          "value": "answer"
+        },
+        {
+          "type": "core",
+          "value": "turn_end"
+        },
+        {
+          "type": "core",
+          "value": "agent_end"
+        }
+      ],
+      "writes": 4,
+      "starts": [
+        "A",
+        "B",
+        "A"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "manual",
+      "fault": "none",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "manual-turn",
+          "value": 1
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": "decision"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": "id-B"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": "id-A"
+        },
+        {
+          "type": "manual-turn",
+          "value": 4
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "write",
+          "value": "answer"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        }
+      ],
+      "writes": 4,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "manual",
+      "fault": "stream",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "manual-turn",
+          "value": 1
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "kill",
+          "value": "stream"
+        },
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "manual-turn",
+          "value": 1
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": "decision"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": "id-B"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": "id-A"
+        },
+        {
+          "type": "manual-turn",
+          "value": 4
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "write",
+          "value": "answer"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        }
+      ],
+      "writes": 4,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "manual",
+      "fault": "decision",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "manual-turn",
+          "value": 1
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": "decision"
+        },
+        {
+          "type": "kill",
+          "value": "decision"
+        },
+        {
+          "type": "before",
+          "value": [
+            "decision"
+          ]
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": "id-B"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": "id-A"
+        },
+        {
+          "type": "manual-turn",
+          "value": 4
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "write",
+          "value": "answer"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        }
+      ],
+      "writes": 4,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "manual",
+      "fault": "receipt",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "before",
+          "value": []
+        },
+        {
+          "type": "manual-turn",
+          "value": 1
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": "decision"
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": "id-B"
+        },
+        {
+          "type": "kill",
+          "value": "receipt"
+        },
+        {
+          "type": "before",
+          "value": [
+            "decision",
+            "id-B"
+          ]
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": "id-A"
+        },
+        {
+          "type": "manual-turn",
+          "value": 4
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "write",
+          "value": "answer"
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        }
+      ],
+      "writes": 4,
+      "starts": [
+        "A",
+        "B",
+        "A"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "durable",
+      "fault": "none",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "durable-open",
+          "value": []
+        },
+        {
+          "type": "live",
+          "value": {}
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "pending"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "running"
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "done",
+                "entry": 15
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 16,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 16,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {}
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        }
+      ],
+      "writes": 15,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "durable",
+      "fault": "stream",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "durable-open",
+          "value": []
+        },
+        {
+          "type": "live",
+          "value": {}
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1,
+              "message": {
+                "role": "assistant",
+                "content": [
+                  {
+                    "type": "toolCall",
+                    "id": "id-A",
+                    "name": "read",
+                    "arguments": {}
+                  }
+                ],
+                "api": "aide-faux",
+                "provider": "faux",
+                "model": "faux-1",
+                "usage": {
+                  "input": 0,
+                  "output": 9,
+                  "cacheRead": 0,
+                  "cacheWrite": 45,
+                  "totalTokens": 54,
+                  "cost": {
+                    "input": 0,
+                    "output": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "total": 0
+                  }
+                },
+                "stopReason": "pending",
+                "timestamp": 1797400190160
+              }
+            }
+          }
+        },
+        {
+          "type": "kill",
+          "value": "stream"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "durable-open",
+          "value": [
+            "pi.user",
+            "pi.system"
+          ]
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1,
+              "retry": {
+                "from": 1797400190295,
+                "at": 1797400190296,
+                "error": "The host stopped while the model was answering, on attempt 1"
+              }
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 2
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "pending"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "running"
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "done",
+                "entry": 15
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 16,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 16,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {}
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        }
+      ],
+      "writes": 22,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "durable",
+      "fault": "decision",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "durable-open",
+          "value": []
+        },
+        {
+          "type": "live",
+          "value": {}
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "pending"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "kill",
+          "value": "decision"
+        },
+        {
+          "type": "durable-open",
+          "value": [
+            "pi.user",
+            "pi.system",
+            "pi.assistant"
+          ]
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "pending"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "running"
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "done",
+                "entry": 15
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 16,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 16,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {}
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        }
+      ],
+      "writes": 15,
+      "starts": [
+        "A",
+        "B"
+      ],
+      "answers": [
+        "done"
+      ]
+    },
+    {
+      "mode": "durable",
+      "fault": "receipt",
+      "finished": [
+        "B",
+        "A"
+      ],
+      "requests": [
+        [],
+        [
+          "id-A:A",
+          "id-B:B"
+        ]
+      ],
+      "events": [
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "durable-open",
+          "value": []
+        },
+        {
+          "type": "live",
+          "value": {}
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 0,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user"
+          ]
+        },
+        {
+          "type": "request",
+          "value": []
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "pending"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "running"
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "B"
+        },
+        {
+          "type": "finish",
+          "value": "B"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "kill",
+          "value": "receipt"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "durable-open",
+          "value": [
+            "pi.user",
+            "pi.system",
+            "pi.assistant",
+            "pi.tool-result"
+          ]
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "running"
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "start",
+          "value": "A"
+        },
+        {
+          "type": "finish",
+          "value": "A"
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 9,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "tools": [
+              {
+                "callId": "id-A",
+                "name": "read",
+                "taskId": 12,
+                "status": "done",
+                "entry": 15
+              },
+              {
+                "callId": "id-B",
+                "name": "read",
+                "taskId": 13,
+                "status": "done",
+                "entry": 14
+              }
+            ]
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 16,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            }
+          }
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {
+            "run": {
+              "taskId": 16,
+              "inputs": [
+                8
+              ],
+              "turns": 1,
+              "first": 7
+            },
+            "generation": {
+              "attempt": 1
+            }
+          }
+        },
+        {
+          "type": "input",
+          "value": [
+            "system",
+            "user",
+            "assistant",
+            "toolResult",
+            "toolResult"
+          ]
+        },
+        {
+          "type": "request",
+          "value": [
+            "id-A:A",
+            "id-B:B"
+          ]
+        },
+        {
+          "type": "write",
+          "value": 1
+        },
+        {
+          "type": "live",
+          "value": {}
+        },
+        {
+          "type": "answer",
+          "value": "done"
+        }
+      ],
+      "writes": 17,
+      "starts": [
+        "A",
+        "B",
+        "A"
+      ],
+      "answers": [
+        "done"
+      ]
+    }
+  ]
+}

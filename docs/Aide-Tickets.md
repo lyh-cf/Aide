@@ -1,0 +1,128 @@
+# Aide 首版开发索引
+
+[产品规格](Aide-Spec.md) · [实验与交付要求](Aide-Spec-Sharpened.md) · [用户故事覆盖](#用户故事覆盖)
+
+**已完成**　[01 建立可运行的独立 Aide 工程](../.scratch/aide-v1/issues/01-bootstrap-project.md)、[02 建立架构决策与工程证据体系](../.scratch/aide-v1/issues/02-decision-records.md)。[阶段 0 验收](experiments/00.md) · [决策索引](Decisions.md)。[03 SQLite 实验](experiments/03.md) 已完成。[04 E01-A](experiments/04.md) 已完成。[05 E01-B](experiments/05.md) 已完成。[06 公开来源](experiments/06.md) 已完成。[07 初始化助手](adr/007.md) 已完成。[08 长期对话](adr/008.md) 已完成。[09 委托约定](adr/009.md) 已完成。[10 资料授权](adr/010.md) 已完成。[11 后台研究](adr/011.md) 已完成。[12 进度与重连](adr/012.md) 已完成。[13 报告与完整性](adr/013.md) 已完成。[14 验收与缺口](adr/014.md) 已完成。[15 暂停、取消与删除](adr/015.md) 已完成。[16 执行中修订](adr/016.md) 已完成。[17 等待决策与续跑](adr/017.md) 已完成。[18 预算与有限重试](adr/018.md) 已完成。[19 恢复与撤权回归](adr/019.md) 已完成。[20 多委托并发](adr/020.md) 已完成。[21 上下文压缩](adr/021.md) 已完成。[22 报告返工与版本](adr/022.md) 已完成。[23 资料版本与引用](adr/023.md) 已完成。[24 个人记忆范围](adr/024.md) 已完成。[25 纠正、遗忘与临时交流](adr/025.md) 已完成。[26 E02 历史记忆检索](experiments/26.md) 已完成。[27 历史与引用对象](adr/027.md) 已完成。[28](adr/028.md) 至 [36](adr/036.md) 的持续观察、岗位匹配、追踪、通知、备份恢复与全场景验收均已完成；真实使用指标与未实测上游限制见 [ADR 036](adr/036.md)。
+
+2026-12-16 追加全项目 empirical 模糊测试与设计加固：[ADR 037](adr/037.md)。最终 `npm run verify` 通过 129 项 Vitest、47 项 Chromium 与依赖检查（69 个模块、212 条依赖，0 违规）；形式验证与真实模型终检结果见 [ADR 037](adr/037.md) 与 [验收记录](validation.md)。
+
+ready-for-agent 表示描述已就绪。开始前检查所有直接前置票均已完成。阶段用于排序，跨阶段验收仍需核对该阶段全部交付。完成时勾选验收项，附复跑记录并更新票内状态。
+
+## 阶段 0 · 工程与决策基线
+
+| Ticket | 直接前置 | 用户故事 |
+|---|---|---|
+| [01 建立可运行的独立 Aide 工程](../.scratch/aide-v1/issues/01-bootstrap-project.md) | 无 | 工程基线 |
+| [02 建立架构决策与工程证据体系](../.scratch/aide-v1/issues/02-decision-records.md) | 无 | 工程基线 |
+
+## 阶段 1 · 技术风险验证
+
+| Ticket | 直接前置 | 用户故事 |
+|---|---|---|
+| [03 验证 SQLite 事务与数据访问方案](../.scratch/aide-v1/issues/03-sqlite-experiment.md) | 01、02 | 工程基线 |
+| [04 E01-A · 验证 Pi Agent 的执行与恢复能力](../.scratch/aide-v1/issues/04-pi-runtime-experiment.md) | 01、02 | 工程基线 |
+| [05 E01-B · 验证执行权、幂等与成果提交](../.scratch/aide-v1/issues/05-execution-recovery.md) | 03、04 | 工程基线 |
+| [06 验证真实外部信息来源](../.scratch/aide-v1/issues/06-source-coverage.md) | 01、02 | 5、30 |
+
+## 阶段 2 · 异步源码研究
+
+| Ticket | 直接前置 | 用户故事 |
+|---|---|---|
+| [07 初始化个人助手与模型服务](../.scratch/aide-v1/issues/07-assistant-setup.md) | 03 | 1、2、40 |
+| [08 与私人助手进行长期对话](../.scratch/aide-v1/issues/08-conversation.md) | 07、04 | 3、8 |
+| [09 从自然语言建立委托约定](../.scratch/aide-v1/issues/09-agreement.md) | 08 | 4、5、6、7、9 |
+| [10 授权并只读访问研究资料](../.scratch/aide-v1/issues/10-resource-access.md) | 07 | 39、40、41 |
+| [11 在后台执行一项源码研究](../.scratch/aide-v1/issues/11-background-research.md) | 05、09、10 | 10、12、18、41 |
+| [12 查看真实进度与重新连接](../.scratch/aide-v1/issues/12-progress.md) | 11 | 10、13、43 |
+| [13 交付可核验的 Markdown 研究报告](../.scratch/aide-v1/issues/13-report.md) | 11 | 19、20、22 |
+| [14 验收报告并识别不完整交付](../.scratch/aide-v1/issues/14-report-acceptance.md) | 12、13 | 16、19、20、21 |
+
+## 阶段 3 · 可靠执行与用户控制
+
+| Ticket | 直接前置 | 用户故事 |
+|---|---|---|
+| [15 暂停、恢复、取消与删除委托](../.scratch/aide-v1/issues/15-control.md) | 12、13 | 9、15、34 |
+| [16 在执行过程中修改委托约定](../.scratch/aide-v1/issues/16-revisions.md) | 12、09 | 6、9、14 |
+| [17 等待用户决策并跨重启接续](../.scratch/aide-v1/issues/17-waiting-input.md) | 12、16 | 16、17、21 |
+| [18 管理预算、重试与无进展执行](../.scratch/aide-v1/issues/18-budgets.md) | 11、12 | 5、18、43 |
+| [19 验证运行时撤权与故障恢复](../.scratch/aide-v1/issues/19-recovery-regression.md) | 14、15、16、17、18 | 10、14、15、17、18、39、40 |
+| [20 支持多项委托独立执行](../.scratch/aide-v1/issues/20-concurrency.md) | 12、18 | 11、13 |
+| [21 E04 · 验证并实现长任务上下文压缩](../.scratch/aide-v1/issues/21-context-compaction.md) | 14、16、18 | 12、14、20、43 |
+| [22 对报告进行追问、返工与版本对照](../.scratch/aide-v1/issues/22-report-rework.md) | 14、16 | 7、14、23 |
+
+## 阶段 4 · 个人记忆与历史
+
+| Ticket | 直接前置 | 用户故事 |
+|---|---|---|
+| [23 管理个人资料与版本引用](../.scratch/aide-v1/issues/23-resource-versions.md) | 10、16 | 24、25、39、40、41 |
+| [24 建立具有作用范围和时间语义的个人记忆](../.scratch/aide-v1/issues/24-memory-scope.md) | 08、09 | 26、35、36 |
+| [25 纠正、遗忘与临时交流](../.scratch/aide-v1/issues/25-forgetting.md) | 23、24 | 35、36、37、39 |
+| [26 E02 · 验证中文历史记忆检索](../.scratch/aide-v1/issues/26-retrieval-experiment.md) | 25 | 8、36、38、39 |
+| [27 在对话中准确找回历史与引用对象](../.scratch/aide-v1/issues/27-historical-references.md) | 22、26 | 7、8、9、25、38 |
+
+## 阶段 5 · 持续性委托
+
+| Ticket | 直接前置 | 用户故事 |
+|---|---|---|
+| [28 创建能够持续运行的委托](../.scratch/aide-v1/issues/28-scheduling.md) | 15、18、19 | 4、5、6、15、29、34 |
+| [29 观察真实来源并识别内容变化](../.scratch/aide-v1/issues/29-observations.md) | 06、28 | 29、30、32 |
+| [30 在来源异常和服务中断后恢复观察](../.scratch/aide-v1/issues/30-observation-recovery.md) | 29 | 16、30、31、34 |
+| [31 提供低打扰的站内通知](../.scratch/aide-v1/issues/31-notifications.md) | 29 | 16、32、33 |
+| [32 根据个人简历持续筛选招聘岗位](../.scratch/aide-v1/issues/32-job-matching.md) | 23、29、31 | 24、25、29、32、40 |
+| [33 E03-A · 根据反馈重新评估岗位](../.scratch/aide-v1/issues/33-job-replay.md) | 25、30、32 | 25、26、27、30、31、32、35 |
+| [34 E03-C · 从研究报告建立技术追踪闭环](../.scratch/aide-v1/issues/34-research-tracking.md) | 22、27、30、31 | 4、7、28、29、32、38 |
+
+## 阶段 6 · 长期使用与验收
+
+| Ticket | 直接前置 | 用户故事 |
+|---|---|---|
+| [35 验证备份恢复与运行诊断](../.scratch/aide-v1/issues/35-backup-diagnostics.md) | 19、25、30 | 36、39、42、43 |
+| [36 完成真实使用验收与面试证据整理](../.scratch/aide-v1/issues/36-product-validation.md) | 20、21、33、34、35 | 跨场景验收 |
+
+## 用户故事覆盖
+
+| 用户故事 | 关联 Ticket |
+|---|---|
+| 1. 作为自托管用户，我希望初始化个人账户并验证自己的模型服务，以便不必先配置所有资料就能开始工作。 | [07](../.scratch/aide-v1/issues/07-assistant-setup.md) |
+| 2. 作为用户，我希望设置助手名称、头像和对我的称呼，以便长期面对同一位助手。 | [07](../.scratch/aide-v1/issues/07-assistant-setup.md) |
+| 3. 作为用户，我希望直接提出普通问题，以便无需为一次问答建立委托。 | [08](../.scratch/aide-v1/issues/08-conversation.md) |
+| 4. 作为用户，我希望通过“以后帮我关注它”把对话转成委托，以便沿用已经说清的背景。 | [09](../.scratch/aide-v1/issues/09-agreement.md)、[28](../.scratch/aide-v1/issues/28-scheduling.md)、[34](../.scratch/aide-v1/issues/34-research-tracking.md) |
+| 5. 作为用户，我希望助手讲清能覆盖的来源、成本与限制，以便决定是否启动高成本或长期工作。 | [06](../.scratch/aide-v1/issues/06-source-coverage.md)、[09](../.scratch/aide-v1/issues/09-agreement.md)、[18](../.scratch/aide-v1/issues/18-budgets.md)、[28](../.scratch/aide-v1/issues/28-scheduling.md) |
+| 6. 作为用户，我希望查看和修改目标、约束、预算、交付物及终止条件，以便双方对完成标准有共同理解。 | [09](../.scratch/aide-v1/issues/09-agreement.md)、[16](../.scratch/aide-v1/issues/16-revisions.md)、[28](../.scratch/aide-v1/issues/28-scheduling.md) |
+| 7. 作为用户，我希望引用一条消息、一项委托或一份报告，以便多项工作并行时仍能准确指代。 | [09](../.scratch/aide-v1/issues/09-agreement.md)、[22](../.scratch/aide-v1/issues/22-report-rework.md)、[27](../.scratch/aide-v1/issues/27-historical-references.md)、[34](../.scratch/aide-v1/issues/34-research-tracking.md) |
+| 8. 作为用户，我希望开始新话题并搜索旧记录，以便切换关注点时保留既有工作。 | [08](../.scratch/aide-v1/issues/08-conversation.md)、[26](../.scratch/aide-v1/issues/26-retrieval-experiment.md)、[27](../.scratch/aide-v1/issues/27-historical-references.md) |
+| 9. 作为用户，我希望在重要操作指向不明时得到确认，以免误停、误删或误改其他工作。 | [09](../.scratch/aide-v1/issues/09-agreement.md)、[15](../.scratch/aide-v1/issues/15-control.md)、[16](../.scratch/aide-v1/issues/16-revisions.md)、[27](../.scratch/aide-v1/issues/27-historical-references.md) |
+| 10. 作为用户，我希望关闭网页后工作仍能推进，以便睡前交代、次日验收。 | [11](../.scratch/aide-v1/issues/11-background-research.md)、[12](../.scratch/aide-v1/issues/12-progress.md)、[19](../.scratch/aide-v1/issues/19-recovery-regression.md) |
+| 11. 作为用户，我希望多项委托能独立推进且主对话始终可用，以便研究期间继续提问。 | [20](../.scratch/aide-v1/issues/20-concurrency.md) |
+| 12. 作为研究者，我希望助手根据中间发现调整研究路径，以便不必预先写出每一步。 | [11](../.scratch/aide-v1/issues/11-background-research.md)、[21](../.scratch/aide-v1/issues/21-context-compaction.md) |
+| 13. 作为研究者，我希望看到已完成事项、当前工作和关键发现，以便快速判断进度是否可信。 | [12](../.scratch/aide-v1/issues/12-progress.md)、[20](../.scratch/aide-v1/issues/20-concurrency.md) |
+| 14. 作为用户，我希望中途补充要求并查看变更历史，以便理解旧结果当时依据了什么。 | [16](../.scratch/aide-v1/issues/16-revisions.md)、[19](../.scratch/aide-v1/issues/19-recovery-regression.md)、[21](../.scratch/aide-v1/issues/21-context-compaction.md)、[22](../.scratch/aide-v1/issues/22-report-rework.md) |
+| 15. 作为用户，我希望暂停、恢复、取消和删除各自有清晰效果，以便真正控制后续工作及资料保留。 | [15](../.scratch/aide-v1/issues/15-control.md)、[19](../.scratch/aide-v1/issues/19-recovery-regression.md)、[28](../.scratch/aide-v1/issues/28-scheduling.md) |
+| 16. 作为用户，我希望助手只在我的介入能改变结果或关键承诺无法兑现时打扰我，以便减少监督。 | [14](../.scratch/aide-v1/issues/14-report-acceptance.md)、[17](../.scratch/aide-v1/issues/17-waiting-input.md)、[30](../.scratch/aide-v1/issues/30-observation-recovery.md)、[31](../.scratch/aide-v1/issues/31-notifications.md) |
+| 17. 作为用户，我希望等待补充资料的工作在服务重启后仍能接续，以便不必重新交代。 | [17](../.scratch/aide-v1/issues/17-waiting-input.md)、[19](../.scratch/aide-v1/issues/19-recovery-regression.md) |
+| 18. 作为用户，我希望看到预算和已消耗资源，以便限制无人值守任务的开销。 | [11](../.scratch/aide-v1/issues/11-background-research.md)、[18](../.scratch/aide-v1/issues/18-budgets.md)、[19](../.scratch/aide-v1/issues/19-recovery-regression.md) |
+| 19. 作为研究者，我希望报告区分来源事实、我的陈述和模型判断，以便独立核验结论。 | [13](../.scratch/aide-v1/issues/13-report.md)、[14](../.scratch/aide-v1/issues/14-report-acceptance.md) |
+| 20. 作为研究者，我希望从报告定位到原始证据及其版本，以便确认关键判断没有脱离上下文。 | [13](../.scratch/aide-v1/issues/13-report.md)、[14](../.scratch/aide-v1/issues/14-report-acceptance.md)、[21](../.scratch/aide-v1/issues/21-context-compaction.md) |
+| 21. 作为用户，我希望缺失资料和未满足要求被明确列出，以便决定补充材料还是接受部分结果。 | [14](../.scratch/aide-v1/issues/14-report-acceptance.md)、[17](../.scratch/aide-v1/issues/17-waiting-input.md) |
+| 22. 作为用户，我希望在专门的阅读视图中查看目录、表格、代码与引用并下载报告，以便阅读长成果。 | [13](../.scratch/aide-v1/issues/13-report.md) |
+| 23. 作为用户，我希望选中一段报告继续追问或要求修订，以便保留原版并对照变化。 | [22](../.scratch/aide-v1/issues/22-report-rework.md) |
+| 24. 作为求职者，我希望上传简历或提供文字背景，以便助手按实际经历筛选岗位。 | [23](../.scratch/aide-v1/issues/23-resource-versions.md)、[32](../.scratch/aide-v1/issues/32-job-matching.md) |
+| 25. 作为求职者，我希望持续匹配引用当前简历，历史复盘引用当时版本，以便解释推荐差异。 | [23](../.scratch/aide-v1/issues/23-resource-versions.md)、[27](../.scratch/aide-v1/issues/27-historical-references.md)、[32](../.scratch/aide-v1/issues/32-job-matching.md)、[33](../.scratch/aide-v1/issues/33-job-replay.md) |
+| 26. 作为求职者，我希望“这个不感兴趣”只影响当前岗位，以免助手误判我的职业方向。 | [24](../.scratch/aide-v1/issues/24-memory-scope.md)、[33](../.scratch/aide-v1/issues/33-job-replay.md) |
+| 27. 作为求职者，我希望明确修改城市或偏好后重评受影响的在招岗位，以免漏掉旧岗位中的新机会。 | [33](../.scratch/aide-v1/issues/33-job-replay.md) |
+| 28. 作为开发者，我希望在已有报告上建立版本追踪，以便助手能解释新发布对原设计的影响。 | [34](../.scratch/aide-v1/issues/34-research-tracking.md) |
+| 29. 作为用户，我希望知道首次检查是否包含已有信息，以免把历史发布误当作新事件。 | [28](../.scratch/aide-v1/issues/28-scheduling.md)、[29](../.scratch/aide-v1/issues/29-observations.md)、[32](../.scratch/aide-v1/issues/32-job-matching.md)、[34](../.scratch/aide-v1/issues/34-research-tracking.md) |
+| 30. 作为用户，我希望看到每个来源的最近检查时间、覆盖和异常，以便区分没有变化与未能检查。 | [06](../.scratch/aide-v1/issues/06-source-coverage.md)、[29](../.scratch/aide-v1/issues/29-observations.md)、[30](../.scratch/aide-v1/issues/30-observation-recovery.md)、[33](../.scratch/aide-v1/issues/33-job-replay.md) |
+| 31. 作为用户，我希望恢复服务后补齐能恢复的缺口，并明确哪些时段无法核实，以便判断结果可信度。 | [30](../.scratch/aide-v1/issues/30-observation-recovery.md)、[33](../.scratch/aide-v1/issues/33-job-replay.md) |
+| 32. 作为用户，我希望只收到有实质价值的变化，同时能主动查看其他候选，以便控制漏报与打扰之间的取舍。 | [29](../.scratch/aide-v1/issues/29-observations.md)、[31](../.scratch/aide-v1/issues/31-notifications.md)、[32](../.scratch/aide-v1/issues/32-job-matching.md)、[33](../.scratch/aide-v1/issues/33-job-replay.md)、[34](../.scratch/aide-v1/issues/34-research-tracking.md) |
+| 33. 作为用户，我希望合并通知、设置免打扰或要求定期摘要，以便按自己的节奏处理信息。 | [31](../.scratch/aide-v1/issues/31-notifications.md) |
+| 34. 作为用户，我希望约定到期或主动停止追踪，以免阶段性目标结束后继续消耗资源。 | [15](../.scratch/aide-v1/issues/15-control.md)、[28](../.scratch/aide-v1/issues/28-scheduling.md)、[30](../.scratch/aide-v1/issues/30-observation-recovery.md) |
+| 35. 作为用户，我希望助手记住明确、稳定的偏好，识别临时要求，以免一次例外改变所有工作。 | [24](../.scratch/aide-v1/issues/24-memory-scope.md)、[25](../.scratch/aide-v1/issues/25-forgetting.md)、[33](../.scratch/aide-v1/issues/33-job-replay.md) |
+| 36. 作为用户，我希望查看记忆原文依据、纠正错误和要求遗忘，以便控制助手如何理解我。 | [24](../.scratch/aide-v1/issues/24-memory-scope.md)、[25](../.scratch/aide-v1/issues/25-forgetting.md)、[26](../.scratch/aide-v1/issues/26-retrieval-experiment.md)、[35](../.scratch/aide-v1/issues/35-backup-diagnostics.md) |
+| 37. 作为用户，我希望临时交流能禁止记忆写入，以免他人的资料被当成我的个人背景。 | [25](../.scratch/aide-v1/issues/25-forgetting.md) |
+| 38. 作为用户，我希望历史回忆给出可查的依据，缺少证据时明确说明，以免将过去的建议误认为最终决定。 | [26](../.scratch/aide-v1/issues/26-retrieval-experiment.md)、[27](../.scratch/aide-v1/issues/27-historical-references.md)、[34](../.scratch/aide-v1/issues/34-research-tracking.md) |
+| 39. 作为用户，我希望按本次、委托或明确用途授权资料，并随时撤销，以便控制访问范围。 | [10](../.scratch/aide-v1/issues/10-resource-access.md)、[19](../.scratch/aide-v1/issues/19-recovery-regression.md)、[23](../.scratch/aide-v1/issues/23-resource-versions.md)、[25](../.scratch/aide-v1/issues/25-forgetting.md)、[26](../.scratch/aide-v1/issues/26-retrieval-experiment.md)、[35](../.scratch/aide-v1/issues/35-backup-diagnostics.md) |
+| 40. 作为用户，我希望知道哪些资料会传给外部模型，以便决定是否允许处理。 | [07](../.scratch/aide-v1/issues/07-assistant-setup.md)、[10](../.scratch/aide-v1/issues/10-resource-access.md)、[19](../.scratch/aide-v1/issues/19-recovery-regression.md)、[23](../.scratch/aide-v1/issues/23-resource-versions.md)、[32](../.scratch/aide-v1/issues/32-job-matching.md) |
+| 41. 作为用户，我希望原始文件保持只读，以便助手的任何修订都不破坏原件。 | [10](../.scratch/aide-v1/issues/10-resource-access.md)、[11](../.scratch/aide-v1/issues/11-background-research.md)、[23](../.scratch/aide-v1/issues/23-resource-versions.md) |
+| 42. 作为用户，我希望备份和恢复账户内的重要工作与成果，以便迁移设备后继续使用。 | [35](../.scratch/aide-v1/issues/35-backup-diagnostics.md) |
+| 43. 作为维护者，我希望按需查看执行尝试、用量、上下文组成和恢复记录，以便定位故障且不暴露无关隐私。 | [12](../.scratch/aide-v1/issues/12-progress.md)、[18](../.scratch/aide-v1/issues/18-budgets.md)、[21](../.scratch/aide-v1/issues/21-context-compaction.md)、[35](../.scratch/aide-v1/issues/35-backup-diagnostics.md) |

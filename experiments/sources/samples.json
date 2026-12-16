@@ -1,0 +1,116 @@
+{
+  "github": [
+    {
+      "url": "https://api.github.com/repos/nodejs/node/releases?per_page=2",
+      "observed": "2026-12-16T05:53:52.635867+00:00",
+      "status": 200,
+      "ms": 2275,
+      "body": [
+        {
+          "id": 475968903,
+          "tag_name": "v27.0.0-alpha.0.3.0",
+          "published_at": "2026-12-09T23:40:36Z"
+        },
+        {
+          "id": 474905692,
+          "tag_name": "v26.15.0",
+          "published_at": "2026-12-09T08:56:45Z"
+        }
+      ],
+      "next": true
+    },
+    {
+      "url": "https://api.github.com/repos/nodejs/node/releases?per_page=2&page=2",
+      "observed": "2026-12-16T05:54:25.986816+00:00",
+      "status": 200,
+      "ms": 1076,
+      "body": [
+        {
+          "id": 474905603,
+          "tag_name": "v24.24.0",
+          "published_at": "2026-12-09T08:56:39Z"
+        },
+        {
+          "id": 474905503,
+          "tag_name": "v22.24.0",
+          "published_at": "2026-12-09T08:56:33Z"
+        }
+      ],
+      "next": true
+    }
+  ],
+  "stripe": [
+    {
+      "url": "https://boards-api.greenhouse.io/v1/boards/stripe/jobs",
+      "observed": "2026-12-16T05:53:55.191540+00:00",
+      "status": 200,
+      "ms": 2532,
+      "body": {
+        "jobs": [
+          {
+            "id": 8138044,
+            "title": "Account Executive, AI Sales",
+            "updated_at": "2026-12-15T17:31:45-05:00"
+          },
+          {
+            "id": 8332467,
+            "title": "Account Executive, AI Sales",
+            "updated_at": "2026-12-15T17:31:50-05:00"
+          },
+          {
+            "id": 8274927,
+            "title": "Account Executive, Amer Platform (Growth Velocity)",
+            "updated_at": "2026-12-15T17:31:48-05:00"
+          }
+        ],
+        "meta": {
+          "total": 736
+        }
+      }
+    }
+  ],
+  "rss": [
+    {
+      "url": "https://hnrss.org/frontpage?count=5",
+      "observed": "2026-12-16T05:54:00.509825+00:00",
+      "status": 200,
+      "ms": 5300,
+      "body": [
+        {
+          "guid": "https://news.ycombinator.com/item?id=50915069",
+          "pubDate": "Wed, 16 Dec 2026 04:54:00 +0000",
+          "title": "I Don't Want to Brag but I Solved Cell Phones in the Classroom"
+        },
+        {
+          "guid": "https://news.ycombinator.com/item?id=50914988",
+          "pubDate": "Wed, 16 Dec 2026 04:43:43 +0000",
+          "title": "Show HN: Undertone – Offline encrypted messaging using near-ultrasonic sound"
+        },
+        {
+          "guid": "https://news.ycombinator.com/item?id=50914597",
+          "pubDate": "Wed, 16 Dec 2026 03:48:44 +0000",
+          "title": "MacKenzie Scott donates $1B to Feeding America"
+        },
+        {
+          "guid": "https://news.ycombinator.com/item?id=50914594",
+          "pubDate": "Wed, 16 Dec 2026 03:48:24 +0000",
+          "title": "Elliptic Curve Discrete Logarithms in L[1/2] Time"
+        },
+        {
+          "guid": "https://news.ycombinator.com/item?id=50914441",
+          "pubDate": "Wed, 16 Dec 2026 03:26:39 +0000",
+          "title": "AI attack tools are making margin calls on tech debt"
+        }
+      ]
+    }
+  ],
+  "tencent": [
+    {
+      "url": "https://careers.tencent.com/search.html",
+      "observed": "2026-12-16T05:54:00.733670+00:00",
+      "status": 200,
+      "ms": 200,
+      "body": "<div id=app></div>"
+    }
+  ]
+}

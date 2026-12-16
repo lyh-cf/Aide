@@ -1,0 +1,182 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, test } from 'vitest'
+import { openDatabase } from '../apps/server/src/database.js'
+import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
+import { openMaterials } from '../apps/server/src/modules/materials/index.js'
+
+test('个人资料更新创建不可变新版本，动态与固定引用按 Run 冻结且撤权或缺失不回退', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-materials-'))
+  const db = openDatabase(home)
+  const tasks = openDelegations(db)
+  const delegations: string[] = []
+  for (const source of ['job-a@1', 'job-b@1', 'job-c@1']) {
+    tasks.propose({ id: randomUUID(), question: '请研究源码' })
+    const item = tasks.list().find((v) => !delegations.includes(v.id))!
+    tasks.confirm(item.id, { ...item.terms, source })
+    delegations.push(item.id)
+  }
+  const materials = openMaterials(db, home)
+  try {
+    const input = {
+      name: '简历',
+      text: '脱敏简历 v1：做过 Agent Runtime',
+      source: '粘贴',
+      purpose: '求职匹配',
+      allowModel: true,
+    }
+    const material = materials.create(input)
+    const v1 = materials.list()[0]!.current!
+    const file = join(home, 'materials', v1.id)
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(readFileSync(file, 'utf8')).toBe(input.text)
+    expect(v1.digest).toBe(createHash('sha256').update(input.text).digest('hex'))
+    expect(v1).toMatchObject({
+      version: 1,
+      source: '粘贴',
+      purpose: '求职匹配',
+      allowModel: true,
+      revoked: false,
+    })
+
+    const dynamic = materials.addReference({
+      delegation: delegations[0]!,
+      material,
+      mode: 'dynamic',
+    })!
+    const fixed = materials.addReference({
+      delegation: delegations[1]!,
+      material,
+      mode: 'fixed',
+      version: v1.id,
+    })!
+    expect(materials.resolve(dynamic, 'run-a-1', { forModel: true })).toMatchObject({
+      version: v1.id,
+      text: input.text,
+    })
+    expect(materials.resolve(fixed, 'run-b-1', { forModel: true })).toMatchObject({
+      version: v1.id,
+      text: input.text,
+    })
+
+    const v2id = materials.update(material, {
+      ...input,
+      text: '脱敏简历 v2：补充开源项目',
+      source: '上传 resume-v2.txt',
+    })!
+    expect(readFileSync(file, 'utf8')).toBe(input.text)
+    expect(materials.resolve(dynamic, 'run-a-1')?.version).toBe(v1.id)
+    expect(materials.resolve(dynamic, 'run-a-2', { forModel: true })).toMatchObject({
+      version: v2id,
+      text: '脱敏简历 v2：补充开源项目',
+    })
+    expect(materials.resolve(fixed, 'run-b-2')?.version).toBe(v1.id)
+    expect(materials.history('run-a-1')).toEqual([
+      expect.objectContaining({ reference: dynamic, version: v1.id, number: 1 }),
+    ])
+    expect(materials.history('run-a-2')).toEqual([
+      expect.objectContaining({ reference: dynamic, version: v2id, number: 2 }),
+    ])
+
+    expect(materials.revoke(v2id)).toBe(true)
+    expect(materials.resolve(dynamic, 'run-a-3')).toBeNull()
+    expect(materials.resolve(fixed, 'run-b-3')?.version).toBe(v1.id)
+    expect(materials.revoke(v1.id)).toBe(true)
+    expect(materials.resolve(fixed, 'run-b-4')).toBeNull()
+
+    const v3id = materials.update(material, {
+      ...input,
+      text: '脱敏简历 v3：将被损坏',
+    })!
+    unlinkSync(join(home, 'materials', v3id))
+    expect(materials.resolve(dynamic, 'run-a-4')).toBeNull()
+
+    const local = materials.create({
+      ...input,
+      name: '仅本地笔记',
+      text: '不得发给模型',
+      allowModel: false,
+    })
+    const localRef = materials.addReference({
+      delegation: delegations[0]!,
+      material: local,
+      mode: 'dynamic',
+    })!
+    expect(materials.resolve(localRef, 'run-local', { forModel: true })).toBeNull()
+    expect(materials.resolve(localRef, 'run-local')?.text).toBe('不得发给模型')
+    expect(materials.list().map((item) => item.name)).toEqual([
+      '仅本地笔记',
+      '简历',
+    ])
+
+    const policyMaterial = materials.create({
+      ...input,
+      name: '策略变更资料',
+      text: '策略 v1：允许模型',
+      allowModel: true,
+    })
+    const policyRef = materials.addReference({
+      delegation: delegations[0]!,
+      material: policyMaterial,
+      mode: 'dynamic',
+    })!
+    expect(
+      materials.resolve(policyRef, 'run-policy-1', { forModel: true })?.text,
+    ).toBe('策略 v1：允许模型')
+    materials.update(policyMaterial, {
+      ...input,
+      name: '策略变更资料',
+      text: '策略 v2：仅本地',
+      allowModel: false,
+    })
+    expect(materials.resolve(policyRef, 'run-policy-2', { forModel: true })).toBeNull()
+    expect(materials.resolve(policyRef, 'run-policy-2')?.text).toBe(
+      '策略 v2：仅本地',
+    )
+    expect(
+      materials.resolve(policyRef, 'run-policy-1', { forModel: true })?.text,
+    ).toBe('策略 v1：允许模型')
+
+    expect(
+      materials.addReference({
+        delegation: randomUUID(),
+        material,
+        mode: 'dynamic',
+      }),
+    ).toBeNull()
+
+    const cancelMaterial = materials.create({
+      ...input,
+      name: '取消测试资料',
+      text: '取消后不应继续读取',
+    })
+    const cancelRef = materials.addReference({
+      delegation: delegations[2]!,
+      material: cancelMaterial,
+      mode: 'dynamic',
+    })!
+    expect(
+      materials.resolve(cancelRef, 'run-cancel-1', { forModel: true }),
+    ).toMatchObject({
+      text: '取消后不应继续读取',
+    })
+    db.prepare("UPDATE delegations SET state='Cancelled' WHERE id=?").run(
+      delegations[2]!,
+    )
+    expect(
+      materials.resolve(cancelRef, 'run-cancel-2', { forModel: true }),
+    ).toBeNull()
+    expect(
+      materials.addReference({
+        delegation: delegations[2]!,
+        material: cancelMaterial,
+        mode: 'dynamic',
+      }),
+    ).toBeNull()
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

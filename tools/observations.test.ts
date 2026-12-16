@@ -1,0 +1,495 @@
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, test, vi } from 'vitest'
+import { openDatabase } from '../apps/server/src/database.js'
+import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
+import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
+import {
+  fetchPublicSource,
+  openObservations,
+  type FetchResult,
+} from '../apps/server/src/modules/observations/index.js'
+
+function delegation(db: ReturnType<typeof openDatabase>) {
+  const tasks = openDelegations(db)
+  const origin = randomUUID()
+  tasks.propose({ id: origin, question: '请研究项目 observe 的源码' })
+  const draft = tasks.list().find((item) => item.origin === origin)!
+  tasks.confirm(draft.id, { ...draft.terms, source: 'observe@1' })
+  return draft.id
+}
+
+const item = (id: string, title: string, city = '上海', summary = '') => ({
+  id,
+  title,
+  company: 'Example',
+  city,
+  url: 'https://example.test/jobs/' + id,
+  summary,
+  updatedAt: 1,
+})
+
+test('公开来源先静默建基准，区分新增/实质修改/标点变化/暂缺/移除/重现/部分覆盖与失败', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-observations-'))
+  const db = openDatabase(home)
+  const delegationId = delegation(db)
+  const notifications = openNotifications(db)
+  const observations = openObservations(db, { notifications })
+  let snapshot: FetchResult = {
+    state: 'complete',
+    items: [item('1', 'Agent Engineer'), item('2', 'Data Analyst'), item('1', 'Agent Engineer')],
+  }
+  const fetcher = async () => snapshot
+  try {
+    const source = observations.configure({
+      delegation: delegationId,
+      kind: 'jobs',
+      url: 'https://example.test/jobs',
+      label: 'Example 招聘',
+      firstBehavior: 'baseline',
+      notifyPolicy: 'generic',
+    })!
+    await observations.checkDelegation(delegationId, 1000, fetcher)
+    expect(observations.overview(delegationId)).toMatchObject({
+      sources: [{ coverage: 'complete', objects: 2, pending: 0, lastUnchanged: 0, unverifiedSince: null }],
+      changes: [],
+    })
+
+    snapshot = {
+      state: 'complete',
+      items: [item('1', 'Agent Engineer'), item('2', 'Data Analyst!')],
+    }
+    await observations.checkDelegation(delegationId, 2000, fetcher)
+    expect(observations.overview(delegationId).changes).toHaveLength(0)
+    expect(observations.overview(delegationId).sources[0]?.lastUnchanged).toBe(2)
+
+    snapshot = {
+      state: 'complete',
+      items: [
+        item('1', 'Senior Agent Engineer', '杭州'),
+        item('2', 'Data Analyst!'),
+        item('3', 'Research Engineer'),
+      ],
+    }
+    await observations.checkDelegation(delegationId, 3000, fetcher)
+    let overview = observations.overview(delegationId)
+    expect(overview.changes.map((change) => change.kind)).toEqual(['new', 'updated'])
+    expect(overview.changes.find((change) => change.kind === 'updated')?.fields).toEqual([
+      'title',
+      'city',
+    ])
+    await notifications.dispatch(3000)
+    expect(notifications.overview().items).toHaveLength(1)
+    expect(notifications.overview().items[0]?.body).toContain('Research Engineer')
+
+    snapshot = {
+      state: 'complete',
+      items: [item('1', 'Senior Agent Engineer', '杭州'), item('2', 'Data Analyst!')],
+    }
+    await observations.checkDelegation(delegationId, 4000, fetcher)
+    overview = observations.overview(delegationId)
+    expect(overview.changes.filter((change) => change.kind === 'missing')).toHaveLength(1)
+    expect(overview.sources[0]).toMatchObject({ objects: 2 })
+    await observations.checkDelegation(delegationId, 5000, fetcher)
+    overview = observations.overview(delegationId)
+    expect(overview.changes.filter((change) => change.kind === 'removed')).toHaveLength(1)
+    await notifications.dispatch(5000)
+    expect(notifications.overview().items).toHaveLength(2)
+
+    snapshot = {
+      state: 'complete',
+      items: [
+        item('1', 'Senior Agent Engineer', '杭州'),
+        item('2', 'Data Analyst!'),
+        item('3', 'Research Engineer'),
+      ],
+    }
+    await observations.checkDelegation(delegationId, 6000, fetcher)
+    overview = observations.overview(delegationId)
+    expect(overview.changes.filter((change) => change.kind === 'reappeared')).toHaveLength(1)
+
+    snapshot = { state: 'partial', items: [item('2', 'Data Analyst!')] }
+    await observations.checkDelegation(delegationId, 7000, fetcher)
+    expect(observations.overview(delegationId).sources[0]).toMatchObject({
+      coverage: 'partial',
+      objects: 3,
+    })
+
+    snapshot = { state: 'failed', error: '503 upstream' }
+    await observations.checkDelegation(delegationId, 8000, fetcher)
+    await observations.checkDelegation(delegationId, 69000, fetcher)
+    const failed = observations.overview(delegationId)
+    expect(failed.sources[0]).toMatchObject({
+      coverage: 'failed',
+      consecutiveFailures: 2,
+      objects: 3,
+      unverifiedSince: expect.any(Number),
+    })
+    expect(failed.sources[0]?.lastError).toContain('503')
+    await notifications.dispatch(8000)
+    const failureNotices = notifications
+      .overview()
+      .items.filter((notice) => notice.kind === 'source-failed')
+    expect(failureNotices).toHaveLength(1)
+    expect(source).toBeTruthy()
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('迟到 Attempt 不推进基准，失败按退避重试，重启后仍能补分析遗留项且其他来源继续', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-recovery-observe-'))
+  const db = openDatabase(home)
+  const delegationId = delegation(db)
+  const notifications = openNotifications(db)
+  const observations = openObservations(db, { notifications })
+  try {
+    const source = observations.configure({
+      delegation: delegationId,
+      kind: 'jobs',
+      url: 'https://example.test/jobs',
+      label: '主来源',
+      firstBehavior: 'notify',
+      notifyPolicy: 'generic',
+    })!
+    const old = observations.begin(source, 1000)!
+    const newer = observations.begin(source, 2000)!
+    expect(
+      observations.complete(
+        source,
+        old.id,
+        old.token,
+        { state: 'complete', items: [item('old', '旧结果')] },
+        3000,
+      ),
+    ).toEqual({ status: 'stale' })
+    expect(
+      observations.complete(
+        source,
+        newer.id,
+        newer.token,
+        { state: 'complete', items: [item('1', '新结果')] },
+        3000,
+      ),
+    ).toMatchObject({ status: 'complete', inserted: 1 })
+
+    const restarted = openObservations(db, { notifications })
+    expect(restarted.pendingChanges(delegationId)).toHaveLength(1)
+    expect(restarted.analyzePending(delegationId, 4000)).toBe(1)
+    expect(restarted.pendingChanges(delegationId)).toHaveLength(0)
+    expect(restarted.overview(delegationId).changes[0]?.analysisState).toBe('notified')
+
+    const failedSource = restarted.configure({
+      delegation: delegationId,
+      kind: 'releases',
+      url: 'https://example.test/releases',
+      label: '辅助来源',
+      firstBehavior: 'baseline',
+      notifyPolicy: 'generic',
+    })!
+    const fail: FetchResult = { state: 'failed', error: 'timeout' }
+    await restarted.checkDelegation(delegationId, 10000, async (input) =>
+      input.id === failedSource ? fail : { state: 'complete', items: [item('r1', 'Release 1')] },
+    )
+    expect(restarted.overview(delegationId).sources.find((s) => s.id === failedSource)).toMatchObject({
+      coverage: 'failed',
+      consecutiveFailures: 1,
+      nextAttempt: 70000,
+    })
+    expect(restarted.overview(delegationId).sources.find((s) => s.id === source)?.coverage).toBe('complete')
+    await restarted.checkDelegation(delegationId, 20000, async () => ({
+      state: 'complete',
+      items: [item('r1', 'Release 1')],
+    }))
+    expect(
+      restarted.overview(delegationId).sources.find((s) => s.id === failedSource),
+    ).toMatchObject({ coverage: 'failed', consecutiveFailures: 1 })
+    await restarted.checkDelegation(delegationId, 70000, async () => ({
+      state: 'complete',
+      items: [item('r1', 'Release 1')],
+    }))
+    expect(
+      restarted.overview(delegationId).sources.find((s) => s.id === failedSource),
+    ).toMatchObject({ coverage: 'complete', consecutiveFailures: 0 })
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('站内通知持久化去重，跨夜免打扰延后并在摘要窗口合并，重启不重复投递', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-notifications-'))
+  const db = openDatabase(home)
+  const delegationId = delegation(db)
+  const notifications = openNotifications(db)
+  try {
+    notifications.configure({
+      timezone: 'Asia/Shanghai',
+      dndStart: '22:00',
+      dndEnd: '07:00',
+      digestMinutes: 30,
+    })
+    const night = Date.parse('2026-12-16T15:00:00Z')
+    expect(
+      notifications.enqueue(
+        {
+          delegation: delegationId,
+          kind: 'important',
+          title: '重要变化',
+          body: '不要立即打扰',
+          dedupeKey: 'night:1',
+        },
+        night,
+      ),
+    ).toBeTruthy()
+    expect(
+      notifications.enqueue(
+        {
+          delegation: delegationId,
+          kind: 'important',
+          title: '重要变化',
+          body: '不要立即打扰',
+          dedupeKey: 'night:1',
+        },
+        night,
+      ),
+    ).toBeNull()
+    expect(notifications.dispatch(night)).toBe(0)
+    const morning = Date.parse('2026-12-16T23:00:00Z')
+    expect(notifications.dispatch(morning)).toBe(1)
+    const restarted = openNotifications(db)
+    expect(restarted.dispatch(morning)).toBe(0)
+    expect(restarted.overview().items).toHaveLength(1)
+
+    const day = Date.parse('2026-12-17T02:00:00Z')
+    for (const [id, title] of [['day:1', '岗位 A'], ['day:2', '岗位 B']] as const)
+      restarted.enqueue(
+        {
+          delegation: delegationId,
+          kind: 'important',
+          title,
+          body: '摘要内容',
+          dedupeKey: id,
+        },
+        day,
+      )
+    expect(restarted.dispatch(Date.parse('2026-12-17T02:29:00Z'))).toBe(0)
+    expect(restarted.dispatch(Date.parse('2026-12-17T02:31:00Z'))).toBe(1)
+    const digest = restarted.overview().items[0]!
+    expect(digest.title).toContain('2 条更新摘要')
+    expect(digest.body).toContain('岗位 A')
+    expect(digest.body).toContain('岗位 B')
+    expect(restarted.overview().pending).toBe(0)
+    restarted.enqueue(
+      {
+        delegation: delegationId,
+        kind: 'important',
+        title: '用户要求摘要',
+        body: '立即汇总',
+        dedupeKey: 'summary:explicit',
+      },
+      day + 3600000,
+    )
+    expect(restarted.summary(day + 3600001)).toBe(1)
+    expect(restarted.overview().pending).toBe(0)
+    expect(restarted.overview().items[0]?.body).toContain('用户要求摘要')
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
+})
+
+const jobPayload = JSON.stringify({
+  jobs: [
+    {
+      id: 1,
+      title: 'Probe Engineer',
+      location: { name: '上海' },
+      absolute_url: 'https://example.test/jobs/1',
+      content: 'TypeScript',
+    },
+  ],
+  meta: { total: 1 },
+})
+
+async function localJsonServer() {
+  let hits = 0
+  const server = createServer((_req, res) => {
+    hits += 1
+    res.setHeader('content-type', 'application/json')
+    res.end(jobPayload)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('fixture listen failed')
+  return {
+    url: `http://127.0.0.1:${address.port}/jobs`,
+    hits: () => hits,
+    close: () => {
+      server.closeAllConnections()
+      server.close()
+    },
+  }
+}
+
+test('公开来源约束拒绝回环、内网、保留地址与凭据，且不会发起请求', async () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  for (const url of [
+    'http://127.0.0.1/jobs',
+    'http://2130706433/jobs',
+    'http://[::1]/jobs',
+    'http://169.254.169.254/latest/meta-data',
+    'http://10.0.0.8/jobs',
+    'http://localhost./jobs',
+    'file:///etc/passwd',
+    'https://user:pass@example.com/jobs',
+  ]) {
+    const result = await fetchPublicSource({
+      id: 'blocked',
+      kind: 'jobs',
+      url,
+      label: 'blocked',
+      config: {},
+    })
+    expect(result.state, url).toBe('failed')
+    expect(fetchMock, url).not.toHaveBeenCalled()
+  }
+
+  const home = mkdtempSync(join(tmpdir(), 'aide-observations-private-'))
+  const db = openDatabase(home)
+  try {
+    const delegationId = delegation(db)
+    const observations = openObservations(db)
+    expect(
+      observations.configure({
+        delegation: delegationId,
+        kind: 'jobs',
+        url: 'http://127.0.0.1/jobs',
+        label: '本机服务',
+        firstBehavior: 'baseline',
+        notifyPolicy: 'manual',
+      }),
+    ).toBeNull()
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('公开来源域名解析结果必须全部为公开地址', async () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  const source = { id: 'dns', kind: 'jobs' as const, url: 'https://public.example/jobs', label: 'public', config: {} }
+  const privateResult = await fetchPublicSource(source, {
+    lookup: async () => [{ address: '10.0.0.9', family: 4 }],
+  })
+  expect(privateResult.state).toBe('failed')
+  expect(privateResult.error).toMatch(/本机、内网或保留地址/)
+  expect(fetchMock).not.toHaveBeenCalled()
+
+  const mixedResult = await fetchPublicSource(source, {
+    lookup: async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '192.168.1.9', family: 4 },
+    ],
+  })
+  expect(mixedResult.state).toBe('failed')
+  expect(fetchMock).not.toHaveBeenCalled()
+
+  fetchMock.mockResolvedValueOnce(
+    new Response(jobPayload, { status: 200, headers: { 'content-type': 'application/json' } }),
+  )
+  const publicResult = await fetchPublicSource(source, {
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  })
+  expect(publicResult).toMatchObject({ state: 'complete', items: [{ id: '1' }] })
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test('公开来源逐跳校验重定向，拒绝跳到内网并限制跳转次数', async () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  const source = {
+    id: 'redirect',
+    kind: 'jobs' as const,
+    url: 'https://93.184.216.34/start',
+    label: 'redirect',
+    config: {},
+  }
+  fetchMock.mockResolvedValueOnce(
+    new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/admin' } }),
+  )
+  const privateRedirect = await fetchPublicSource(source)
+  expect(privateRedirect.state).toBe('failed')
+  expect(privateRedirect.error).toMatch(/本机、内网或保留地址/)
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+
+  fetchMock.mockReset()
+  fetchMock
+    .mockResolvedValueOnce(
+      new Response(null, { status: 302, headers: { location: 'https://93.184.216.34/final' } }),
+    )
+    .mockResolvedValueOnce(
+      new Response(jobPayload, { status: 200, headers: { 'content-type': 'application/json' } }),
+    )
+  const publicRedirect = await fetchPublicSource(source)
+  expect(publicRedirect).toMatchObject({ state: 'complete', items: [{ id: '1' }] })
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  expect(String(fetchMock.mock.calls[1]?.[0])).toBe('https://93.184.216.34/final')
+
+  fetchMock.mockReset()
+  for (let index = 0; index <= 6; index++) {
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: `https://93.184.216.34/hop-${index}` },
+      }),
+    )
+  }
+  const tooMany = await fetchPublicSource(source)
+  expect(tooMany).toMatchObject({ state: 'failed', error: '来源重定向次数过多' })
+  expect(fetchMock).toHaveBeenCalledTimes(6)
+})
+
+test('显式测试开关仅用于受控本机 fixture 并保持观察检查可用', async () => {
+  const fixture = await localJsonServer()
+  const home = mkdtempSync(join(tmpdir(), 'aide-observations-fixture-'))
+  const db = openDatabase(home)
+  try {
+    vi.stubEnv('AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES', '1')
+    const observations = openObservations(db)
+    const delegationId = delegation(db)
+    const source = observations.configure({
+      delegation: delegationId,
+      kind: 'jobs',
+      url: fixture.url,
+      label: '本机 fixture',
+      firstBehavior: 'baseline',
+      notifyPolicy: 'manual',
+    })
+    expect(source).toBeTruthy()
+    await observations.checkDelegation(delegationId)
+    expect(observations.overview(delegationId).sources[0]).toMatchObject({
+      coverage: 'complete',
+      objects: 1,
+    })
+    expect(fixture.hits()).toBe(1)
+  } finally {
+    db.close()
+    fixture.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

@@ -1,0 +1,111 @@
+{
+  "experiment": "E03-B-real-source",
+  "recordedAt": "2026-12-16T08:25:40.583Z",
+  "node": "v22.23.2",
+  "source": {
+    "url": "https://boards-api.greenhouse.io/v1/boards/stripe/jobs",
+    "authorization": "公开匿名 GET，未登录，未提交任何个人资料",
+    "coverage": "complete",
+    "responseItems": 735,
+    "urls": 735,
+    "liveFetchMs": 859,
+    "error": null,
+    "note": "Greenhouse 返回 735 条结构化岗位；来源请求只含 URL，不含简历"
+  },
+  "matching": {
+    "resumeSentToSource": false,
+    "materialVersion": "83e18d5d-d6f1-4aa9-a4e6-85f8110c4765",
+    "cities": [
+      "San Francisco",
+      "Singapore",
+      "Tokyo"
+    ],
+    "directions": [
+      "Engineer"
+    ],
+    "evaluated": 735,
+    "matched": 30,
+    "unmatched": 705,
+    "gaps": {
+      "city": 541,
+      "direction": 573,
+      "resume": 576
+    },
+    "matchMs": 266,
+    "evaluation": {
+      "evaluated": 735,
+      "gap": null
+    },
+    "notifyQueued": 30,
+    "sampleMatched": [
+      {
+        "id": "8477185",
+        "title": "Staff Software Engineer, Core Infrastructure",
+        "city": "Seattle, San Francisco, New York",
+        "url": "https://stripe.com/jobs/search?gh_jid=8477185",
+        "reasons": [
+          "城市匹配：San Francisco",
+          "方向匹配：Engineer",
+          "简历依据：software、engineer"
+        ]
+      },
+      {
+        "id": "8474306",
+        "title": "Staff Software Engineer, Terminal Developer Productivity",
+        "city": "San Francisco, Seattle",
+        "url": "https://stripe.com/jobs/search?gh_jid=8474306",
+        "reasons": [
+          "城市匹配：San Francisco",
+          "方向匹配：Engineer",
+          "简历依据：software、engineer"
+        ]
+      },
+      {
+        "id": "8465328",
+        "title": "Android Engineer, Terminal, US",
+        "city": "San Francisco, Seattle",
+        "url": "https://stripe.com/jobs/search?gh_jid=8465328",
+        "reasons": [
+          "城市匹配：San Francisco",
+          "方向匹配：Engineer",
+          "简历依据：engineer"
+        ]
+      }
+    ],
+    "sampleUnmatched": [
+      {
+        "id": "8486948",
+        "title": "Payments Fraud Investigator",
+        "city": "Dublin, Ireland",
+        "gaps": [
+          "工作城市不符合公开条件",
+          "岗位方向不符合公开条件",
+          "简历中没有可核对的匹配依据"
+        ]
+      },
+      {
+        "id": "8486684",
+        "title": "Security GRC, Staff Program Manager",
+        "city": "US - Premium",
+        "gaps": [
+          "工作城市不符合公开条件",
+          "岗位方向不符合公开条件",
+          "简历中没有可核对的匹配依据"
+        ]
+      },
+      {
+        "id": "8486680",
+        "title": "Monetization and Contract Success (MACS) Specialist",
+        "city": "SEA",
+        "gaps": [
+          "工作城市不符合公开条件",
+          "岗位方向不符合公开条件",
+          "简历中没有可核对的匹配依据"
+        ]
+      }
+    ]
+  },
+  "limitations": [
+    "本轮为真实 GitHub/Greenhouse 网络读取后的本地匹配；未把简历发给来源，未调用真实模型；岗位实时状态与地域字段随上游变化。"
+  ]
+}

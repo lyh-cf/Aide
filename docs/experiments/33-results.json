@@ -1,0 +1,56 @@
+{
+  "experiment": "E03-A",
+  "recordedAt": "2026-12-16T08:20:36.752Z",
+  "node": "v22.23.2",
+  "dataset": {
+    "version": "2026-12-16.1",
+    "source": "项目自建脱敏五岗位模拟快照",
+    "authorization": "仅用于 Aide 回归与实验",
+    "expectedMatchedIds": [
+      "1",
+      "2",
+      "3"
+    ],
+    "totalJobs": 5,
+    "matching": 3,
+    "unmatchedCity": 1,
+    "unmatchedDirection": 1
+  },
+  "predeclaredRule": "单项负反馈不得扩散；标点变化不重评；失效岗位不重评；重启后无新增仍完成剩余任务；已通知项不得重复。",
+  "a1": {
+    "before": {
+      "pending": 5,
+      "matches": 0
+    },
+    "afterCrash": {
+      "signal": "SIGKILL",
+      "exitCode": null,
+      "matches": 2,
+      "pending": 3
+    },
+    "afterResume": {
+      "exitCode": 0,
+      "signal": null,
+      "matches": 5,
+      "pending": 0,
+      "delivered": 3,
+      "duplicateDispatch": 0,
+      "notifiedJobs": 3
+    }
+  },
+  "a3": {
+    "currentMatched": [
+      "4"
+    ],
+    "historyRows": 10,
+    "previousHistoryRows": 5
+  },
+  "realCalls": {
+    "source": "not-run",
+    "model": "not-run",
+    "reason": "未调用招聘上游或真实模型；A2 部分/失败/标点/重现由 tools/observations.test.ts 模拟来源回放。"
+  },
+  "limitations": [
+    "五岗位 killed 子进程仅验证可见数据，不证明真实上游时间；真实招聘来源覆盖与费用未验证。"
+  ]
+}

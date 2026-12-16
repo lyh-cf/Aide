@@ -1,0 +1,109 @@
+{
+  "node": "v22.23.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "rows": [
+    {
+      "mode": "sql",
+      "claimants": [
+        {
+          "owner": "A",
+          "won": false
+        },
+        {
+          "owner": "B",
+          "won": true
+        }
+      ],
+      "reads": 1600,
+      "turns": 50,
+      "readQueueP95ms": 0.25854099999992286,
+      "loopDelayP95ms": 0.2513329999999314
+    },
+    {
+      "mode": "drizzle",
+      "claimants": [
+        {
+          "owner": "A",
+          "won": true
+        },
+        {
+          "owner": "B",
+          "won": false
+        }
+      ],
+      "reads": 1600,
+      "turns": 50,
+      "readQueueP95ms": 1.5080000000000382,
+      "loopDelayP95ms": 1.6032920000000104
+    },
+    {
+      "mode": "drizzle",
+      "claimants": [
+        {
+          "owner": "A",
+          "won": true
+        },
+        {
+          "owner": "B",
+          "won": false
+        }
+      ],
+      "reads": 1600,
+      "turns": 50,
+      "readQueueP95ms": 1.2589170000001104,
+      "loopDelayP95ms": 1.5284169999999904
+    },
+    {
+      "mode": "sql",
+      "claimants": [
+        {
+          "owner": "A",
+          "won": true
+        },
+        {
+          "owner": "B",
+          "won": false
+        }
+      ],
+      "reads": 1600,
+      "turns": 50,
+      "readQueueP95ms": 0.35095799999999144,
+      "loopDelayP95ms": 0.46375000000011823
+    },
+    {
+      "mode": "sql",
+      "claimants": [
+        {
+          "owner": "A",
+          "won": true
+        },
+        {
+          "owner": "B",
+          "won": false
+        }
+      ],
+      "reads": 1600,
+      "turns": 50,
+      "readQueueP95ms": 0.1867090000000644,
+      "loopDelayP95ms": 0.1784589999997479
+    },
+    {
+      "mode": "drizzle",
+      "claimants": [
+        {
+          "owner": "A",
+          "won": true
+        },
+        {
+          "owner": "B",
+          "won": false
+        }
+      ],
+      "reads": 1600,
+      "turns": 50,
+      "readQueueP95ms": 1.1094579999999041,
+      "loopDelayP95ms": 1.1378750000003492
+    }
+  ]
+}

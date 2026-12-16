@@ -1,0 +1,66 @@
+{
+  "experiment": "E03-C",
+  "recordedAt": "2026-12-16T08:21:01.300Z",
+  "node": "v22.23.2",
+  "source": {
+    "url": "https://api.github.com/repos/nodejs/node/releases?per_page=5",
+    "kind": "releases",
+    "authorization": "公开匿名 GET；不包含个人资料"
+  },
+  "realPolling": {
+    "poll1": {
+      "state": "complete",
+      "count": 5,
+      "ms": 433
+    },
+    "poll2": {
+      "state": "complete",
+      "count": 5,
+      "ms": 112
+    },
+    "coverage": "complete",
+    "liveCount": 5,
+    "realPoll1Ms": 433,
+    "realPoll2Ms": 112,
+    "idsEqual": true,
+    "changesAfterSecondPoll": 0,
+    "notificationsAfterSecondPoll": 0
+  },
+  "simulatedReplay": {
+    "inputItems": 6,
+    "punctuatedItems": 1,
+    "injectedImportantItems": 1,
+    "coverage": "complete",
+    "changesDetected": 1,
+    "newChanges": 1,
+    "titleOnlyChanges": 0,
+    "repeatChanges": 0,
+    "notificationsEnqueued": 1,
+    "simulatedMs": 15,
+    "expectedMissed": 0
+  },
+  "comparison": {
+    "coverage": {
+      "real": "complete",
+      "simulated": "complete"
+    },
+    "missed": {
+      "real": 0,
+      "simulated": 0
+    },
+    "duplicates": {
+      "real": 0,
+      "simulated": 0
+    },
+    "latencyMs": {
+      "realPoll1": 433,
+      "realPoll2": 112,
+      "simulated": 15
+    }
+  },
+  "limitations": [
+    "真实 GitHub 两次拉取间隔仅数秒，不能证明长期传播延迟或漏项率。",
+    "模拟新增与标点变化是项目自建样本，不冒充实盘发布。",
+    "未调用真实模型判断更新是否推翻报告结论；C1 的旧结论/新证据通知为确定性关注词匹配。"
+  ]
+}

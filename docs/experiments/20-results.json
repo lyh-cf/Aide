@@ -1,0 +1,55 @@
+{
+  "recordedAt": "2026-12-16T07:21:43.187Z",
+  "node": "v22.23.2",
+  "simulatedModel": "local scripted HTTP, 80ms async wait per model request",
+  "threshold": {
+    "eventLoopLagP95Ms": 50,
+    "firstByteP95Ms": 150
+  },
+  "cases": {
+    "idle": {
+      "eventLoopLagMs": {
+        "n": 198,
+        "p50": 0.6675840000000335,
+        "p95": 0.9435419999999795,
+        "max": 4.1712909999999965
+      },
+      "firstByteMs": {
+        "n": 19,
+        "p50": 31.44425000000001,
+        "p95": 32.285375000000045,
+        "max": 32.285375000000045
+      },
+      "chatLatencyMs": 91.76162499999998
+    },
+    "researchLoad": {
+      "delegationCount": 2,
+      "researchRequests": 8,
+      "loadElapsedMs": 430.10633299999995,
+      "requestsPerSecond": 18.600051629558315,
+      "eventLoopLagMs": {
+        "n": 199,
+        "p50": 0.6958329999997659,
+        "p95": 1.27475000000004,
+        "max": 18.464457999999922
+      },
+      "firstByteMs": {
+        "n": 19,
+        "p50": 31.3737500000002,
+        "p95": 50.181957999999895,
+        "max": 50.181957999999895
+      },
+      "states": [
+        "succeeded",
+        "succeeded"
+      ],
+      "reservations": [
+        800000,
+        800000
+      ],
+      "chatState": "done",
+      "chatLatencyMs": 111.6663329999999
+    }
+  },
+  "decision": "keep-single-process"
+}

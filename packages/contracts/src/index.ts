@@ -1,0 +1,622 @@
+import { z } from 'zod'
+
+export const ServiceStatus = z.object({ status: z.literal('online') })
+
+export const Credentials = z.object({ password: z.string().min(12).max(256) })
+export const Profile = z.object({
+  name: z.string().trim().min(1).max(40),
+  avatar: z.enum(['🌿', '🌰', '🌙', '🪐', '🐈']),
+  nickname: z.string().trim().max(40),
+})
+export const Session = z.object({
+  initialized: z.boolean(),
+  profile: Profile.nullable(),
+})
+
+export const ModelConfig = z.object({
+  model: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._:/-]{1,128}$/),
+  key: z
+    .string()
+    .trim()
+    .regex(/^[!-~]{1,1024}$/),
+})
+export const ModelInfo = z.object({
+  base: z.string(),
+  model: z.string().nullable(),
+})
+
+export const HistoryReference = z.object({
+  kind: z.enum(['message', 'delegation', 'material', 'report']),
+  id: z.string().min(1).max(200),
+  version: z.string().min(1).max(200).nullable().optional(),
+})
+const historyRequestFields = {
+  reference: HistoryReference.optional(),
+  temporal: z.enum(['then', 'now', 'compare']).default('now'),
+  auto: z.boolean().optional(),
+}
+export const HistoryQuery = z
+  .object(historyRequestFields)
+  .superRefine((value, context) => {
+    if (!value.reference && !value.auto)
+      context.addIssue({
+        code: 'custom',
+        path: ['reference'],
+        message: '历史提问需要引用对象或显式启用自动查找',
+      })
+  })
+export const HistoryAsk = z
+  .object({
+    question: z.string().trim().min(1).max(8000),
+    ...historyRequestFields,
+  })
+  .superRefine((value, context) => {
+    if (!value.reference && !value.auto)
+      context.addIssue({
+        code: 'custom',
+        path: ['reference'],
+        message: '历史提问需要引用对象或显式启用自动查找',
+      })
+  })
+export const HistoryEvidence = z.object({
+  id: z.string(),
+  kind: z.enum([
+    'message',
+    'delegation',
+    'material',
+    'report',
+    'memory',
+    'decision',
+  ]),
+  objectId: z.string(),
+  version: z.string().nullable(),
+  delegation: z.string().nullable(),
+  label: z.string(),
+  snippet: z.string(),
+  at: z.number().int(),
+  available: z.boolean(),
+  decision: z.enum(['accepted', 'rejected']).nullable(),
+})
+export const HistoryChoice = z.object({
+  reference: HistoryReference,
+  label: z.string(),
+  detail: z.string(),
+})
+export const HistoryResult = z.object({
+  status: z.enum(['resolved', 'ambiguous', 'unavailable', 'insufficient']),
+  answer: z.string(),
+  gap: z.string().nullable(),
+  temporal: z.enum(['then', 'now', 'compare']),
+  evidence: z.array(HistoryEvidence),
+  choices: z.array(HistoryChoice),
+})
+export const HistoryReferenceItem = z.object({
+  key: z.string(),
+  reference: HistoryReference,
+  label: z.string(),
+  detail: z.string(),
+  at: z.number().int(),
+  available: z.boolean(),
+})
+export const HistoryReferences = HistoryReferenceItem.array()
+export const HistoryDecisionInput = z.object({
+  subjectKind: z.enum(['message', 'delegation', 'material', 'report']),
+  subjectId: z.string().min(1).max(200),
+  decision: z.enum(['accepted', 'rejected']),
+  note: z.string().trim().max(500).default(''),
+})
+export const HistoryRebuild = z.object({
+  at: z.number().int(),
+  strategy: z.literal('structured-keyword'),
+  indexed: z.literal(0),
+  note: z.string(),
+})
+export const Ask = z.object({
+  id: z.uuid(),
+  question: z.string().trim().min(1).max(16000),
+  memoryDisabled: z.boolean().optional(),
+  history: HistoryQuery.optional(),
+})
+export const Turn = Ask.extend({
+  kind: z.enum(['chat', 'proposal', 'clarify']),
+  topic: z.number().int(),
+  answer: z.string(),
+  state: z.enum(['writing', 'done', 'interrupted']),
+  memoryDisabled: z.coerce.boolean().default(false),
+  created: z.coerce.number().int().default(0),
+  history: HistoryResult.nullable().default(null),
+})
+export const Timeline = z.array(Turn)
+
+function validTimeZone(value: string) {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value }).format(0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export const SchedulePlan = z
+  .object({
+    purpose: z.enum(['research', 'observe', 'jobs', 'track']).default('research'),
+    kind: z.enum(['once', 'at', 'calendar', 'fixed_interval', 'after_completion']),
+    timezone: z.string().trim().min(1).max(80).default('Asia/Shanghai'),
+    at: z.number().int().positive().nullable().optional(),
+    everyMs: z.number().int().positive().nullable().optional(),
+    timeOfDay: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+      .nullable()
+      .optional(),
+    weekdays: z.array(z.number().int().min(0).max(6)).max(7).nullable().optional(),
+    expiresAt: z.number().int().positive().nullable().optional(),
+    firstBehavior: z.enum(['baseline', 'notify']).default('baseline'),
+  })
+  .superRefine((value, context) => {
+    if (!validTimeZone(value.timezone))
+      context.addIssue({
+        code: 'custom',
+        path: ['timezone'],
+        message: '时区必须是有效的 IANA 时区',
+      })
+    if (value.kind === 'at' && !value.at)
+      context.addIssue({ code: 'custom', path: ['at'], message: '指定时间计划需要时间' })
+    if (value.kind === 'calendar' && !value.timeOfDay)
+      context.addIssue({ code: 'custom', path: ['timeOfDay'], message: '日历计划需要时间' })
+    if (
+      (value.kind === 'fixed_interval' || value.kind === 'after_completion') &&
+      !value.everyMs
+    )
+      context.addIssue({ code: 'custom', path: ['everyMs'], message: '持续检查需要间隔' })
+  })
+export const ScheduleState = SchedulePlan.extend({
+  status: z.enum([
+    'awaiting_access',
+    'active',
+    'paused',
+    'cancelled',
+    'future_stopped',
+    'expired',
+  ]),
+  nextRun: z.number().int().nullable(),
+  lastRun: z.number().int().nullable(),
+  missed: z.number().int(),
+})
+export const ConfigureSchedule = z.object({ plan: SchedulePlan })
+export const ObservationCoverage = z.enum(['complete', 'partial', 'failed', 'unknown'])
+export const ObservationItem = z.object({
+  id: z.string().min(1).max(200),
+  title: z.string().trim().min(1).max(1000),
+  company: z.string().trim().max(300).nullable().optional(),
+  city: z.string().trim().max(300).nullable().optional(),
+  url: z.string().max(2000).nullable().optional(),
+  summary: z.string().max(12000).nullable().optional(),
+  updatedAt: z.number().int().nullable().optional(),
+})
+export const ObservationSourceInput = z.object({
+  delegation: z.uuid(),
+  kind: z.enum(['jobs', 'releases']),
+  url: z.string().trim().min(1).max(2000),
+  label: z.string().trim().min(1).max(200),
+  firstBehavior: z.enum(['baseline', 'notify']).default('baseline'),
+  notifyPolicy: z.enum(['generic', 'manual']).default('generic'),
+})
+export const ObservationSourceState = z.object({
+  id: z.uuid(),
+  kind: z.enum(['jobs', 'releases']),
+  url: z.string(),
+  label: z.string(),
+  firstBehavior: z.enum(['baseline', 'notify']),
+  coverage: ObservationCoverage,
+  lastChecked: z.number().int().nullable(),
+  lastSuccess: z.number().int().nullable(),
+  lastError: z.string().nullable(),
+  consecutiveFailures: z.number().int(),
+  nextAttempt: z.number().int().nullable(),
+  objects: z.number().int(),
+  pending: z.number().int(),
+  lastUnchanged: z.number().int().nullable(),
+  unverifiedSince: z.number().int().nullable(),
+})
+export const ObservationChange = z.object({
+  id: z.uuid(),
+  source: z.uuid(),
+  objectId: z.string(),
+  kind: z.enum(['new', 'updated', 'missing', 'removed', 'reappeared']),
+  fields: z.array(z.string()),
+  title: z.string(),
+  url: z.string().nullable(),
+  city: z.string().nullable(),
+  company: z.string().nullable(),
+  created: z.number().int(),
+  analysisState: z.enum(['pending', 'analyzed', 'notified', 'discarded']),
+  analysis: z.unknown().nullable(),
+})
+export const ObservationOverview = z.object({
+  delegation: z.uuid(),
+  sources: z.array(ObservationSourceState),
+  changes: z.array(ObservationChange),
+})
+export const NotificationPreferences = z.object({
+  timezone: z.string().trim().min(1).max(80),
+  dndStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  dndEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  digestMinutes: z.number().int().nonnegative().max(1440),
+})
+export const InboxNotification = z.object({
+  id: z.uuid(),
+  delegation: z.uuid(),
+  kind: z.string(),
+  title: z.string(),
+  body: z.string(),
+  changeId: z.uuid().nullable(),
+  action: z.string().nullable().default(null),
+  created: z.number().int(),
+})
+export const NotificationOverview = z.object({
+  preferences: NotificationPreferences,
+  items: z.array(InboxNotification),
+  pending: z.number().int(),
+})
+export const JobProfileInput = z.object({
+  delegation: z.uuid(),
+  source: z.uuid(),
+  material: z.uuid(),
+  materialVersion: z.uuid().nullable().optional(),
+  cities: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
+  directions: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
+})
+export const JobMatch = z.object({
+  id: z.uuid(),
+  delegation: z.uuid(),
+  source: z.uuid(),
+  jobId: z.string(),
+  jobFingerprint: z.string().length(64),
+  materialVersion: z.string(),
+  matched: z.boolean(),
+  reasons: z.array(z.string()),
+  gaps: z.array(z.string()),
+  job: ObservationItem,
+  coverage: ObservationCoverage,
+  created: z.number().int(),
+})
+export const JobMatches = JobMatch.array()
+export const JobFeedbackInput = z.object({
+  delegation: z.uuid(),
+  jobId: z.string().min(1).max(200),
+  feedback: z.literal('rejected'),
+  note: z.string().trim().max(500).default(''),
+})
+export const ReportTrackInput = z.object({
+  delegation: z.uuid(),
+  reportDelegation: z.uuid(),
+  reportVersion: z.uuid(),
+  conclusion: z.string().trim().min(1).max(4000),
+  keywords: z.array(z.string().trim().min(1).max(120)).min(1).max(20),
+})
+export const ReportTrack = z.object({
+  id: z.uuid(),
+  delegation: z.uuid(),
+  reportDelegation: z.uuid(),
+  reportVersion: z.uuid(),
+  conclusion: z.string(),
+  keywords: z.array(z.string()),
+  created: z.number().int(),
+})
+export const TrackingContinueResult = z.object({
+  delegation: z.uuid(),
+  origin: z.uuid(),
+})
+const clause = z.string().trim().min(1).max(16000)
+export const Terms = z.object({
+  goal: clause,
+  source: z.string().trim().max(512),
+  budget: z.number().int().nonnegative().max(1000000),
+  deliverable: clause,
+  acceptance: clause,
+  stop: clause,
+})
+export const AgreementVersion = z.object({
+  revision: z.number().int(),
+  terms: Terms,
+  created: z.number().int(),
+})
+export const PendingRevision = z.object({
+  id: z.uuid(),
+  baseRevision: z.number().int(),
+  terms: Terms,
+  created: z.number().int(),
+  requiresConfirmation: z.boolean(),
+  confirmed: z.boolean(),
+  changes: z.array(z.string()),
+})
+export const Delegation = z.object({
+  id: z.uuid(),
+  origin: z.uuid(),
+  revision: z.number().int(),
+  state: z.enum(['Draft', 'Active', 'Paused', 'Cancelled']),
+  terms: Terms,
+  control: z.enum(['pause', 'resume', 'cancel', 'stop_future']).nullable(),
+  runState: z.string().nullable(),
+  futureStopped: z.boolean(),
+  schedule: ScheduleState.nullable(),
+  revisions: z.array(AgreementVersion),
+  pending: PendingRevision.nullable(),
+})
+export const ConfirmRevision = z.object({ confirm: z.literal(true) })
+export const DelegationControl = z.object({
+  action: z.enum(['pause', 'resume', 'cancel', 'stop_future']),
+})
+export const DeletionImpact = z.object({
+  id: z.uuid(),
+  canDelete: z.boolean(),
+  reason: z.string().nullable(),
+  resources: z.number().int(),
+  files: z.number().int(),
+  reports: z.number().int(),
+  citations: z.number().int(),
+  evidence: z.number().int(),
+  notices: z.number().int(),
+  effects: z.array(z.string()),
+})
+export const DeleteDelegation = z.object({ confirm: z.literal(true) })
+export const Delegations = Delegation.array()
+
+const Scope = z.enum(['once', 'delegation', 'research'])
+export const GrantInput = z
+  .object({
+    delegation: z.uuid(),
+    scope: Scope,
+    model: z.boolean(),
+    recipient: ModelInfo.optional(),
+    directory: z.string().trim().min(1).max(512).optional(),
+    file: z
+      .object({
+        name: z
+          .string()
+          .min(1)
+          .max(255)
+          .regex(/^[^/\\\0]+$/),
+        text: z.string().min(1).max(524288),
+      })
+      .optional(),
+  })
+  .refine((v) => !!v.file !== !!v.directory)
+export const Resource = z.object({
+  id: z.uuid(),
+  label: z.string(),
+  scope: Scope,
+  recipient: z.string().nullable(),
+  count: z.number(),
+})
+export const Resources = Resource.array()
+export const MaterialInput = z.object({
+  name: z.string().trim().min(1).max(120),
+  text: z.string().min(1).max(524288),
+  source: z.string().trim().min(1).max(200),
+  purpose: z.string().trim().min(1).max(200),
+  allowModel: z.boolean(),
+})
+export const MaterialVersion = z.object({
+  id: z.uuid(),
+  version: z.number().int(),
+  digest: z.string().length(64),
+  source: z.string(),
+  purpose: z.string(),
+  allowModel: z.boolean(),
+  revoked: z.boolean(),
+  created: z.number().int(),
+})
+export const Material = z.object({
+  id: z.uuid(),
+  name: z.string(),
+  created: z.number().int(),
+  current: MaterialVersion.nullable(),
+  versions: z.array(MaterialVersion),
+})
+export const Materials = Material.array()
+export const MaterialReferenceInput = z.object({
+  delegation: z.uuid(),
+  material: z.uuid(),
+  mode: z.enum(['dynamic', 'fixed']),
+  version: z.uuid().optional(),
+})
+export const MaterialResolve = z.object({
+  run: z.string().min(1).max(120),
+  forModel: z.boolean().optional(),
+})
+export const MaterialReferenceResult = z.object({
+  reference: z.uuid(),
+  delegation: z.uuid(),
+  material: z.uuid(),
+  mode: z.enum(['dynamic', 'fixed']),
+  version: z.uuid(),
+  digest: z.string().length(64),
+  text: z.string(),
+})
+export const MemoryScope = z.enum(['exchange', 'delegation', 'global'])
+export const MemoryInput = z.object({
+  text: z.string().trim().min(1).max(2000),
+  quote: z.string().trim().min(1).max(4000),
+  scope: MemoryScope.optional(),
+  delegation: z.uuid().optional(),
+  exchange: z.string().optional(),
+  source: z.enum(['user', 'click', 'other-resume', 'model']).default('user'),
+  sourceTurn: z.string().optional(),
+  validUntil: z.number().int().optional(),
+  materialVersion: z.uuid().optional(),
+})
+export const MemoryRecord = z.object({
+  id: z.uuid(),
+  scope: MemoryScope,
+  scopeRef: z.string().nullable(),
+  text: z.string(),
+  quote: z.string(),
+  source: z.string(),
+  sourceTurn: z.string().nullable(),
+  status: z.enum(['active', 'superseded', 'forgotten']),
+  supersedes: z.uuid().nullable(),
+  validFrom: z.number().int(),
+  validUntil: z.number().int().nullable(),
+  materialVersion: z.string().nullable(),
+  created: z.number().int(),
+})
+export const Memories = MemoryRecord.array()
+export const MemoryConsiderResult = z.object({
+  status: z.enum(['stored', 'clarify', 'rejected']),
+  memory: MemoryRecord.nullable(),
+  reason: z.string().nullable(),
+})
+export const MemorySupersede = z.object({ text: z.string().trim().min(1).max(2000), quote: z.string().trim().min(1).max(4000) })
+export const MemoryScopeTarget = z
+  .object({
+    scope: MemoryScope,
+    scopeRef: z.string().trim().min(1).nullable().optional(),
+  })
+  .superRefine((value, context) => {
+    if (value.scope === 'global' && value.scopeRef)
+      context.addIssue({
+        code: 'custom',
+        path: ['scopeRef'],
+        message: '长期记忆不使用范围标识',
+      })
+    if (value.scope !== 'global' && !value.scopeRef)
+      context.addIssue({
+        code: 'custom',
+        path: ['scopeRef'],
+        message: '委托或交流记忆必须指定范围标识',
+      })
+  })
+export const MemoryDeletionImpact = z.object({
+  scope: MemoryScope,
+  scopeRef: z.string().nullable(),
+  canDelete: z.boolean(),
+  reason: z.string().nullable(),
+  memories: z.number().int(),
+  active: z.number().int(),
+  superseded: z.number().int(),
+  forgotten: z.number().int(),
+  sourceTurns: z.number().int(),
+  materials: z.number().int(),
+  supersessions: z.number().int(),
+  effects: z.array(z.string()),
+})
+export const DeleteMemoryScope = MemoryScopeTarget.and(
+  z.object({ confirm: z.literal(true) }),
+)
+export const Search = z.object({
+  delegation: z.uuid(),
+  query: z.string().trim().min(1).max(200),
+})
+export const Matches = z.array(
+  z.object({ file: z.string(), line: z.number(), text: z.string() }),
+)
+
+export const StartResearch = z.object({
+  ids: z.array(z.uuid()).min(1).max(100),
+})
+export const AcceptanceCheck = z.object({
+  key: z.enum(['readability', 'scope', 'citations', 'semantics']),
+  label: z.string(),
+  status: z.enum(['passed', 'failed', 'manual']),
+  detail: z.string(),
+})
+export const ResearchAcceptance = z.object({
+  status: z.enum(['complete', 'partial', 'needs_decision']),
+  items: z.array(AcceptanceCheck),
+  next: z.string(),
+  checkedAt: z.number().int(),
+})
+export const ResearchNotice = z.object({
+  kind: z.enum(['complete', 'partial', 'needs_decision']),
+  text: z.string(),
+  created: z.number().int(),
+})
+export const DecisionOption = z.object({
+  value: z.enum(['supply', 'accept_partial', 'cancel']),
+  label: z.string(),
+})
+export const ResearchDecision = z.object({
+  id: z.uuid(),
+  run: z.string(),
+  reason: z.string(),
+  needed: z.string(),
+  options: z.array(DecisionOption).min(1),
+  created: z.number().int(),
+})
+export const DecisionResponse = z.object({
+  decision: z.uuid(),
+  choice: z.enum(['supply', 'accept_partial', 'cancel']),
+})
+export const ReportRework = z.object({
+  sourceVersion: z.uuid(),
+  selection: z.string(),
+  instruction: z.string(),
+})
+export const ReportVersion = z.object({
+  id: z.uuid(),
+  run: z.string(),
+  digest: z.string().length(64),
+  created: z.number().int(),
+  revision: z.number().int(),
+  state: z.string(),
+  rework: ReportRework.nullable(),
+})
+export const ResearchStatus = z.object({
+  id: z.string(),
+  state: z.string(),
+  gap: z.string().nullable(),
+  draft: z.string().nullable(),
+  reserved: z.number(),
+  actual: z.number().nullable(),
+  retries: z.number().int(),
+  retryAt: z.number().int().nullable(),
+  lastError: z.string().nullable(),
+  created: z.number(),
+  attempt: z.uuid().nullable(),
+  calls: z.number(),
+  submitted: z.boolean(),
+  control: z.enum(['pause', 'resume', 'cancel', 'stop_future']).nullable(),
+  evidence: z.array(
+    z.object({
+      path: z.string(),
+      digest: z.string(),
+      line: z.number(),
+      end: z.number(),
+      grant: z.uuid(),
+    }),
+  ),
+  acceptance: ResearchAcceptance.nullable(),
+  notices: z.array(ResearchNotice),
+  decision: ResearchDecision.nullable(),
+  versions: z.array(ReportVersion),
+})
+
+export const ResearchReport=z.object({
+  id:z.uuid(),
+  digest:z.string().length(64),
+  markdown:z.string(),
+  citations:z.array(z.object({owner:z.string(),path:z.string(),line:z.number(),symbol:z.string(),claim:z.string()})),
+  run:z.string(),
+  revision:z.number().int(),
+  created:z.number().int(),
+  rework:ReportRework.nullable(),
+})
+export const ReportFollowup = z.object({
+  version: z.uuid(),
+  selection: z.string().trim().min(1).max(8000),
+  question: z.string().trim().min(1).max(8000),
+  action: z.enum(['ask', 'rework']),
+  target: z.enum(['original', 'new']).optional(),
+})
+export const ReportFollowupResult = z.object({
+  followup: z.uuid(),
+  version: z.uuid(),
+  selection: z.string(),
+  question: z.string(),
+  answer: z.string(),
+})

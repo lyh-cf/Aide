@@ -1,0 +1,267 @@
+import { test, expect, type Page } from '@playwright/test'
+import { createServer, type ServerResponse } from 'node:http'
+import { once } from 'node:events'
+import { start, setup } from './fixture.js'
+
+function chunk(res: ServerResponse, text: string, done = false) {
+  res.write(
+    'data: ' +
+      JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            delta: { content: text },
+            finish_reason: done ? 'stop' : null,
+          },
+        ],
+      }) +
+      '\n\n',
+  )
+  if (done) res.end('data: [DONE]\n\n')
+}
+async function chat(
+  page: Page,
+  respond: (res: ServerResponse, n: number) => void,
+) {
+  const calls: { role: string; content: string }[][] = []
+  const provider = createServer(async (req, res) => {
+    let body = ''
+    for await (const part of req) body += part
+    const input = JSON.parse(body)
+    if (!input.stream) {
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'OK' } }],
+        }),
+      )
+      return
+    }
+    calls.push(input.messages)
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    respond(res, calls.length)
+  })
+  provider.listen(0, '127.0.0.1')
+  await once(provider, 'listening')
+  const addr = provider.address()
+  if (!addr || typeof addr === 'string') throw Error()
+  const server = await start('0', {
+    AIDE_MODEL_BASE: 'http://127.0.0.1:' + addr.port + '/v1',
+  })
+  async function close() {
+    await server.stop()
+    provider.closeAllConnections()
+    provider.close()
+  }
+  try {
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('sample')
+    await page.getByLabel('API 密钥').fill('test-secret')
+    await page.getByText('验证并保存').click()
+    await expect(page.getByText('已验证 · sample')).toBeVisible()
+    await page
+      .getByRole('button', { name: '助手', exact: true })
+      .click({ timeout: 2000 })
+  } catch (error) {
+    await close()
+    throw error
+  }
+  return {
+    calls,
+    close,
+    address: server.address,
+    async ask(question: string) {
+      await page.getByLabel('输入消息').fill(question)
+      await page.getByRole('button', { name: '发送', exact: true }).click()
+    },
+  }
+}
+
+test('临时交流禁止写入记忆，说明历史和附件保留且后续模型不读取记忆', async ({ page }) => {
+  const app = await chat(page, (res) => chunk(res, '普通答复', true))
+  try {
+    const memories = app.address + '/api/private/memories'
+    const remembered = await page.request.post(memories + '/consider', {
+      headers: { origin: app.address },
+      data: {
+        text: '长期偏好：只看上海岗位',
+        quote: '以后我只看上海岗位',
+        source: 'user',
+        scope: 'global',
+      },
+    })
+    expect(remembered.ok()).toBeTruthy()
+    await app.ask('普通问题')
+    await expect(page.getByText('普通答复')).toHaveCount(1)
+    expect(JSON.stringify(app.calls[0])).toContain('长期偏好：只看上海岗位')
+
+    await page.getByLabel('临时交流（禁止写入记忆）').check()
+    await expect(
+      page.getByText('本次对话仍保存在历史记录中，附件也保留；不会形成个人记忆。'),
+    ).toBeVisible()
+    await app.ask('临时问题')
+    await expect(page.getByText('普通答复')).toHaveCount(2)
+    expect(JSON.stringify(app.calls[1])).not.toContain('长期偏好：只看上海岗位')
+
+    await page.reload()
+    await expect(page.getByText('临时问题')).toBeVisible()
+    const timeline = (await (
+      await page.request.get(app.address + '/api/private/chat')
+    ).json()) as { id: string; question: string; memoryDisabled: boolean }[]
+    const temporary = timeline.find((turn) => turn.question === '临时问题')!
+    expect(temporary.memoryDisabled).toBe(true)
+    const late = await page.request.post(memories + '/consider', {
+      headers: { origin: app.address },
+      data: {
+        text: '只找外包岗位',
+        quote: '临时问题',
+        source: 'user',
+        scope: 'global',
+        sourceTurn: temporary.id,
+      },
+    })
+    expect(late.ok()).toBeTruthy()
+    expect(await late.json()).toMatchObject({
+      status: 'rejected',
+      reason: expect.stringContaining('临时交流禁止写入'),
+    })
+  } finally {
+    await app.close()
+  }
+})
+
+test('普通问答先显示部分内容，答完刷新保留同一条', async ({ page }) => {
+  let finish!: () => void
+  const app = await chat(page, (res) => {
+    chunk(res, '第一段')
+    finish = () => chunk(res, '和第二段', true)
+  })
+  try {
+    await app.ask('什么是工具调用？')
+    await expect(page.getByText('第一段', { exact: true })).toBeVisible()
+    finish()
+    await expect(page.getByText('第一段和第二段')).toBeVisible()
+    await page.reload()
+    await expect(page.getByText('第一段和第二段')).toHaveCount(1)
+    expect(app.calls).toHaveLength(1)
+  } finally {
+    await app.close()
+  }
+})
+
+test('重发相同请求只生成一次，冲突请求被拒绝，访客无法查看消息', async ({
+  page,
+  request,
+}) => {
+  const app = await chat(page, (res) => chunk(res, '答复', true))
+  try {
+    const path = app.address + '/api/private/chat'
+    expect((await request.get(path)).status()).toBe(401)
+    const id = crypto.randomUUID()
+    const send = (question: string) =>
+      page.request.post(path, {
+        headers: { origin: app.address },
+        data: { id, question },
+      })
+    expect((await send('原文')).status()).toBe(202)
+    expect((await send('原文')).ok()).toBeTruthy()
+    expect((await send('改写')).status()).toBe(409)
+    await page.reload()
+    await expect(page.getByText('答复')).toHaveCount(1)
+    expect(app.calls).toHaveLength(1)
+  } finally {
+    await app.close()
+  }
+})
+
+test('模型断流后刷新保留未完成片段，手动重试不重复用户提问', async ({
+  page,
+}) => {
+  const app = await chat(page, (res, n) => {
+    if (n === 1) {
+      chunk(res, '一半')
+      res.end()
+    } else chunk(res, '完整答案', true)
+  })
+  try {
+    await app.ask('断流问题')
+    await expect(page.getByText('回答未完成')).toBeVisible({ timeout: 2000 })
+    await page.reload()
+    await expect(page.getByText('一半')).toBeVisible()
+    await page.getByRole('button', { name: '重试' }).click()
+    await expect(page.getByText('完整答案')).toBeVisible()
+    await expect(page.getByText('断流问题')).toHaveCount(1)
+    expect(app.calls[1]).toEqual([{ role: 'user', content: '断流问题' }])
+  } finally {
+    await app.close()
+  }
+})
+
+test('新话题不带旧上下文，搜索可回到原消息', async ({ page }) => {
+  const app = await chat(page, (res, n) => chunk(res, '回答' + n, true))
+  try {
+    await app.ask('老话题的松鼠')
+    await expect(page.getByText('回答1')).toBeVisible()
+    await app.ask('请继续')
+    await expect(page.getByText('回答2')).toBeVisible()
+    expect(app.calls[1]?.map((m) => m.content)).toEqual([
+      '老话题的松鼠',
+      '回答1',
+      '请继续',
+    ])
+    await page.getByRole('button', { name: '新话题' }).click({ timeout: 1500 })
+    await page.reload()
+    await app.ask('独立问题')
+    await expect(page.getByText('回答3')).toBeVisible()
+    expect(app.calls[2]).toEqual([{ role: 'user', content: '独立问题' }])
+    await page.getByLabel('搜索记录').fill('松鼠')
+    await page.getByRole('button', { name: '定位消息' }).click()
+    await expect(page.locator('article:focus')).toContainText('老话题的松鼠')
+  } finally {
+    await app.close()
+  }
+})
+
+test('发送成功但浏览器丢失响应时，再次发送仍沿用原请求标识', async ({
+  page,
+}) => {
+  const app = await chat(page, (res) => chunk(res, '只回答一次', true))
+  try {
+    let dropped = false
+    await page.route('**/api/private/chat', async (route) => {
+      if (!dropped && route.request().method() === 'POST') {
+        dropped = true
+        await route.fetch()
+        await route.abort()
+      } else await route.continue()
+    })
+    await app.ask('同一个问题')
+    await expect(page.getByText('发送结果未知，请重试')).toBeVisible({
+      timeout: 2000,
+    })
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(page.getByText('只回答一次')).toHaveCount(1)
+    expect(app.calls).toHaveLength(1)
+  } finally {
+    await app.close()
+  }
+})
+
+test('回答中刷新，后续片段无需反复下载完整历史', async ({ page }) => {
+  let finish!: () => void
+  const app = await chat(page, (res) => {
+    chunk(res, '先读')
+    finish = () => chunk(res, '后答', true)
+  })
+  try {
+    await app.ask('第二次打开')
+    await expect(page.getByText('先读', { exact: true })).toBeVisible()
+    await page.reload()
+    await expect(page.getByText('先读', { exact: true })).toBeVisible()
+    await page.route('**/api/private/chat', (route) => route.abort())
+    finish()
+    await expect(page.getByText('先读后答')).toBeVisible({ timeout: 2000 })
+    expect(app.calls).toHaveLength(1)
+  } finally {
+    await app.close()
+  }
+})

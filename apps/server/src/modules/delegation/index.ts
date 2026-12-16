@@ -1,0 +1,584 @@
+import type Database from 'better-sqlite3'
+import { randomUUID } from 'node:crypto'
+import { rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { Ask, Delegation, DeletionImpact, SchedulePlan, ScheduleState, Terms } from '@aide/contracts'
+import { nextRunFor } from '../scheduler/index.js'
+
+const fieldLabels: Record<keyof typeof Terms._output, string> = {
+  goal: '研究目标',
+  source: '项目与版本',
+  budget: '费用上限',
+  deliverable: '交付物',
+  acceptance: '验收条件',
+  stop: '终止条件',
+}
+function changes(
+  before: typeof Terms._output,
+  after: typeof Terms._output,
+) {
+  return (Object.keys(fieldLabels) as (keyof typeof Terms._output)[])
+    .filter((key) => before[key] !== after[key])
+    .map(
+      (key) =>
+        `${fieldLabels[key]}：${String(before[key])} → ${String(after[key])}`,
+    )
+}
+
+export function openDelegations(db: Database.Database) {
+  const list = () =>
+    db
+      .prepare(
+        `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,r.control AS control,r.state AS runState,
+          CASE WHEN s.status='future_stopped' THEN 1 ELSE 0 END AS futureStopped,
+          s.status AS scheduleStatus,s.plan AS schedulePlan,s.nextRun AS scheduleNextRun,
+          s.lastRun AS scheduleLastRun,s.missed AS scheduleMissed
+         FROM delegations d LEFT JOIN runs r ON r.delegation=d.id AND r.revision=d.revision
+          AND r.state NOT IN ('succeeded','cancelled','failed')
+         LEFT JOIN schedules s ON s.delegation=d.id
+         ORDER BY CASE WHEN r.control IN ('pause','cancel') THEN 0
+          WHEN r.state='waiting_for_input' THEN 0
+          WHEN r.state IN ('running','queued') THEN 1 ELSE 2 END, d.rowid DESC`,
+      )
+      .all()
+      .map((raw) => {
+        const row = raw as {
+          id: string
+          terms: string
+          futureStopped: number
+          scheduleStatus: string | null
+          schedulePlan: string | null
+          scheduleNextRun: number | null
+          scheduleLastRun: number | null
+          scheduleMissed: number | null
+        }
+        const current = Terms.parse(JSON.parse(row.terms))
+        const revisions = db
+          .prepare(
+            'SELECT revision,terms,created FROM agreements WHERE delegation=? ORDER BY revision',
+          )
+          .all(row.id) as { revision: number; terms: string; created: number }[]
+        const pendingRaw = db
+          .prepare(
+            'SELECT * FROM revisions WHERE delegation=? AND appliedAt IS NULL AND abandonedAt IS NULL ORDER BY rowid DESC LIMIT 1',
+          )
+          .get(row.id) as
+          | {
+              id: string
+              baseRevision: number
+              terms: string
+              created: number
+              requiresConfirmation: number
+              confirmedAt: number | null
+            }
+          | undefined
+        const pending = pendingRaw
+          ? {
+              id: pendingRaw.id,
+              baseRevision: pendingRaw.baseRevision,
+              terms: Terms.parse(JSON.parse(pendingRaw.terms)),
+              created: pendingRaw.created,
+              requiresConfirmation: !!pendingRaw.requiresConfirmation,
+              confirmed: pendingRaw.confirmedAt !== null,
+              changes: changes(current, Terms.parse(JSON.parse(pendingRaw.terms))),
+            }
+          : null
+        const schedule = row.schedulePlan
+          ? ScheduleState.parse({
+              ...JSON.parse(row.schedulePlan),
+              status: row.scheduleStatus,
+              nextRun: row.scheduleNextRun,
+              lastRun: row.scheduleLastRun,
+              missed: row.scheduleMissed ?? 0,
+            })
+          : null
+        return Delegation.parse({
+          ...row,
+          terms: current,
+          futureStopped: !!row.futureStopped,
+          schedule,
+          revisions: revisions.map((item) => ({
+            ...item,
+            terms: JSON.parse(item.terms),
+          })),
+          pending,
+        })
+      })
+  function reference(id: string) {
+    const question = db
+      .prepare('SELECT question FROM turns WHERE id=?')
+      .pluck()
+      .get(id)
+    if (typeof question !== 'string') return false
+    const terms = Terms.parse({
+      goal: question,
+      source: '',
+      budget: 0,
+      deliverable: 'Markdown 研究报告',
+      acceptance: '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
+      stop: '完成验收、预算耗尽或授权撤销时停止。',
+    })
+    db.prepare(
+      "INSERT OR IGNORE INTO delegations(id,origin,state,terms) VALUES(?,?,'Draft',?)",
+    ).run(randomUUID(), id, JSON.stringify(terms))
+    return true
+  }
+  function discard(id: string) {
+    return (
+      db.prepare("DELETE FROM delegations WHERE id=? AND state='Draft'").run(id)
+        .changes === 1
+    )
+  }
+  const propose = db.transaction((input: typeof Ask._output) => {
+    const change =
+      /(修改|改成|改为|暂停|取消|调整|停掉|删除)/.test(input.question) &&
+      /(研究|委托|预算|任务|它|那个)/.test(input.question)
+    if (change && list().length) {
+      db.prepare(
+        "INSERT INTO turns(id,question,answer,state,kind,topic,created) SELECT ?,?,?,'done','clarify',topic,? FROM current_topic",
+      ).run(input.id, input.question, '请先选择要修改的委托', Date.now())
+      return true
+    }
+    if (
+      !/(请|帮我|交给你|委托|明早|睡前)/.test(input.question) ||
+      !/(读|研究|分析|梳理|查看|调研).{0,16}(源码|源代码|代码库|仓库)/s.test(
+        input.question,
+      )
+    )
+      return false
+    db.prepare(
+      "INSERT INTO turns(id,question,answer,state,kind,topic,created) SELECT ?,?,?,'done','proposal',topic,? FROM current_topic",
+    ).run(
+      input.id,
+      input.question,
+      '请指定要研究的项目与版本。确认前不会执行。',
+      Date.now(),
+    )
+    reference(input.id)
+    return true
+  })
+  const confirm = db.transaction((id: string, terms: typeof Terms._output, plan?: typeof SchedulePlan._output) => {
+    if (!terms.source) return 400
+    const body = JSON.stringify(terms)
+    const changed = db
+      .prepare(
+        "UPDATE delegations SET state='Active',terms=?,revision=1 WHERE id=? AND state='Draft'",
+      )
+      .run(body, id)
+    if (!changed.changes) {
+      const existing = db
+        .prepare(
+          'SELECT terms FROM agreements WHERE delegation=? AND revision=1',
+        )
+        .pluck()
+        .get(id)
+      return existing === body ? 204 : 409
+    }
+    db.prepare('INSERT INTO agreements VALUES(?,1,?,?)').run(
+      id,
+      body,
+      Date.now(),
+    )
+    const storedPlan = SchedulePlan.parse(
+      plan ??
+        ({
+          purpose: 'research',
+          kind: 'once',
+          timezone: 'Asia/Shanghai',
+          at: null,
+          everyMs: null,
+          timeOfDay: null,
+          weekdays: null,
+          expiresAt: null,
+          firstBehavior: 'baseline',
+        } as const),
+    )
+    const nextRun =
+      plan && storedPlan.kind !== 'after_completion'
+        ? nextRunFor(storedPlan, Date.now(), false)
+        : null
+    db.prepare(
+      `INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed)
+       VALUES(?,1,?,?,?,NULL,0)
+       ON CONFLICT(delegation) DO UPDATE SET
+         status=excluded.status,plan=excluded.plan,nextRun=excluded.nextRun,missed=0`,
+    ).run(
+      id,
+      plan ? 'active' : 'awaiting_access',
+      JSON.stringify(storedPlan),
+      nextRun,
+    )
+    db.prepare(
+      'INSERT INTO runs(id,delegation,revision,created) VALUES(?,?,1,?)',
+    ).run(randomUUID(), id, Date.now())
+    return 204
+  })
+  function proposeRevision(id: string, terms: typeof Terms._output) {
+    return db.transaction(() => {
+      const task = db
+        .prepare('SELECT state,revision,terms FROM delegations WHERE id=?')
+        .get(id) as { state: string; revision: number; terms: string } | undefined
+      if (!task || !['Active', 'Paused'].includes(task.state)) return 409
+      if (JSON.stringify(terms) === task.terms) return 204
+      if (
+        db
+          .prepare(
+            'SELECT 1 FROM revisions WHERE delegation=? AND appliedAt IS NULL AND abandonedAt IS NULL',
+          )
+          .get(id)
+      )
+        return 409
+      const current = Terms.parse(JSON.parse(task.terms))
+      const requiresConfirmation =
+        terms.budget > current.budget || terms.source !== current.source
+      db.prepare(
+        'INSERT INTO revisions(id,delegation,baseRevision,terms,created,requiresConfirmation) VALUES(?,?,?,?,?,?)',
+      ).run(randomUUID(), id, task.revision, JSON.stringify(terms), Date.now(), requiresConfirmation ? 1 : 0)
+      return 202
+    }).immediate()
+  }
+  function confirmRevision(id: string, revisionId: string) {
+    return db.transaction(() => {
+      const row = db
+        .prepare(
+          'SELECT confirmedAt,appliedAt,abandonedAt FROM revisions WHERE id=? AND delegation=?',
+        )
+        .get(revisionId, id) as
+        | {
+            confirmedAt: number | null
+            appliedAt: number | null
+            abandonedAt: number | null
+          }
+        | undefined
+      if (!row) return 404
+      if (row.abandonedAt !== null) return 409
+      if (row.confirmedAt !== null) return 202
+      db.prepare(
+        'UPDATE revisions SET confirmedAt=? WHERE id=? AND delegation=? AND confirmedAt IS NULL AND abandonedAt IS NULL',
+      ).run(Date.now(), revisionId, id)
+      return 202
+    }).immediate()
+  }
+  function discardRevision(id: string, revisionId: string) {
+    return db.transaction(() => {
+      const row = db
+        .prepare(
+          'SELECT appliedAt,abandonedAt FROM revisions WHERE id=? AND delegation=?',
+        )
+        .get(revisionId, id) as
+        | {
+            appliedAt: number | null
+            abandonedAt: number | null
+          }
+        | undefined
+      if (!row) return 404
+      if (row.appliedAt !== null) return 409
+      if (row.abandonedAt !== null) return 204
+      db.prepare(
+        'UPDATE revisions SET abandonedAt=? WHERE id=? AND delegation=? AND appliedAt IS NULL AND abandonedAt IS NULL',
+      ).run(Date.now(), revisionId, id)
+      return 204
+    }).immediate()
+  }
+  function applyRevision(id: string) {
+    return db.transaction(() => {
+      const task = db
+        .prepare('SELECT state,revision FROM delegations WHERE id=?')
+        .get(id) as { state: string; revision: number } | undefined
+      if (!task || task.state === 'Cancelled') return false
+      const pending = db
+        .prepare(
+          'SELECT * FROM revisions WHERE delegation=? AND appliedAt IS NULL AND abandonedAt IS NULL AND confirmedAt IS NOT NULL ORDER BY rowid LIMIT 1',
+        )
+        .get(id) as
+        | {
+            id: string
+            baseRevision: number
+            terms: string
+          }
+        | undefined
+      if (!pending) return false
+      const newRevision = task.revision + 1
+      const created = Date.now()
+      db.prepare('INSERT INTO agreements VALUES(?,?,?,?)').run(
+        id,
+        newRevision,
+        pending.terms,
+        created,
+      )
+      db.prepare('UPDATE delegations SET revision=?,terms=? WHERE id=?').run(
+        newRevision,
+        pending.terms,
+        id,
+      )
+      const latest = db
+        .prepare('SELECT * FROM runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1')
+        .get(id) as
+        | {
+            id: string
+            state: string
+            selected: string | null
+            reserved: number
+          }
+        | undefined
+      const live =
+        latest && !['succeeded','cancelled','failed'].includes(latest.state)
+      if (live) {
+        db.prepare(
+          "UPDATE runs SET state='cancelled',control=NULL,gap=? WHERE id=? AND state NOT IN ('succeeded','cancelled','failed')",
+        ).run('约定已更新，正在按新版本继续', latest!.id)
+        db.prepare(
+          "UPDATE decisions SET status='superseded',resolvedAt=? WHERE run=? AND status='pending'",
+        ).run(created, latest!.id)
+      }
+      const nextRun = randomUUID()
+      if (live) {
+        db.prepare(
+          "UPDATE grants SET run=? WHERE delegation=? AND scope='once' AND run=? AND revoked IS NULL",
+        ).run(nextRun, id, latest!.id)
+      }
+      db.prepare(
+        'INSERT INTO runs(id,delegation,revision,state,selected,reserved,created) VALUES(?,?,?,?,?,?,?)',
+      ).run(
+        nextRun,
+        id,
+        newRevision,
+        task.state === 'Paused' ? 'paused' : 'queued',
+        live ? latest!.selected : null,
+        live ? latest!.reserved : 0,
+        created,
+      )
+      db.prepare('UPDATE schedules SET revision=? WHERE delegation=?').run(
+        newRevision,
+        id,
+      )
+      db.prepare('UPDATE revisions SET appliedAt=? WHERE id=?').run(
+        created,
+        pending.id,
+      )
+      return true
+    }).immediate()
+  }
+  function pendingRevisionIds() {
+    return db
+      .prepare(
+        "SELECT DISTINCT delegation FROM revisions WHERE appliedAt IS NULL AND abandonedAt IS NULL AND confirmedAt IS NOT NULL",
+      )
+      .pluck()
+      .all() as string[]
+  }
+
+  function impact(id: string) {
+    if (!db.prepare('SELECT 1 FROM delegations WHERE id=?').get(id)) return null
+    const live = db
+      .prepare(
+        "SELECT state FROM runs WHERE delegation=? AND state IN ('running','queued','waiting_for_input','retry_scheduled') LIMIT 1",
+      )
+      .pluck()
+      .get(id) as string | undefined
+    const resources = Number(
+      db.prepare('SELECT COUNT(*) FROM grants WHERE delegation=?').pluck().get(id),
+    )
+    const files = Number(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM sources WHERE grantId IN (SELECT id FROM grants WHERE delegation=?)',
+        )
+        .pluck()
+        .get(id),
+    )
+    const reports = db
+      .prepare('SELECT draft FROM runs WHERE delegation=? AND report IS NOT NULL')
+      .pluck()
+      .all(id) as (string | null)[]
+    const citations = reports.reduce(
+      (sum, draft) =>
+        sum +
+          (draft?.match(
+            /^[ \t]*(?:>[ \t]*)?(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:\*\*|__)?\[(?:\*\*|__)?(?:SDK|应用)(?:\*\*|__)?\]/gm,
+          )?.length ?? 0),
+      0,
+    )
+    const evidence = Number(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM run_events WHERE run IN (SELECT id FROM runs WHERE delegation=?)',
+        )
+        .pluck()
+        .get(id),
+    )
+    const notices = Number(
+      db
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM notifications WHERE delegation=?) +
+             (SELECT COUNT(*) FROM notification_queue WHERE delegation=?) +
+             (SELECT COUNT(*) FROM inbox_notifications WHERE delegation=?)`,
+        )
+        .pluck()
+        .get(id, id, id),
+    )
+    const followups = Number(
+      db
+        .prepare('SELECT COUNT(*) FROM report_followups WHERE delegation=?')
+        .pluck()
+        .get(id),
+    )
+    const reworks = Number(
+      db
+        .prepare('SELECT COUNT(*) FROM rework_requests WHERE delegation=?')
+        .pluck()
+        .get(id),
+    )
+    const materialReferences = Number(
+      db
+        .prepare('SELECT COUNT(*) FROM material_references WHERE delegation=?')
+        .pluck()
+        .get(id),
+    )
+    const materialSnapshots = Number(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM material_run_snapshots WHERE reference IN (SELECT id FROM material_references WHERE delegation=?)',
+        )
+        .pluck()
+        .get(id),
+    )
+    const observationSources = Number(
+      db.prepare('SELECT COUNT(*) FROM observation_sources WHERE delegation=?').pluck().get(id),
+    )
+    const jobProfiles = Number(
+      db.prepare('SELECT COUNT(*) FROM job_profiles WHERE delegation=?').pluck().get(id),
+    )
+    const jobMatches = Number(
+      db.prepare('SELECT COUNT(*) FROM job_matches WHERE delegation=?').pluck().get(id),
+    )
+    const tracks = Number(
+      db
+        .prepare('SELECT COUNT(*) FROM report_tracks WHERE delegation=? OR reportDelegation=?')
+        .pluck()
+        .get(id, id),
+    )
+    const continues = Number(
+      db
+        .prepare(
+          `SELECT COUNT(*) FROM tracking_continues
+           WHERE delegation=? OR notification IN (SELECT id FROM inbox_notifications WHERE delegation=?)`,
+        )
+        .pluck()
+        .get(id, id),
+    )
+    return DeletionImpact.parse({
+      id,
+      canDelete: !live,
+      reason: live ? '当前 Run 尚未停止，请先暂停或取消并等待确认' : null,
+      resources,
+      files,
+      reports: reports.length,
+      citations,
+      evidence,
+      notices,
+      effects: [
+        '原件：不修改或删除主机、上传原件。',
+        `成果：删除 ${reports.length} 份报告文件与版本记录、${followups} 条报告追问和 ${reworks} 条返工请求。`,
+        `引用：删除 ${citations} 条引用定位与 ${evidence} 条执行证据，旧引用链接将失效。`,
+        `索引：当前无独立检索索引；删除 ${resources} 项授权及 ${files} 个资料快照。`,
+        `资料引用：删除 ${materialReferences} 条委托引用与 ${materialSnapshots} 条运行快照；上传原件和版本保留。`,
+        `持续工作：删除 ${observationSources} 个观察来源及其检查、对象和变化记录，${jobProfiles} 条岗位配置、${jobMatches} 条岗位评估、${tracks} 条报告追踪和 ${continues} 条续研记录。`,
+        '备份：不修改已导出的外部备份，其中副本按原备份保留策略处理。',
+        '对话：保留原消息，仅删除委托及其资料和成果。',
+      ],
+    })
+  }
+  function remove(id: string, confirm: boolean) {
+    if (!confirm) return 400
+    const files = db.transaction(() => {
+      if (!db.prepare('SELECT 1 FROM delegations WHERE id=?').get(id)) return 404
+      if (!impact(id)!.canDelete) return 409
+      const grants = db
+        .prepare('SELECT id FROM grants WHERE delegation=?')
+        .pluck()
+        .all(id) as string[]
+      const reports = db
+        .prepare('SELECT report FROM runs WHERE delegation=? AND report IS NOT NULL')
+        .pluck()
+        .all(id) as string[]
+      db.prepare(
+        'DELETE FROM material_run_snapshots WHERE reference IN (SELECT id FROM material_references WHERE delegation=?)',
+      ).run(id)
+      db.prepare('DELETE FROM material_references WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM notifications WHERE delegation=?').run(id)
+      db.prepare(
+        `DELETE FROM tracking_continues
+         WHERE delegation=? OR notification IN (SELECT id FROM inbox_notifications WHERE delegation=?)`,
+      ).run(id, id)
+      db.prepare('DELETE FROM report_tracks WHERE delegation=? OR reportDelegation=?').run(id, id)
+      db.prepare('DELETE FROM job_feedback WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM job_matches WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM job_profiles WHERE delegation=?').run(id)
+      db.prepare(
+        'DELETE FROM observation_changes WHERE source IN (SELECT id FROM observation_sources WHERE delegation=?)',
+      ).run(id)
+      db.prepare(
+        'DELETE FROM observation_objects WHERE source IN (SELECT id FROM observation_sources WHERE delegation=?)',
+      ).run(id)
+      db.prepare(
+        'DELETE FROM observation_checks WHERE source IN (SELECT id FROM observation_sources WHERE delegation=?)',
+      ).run(id)
+      db.prepare('DELETE FROM observation_sources WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM notification_queue WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM inbox_notifications WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM decisions WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM report_followups WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM rework_requests WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM revisions WHERE delegation=?').run(id)
+      db.prepare(
+        'DELETE FROM run_events WHERE run IN (SELECT id FROM runs WHERE delegation=?)',
+      ).run(id)
+      db.prepare('DELETE FROM runs WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM schedules WHERE delegation=?').run(id)
+      db.prepare(
+        'DELETE FROM sources WHERE grantId IN (SELECT id FROM grants WHERE delegation=?)',
+      ).run(id)
+      db.prepare('DELETE FROM grants WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM agreements WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM delegations WHERE id=?').run(id)
+      return { grants, reports }
+    }).immediate()
+    if (typeof files === 'number') return files
+    const root = dirname(db.name)
+    for (const grant of files.grants)
+      rmSync(join(root, 'sources', grant), { recursive: true, force: true })
+    for (const report of files.reports)
+      rmSync(join(root, 'reports', report + '.md'), { force: true })
+    return 204
+  }
+  return {
+    list,
+    proposeRevision,
+    confirmRevision,
+    discardRevision,
+    applyRevision,
+    pendingRevisionIds,
+    impact,
+    remove,
+    save(id: string, terms: typeof Terms._output) {
+      return (
+        db
+          .prepare(
+            "UPDATE delegations SET terms=? WHERE id=? AND state='Draft'",
+          )
+          .run(JSON.stringify(terms), id).changes === 1
+      )
+    },
+    reference,
+    discard,
+    confirm: (
+      id: string,
+      terms: typeof Terms._output,
+      plan?: typeof SchedulePlan._output,
+    ) => confirm.immediate(id, terms, plan),
+    propose: (input: typeof Ask._output) => propose.immediate(input),
+  }
+}
+export type DelegationService = ReturnType<typeof openDelegations>

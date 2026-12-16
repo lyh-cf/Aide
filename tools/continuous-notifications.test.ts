@@ -1,0 +1,134 @@
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Hono } from 'hono'
+import { expect, test } from 'vitest'
+import { openDatabase } from '../apps/server/src/database.js'
+import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
+import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
+import { notificationRoutes } from '../apps/server/src/routes/notifications.js'
+
+function setup() {
+  const home = mkdtempSync(join(tmpdir(), 'aide-continuous-notifications-'))
+  const db = openDatabase(home)
+  const tasks = openDelegations(db)
+  const origin = randomUUID()
+  tasks.propose({ id: origin, question: '请研究项目 notes 的源码' })
+  const draft = tasks.list().find((item) => item.origin === origin)!
+  tasks.confirm(draft.id, { ...draft.terms, source: 'notes@1' })
+  return {
+    home,
+    db,
+    delegation: draft.id,
+    close() {
+      db.close()
+      rmSync(home, { recursive: true, force: true })
+    },
+  }
+}
+
+test('自动摘要与立即汇总不合并可操作通知，保留动作和证据关联', () => {
+  const fixture = setup()
+  const notifications = openNotifications(fixture.db)
+  try {
+    notifications.configure({
+      timezone: 'Asia/Shanghai',
+      dndStart: '22:00',
+      dndEnd: '07:00',
+      digestMinutes: 60,
+    })
+    const at = Date.parse('2026-12-16T02:00:00Z')
+    const changeIds = Object.fromEntries(
+      ['a', 'b', 'c', 'd'].map((key) => [key, randomUUID()]),
+    ) as Record<'a' | 'b' | 'c' | 'd', string>
+    for (const [key, title] of [
+      ['a', '追踪更新 A'],
+      ['b', '追踪更新 B'],
+    ] as const) {
+      notifications.enqueue(
+        {
+          delegation: fixture.delegation,
+          changeId: changeIds[key],
+          kind: 'tracking-impact',
+          title,
+          body: `证据 ${key}`,
+          dedupeKey: `tracking:${key}`,
+          digestGroup: fixture.delegation,
+          action: `continue:track-${key}`,
+        },
+        at,
+      )
+    }
+    expect(notifications.dispatch(at + 60 * 60000 + 1)).toBe(2)
+    const dispatched = new Map(
+      notifications.overview().items.map((item) => [item.changeId, item]),
+    )
+    expect(dispatched.get(changeIds.a)).toMatchObject({
+      action: 'continue:track-a',
+      kind: 'tracking-impact',
+    })
+    expect(dispatched.get(changeIds.b)).toMatchObject({
+      action: 'continue:track-b',
+      kind: 'tracking-impact',
+    })
+
+    for (const [key, title] of [
+      ['c', '追踪更新 C'],
+      ['d', '追踪更新 D'],
+    ] as const) {
+      notifications.enqueue(
+        {
+          delegation: fixture.delegation,
+          changeId: changeIds[key],
+          kind: 'tracking-impact',
+          title,
+          body: `证据 ${key}`,
+          dedupeKey: `summary:${key}`,
+          digestGroup: fixture.delegation,
+          action: `continue:track-${key}`,
+        },
+        at + 60 * 60000,
+      )
+    }
+    expect(notifications.summary(at + 120 * 60000)).toBe(2)
+    const summarized = new Map(
+      notifications.overview().items.map((item) => [item.changeId, item]),
+    )
+    expect(summarized.get(changeIds.c)).toMatchObject({
+      action: 'continue:track-c',
+      kind: 'tracking-impact',
+    })
+    expect(summarized.get(changeIds.d)).toMatchObject({
+      action: 'continue:track-d',
+      kind: 'tracking-impact',
+    })
+  } finally {
+    fixture.close()
+  }
+})
+
+test('通知设置拒绝非法 IANA 时区并返回 422', async () => {
+  const fixture = setup()
+  const notifications = openNotifications(fixture.db)
+  try {
+    const invalid = {
+      timezone: 'Invalid/Zone',
+      dndStart: '22:00',
+      dndEnd: '07:00',
+      digestMinutes: 30,
+    }
+    expect(notifications.configure(invalid)).toBe(false)
+    expect(notifications.preferences().timezone).toBe('Asia/Shanghai')
+    const api = new Hono()
+    api.route('/notifications', notificationRoutes(notifications))
+    const response = await api.request('http://localhost/notifications/preferences', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(invalid),
+    })
+    expect(response.status).toBe(422)
+  } finally {
+    fixture.close()
+  }
+})

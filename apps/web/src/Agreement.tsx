@@ -1,0 +1,506 @@
+import { Access } from './Resources.js'
+import { defaultSchedule, ScheduleFields, SchedulePanel } from './Schedule.js'
+import { ObservationPanel } from './Observations.js'
+import { JobPanel } from './JobPanel.js'
+import { TrackingPanel } from './TrackingPanel.js'
+import { SchedulePlan } from '@aide/contracts'
+import React, { useState } from 'react'
+import { Delegation, Delegations, DeletionImpact } from '@aide/contracts'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+
+const base = '/api/private/delegations'
+type AgreementTerms = typeof Delegation._output['terms']
+const maxClause = 16000
+const maxSource = 512
+const maxBudget = 1000000
+function termsIssue(terms: AgreementTerms, confirm: boolean) {
+  for (const [key, label] of [
+    ['goal', '研究目标'],
+    ['deliverable', '交付物'],
+    ['acceptance', '验收条件'],
+    ['stop', '终止条件'],
+  ] as const) {
+    const value = terms[key].trim()
+    if (!value) return `请填写${label}`
+    if (value.length > maxClause)
+      return `${label}不能超过 ${maxClause} 个字符`
+  }
+  if (terms.source.trim().length > maxSource)
+    return `项目与版本不能超过 ${maxSource} 个字符`
+  if (
+    !Number.isInteger(terms.budget) ||
+    terms.budget < 0 ||
+    terms.budget > maxBudget
+  )
+    return `费用上限需为 0–${maxBudget} 的整数美元`
+  if (confirm && !terms.source.trim()) return '请填写项目与版本'
+  return ''
+}
+
+export function useDelegations() {
+  const client = useQueryClient()
+  React.useEffect(() => {
+    const events = new EventSource('/api/private/progress')
+    let last = -1
+    events.onopen = () => {
+      last = -1
+    }
+    events.onmessage = (event) => {
+      const version = Number(event.data)
+      if (!Number.isSafeInteger(version) || version <= last) return
+      last = version
+      for (const key of ['delegations', 'resources', 'research', 'observations', 'jobs', 'tracking']) {
+        const filter = { queryKey: [key] }
+        void client
+          .cancelQueries(filter)
+          .then(() => client.invalidateQueries(filter))
+      }
+    }
+    return () => events.close()
+  }, [client])
+  return useQuery({
+    queryKey: ['delegations'],
+    gcTime: 0,
+    queryFn: async () => Delegations.parse(await (await fetch(base)).json()),
+  })
+}
+export function Agreement({ item }: { item: typeof Delegation._output }) {
+  return item.state === 'Draft' ? (
+    <DraftAgreement item={item} />
+  ) : (
+    <WorkAgreement item={item} />
+  )
+}
+
+function WorkAgreement({ item }: { item: typeof Delegation._output }) {
+  const client = useQueryClient()
+  const [error, setError] = useState('')
+  const [impact, setImpact] = useState<typeof DeletionImpact._output>()
+  const dialog = React.useRef<HTMLDialogElement>(null)
+  const [editing, setEditing] = useState(false)
+  const [revTerms, setRevTerms] = useState(item.terms)
+  const [busy, setBusy] = useState(false)
+  React.useEffect(() => setRevTerms(item.terms), [item.terms])
+  const live = !!item.runState && ['queued', 'running', 'waiting_for_input', 'retry_scheduled'].includes(item.runState)
+  const hasFuture =
+    live ||
+    (item.schedule?.status === 'active' && item.schedule.nextRun !== null)
+  const status =
+    item.control === 'pause'
+      ? '正在暂停'
+      : item.control === 'cancel'
+        ? '正在取消'
+        : item.control === 'resume'
+          ? '正在恢复'
+          : item.control === 'stop_future'
+            ? '正在停止未来'
+            : item.state === 'Paused'
+              ? '已暂停'
+              : item.state === 'Cancelled'
+                ? '已取消'
+                : item.futureStopped
+                  ? '约定已生效 · 仅未来已停止'
+                  : '约定已生效'
+  async function refresh() {
+    await client.invalidateQueries({ queryKey: ['delegations'] })
+    await client.invalidateQueries({ queryKey: ['research'] })
+    await client.invalidateQueries({ queryKey: ['resources'] })
+  }
+  async function act(action: 'pause' | 'resume' | 'cancel' | 'stop_future') {
+    if (busy) return
+    setBusy(true)
+    try {
+      const response = await fetch(base + '/' + item.id + '/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      }).catch(() => null)
+      setError(response?.ok ? '' : '控制失败，请刷新后重试')
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function openDelete() {
+    setError('')
+    const response = await fetch(base + '/' + item.id + '/delete-impact').catch(
+      () => null,
+    )
+    if (!response?.ok) return setError('无法读取删除影响')
+    setImpact(DeletionImpact.parse(await response.json()))
+    dialog.current?.showModal()
+  }
+  async function confirmDelete() {
+    if (busy) return
+    setBusy(true)
+    try {
+      const response = await fetch(base + '/' + item.id + '/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      }).catch(() => null)
+      if (!response?.ok) return setError('删除失败，请先停止当前 Run 后重试')
+      dialog.current?.close()
+      setImpact(undefined)
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function proposeRevision(e: React.FormEvent) {
+    e.preventDefault()
+    if (busy) return
+    const issue = termsIssue(revTerms, true)
+    if (issue) return setError(issue)
+    setBusy(true)
+    try {
+      const response = await fetch(base + '/' + item.id + '/revisions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(revTerms),
+      }).catch(() => null)
+      setError(response?.ok ? '' : '保存修订失败，请检查当前状态')
+      if (response?.ok) setEditing(false)
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function confirmRevision(revisionId: string) {
+    if (busy) return
+    setBusy(true)
+    try {
+      const response = await fetch(
+        base + '/' + item.id + '/revisions/' + revisionId + '/confirm',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirm: true }),
+        },
+      ).catch(() => null)
+      setError(response?.ok ? '' : '确认修订失败')
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function discardRevision(revisionId: string) {
+    if (busy) return
+    setBusy(true)
+    try {
+      const response = await fetch(
+        base + '/' + item.id + '/revisions/' + revisionId + '/discard',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+      ).catch(() => null)
+      setError(response?.ok ? '' : '放弃修订失败')
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="agreement" id={"delegation-" + item.id} tabIndex={-1}>
+      <small>当前状态</small> <strong>{status}</strong>
+      <h3>{item.terms.goal}</h3>
+      <div>
+        {item.terms.source} · 约定 v{item.revision} · 上限 ${item.terms.budget}
+      </div>
+      {item.schedule && (
+        <SchedulePanel delegation={item.id} schedule={item.schedule} />
+      )}
+      <ObservationPanel delegation={item.id} />
+      <JobPanel delegation={item.id} />
+      <TrackingPanel delegation={item.id} />
+      <Access delegation={item.id} />
+      <details>
+        <summary>查看约定</summary>
+        <div>{item.terms.deliverable}</div>
+        <div>{item.terms.acceptance}</div>
+        <div>{item.terms.stop}</div>
+      </details>
+      <details>
+        <summary>历史版本（{item.revisions.length}）</summary>
+        <ul className="revisions">
+          {item.revisions.map((version) => (
+            <li key={version.revision}>
+              <strong>v{version.revision} · {new Date(version.created).toLocaleString()}</strong>
+              <div>{version.terms.goal}</div>
+              <small>
+                {version.terms.source} · 上限 ${version.terms.budget} · {version.terms.acceptance}
+              </small>
+            </li>
+          ))}
+        </ul>
+      </details>
+      {(item.state === 'Active' || item.state === 'Paused') && !item.pending && !editing && (
+        <button type="button" className="quiet" onClick={() => setEditing(true)}>提出修订</button>
+      )}
+      {editing && (
+        <form className="revision-form" onSubmit={proposeRevision}>
+          <h3>提出新版本</h3>
+          <label>研究目标<textarea maxLength={maxClause} value={revTerms.goal} onChange={(e) => setRevTerms({ ...revTerms, goal: e.target.value })} /></label>
+          <label>项目与版本<input maxLength={maxSource} value={revTerms.source} onChange={(e) => setRevTerms({ ...revTerms, source: e.target.value })} /></label>
+          <label>费用上限（美元）<input type="number" min="0" max={maxBudget} step="1" value={revTerms.budget} onChange={(e) => setRevTerms({ ...revTerms, budget: Number(e.target.value) })} /></label>
+          <label>交付物<input maxLength={maxClause} value={revTerms.deliverable} onChange={(e) => setRevTerms({ ...revTerms, deliverable: e.target.value })} /></label>
+          <label>验收条件<textarea maxLength={maxClause} value={revTerms.acceptance} onChange={(e) => setRevTerms({ ...revTerms, acceptance: e.target.value })} /></label>
+          <label>终止条件<textarea maxLength={maxClause} value={revTerms.stop} onChange={(e) => setRevTerms({ ...revTerms, stop: e.target.value })} /></label>
+          <div className="controls">
+            <button type="submit" disabled={busy}>保存修订</button>
+            <button type="button" className="quiet" onClick={() => { setEditing(false); setRevTerms(item.terms) }}>取消</button>
+          </div>
+        </form>
+      )}
+      {item.pending && (
+        <section className="revision-pending" aria-label="待应用修订">
+          <h4>
+            {item.pending.confirmed
+              ? '已确认，等待安全边界应用'
+              : item.pending.requiresConfirmation
+                ? '待确认：扩大费用或权限'
+                : '待应用修订'}
+          </h4>
+          <small>提交时间 {new Date(item.pending.created).toLocaleString()} · 基于 v{item.pending.baseRevision}</small>
+          <ul>{item.pending.changes.map((change) => <li key={change}>{change}</li>)}</ul>
+          <details>
+            <summary>查看修订原文</summary>
+            <div>{item.pending.terms.goal}</div>
+            <div>{item.pending.terms.source} · 上限 ${item.pending.terms.budget}</div>
+            <div>{item.pending.terms.deliverable}</div>
+            <div>{item.pending.terms.acceptance}</div>
+            <div>{item.pending.terms.stop}</div>
+          </details>
+          {!item.pending.confirmed && (
+            <div className="controls">
+              <button type="button" disabled={busy} onClick={() => void confirmRevision(item.pending!.id)}>
+                {item.pending.requiresConfirmation ? '确认扩大并应用' : '应用修订'}
+              </button>
+              <button type="button" className="quiet" disabled={busy} onClick={() => void discardRevision(item.pending!.id)}>放弃修订</button>
+            </div>
+          )}
+        </section>
+      )}
+      <div className="controls">
+        {item.state === 'Active' && live && !item.control && (
+          <button type="button" className="quiet" disabled={busy} onClick={() => void act('pause')}>暂停</button>
+        )}
+        {item.state === 'Paused' && !item.control && (
+          <button type="button" disabled={busy} onClick={() => void act('resume')}>恢复</button>
+        )}
+        {item.state !== 'Cancelled' && item.control !== 'cancel' && (
+          <button type="button" className="quiet" disabled={busy} onClick={() => void act('cancel')}>取消委托</button>
+        )}
+        {!item.futureStopped && !item.control && hasFuture && (
+          <button type="button" className="quiet" disabled={busy} onClick={() => void act('stop_future')}>只停未来</button>
+        )}
+        <button type="button" className="quiet" disabled={busy} onClick={() => void openDelete()}>删除委托</button>
+      </div>
+      {error && <span role="alert">{error}</span>}
+      <dialog ref={dialog} aria-label="删除委托确认" className="reader">
+        {impact && (
+          <>
+            <h3>删除“{item.terms.goal}”</h3>
+            <p>请确认本次删除范围及保留内容：</p>
+            <ul>
+              {impact.effects.map((effect) => (
+                <li key={effect}>{effect}</li>
+              ))}
+            </ul>
+            {!impact.canDelete && <p role="alert">{impact.reason}</p>}
+            <div className="controls">
+              <button type="button" disabled={!impact.canDelete} onClick={() => void confirmDelete()}>确认删除</button>
+              <button type="button" className="quiet" onClick={() => dialog.current?.close()}>保留</button>
+            </div>
+          </>
+        )}
+      </dialog>
+    </section>
+  )
+}
+
+function DraftAgreement({ item }: { item: typeof Delegation._output }) {
+  const [terms, setTerms] = useState(item.terms)
+  const [plan, setPlan] = useState(() => defaultSchedule())
+  const client = useQueryClient()
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const issue = termsIssue(terms, true)
+  const draftIssue = termsIssue(terms, false)
+  if (item.state === 'Active')
+    return (
+      <section className="agreement" id={"delegation-" + item.id} tabIndex={-1}>
+        <small>当前状态</small> <strong>约定已生效</strong>
+        <h3>{item.terms.goal}</h3>
+        <div>
+          {item.terms.source} · 约定 v{item.revision} · 上限 $
+          {item.terms.budget}
+        </div>
+        <Access delegation={item.id} />
+        <details>
+          <summary>查看约定</summary>
+          <div>{item.terms.deliverable}</div>
+          <div>{item.terms.acceptance}</div>
+          <div>{item.terms.stop}</div>
+        </details>
+      </section>
+    )
+  return (
+    <form
+      id={'delegation-' + item.id}
+      tabIndex={-1}
+      onChange={() => setError('')}
+      onSubmit={async (e) => {
+        e.preventDefault()
+        if (busy) return
+        if (issue) return setError(issue)
+        setBusy(true)
+        try {
+          const response = await fetch(base + '/' + item.id + '/confirm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ terms, plan }),
+          }).catch(() => null)
+          if (!response?.ok) setError('确认失败，请检查约定并刷新状态')
+          else setError('')
+          await client.invalidateQueries({ queryKey: ['delegations'] })
+        } finally {
+          setBusy(false)
+        }
+      }}
+    >
+      {error ? <span role="alert">{error}</span> : issue ? <small role="status">{issue}</small> : null}
+      <h2>委托草稿</h2>
+      <label>
+        研究目标
+        <textarea
+          maxLength={maxClause}
+          value={terms.goal}
+          onChange={(e) => setTerms({ ...terms, goal: e.target.value })}
+        />
+      </label>
+      <label>
+        项目与版本
+        <input
+          maxLength={maxSource}
+          value={terms.source}
+          onChange={(e) => setTerms({ ...terms, source: e.target.value })}
+        />
+      </label>
+      <span>
+        仅可只读检查指定的上传资料或服务主机目录。读取及模型处理需另行授权。不保证明早完成。
+      </span>
+      <label>
+        费用上限（美元）
+        <input
+          type="number"
+          min="0"
+          max={maxBudget}
+          step="1"
+          value={terms.budget}
+          onChange={(e) =>
+            setTerms({ ...terms, budget: Number(e.target.value) })
+          }
+        />
+      </label>
+      <span>0 表示不允许付费调用。价格无法核实时不启动模型。</span>
+      <label>
+        交付物
+        <input
+          maxLength={maxClause}
+          value={terms.deliverable}
+          onChange={(e) => setTerms({ ...terms, deliverable: e.target.value })}
+        />
+      </label>
+      <label>
+        验收条件
+        <textarea
+          maxLength={maxClause}
+          value={terms.acceptance}
+          onChange={(e) => setTerms({ ...terms, acceptance: e.target.value })}
+        />
+      </label>
+      <label>
+        终止条件
+        <textarea
+          maxLength={maxClause}
+          value={terms.stop}
+          onChange={(e) => setTerms({ ...terms, stop: e.target.value })}
+        />
+      </label>
+      <details>
+        <summary>持续运行计划</summary>
+        <ScheduleFields value={plan} onChange={setPlan} />
+      </details>
+      <button disabled={!!issue || busy}>确认委托</button>
+      <button
+        type="button"
+        className="quiet"
+        disabled={busy}
+        onClick={async () => {
+          if (busy) return
+          if (draftIssue) return setError(draftIssue)
+          setBusy(true)
+          try {
+            const response = await fetch(base + '/' + item.id + '/save', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(terms),
+            }).catch(() => null)
+            setError(response?.ok ? '草稿已保存' : '保存失败，请检查约定')
+            await client.invalidateQueries({ queryKey: ['delegations'] })
+          } finally {
+            setBusy(false)
+          }
+        }}
+      >
+        保存草稿
+      </button>
+      <button
+        type="button"
+        className="quiet"
+        disabled={busy}
+        onClick={async () => {
+          if (busy) return
+          setBusy(true)
+          try {
+            const res = await command(item.id, 'discard')
+            if (!res?.ok) setError('放弃失败，请刷新后重试')
+            await client.invalidateQueries({ queryKey: ['delegations'] })
+          } finally {
+            setBusy(false)
+          }
+        }}
+      >
+        放弃草稿
+      </button>
+    </form>
+  )
+}
+
+export function DelegationList({ locate }: { locate: (id: string) => void }) {
+  const { data } = useDelegations()
+  return (
+    <section>
+      {data?.length === 0 && <div>还没有委托。在助手里说说想交给我的事。</div>}
+      {data?.map((item) => (
+        <section key={item.id}>
+          <Agreement item={item} />
+          <button className="quiet" onClick={() => locate(item.origin)}>
+            查看原消息
+          </button>
+        </section>
+      ))}
+    </section>
+  )
+}
+
+export function command(id: string, action: 'discard' | 'reference') {
+  return fetch(base + '/' + id + '/' + action, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  }).catch(() => null)
+}

@@ -1,0 +1,49 @@
+{
+  "name": "aide",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b && vite build apps/web",
+    "start": "node apps/server/dist/main.js",
+    "check": "depcruise --config .dependency-cruiser.cjs apps packages",
+    "test": "vitest run && npm run check",
+    "smoke": "playwright test e2e",
+    "verify": "npm run build && npm test && npm run smoke",
+    "formal:scheduler-control": "node tools/formal-scheduler-control.mjs",
+    "formal:scheduler-control:repro": "tsx formal/scheduler-control/repro.ts",
+    "bench:sqlite": "tsx experiments/sqlite/bench.ts",
+    "bench:pi": "tsx experiments/pi/report.ts",
+    "bench:retrieval": "tsx experiments/retrieval/bench.ts",
+    "backup": "tsx tools/backup.ts",
+    "restore": "tsx tools/restore.ts",
+    "bench:jobs": "tsx experiments/jobs/replay.ts",
+    "bench:tracking": "tsx experiments/tracking/compare.ts",
+    "bench:jobs-real": "tsx experiments/jobs/real-source.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
+    "@earendil-works/pi-schema": "1.10.0",
+    "@playwright/test": "1.58.2",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "better-sqlite3": "^12.11.1",
+    "dependency-cruiser": "^17",
+    "drizzle-orm": "^0.45.1",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9",
+    "vite": "^7",
+    "vitest": "4.0.18"
+  }
+}

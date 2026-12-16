@@ -1,0 +1,307 @@
+import { once } from 'node:events'
+import { createServer, type ServerResponse } from 'node:http'
+import { expect, test } from '@playwright/test'
+import { password, setup, start } from './fixture.js'
+
+function chunk(res: ServerResponse, text: string, done = false) {
+  res.write(
+    'data: ' +
+      JSON.stringify({
+        choices: [
+          {
+            index: 0,
+            delta: { content: text },
+            finish_reason: done ? 'stop' : null,
+          },
+        ],
+      }) +
+      '\n\n',
+  )
+  if (done) res.end('data: [DONE]\n\n')
+}
+
+async function withMockChat(
+  page: import('@playwright/test').Page,
+  respond: (res: ServerResponse, n: number) => Promise<void> | void,
+) {
+  let calls = 0
+  const provider = createServer(async (req, res) => {
+    let body = ''
+    for await (const part of req) body += part
+    const input = JSON.parse(body)
+    if (!input.stream) {
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'OK' } }],
+        }),
+      )
+      return
+    }
+    calls += 1
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    await respond(res, calls)
+  })
+  provider.listen(0, '127.0.0.1')
+  await once(provider, 'listening')
+  const address = provider.address()
+  if (!address || typeof address === 'string') throw Error('mock server')
+  const server = await start('0', {
+    AIDE_MODEL_BASE: 'http://127.0.0.1:' + address.port + '/v1',
+  })
+  const close = async () => {
+    await server.stop()
+    provider.closeAllConnections()
+    provider.close()
+  }
+  try {
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('sample')
+    await page.getByLabel('API 密钥').fill('test-secret')
+    await page.getByRole('button', { name: '验证并保存' }).click()
+    await expect(page.getByText('已验证 · sample')).toBeVisible()
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByLabel('输入消息').waitFor()
+  } catch (error) {
+    await close()
+    throw error
+  }
+  return { calls: () => calls, close, address: server.address }
+}
+
+test('全空白密码在前端被拒绝且不初始化账户', async ({ page }) => {
+  const server = await start()
+  try {
+    let setupRequests = 0
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && request.url().endsWith('/api/setup'))
+        setupRequests += 1
+    })
+    await page.goto(server.address)
+    await page.getByLabel('密码').fill(' '.repeat(12))
+    await page.getByRole('button', { name: '创建账户' }).click()
+    await expect(page.getByRole('alert')).toHaveText('密码不能只有空白字符')
+    expect(setupRequests).toBe(0)
+    const session = await (
+      await page.request.get(server.address + '/api/session')
+    ).json()
+    expect(session.initialized).toBe(false)
+    await page.getByLabel('密码').fill(password)
+    await page.getByRole('button', { name: '创建账户' }).click()
+    await expect(page.getByLabel('助手名称')).toBeVisible()
+  } finally {
+    await server.stop()
+  }
+})
+
+test('带 charset 参数的 JSON 写请求可用', async ({ page }) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    const status = await page.evaluate(async (body) => {
+      return (
+        await fetch('/api/private/profile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify(body),
+        })
+      ).status
+    }, { name: '栗子', avatar: '🌰', nickname: '小林' })
+    expect(status).toBe(204)
+    await page.reload()
+    await expect(page.getByLabel('助手名称')).toHaveValue('栗子')
+  } finally {
+    await server.stop()
+  }
+})
+
+test('聊天中会话失效后回到登录页并明确提示', async ({ page }) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByLabel('输入消息').waitFor()
+    const cookie = (await page.context().cookies(server.address)).find(
+      (item) => item.name === 'aide',
+    )!
+    const invalidated = await fetch(server.address + '/api/private/logout', {
+      method: 'POST',
+      headers: {
+        cookie: 'aide=' + cookie.value,
+        origin: server.address,
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    })
+    expect(invalidated.status).toBe(204)
+    await page.getByLabel('输入消息').fill('会话失效后的消息')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(
+      page.getByRole('heading', { name: '欢迎回来' }),
+    ).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveText('登录已过期，请重新登录')
+  } finally {
+    await server.stop()
+  }
+})
+
+test('设置页会话失效后不再误报密码错误', async ({ page }) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    const cookie = (await page.context().cookies(server.address)).find(
+      (item) => item.name === 'aide',
+    )!
+    await fetch(server.address + '/api/private/logout', {
+      method: 'POST',
+      headers: {
+        cookie: 'aide=' + cookie.value,
+        origin: server.address,
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    })
+    await page.getByRole('button', { name: '保存资料' }).click()
+    await expect(
+      page.getByRole('heading', { name: '欢迎回来' }),
+    ).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveText('登录已过期，请重新登录')
+  } finally {
+    await server.stop()
+  }
+})
+
+test('资料面板会话失效也回到登录页并提示过期', async ({ page }) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    const cookie = (await page.context().cookies(server.address)).find(
+      (item) => item.name === 'aide',
+    )!
+    const invalidated = await fetch(server.address + '/api/private/logout', {
+      method: 'POST',
+      headers: {
+        cookie: 'aide=' + cookie.value,
+        origin: server.address,
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    })
+    expect(invalidated.status).toBe(204)
+    await page.getByLabel('资料名称').fill('会话失效资料')
+    await page.getByLabel('来源').fill('test')
+    await page.getByLabel('用途').fill('test')
+    await page
+      .getByRole('textbox', { name: '内容', exact: true })
+      .fill('合成资料')
+    await page.getByRole('button', { name: '保存个人资料' }).click()
+    await expect(
+      page.getByRole('heading', { name: '欢迎回来' }),
+    ).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveText('登录已过期，请重新登录')
+  } finally {
+    await server.stop()
+  }
+})
+
+test('超长消息发送前被阻止并按普通或历史口径说明上限', async ({
+  page,
+}) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByLabel('输入消息').waitFor()
+    let posts = 0
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && request.url().endsWith('/api/private/chat'))
+        posts += 1
+    })
+    await page.getByLabel('输入消息').fill('x'.repeat(16001))
+    await expect(page.getByRole('alert')).toHaveText(
+      '最多输入 16000 个字符（当前 16001）',
+    )
+    await expect(
+      page.getByRole('button', { name: '发送', exact: true }),
+    ).toBeDisabled()
+    expect(posts).toBe(0)
+    await page.getByLabel('输入消息').fill('x'.repeat(8001))
+    await page.getByLabel('启用历史提问').check()
+    await expect(page.getByRole('alert')).toHaveText(
+      '最多输入 8000 个字符（当前 8001）',
+    )
+    expect(posts).toBe(0)
+  } finally {
+    await server.stop()
+  }
+})
+
+test('快速连点重试只提交一次且不误报模型配置错误', async ({ page }) => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const app = await withMockChat(page, async (res, n) => {
+    if (n === 1) {
+      chunk(res, '一半')
+      res.end()
+      return
+    }
+    await gate
+    chunk(res, '修复', true)
+  })
+  try {
+    await page.getByLabel('输入消息').fill('中断问题')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(page.getByText('回答未完成')).toBeVisible({ timeout: 5000 })
+    const retryStatuses: number[] = []
+    page.on('response', (response) => {
+      if (response.url().endsWith('/retry'))
+        retryStatuses.push(response.status())
+    })
+    await page.evaluate(() => {
+      const button = [...document.querySelectorAll('button')].find(
+        (item) => item.textContent?.trim() === '重试',
+      ) as HTMLButtonElement | undefined
+      button?.click()
+      button?.click()
+    })
+    await expect.poll(() => retryStatuses.length).toBe(1)
+    expect(retryStatuses).toEqual([202])
+    await expect(page.getByText('重试失败')).toHaveCount(0)
+    release()
+    await expect(page.getByText('修复', { exact: true })).toBeVisible()
+    expect(app.calls()).toBe(2)
+  } finally {
+    await app.close()
+  }
+})
+
+test('断网时新话题和重试给出明确提示且不产生未处理异常', async ({
+  page,
+}) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', (error) => pageErrors.push(error.message))
+  const app = await withMockChat(page, (res) => {
+    chunk(res, '一半')
+    res.end()
+  })
+  try {
+    await page.getByLabel('输入消息').fill('中断问题')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(page.getByText('回答未完成')).toBeVisible({ timeout: 5000 })
+    await page.route('**/api/private/chat/topic', (route) => route.abort())
+    await page.getByRole('button', { name: '新话题' }).click()
+    await expect(page.locator('form [role="status"]')).toHaveText(
+      '切换失败，请检查连接后重试',
+    )
+    await page.unroute('**/api/private/chat/topic')
+    await page.route('**/api/private/chat/*/retry', (route) => route.abort())
+    await page.getByRole('button', { name: '重试' }).click()
+    await expect(page.locator('form [role="status"]')).toHaveText(
+      '重试失败，请检查连接后重试',
+    )
+    expect(pageErrors).toEqual([])
+  } finally {
+    await app.close()
+  }
+})
