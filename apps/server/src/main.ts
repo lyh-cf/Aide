@@ -248,9 +248,10 @@ app.post('/api/private/delegations/:id/revisions/:revision/discard', (c) =>
 app.post('/api/private/delegations/:id/control', async (c) => {
   const body = DelegationControl.safeParse(await c.req.json().catch(() => null))
   if (!body.success) return c.body(null, 400)
+  const id = c.req.param('id')
   return c.body(
     null,
-    research.control(c.req.param('id'), body.data.action),
+    chat.controlTask(id, body.data.action) ?? research.control(id, body.data.action),
   )
 })
 app.get('/api/private/delegations/:id/delete-impact', (c) => {

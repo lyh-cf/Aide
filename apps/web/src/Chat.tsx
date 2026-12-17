@@ -790,7 +790,12 @@ export function Chat({
                     <Agreement key={d.id} item={d} />
                   ))}
 
-                {t.state === 'interrupted' && (
+                {t.state === 'interrupted' && t.kind === 'task' && (
+                  <div className="interrupted-bar">
+                    <small>这次执行没有交付（已暂停、取消或中断）。可在「我的委托」中查看状态。</small>
+                  </div>
+                )}
+                {t.state === 'interrupted' && t.kind !== 'task' && (
                   <div className="interrupted-bar">
                     <small>回答未完成</small>
                     <button

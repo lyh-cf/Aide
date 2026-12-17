@@ -349,3 +349,71 @@ test('修改通用委托的约定：确认后立即生效，不会生成研究 R
     app.close()
   }
 })
+
+test('暂停每天执行的后台委托：暂停期间到点不执行；恢复后从下一个未来时刻继续，不补跑暂停期间', async () => {
+  const app = await fixture(() => [{ answer: () => '今日要点' }])
+  try {
+    const created = app.delegations.createScheduled(
+      app.origin('每天早上推送'),
+      terms('AI 圈早报', '汇总 AI 圈新闻'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    expect(app.chat.controlTask(created.id, 'pause')).toBe(202)
+    expect(app.delegations.list().find((d) => d.id === created.id)).toMatchObject({ state: 'Paused', schedule: { status: 'paused' } })
+    app.clock.now = created.nextRun + 1000
+    expect((await app.scheduler.tick()).triggered).toEqual([])
+    app.clock.now = Date.parse('2026-12-18T03:00:00Z')
+    expect(app.chat.controlTask(created.id, 'resume', app.clock.now)).toBe(202)
+    const resumed = app.delegations.list().find((d) => d.id === created.id)!
+    expect(resumed).toMatchObject({ state: 'Active', schedule: { status: 'active', nextRun: Date.parse('2026-12-19T01:00:00Z') } })
+    expect((await app.scheduler.tick()).triggered).toEqual([])
+    app.clock.now = Date.parse('2026-12-19T01:00:01Z')
+    expect((await app.scheduler.tick()).triggered).toEqual([{ delegation: created.id, kind: 'agent' }])
+    expect(taskNotices(app)).toEqual(['AI 圈早报 已完成'])
+    expect(app.chat.controlTask(randomUUID(), 'pause')).toBeNull()
+  } finally {
+    app.close()
+  }
+})
+
+test('执行中暂停：本次结果不交付、不通知；恢复后重新执行这一次，只交付一次', async () => {
+  let release!: () => void
+  const app = await fixture(() => [{ answer: () => '恢复后的结果' }])
+  try {
+    app.model.control.gate = new Promise<void>((resolve) => (release = resolve))
+    const created = oneShot(app, '夜间整理')
+    app.clock.now += 2000
+    const pending = app.scheduler.tick()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(app.chat.controlTask(created.id, 'pause')).toBe(202)
+    release()
+    await pending
+    expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'paused', attempts: 1 })])
+    expect(taskNotices(app)).toEqual([])
+    expect(app.delegations.list().find((d) => d.id === created.id)!.state).toBe('Paused')
+    await app.chat.recoverDelegations()
+    expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'paused' })])
+
+    expect(app.chat.controlTask(created.id, 'resume')).toBe(202)
+    await app.chat.recoverDelegations()
+    expect(taskRuns(app)).toEqual([{ state: 'succeeded', attempts: 2, lastError: null }])
+    expect(taskNotices(app)).toEqual(['夜间整理 已完成'])
+    expect(app.delegations.list().find((d) => d.id === created.id)!.state).toBe('Completed')
+  } finally {
+    app.close()
+  }
+})
+
+test('后台委托中断的那一轮不能用对话重试再跑一遍，避免把“委托「…」”当作普通问题发给模型', async () => {
+  const app = await fixture(() => [{ answer: () => '不应出现' }])
+  try {
+    const turn = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,state,kind,topic,created) VALUES(?,?,'interrupted','task',1,?)").run(turn, '委托「夜间整理」', app.clock.now)
+    expect(app.chat.retry(turn)).toBe(409)
+    expect(app.chat.get(turn)).toMatchObject({ state: 'interrupted', answer: '' })
+    expect(app.model.requests).toHaveLength(0)
+  } finally {
+    app.close()
+  }
+})

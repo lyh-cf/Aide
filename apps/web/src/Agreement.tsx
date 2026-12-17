@@ -281,7 +281,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
               提出修订
             </button>
           )}
-        {item.state === 'Active' && live && !item.control && (
+        {item.state === 'Active' && (live || (item.schedule?.purpose === 'agent' && hasFuture)) && !item.control && (
           <button
             type="button"
             className="quiet btn-sm"

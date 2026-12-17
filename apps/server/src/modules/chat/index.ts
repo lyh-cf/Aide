@@ -8,6 +8,7 @@ import type { MemoryService } from '../memory/index.js'
 import type { SearchService } from '../search/index.js'
 import { converse, type ConverseTool } from '../../adapters/pi/index.js'
 import { htmlToText } from './page.js'
+import { nextRunFor } from '../scheduler/index.js'
 
 type ActivityItem = {
   id: string
@@ -509,7 +510,8 @@ export function openChat(
           if (!parsed.success) throw Error('参数无效')
           const target = delegations.list().find((d) => d.id === parsed.data.id)
           if (!target) return '找不到该委托，请先调用 list_delegations。'
-          const status = options.control!(parsed.data.id, parsed.data.action)
+          const status =
+            controlTask(parsed.data.id, parsed.data.action) ?? options.control!(parsed.data.id, parsed.data.action)
           const name = `「${target.terms.goal.slice(0, 40)}」`
           if (status === 202 || status === 204)
             return `已${controlLabels[parsed.data.action]}${name}。`
@@ -780,14 +782,14 @@ export function openChat(
       }
       const answer = String(db.prepare('SELECT answer FROM turns WHERE id=?').pluck().get(turn) ?? '')
       if (!error && !answer.trim()) error = '模型没有给出结果'
-      db.prepare(
-        `UPDATE turns SET state=? WHERE id=?`,
-      ).run(error ? 'interrupted' : 'done', turn)
       const stillOwned = db
         .prepare(
           "SELECT 1 FROM task_runs t JOIN delegations d ON d.id=t.delegation WHERE t.id=? AND t.state='running' AND t.attempts=? AND d.state='Active'",
         )
         .get(runId, run.attempts)
+      db.prepare(
+        `UPDATE turns SET state=? WHERE id=?`,
+      ).run(error || !stillOwned ? 'interrupted' : 'done', turn)
       if (!stillOwned) {
         db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE id=? AND state='running'").run(Date.now(), runId)
         return false
@@ -840,6 +842,52 @@ export function openChat(
     return false
   }
 
+  /** 控制对话建立的后台委托；不是这类委托时返回 null，交给研究控制处理。 */
+  function controlTask(
+    delegation: string,
+    action: 'pause' | 'resume' | 'cancel' | 'stop_future',
+    now = Date.now(),
+  ): 202 | 204 | 409 | null {
+    const row = db
+      .prepare('SELECT d.state AS state, s.plan AS plan, s.status AS status FROM delegations d JOIN schedules s ON s.delegation=d.id WHERE d.id=?')
+      .get(delegation) as { state: string; plan: string; status: string } | undefined
+    if (!row) return null
+    const plan = SchedulePlan.parse(JSON.parse(row.plan))
+    if (plan.purpose !== 'agent') return null
+    return db.transaction(() => {
+      if (action === 'pause') {
+        if (row.state === 'Paused') return 204
+        if (row.state !== 'Active') return 409
+        db.prepare("UPDATE delegations SET state='Paused' WHERE id=?").run(delegation)
+        db.prepare("UPDATE schedules SET status='paused' WHERE delegation=? AND status='active'").run(delegation)
+        db.prepare("UPDATE task_runs SET state='paused',retryAt=NULL WHERE delegation=? AND state IN ('queued','running','retry')").run(delegation)
+        return 202
+      }
+      if (action === 'resume') {
+        if (row.state === 'Active') return 204
+        if (row.state !== 'Paused') return 409
+        db.prepare("UPDATE delegations SET state='Active' WHERE id=?").run(delegation)
+        if (row.status === 'paused') {
+          if (plan.kind === 'at') db.prepare("UPDATE schedules SET status='active' WHERE delegation=?").run(delegation)
+          else
+            db.prepare("UPDATE schedules SET status='active',nextRun=? WHERE delegation=?").run(nextRunFor(plan, now, false), delegation)
+        }
+        db.prepare("UPDATE task_runs SET state='retry',retryAt=? WHERE delegation=? AND state='paused'").run(now, delegation)
+        return 202
+      }
+      if (row.state === 'Cancelled') return action === 'cancel' ? 204 : 409
+      if (action === 'cancel') {
+        db.prepare("UPDATE delegations SET state='Cancelled' WHERE id=?").run(delegation)
+        db.prepare("UPDATE schedules SET status='cancelled' WHERE delegation=?").run(delegation)
+        db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE delegation=? AND state IN ('queued','running','retry','paused')").run(now, delegation)
+        return 202
+      }
+      if (row.status === 'future_stopped') return 204
+      db.prepare("UPDATE schedules SET status='future_stopped' WHERE delegation=?").run(delegation)
+      return 202
+    }).immediate()
+  }
+
   /** 找回中断的执行：进程退出时仍在运行的记录转为待重试，到期的重试重新执行。 */
   async function recoverDelegations() {
     const orphaned = db
@@ -870,6 +918,7 @@ export function openChat(
   return {
     runDelegation,
     recoverDelegations,
+    controlTask,
     timeline,
     get(id: string) {
       const row = db.prepare('SELECT * FROM turns WHERE id=?').get(id)
@@ -881,8 +930,9 @@ export function openChat(
 
     retry(id: string) {
       const row = db.prepare('SELECT * FROM turns WHERE id=?').get(id) as
-        | { id: string; question: string; memoryDisabled: number }
+        | { id: string; question: string; memoryDisabled: number; kind: string }
         | undefined
+      if (row && row.kind !== 'chat') return 409
       const input = row
         ? Ask.safeParse({
             id: row.id,
