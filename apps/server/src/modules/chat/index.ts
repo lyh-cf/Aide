@@ -261,6 +261,7 @@ function systemPrompt(input: {
   memories: string[]
   tools: string[]
   now: number
+  background: boolean
 }) {
   const has = (tool: string) => input.tools.includes(tool)
   return [
@@ -276,17 +277,26 @@ function systemPrompt(input: {
     has('fetch_page')
       ? '- 读取网页（fetch_page）：打开公开链接阅读正文，搜索摘要不够时用它核实细节。'
       : '',
-    '- 查看、控制与修改委托（list_delegations、control_delegation、update_delegation）：回答“我有哪些任务”，按用户要求暂停、恢复、取消、停止后续执行，或修改委托的内容与执行时间。指向不明时先让用户选择。能否在对话中修改只看 list_delegations 返回的类型：类型为「后台委托」的都可以直接修改，不论主题是岗位、新闻还是别的；类型为源码研究、岗位匹配、版本追踪、来源观察的，约定要由用户在「我的委托」中修改并确认。删除委托也只能在「我的委托」中操作。',
+    input.background
+      ? '- 这是后台执行：用户不在场，只能使用本节列出的工具，不能新建、修改或控制委托，也不写入个人记忆。'
+      : '',
+    has('list_delegations')
+      ? '- 查看、控制与修改委托（list_delegations、control_delegation、update_delegation）：回答“我有哪些任务”，按用户要求暂停、恢复、取消、停止后续执行，或修改委托的内容与执行时间。指向不明时先让用户选择。能否在对话中修改只看 list_delegations 返回的类型：类型为「后台委托」的都可以直接修改，不论主题是岗位、新闻还是别的；类型为源码研究、岗位匹配、版本追踪、来源观察的，约定要由用户在「我的委托」中修改并确认。删除委托也只能在「我的委托」中操作。'
+      : '',
     has('remember')
       ? '- 个人记忆（remember、forget_memory）：用户明确说“记住……”或“忘掉……”时调用，原话要逐字引用。只有工具返回“已记住”或“已忘记”时，才能告诉用户已经记下或忘掉。'
-      : '- 本次是临时交流，不能写入或删除个人记忆。用户要求记住时，如实说明本次不会保存。',
+      : input.background
+        ? ''
+        : '- 本次是临时交流，不能写入或删除个人记忆。用户要求记住时，如实说明本次不会保存。',
     has('search_history')
       ? '- 查找历史（search_history）：用户问之前、上次、当时讨论或决定过什么时先检索再回答，区分“讨论过”和“最终决定”，没有证据就说没有记录。'
       : '',
     has('read_material')
       ? '- 个人资料（list_materials、read_material）：读取用户在「设置 → 个人资料」中保存并允许外部模型处理的资料（例如简历、笔记）。任务与用户本人背景有关时先查看有哪些资料，只按资料标注的用途使用。'
       : '',
-    '- 起草专用委托（draft_delegation）：逐条核对源码的研究报告、结合简历的持续岗位匹配、基于研究报告的版本追踪，这三类由你起草，用户在回答下方的草稿里确认后才执行。用户的请求属于这三类时直接起草，不要让用户自己去别处创建，也不要用 create_delegation 代替。',
+    has('draft_delegation')
+      ? '- 起草专用委托（draft_delegation）：逐条核对源码的研究报告、结合简历的持续岗位匹配、基于研究报告的版本追踪，这三类由你起草，用户在回答下方的草稿里确认后才执行。用户的请求属于这三类时直接起草，不要让用户自己去别处创建，也不要用 create_delegation 代替。'
+      : '',
     '## 边界',
     '- 结果只能投递到 Aide 站内，不能发邮件、微信、飞书或短信。',
     '- 不登录任何网站，不绕过验证码或反爬；需要登录的平台只能通过搜索引擎收录的公开页面获取信息，要说明覆盖不完整。',
@@ -453,6 +463,8 @@ export function openChat(
         memories: recalled.map((item) => `id=${item.id}｜${item.scope === 'global' ? '长期' : item.scope === 'delegation' ? '委托' : '当前交流'}｜${item.text}`),
         tools: tools.map((tool) => tool.name),
         now: Date.now(),
+        // 只有后台执行使用 task 限额
+        background: limits === LIMITS.task,
       }),
       history,
       prompt,
