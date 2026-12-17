@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { JobMatches, JobProfile, Materials, ObservationOverview } from '@aide/contracts'
+import { JobMatches, Materials, ObservationOverview } from '@aide/contracts'
 import { formatTime } from './time.js'
 
 export function JobPanel({ delegation }: { delegation: string }) {
@@ -25,13 +25,6 @@ export function JobPanel({ delegation }: { delegation: string }) {
       ObservationOverview.parse(
         await (await fetch('/api/private/observations/' + delegation)).json(),
       ),
-  })
-  const current = useQuery({
-    queryKey: ['jobs', delegation, 'profile'],
-    queryFn: async () => {
-      const response = await fetch('/api/private/jobs/' + delegation + '/profile')
-      return response.ok ? JobProfile.parse(await response.json()) : null
-    },
   })
   const materials = useQuery({
     queryKey: ['materials'],
@@ -84,16 +77,8 @@ export function JobPanel({ delegation }: { delegation: string }) {
         )}
         {note && <span role="status">{note}</span>}
       </div>
-      <p className="muted-hint" aria-label="当前匹配条件">
-        {current.data
-          ? `当前匹配条件：简历「${current.data.materialName ?? '已删除'}」${
-              current.data.materialVersion ? '固定版本' : `当前版本 v${current.data.currentVersion ?? 0}`
-            } · 城市 ${current.data.cities.join('/') || '不限'} · 方向 ${current.data.directions.join('/') || '不限'}`
-          : '尚未配置匹配条件：请选择简历版本并保存，否则只检查来源、不产生匹配。'}
-      </p>
       {sources.length > 0 && (materials.data?.length ?? 0) > 0 && (
         <form
-          key={current.data ? 'configured' : 'empty'}
           className="compact-form"
           onSubmit={async (event) => {
             event.preventDefault()
@@ -122,7 +107,7 @@ export function JobPanel({ delegation }: { delegation: string }) {
           <div className="form-grid-2">
             <label>
               岗位来源
-              <select name="source" defaultValue={current.data?.source}>
+              <select name="source">
                 {sources.map((source) => (
                   <option key={source.id} value={source.id}>
                     {source.label}
@@ -132,7 +117,7 @@ export function JobPanel({ delegation }: { delegation: string }) {
             </label>
             <label>
               简历版本
-              <select name="material" defaultValue={current.data?.material}>
+              <select name="material">
                 {materials.data?.map((material) => (
                   <option key={material.id} value={material.id}>
                     {material.name} · v{material.current?.version ?? 0}
@@ -144,11 +129,11 @@ export function JobPanel({ delegation }: { delegation: string }) {
           <div className="form-grid-2">
             <label>
               岗位城市
-              <input name="cities" placeholder="上海,杭州" defaultValue={current.data?.cities.join(',')} />
+              <input name="cities" placeholder="上海,杭州" />
             </label>
             <label>
               岗位方向
-              <input name="directions" placeholder="Agent,TypeScript" defaultValue={current.data?.directions.join(',')} />
+              <input name="directions" placeholder="Agent,TypeScript" />
             </label>
           </div>
           <div className="form-actions">

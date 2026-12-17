@@ -256,12 +256,6 @@ export const SearchInfo = z.object({
   configured: z.boolean(),
 })
 
-// 可作为岗位方向的英文词；岗位草稿识别公司名时跳过这些词，岗位匹配只把这些词当作方向
-export const jobDirectionWords: ReadonlySet<string> = new Set([
-  'agent', 'agents', 'ai', 'llm', 'ml', 'nlp', 'typescript', 'javascript', 'node', 'python', 'go', 'golang',
-  'rust', 'java', 'kotlin', 'swift', 'backend', 'frontend', 'fullstack', 'infra', 'infrastructure', 'platform',
-  'data', 'security', 'devops', 'sre', 'mobile', 'ios', 'android', 'research', 'runtime', 'compiler', 'database',
-])
 export function normalizeObservationUrl(
   kind: 'jobs' | 'releases',
   raw: string,
@@ -400,16 +394,6 @@ export const JobProfileInput = z.object({
   cities: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
   directions: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
 })
-export const JobProfile = z.object({
-  source: z.uuid(),
-  material: z.uuid(),
-  materialName: z.string().nullable(),
-  // null 表示始终使用简历的当前版本
-  materialVersion: z.uuid().nullable(),
-  currentVersion: z.number().int().nullable(),
-  cities: z.array(z.string()),
-  directions: z.array(z.string()),
-})
 export const JobMatch = z.object({
   id: z.uuid(),
   delegation: z.uuid(),
@@ -489,8 +473,6 @@ export const Delegation = z.object({
   runState: z.string().nullable(),
   futureStopped: z.boolean(),
   schedule: ScheduleState.nullable(),
-  // 草稿确认时建议的运行计划；岗位草稿为每天 09:00 检查岗位来源
-  suggestedPlan: SchedulePlan.nullable().default(null),
   revisions: z.array(AgreementVersion),
   pending: PendingRevision.nullable(),
   usage: z

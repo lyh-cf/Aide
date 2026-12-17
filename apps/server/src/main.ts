@@ -208,33 +208,10 @@ app.post('/api/private/delegations/:id/confirm', async (c) => {
   const plan = raw?.plan === undefined ? undefined : SchedulePlan.safeParse(raw.plan)
   if (!terms.success || (plan && !plan.success))
     return c.body(null, 400)
-  const status = delegations.confirm(c.req.param('id'), terms.data, plan?.data)
-  // 岗位委托确认时按“项目与版本”中的企业标识或招聘地址建立岗位来源
-  if (
-    status === 204 &&
-    plan?.data?.purpose === 'jobs' &&
-    terms.data.source &&
-    !observations.overview(c.req.param('id')).sources.length
-  ) {
-    const delegation = c.req.param('id')
-    const source = observations.configure({
-      delegation,
-      kind: 'jobs',
-      url: terms.data.source,
-      label: terms.data.source + ' 岗位',
-      firstBehavior: 'baseline',
-      notifyPolicy: 'manual',
-    })
-    // 按原话配置匹配条件并立即做第一次检查，不必等到第一个计划时刻
-    if (source) {
-      jobs.autoConfigure(delegation, terms.data.goal, source)
-      void observations
-        .checkDelegation(delegation)
-        .then(() => jobs.evaluate(delegation))
-        .catch(() => console.error('岗位首次检查失败'))
-    }
-  }
-  return c.body(null, status)
+  return c.body(
+    null,
+    delegations.confirm(c.req.param('id'), terms.data, plan?.data),
+  )
 })
 app.post('/api/private/delegations/:id/save', async (c) => {
   const terms = Terms.safeParse(await c.req.json().catch(() => null))

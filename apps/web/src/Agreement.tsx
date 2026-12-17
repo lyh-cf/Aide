@@ -539,7 +539,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
         <p className="muted-hint">
           执行时可读取「设置 → 个人资料」中允许外部模型处理的资料，并可联网搜索和读取公开网页。
         </p>
-      ) : item.schedule?.purpose === 'jobs' ? null : (
+      ) : (
         <Access delegation={item.id} />
       )}
       {item.schedule && (
@@ -593,7 +593,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
 
 function DraftAgreement({ item }: { item: typeof Delegation._output }) {
   const [terms, setTerms] = useState(item.terms)
-  const [plan, setPlan] = useState(() => item.suggestedPlan ?? defaultSchedule())
+  const [plan, setPlan] = useState(() => defaultSchedule())
   const client = useQueryClient()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)

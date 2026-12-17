@@ -357,3 +357,37 @@ test('删除取消后的委托会清理委托资料引用与运行快照，但�
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('确认时计划用途不是研究，不创建研究 Run，也不产生“需要资料授权”的待办', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-delegation-plan-'))
+  const db = openDatabase(home)
+  try {
+    const tasks = openDelegations(db)
+    for (const [question, purpose] of [
+      ['请研究源码，区分 SDK 与应用', 'research'],
+      ['请研究源码里的上下文压缩，区分 SDK 与应用', 'observe'],
+    ] as const) {
+      const origin = randomUUID()
+      tasks.propose({ id: origin, question })
+      const draft = tasks.list().find((item) => item.origin === origin)!
+      const plan = {
+        purpose,
+        kind: 'once',
+        timezone: 'Asia/Shanghai',
+        at: null,
+        everyMs: null,
+        timeOfDay: null,
+        weekdays: null,
+        expiresAt: null,
+        firstBehavior: 'baseline',
+      } as const
+      expect(tasks.confirm(draft.id, { ...draft.terms, source: 'fixture@1' }, plan)).toBe(204)
+      expect(db.prepare('SELECT count(*) FROM runs WHERE delegation=?').pluck().get(draft.id)).toBe(
+        purpose === 'research' ? 1 : 0,
+      )
+    }
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
