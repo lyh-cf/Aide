@@ -41,14 +41,13 @@ export function Memories() {
     queryFn: async () =>
       Timeline.parse(await (await fetch('/api/private/chat')).json()),
   })
+  const activeDelegations = (delegations.data ?? []).filter(
+    (d) => d.state === 'Active' || d.state === 'Paused',
+  )
 
   const [text, setText] = useState('')
-  const [quote, setQuote] = useState('')
-  const [scope, setScope] = useState<'' | 'global' | 'delegation' | 'exchange'>(
-    '',
-  )
+  // 留空表示长期记忆；选了委托则只用于那项委托
   const [delegationId, setDelegationId] = useState('')
-  const [exchangeId, setExchangeId] = useState('')
   const [note, setNote] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
   const [impact, setImpact] = useState<
@@ -101,25 +100,21 @@ export function Memories() {
         className="settings-card"
         onSubmit={async (e) => {
           e.preventDefault()
-          const chosenScope = scope || undefined
+          const content = text.trim()
           const response = await fetch('/api/private/memories/consider', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              text: text.trim(),
-              quote: quote.trim(),
+              text: content,
+              quote: content,
               source: 'user',
-              scope: chosenScope,
-              delegation:
-                chosenScope === 'delegation' ? delegationId.trim() : undefined,
-              exchange:
-                chosenScope === 'exchange' ? exchangeId.trim() : undefined,
+              scope: delegationId ? 'delegation' : 'global',
+              delegation: delegationId || undefined,
             }),
           }).catch(() => null)
           const result = response?.ok ? await response.json() : null
           if (result?.status === 'stored') {
             setText('')
-            setQuote('')
             setNote('已记住')
           } else {
             setNote(result?.reason ?? '保存失败')
@@ -130,11 +125,11 @@ export function Memories() {
         <div>
           <h2>个人记忆</h2>
           <span className="card-desc">
-            只有用户明确陈述才能形成记忆；一次拒绝、点击、他人简历和模型建议不会自动成为长期偏好。遗忘会阻止后续使用与自动重建；删除按范围清除当前存储的记忆原文。
+            这里的内容会作为背景，参与以后的对话和后台委托。你在对话里说“记住……”也会记到这里；顺带提到的事，会先问你要不要记。遗忘后不再使用，彻底删除会清除原文。
           </span>
         </div>
 
-        <div className="form-grid-2">
+        <div className={activeDelegations.length ? 'form-grid-2' : undefined}>
           <label>
             记忆内容
             <input
@@ -142,98 +137,24 @@ export function Memories() {
               required
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="如：偏好上海的 Agent 工程岗位"
+              placeholder="如：我住在杭州，周末常带女儿出去玩"
             />
           </label>
-          <label>
-            用户原话
-            <input
-              name="quote"
-              required
-              value={quote}
-              onChange={(e) => setQuote(e.target.value)}
-              placeholder="如：以后我只找上海的 Agent 岗位"
-            />
-          </label>
-        </div>
-
-        <div
-          className={
-            scope === 'delegation' || scope === 'exchange'
-              ? 'form-grid-2'
-              : undefined
-          }
-        >
-          <label>
-            作用范围
-            <select
-              name="scope"
-              value={scope}
-              onChange={(e) =>
-                setScope(
-                  e.target.value as '' | 'global' | 'delegation' | 'exchange',
-                )
-              }
-            >
-              <option value="">自动判断／不确定时确认</option>
-              <option value="global">长期</option>
-              <option value="delegation">当前委托</option>
-              <option value="exchange">当前交流</option>
-            </select>
-          </label>
-
-          {scope === 'delegation' && (
+          {activeDelegations.length > 0 && (
             <label>
-              委托 ID（仅委托范围）
-              {delegations.data && delegations.data.length > 0 ? (
-                <select
-                  name="delegation"
-                  value={delegationId}
-                  onChange={(e) => setDelegationId(e.target.value)}
-                >
-                  <option value="">请选择委托…</option>
-                  {delegations.data.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {(d.terms.source || d.terms.goal.slice(0, 32)) +
-                        ` (${d.id.slice(0, 8)})`}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  name="delegation"
-                  value={delegationId}
-                  onChange={(e) => setDelegationId(e.target.value)}
-                  placeholder="输入目标委托 ID"
-                />
-              )}
-            </label>
-          )}
-
-          {scope === 'exchange' && (
-            <label>
-              交流 ID（仅当前交流）
-              {timeline.data && timeline.data.length > 0 ? (
-                <select
-                  name="exchange"
-                  value={exchangeId}
-                  onChange={(e) => setExchangeId(e.target.value)}
-                >
-                  <option value="">请选择对话消息…</option>
-                  {timeline.data.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.question.slice(0, 36) + ` (${t.id.slice(0, 8)})`}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  name="exchange"
-                  value={exchangeId}
-                  onChange={(e) => setExchangeId(e.target.value)}
-                  placeholder="输入目标对话消息 ID"
-                />
-              )}
+              用于
+              <select
+                name="delegation"
+                value={delegationId}
+                onChange={(e) => setDelegationId(e.target.value)}
+              >
+                <option value="">所有对话和委托（长期）</option>
+                {activeDelegations.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    只用于委托「{d.terms.goal.slice(0, 32)}」
+                  </option>
+                ))}
+              </select>
             </label>
           )}
         </div>
@@ -252,7 +173,7 @@ export function Memories() {
         )}
 
         <div className="form-actions">
-          <button type="submit">请求记住</button>
+          <button type="submit">记住</button>
         </div>
       </form>
 
@@ -289,7 +210,7 @@ export function Memories() {
             </small>
           </div>
           <h3>{item.text}</h3>
-          <div>原话：{item.quote}</div>
+          {item.quote.trim() !== item.text.trim() && <div>原话：{item.quote}</div>}
           <small className="meta-line">
             {item.sourceTurn ? (
               turn ? (
@@ -330,15 +251,13 @@ export function Memories() {
               onSubmit={async (e) => {
                 e.preventDefault()
                 const fd = new FormData(e.currentTarget)
+                const corrected = String(fd.get('text') ?? '').trim()
                 const response = await fetch(
                   '/api/private/memories/' + item.id + '/supersede',
                   {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      text: fd.get('text'),
-                      quote: fd.get('quote'),
-                    }),
+                    body: JSON.stringify({ text: corrected, quote: corrected }),
                   },
                 ).catch(() => null)
                 setNote(
@@ -348,16 +267,10 @@ export function Memories() {
                 await refresh()
               }}
             >
-              <div className="form-grid-2">
-                <label>
-                  纠正后的记忆内容
-                  <input name="text" required defaultValue={item.text} />
-                </label>
-                <label>
-                  纠正依据的用户原话
-                  <input name="quote" required defaultValue={item.quote} />
-                </label>
-              </div>
+              <label>
+                纠正后的记忆内容
+                <input name="text" required defaultValue={item.text} />
+              </label>
               <div className="controls">
                 <button type="submit">保存纠正</button>
                 <button

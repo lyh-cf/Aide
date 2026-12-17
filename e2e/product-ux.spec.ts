@@ -191,16 +191,11 @@ test('工作台体验：未连接引导、快捷键发送与换行、Markdown �
     await expect(page.getByLabel('资料名称')).toHaveValue('')
     await expect(page.getByLabel('内容', { exact: true })).toHaveValue('')
 
-    // 个人记忆默认隐藏内部 ID 输入框，保存成功后自动清空表单
-    await expect(page.getByLabel('委托 ID（仅委托范围）')).toHaveCount(0)
-    await expect(page.getByLabel('交流 ID（仅当前交流）')).toHaveCount(0)
+    // 个人记忆只需填一句话，保存成功后自动清空表单
     await page.getByLabel('记忆内容').fill('偏好单进程模块化单体')
-    await page.getByLabel('用户原话').fill('优先采用单进程模块化单体')
-    await page.getByLabel('作用范围').selectOption('global')
-    await page.getByRole('button', { name: '请求记住' }).click()
+    await page.getByRole('button', { name: '记住', exact: true }).click()
     await expect(page.getByText('已记住')).toBeVisible()
     await expect(page.getByLabel('记忆内容')).toHaveValue('')
-    await expect(page.getByLabel('用户原话')).toHaveValue('')
 
     // 回到助手页：验证欢迎示例卡片、Shift+Enter 换行与 Enter 直接发送、Markdown 结构化渲染
     await page.getByRole('button', { name: '助手', exact: true }).click()

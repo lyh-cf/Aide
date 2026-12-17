@@ -715,9 +715,7 @@ async function driveMaterialsAndMemory(page, meta) {
 
   // Scoped memory lifecycle
   await page.getByLabel('记忆内容').fill('只关注上海自托管 Agent 岗位')
-  await page.getByLabel('用户原话').fill('以后我只关注上海自托管 Agent 岗位')
-  await page.getByLabel('作用范围').selectOption('global')
-  await page.getByRole('button', { name: '请求记住' }).click()
+  await page.getByRole('button', { name: '记住', exact: true }).click()
   await page.getByText('已记住').waitFor()
   if ((await page.getByLabel('记忆内容').inputValue()) !== '') {
     throw new Error('Memory form did not reset after save')
@@ -730,9 +728,6 @@ async function driveMaterialsAndMemory(page, meta) {
   await page
     .getByLabel('纠正后的记忆内容')
     .fill('关注上海与杭州自托管 Agent 岗位')
-  await page
-    .getByLabel('纠正依据的用户原话')
-    .fill('以后关注上海与杭州自托管 Agent 岗位')
   await page.getByRole('button', { name: '保存纠正' }).click()
   const corrected = page.getByRole('region', {
     name: '记忆 关注上海与杭州自托管 Agent 岗位',

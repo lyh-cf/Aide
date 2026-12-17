@@ -6,7 +6,7 @@
 
 - `material-import-and-reset` 通过「导入本地文本」自动回填名称、来源与内容（「用途」保持为空，必须由用户填写），点击「保存个人资料」后视口内展示成功反馈并清空表单。
 - `material-version-and-revoke` 在资料卡片中「更新为新版本」生成 `v2` 且保留 `v1`，「撤权此版本」立即生效；「引用方式」仅在「锁定历史版本」时展示固定版本选择框。
-- `memory-conditional-scope-and-reset` 默认隐藏内部 UUID 输入框，切换「作用范围」为委托或交流时动态展示可读下拉选择器；「请求记住」成功后自动清空表单。
+- `memory-conditional-scope-and-reset` 只需填一句记忆内容，默认长期；有生效中的委托时，可在「用于」里按委托名称选择只用于某项委托；「记住」成功后自动清空表单。
 - `memory-supersede-forget-delete` 支持「纠正」生成带历史有效期的新记录、「遗忘」写入抑制指纹，以及「彻底删除此范围」弹窗核验。
 
 ## How to get to it (user POV)

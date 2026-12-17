@@ -1,22 +1,24 @@
 import { test, expect } from '@playwright/test'
 import { start, setup } from './fixture.js'
 
-test('个人记忆保留原话和范围，可纠正、遗忘并按范围删除，模糊陈述要求确认', async ({ page }) => {
+test('在设置里只填一句话就能记住，默认长期；可纠正、遗忘并按范围删除', async ({ page }) => {
   const server = await start()
   try {
     await setup(page, server.address)
+    await expect(page.getByLabel('用户原话')).toHaveCount(0)
+    await expect(page.getByLabel('作用范围')).toHaveCount(0)
     await page.getByLabel('记忆内容').fill('偏好上海的 Agent 岗位')
-    await page.getByLabel('用户原话').fill('以后我只找上海的 Agent 岗位')
-    await page.getByLabel('作用范围').selectOption('global')
-    await page.getByRole('button', { name: '请求记住' }).click()
+    await page.getByRole('button', { name: '记住', exact: true }).click()
+    await expect(page.getByRole('status').filter({ hasText: '已记住' })).toBeVisible()
+    await expect(page.getByLabel('记忆内容')).toHaveValue('')
     const card = page.getByRole('region', { name: '记忆 偏好上海的 Agent 岗位' })
     await expect(card).toBeVisible()
-    await expect(card).toContainText('长期')
+    await expect(card).toContainText('长期 · 生效中')
     await expect(card).toContainText('在设置中添加')
-    await expect(card).toContainText('以后我只找上海的 Agent 岗位')
+    await expect(card).not.toContainText('原话')
     await card.getByRole('button', { name: '纠正' }).click()
+    await expect(page.getByLabel('纠正依据的用户原话')).toHaveCount(0)
     await page.getByLabel('纠正后的记忆内容').fill('偏好上海和杭州的 Agent 岗位')
-    await page.getByLabel('纠正依据的用户原话').fill('以后我只找上海和杭州的 Agent 岗位')
     await page.getByRole('button', { name: '保存纠正' }).click()
     await expect(card).toContainText('已取代')
     await expect(card).toContainText('已被「偏好上海和杭州的 Agent 岗位」取代')
@@ -45,17 +47,8 @@ test('个人记忆保留原话和范围，可纠正、遗忘并按范围删除�
     await expect(page.getByRole('status').filter({ hasText: '已永久删除 2 条长期记忆' })).toBeVisible()
     await expect(page.getByRole('region', { name: '记忆 偏好上海和杭州的 Agent 岗位' })).toHaveCount(0)
     await expect(card).toHaveCount(0)
-    await page.getByLabel('记忆内容').fill('不考虑外包')
-    await page.getByLabel('用户原话').fill('不要推荐外包')
-    await page.getByLabel('作用范围').selectOption('')
-    await page.getByRole('button', { name: '请求记住' }).click()
-    await expect(page.getByRole('status').filter({ hasText: '交流标识' })).toBeVisible()
-    await expect(page.getByRole('region', { name: '记忆 不考虑外包' })).toHaveCount(0)
-
     await page.getByLabel('记忆内容').fill('偏好上海和杭州的 Agent 岗位')
-    await page.getByLabel('用户原话').fill('以后我只找上海和杭州的 Agent 岗位')
-    await page.getByLabel('作用范围').selectOption('global')
-    await page.getByRole('button', { name: '请求记住' }).click()
+    await page.getByRole('button', { name: '记住', exact: true }).click()
     await expect(page.getByRole('region', { name: '记忆 偏好上海和杭州的 Agent 岗位' })).toContainText('长期 · 生效中')
   } finally {
     await server.stop()
