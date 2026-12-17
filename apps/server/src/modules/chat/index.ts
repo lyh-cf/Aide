@@ -452,7 +452,8 @@ export function openChat(
     id: string,
     prompt: string,
     history: { role: 'user' | 'assistant'; content: string }[],
-    memoryDisabled: boolean,
+    // 本轮可读取的记忆范围；临时交流为 null，不读取任何记忆
+    memoryScope: { exchange?: string; delegation?: string } | null,
     tools: ConverseTool[],
     limits: (typeof LIMITS)[keyof typeof LIMITS],
     signal?: AbortSignal,
@@ -461,10 +462,7 @@ export function openChat(
     const config = model.connection()
     if (!config) throw Error('模型未配置')
     const profile = getProfile?.() ?? null
-    const recalled =
-      memory && !memoryDisabled
-        ? memory.contextForModel({ exchange: id }).memories
-        : []
+    const recalled = memory && memoryScope ? memory.contextForModel(memoryScope).memories : []
     const activity: ActivityItem[] = []
     return converse({
       system: systemPrompt({
@@ -859,7 +857,7 @@ export function openChat(
         input.id,
         input.question,
         messages,
-        Boolean(history[index]?.memoryDisabled),
+        history[index]?.memoryDisabled ? null : { exchange: input.id },
         chatTools(input.id, Boolean(history[index]?.memoryDisabled)),
         LIMITS.chat,
         stop.signal,
@@ -978,7 +976,7 @@ export function openChat(
           turn,
           `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}${recap}`,
           [],
-          true,
+          { delegation: run.delegation },
           [...workTools(), notifyTool],
           LIMITS.task,
           undefined,

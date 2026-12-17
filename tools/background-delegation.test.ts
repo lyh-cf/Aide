@@ -13,6 +13,7 @@ import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openSearch } from '../apps/server/src/modules/search/index.js'
 import { openMaterials } from '../apps/server/src/modules/materials/index.js'
+import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openResources } from '../apps/server/src/modules/resources/index.js'
 import { openResearch } from '../apps/server/src/modules/research/index.js'
 
@@ -83,7 +84,8 @@ async function fixture(script: (prompt: string) => Step[]) {
   const delegations = openDelegations(db)
   const notifications = openNotifications(db)
   const materials = openMaterials(db, home)
-  const chat = openChat(db, account.model, delegations, undefined, undefined, undefined, {
+  const memory = openMemory(db)
+  const chat = openChat(db, account.model, delegations, memory, undefined, undefined, {
     search: openSearch(home),
     materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id) },
     notify: (input) => notifications.enqueue(input),
@@ -97,7 +99,7 @@ async function fixture(script: (prompt: string) => Step[]) {
     return id
   }
   return {
-    db, chat, delegations, materials, scheduler, clock, model, searches, origin, account, home,
+    db, chat, delegations, materials, memory, scheduler, clock, model, searches, origin, account, home,
     close() {
       if (previous === undefined) delete process.env.AIDE_SEARCH_BASE
       else process.env.AIDE_SEARCH_BASE = previous
@@ -228,6 +230,34 @@ test('周期委托由模型判断是否值得提醒：没有新内容的执行�
     ])
     const second = app.chat.timeline().filter((t) => t.kind === 'task')[1]!
     expect(second.activity).toEqual([{ tool: 'notify_user', label: '无需提醒：没有新变化', status: 'done' }])
+  } finally {
+    app.close()
+  }
+})
+
+test('后台执行使用用户的长期记忆与本委托的记忆，不带某次对话里的临时记忆，也不能写入记忆', async () => {
+  const app = await fixture(() => [{ answer: () => '已按偏好整理。' }])
+  try {
+    const created = app.delegations.createScheduled(
+      app.origin('每天早上整理 AI 新闻'),
+      terms('AI 早报', '汇总 AI 新闻'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    const say = (question: string) => app.origin(question)
+    const longTerm = say('以后给我的东西一律用中文，先给结论')
+    expect(app.memory.consider({ text: '输出用中文，先给结论', quote: '以后给我的东西一律用中文，先给结论', source: 'user', sourceTurn: longTerm, scope: 'global' }).status).toBe('stored')
+    const once = say('这次先别管格式')
+    expect(app.memory.consider({ text: '这次不限格式', quote: '这次先别管格式', source: 'user', sourceTurn: once, scope: 'exchange', exchange: once }).status).toBe('stored')
+    expect(app.memory.consider({ text: '早报只看开源模型', quote: '早报只看开源模型', source: 'user', scope: 'delegation', delegation: created.id }).status).toBe('stored')
+    app.clock.now = created.nextRun + 1000
+    await app.scheduler.tick()
+    const system = JSON.stringify(app.model.requests[0]!.messages[0])
+    expect(system).toContain('输出用中文，先给结论')
+    expect(system).toContain('早报只看开源模型')
+    expect(system).not.toContain('这次不限格式')
+    expect(app.model.requests[0]!.tools).not.toContain('remember')
+    expect(app.model.requests[0]!.tools).not.toContain('forget_memory')
   } finally {
     app.close()
   }
