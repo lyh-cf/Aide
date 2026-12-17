@@ -394,6 +394,16 @@ export const JobProfileInput = z.object({
   cities: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
   directions: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
 })
+export const JobProfile = z.object({
+  source: z.uuid(),
+  material: z.uuid(),
+  materialName: z.string().nullable(),
+  // null 表示始终使用简历的当前版本
+  materialVersion: z.uuid().nullable(),
+  currentVersion: z.number().int().nullable(),
+  cities: z.array(z.string()),
+  directions: z.array(z.string()),
+})
 export const JobMatch = z.object({
   id: z.uuid(),
   delegation: z.uuid(),

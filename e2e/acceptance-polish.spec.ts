@@ -154,8 +154,38 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
   mkdirSync(join(sampleDir, 'dist'), { recursive: true })
   writeFileSync(join(sampleDir, 'dist/app.js'), 'built()')
 
+  // 本地招聘接口，结构与 Greenhouse 公开接口相同，避免测试访问外网
+  const board = createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json')
+    res.end(
+      JSON.stringify({
+        jobs: [
+          {
+            id: 101,
+            title: 'Agent Platform Engineer',
+            location: { name: 'Shanghai, China' },
+            absolute_url: 'https://example.test/jobs/101',
+            content: 'Build TypeScript agent runtime with SQLite persistence.',
+          },
+          {
+            id: 102,
+            title: 'Agent Platform Engineer',
+            location: { name: 'Beijing, China' },
+            absolute_url: 'https://example.test/jobs/102',
+            content: 'Build TypeScript agent runtime.',
+          },
+        ],
+        meta: { total: 2 },
+      }),
+    )
+  })
+  board.listen(0, '127.0.0.1')
+  await once(board, 'listening')
+  const boardAddress = board.address()
+  if (!boardAddress || typeof boardAddress === 'string') throw Error()
+  const boardUrl = `http://127.0.0.1:${boardAddress.port}/v1/boards/example/jobs`
   // 故意不注入 AIDE_CALL_MAX_USD 与 AIDE_SOURCE_ROOT，模拟真实用户直接 npm start
-  const server = await start('0', {})
+  const server = await start('0', { AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1' })
   try {
     await page.setViewportSize({ width: 1280, height: 900 })
     await setup(page, server.address)
@@ -273,6 +303,7 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     await expect(jobDraftCard.getByLabel('项目与版本')).toHaveValue('stripe')
     await expect(jobDraftCard.getByLabel('运行用途')).toHaveValue('jobs')
     await expect(jobDraftCard.getByLabel('执行方式')).toHaveValue('calendar')
+    await jobDraftCard.getByLabel('项目与版本').fill(boardUrl)
     await jobDraftCard.getByRole('button', { name: '确认委托' }).click()
     const jobCard = page.locator('section.agreement').filter({ hasText: '结合我的简历，帮我持续关注 Stripe' })
     await expect(jobCard.getByText('约定已生效').first()).toBeVisible()
@@ -286,14 +317,22 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     const jobSources = (
       await (await page.request.get(server.address + '/api/private/observations/' + jobDelegation.id)).json()
     ).sources
-    expect(jobSources).toEqual([
-      expect.objectContaining({
-        kind: 'jobs',
-        label: 'stripe 岗位',
-        url: 'https://boards-api.greenhouse.io/v1/boards/stripe/jobs?content=true',
-      }),
-    ])
+    expect(jobSources).toEqual([expect.objectContaining({ kind: 'jobs', url: boardUrl })])
     await expect(jobCard.getByText('研究资料')).toHaveCount(0)
+    // 匹配条件按原话自动配置，并立即完成第一次检查与匹配
+    const profile = await (
+      await page.request.get(server.address + '/api/private/jobs/' + jobDelegation.id + '/profile')
+    ).json()
+    expect(profile).toMatchObject({
+      materialName: '个人脱敏简历',
+      materialVersion: null,
+      cities: ['上海', 'Shanghai'],
+      directions: ['Agent'],
+    })
+    await jobCard.getByText(/岗位匹配结果/).click()
+    await expect(jobCard.getByText(/岗位匹配结果（匹配 1 \/ 已评估 2）/)).toBeVisible({ timeout: 10000 })
+    await expect(jobCard.getByLabel('当前匹配条件')).toContainText('个人脱敏简历')
+    await expect(jobCard.getByLabel('当前匹配条件')).toContainText('上海/Shanghai')
 
     // 6. 普通对话带入个性化身份 + 零复选框自然语言历史决定自动回查
     await chatInput.fill('持久化和 Durable 路线应该怎么选？')
@@ -328,6 +367,8 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     await server.stop()
     mock.closeAllConnections()
     mock.close()
+    board.closeAllConnections()
+    board.close()
     rmSync(folderParent, { recursive: true, force: true })
   }
 })

@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { JobFeedbackInput, JobMatches, JobProfileInput } from '@aide/contracts'
+import { JobFeedbackInput, JobMatches, JobProfile, JobProfileInput } from '@aide/contracts'
 import type { JobService } from '../modules/jobs/index.js'
 
 export function jobRoutes(jobs: JobService) {
@@ -7,6 +7,10 @@ export function jobRoutes(jobs: JobService) {
   api.get('/:delegation', (c) =>
     c.json(JobMatches.parse(jobs.list(c.req.param('delegation'), c.req.query('all') === '1'))),
   )
+  api.get('/:delegation/profile', (c) => {
+    const view = jobs.profileView(c.req.param('delegation'))
+    return view ? c.json(JobProfile.parse(view)) : c.body(null, 404)
+  })
   api.post('/profile', async (c) => {
     const body = JobProfileInput.safeParse(await c.req.json().catch(() => null))
     if (!body.success) return c.body(null, 400)

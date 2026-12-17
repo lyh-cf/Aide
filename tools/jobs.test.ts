@@ -147,6 +147,41 @@ test('岗位匹配先过滤城市和方向，来源请求不含简历，保留�
   }
 })
 
+test('按委托原话自动配置匹配条件：选最近的简历资料，提取城市与方向词，不把公司名当方向，不覆盖已有条件', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-jobs-auto-'))
+  const db = openDatabase(home)
+  const materials = openMaterials(db, home)
+  const notifications = openNotifications(db)
+  const observations = openObservations(db, { notifications })
+  const jobs = openJobs(db, { materials, observations, notifications })
+  try {
+    const goal = '结合我的简历，帮我持续关注 Stripe 的上海 Agent 工程岗位'
+    const first = delegation(db)
+    const source = observations.configure({
+      delegation: first,
+      kind: 'jobs',
+      url: 'https://boards-api.greenhouse.io/v1/boards/stripe/jobs',
+      label: 'stripe 岗位',
+    })!
+    expect(jobs.autoConfigure(first, goal, source)).toBe(false)
+    materials.create({ name: '周报', text: '本周完成', source: '粘贴', purpose: '工作记录', allowModel: false })
+    materials.create({ name: '简历', text: 'TypeScript Agent', source: '粘贴', purpose: '求职', allowModel: false })
+    expect(jobs.autoConfigure(first, goal, source)).toBe(true)
+    expect(jobs.profileView(first)).toMatchObject({
+      materialName: '简历',
+      materialVersion: null,
+      cities: ['上海', 'Shanghai'],
+      directions: ['Agent'],
+    })
+    jobs.configure({ delegation: first, source, material: jobs.profile(first)!.material, cities: ['杭州'], directions: [] })
+    expect(jobs.autoConfigure(first, goal, source)).toBe(false)
+    expect(jobs.profileView(first)).toMatchObject({ cities: ['杭州'], directions: [] })
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('报告追踪只在关注词命中时通知，并可从通知幂等发起后续研究草稿', async () => {
   const mock = await scriptedServer((results, raw) => {
     if (raw.includes('只回答用户问题')) return undefined

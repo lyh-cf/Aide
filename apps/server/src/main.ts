@@ -215,15 +215,25 @@ app.post('/api/private/delegations/:id/confirm', async (c) => {
     plan?.data?.purpose === 'jobs' &&
     terms.data.source &&
     !observations.overview(c.req.param('id')).sources.length
-  )
-    observations.configure({
-      delegation: c.req.param('id'),
+  ) {
+    const delegation = c.req.param('id')
+    const source = observations.configure({
+      delegation,
       kind: 'jobs',
       url: terms.data.source,
       label: terms.data.source + ' 岗位',
       firstBehavior: 'baseline',
       notifyPolicy: 'manual',
     })
+    // 按原话配置匹配条件并立即做第一次检查，不必等到第一个计划时刻
+    if (source) {
+      jobs.autoConfigure(delegation, terms.data.goal, source)
+      void observations
+        .checkDelegation(delegation)
+        .then(() => jobs.evaluate(delegation))
+        .catch(() => console.error('岗位首次检查失败'))
+    }
+  }
   return c.body(null, status)
 })
 app.post('/api/private/delegations/:id/save', async (c) => {

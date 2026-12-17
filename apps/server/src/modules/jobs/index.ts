@@ -50,6 +50,29 @@ function features(text: string) {
   return set
 }
 
+// 委托原话里出现的城市；招聘来源多用英文地名，两种写法任一命中即可
+const CITIES: [string, string][] = [
+  ['上海', 'Shanghai'],
+  ['北京', 'Beijing'],
+  ['深圳', 'Shenzhen'],
+  ['杭州', 'Hangzhou'],
+  ['广州', 'Guangzhou'],
+  ['成都', 'Chengdu'],
+  ['南京', 'Nanjing'],
+  ['苏州', 'Suzhou'],
+  ['武汉', 'Wuhan'],
+  ['香港', 'Hong Kong'],
+  ['新加坡', 'Singapore'],
+  ['远程', 'Remote'],
+]
+
+// 可作为岗位方向的英文词；公司名等其他词不当作方向，以免滤掉全部岗位
+const DIRECTIONS = new Set([
+  'agent', 'agents', 'ai', 'llm', 'ml', 'nlp', 'typescript', 'javascript', 'node', 'python', 'go', 'golang',
+  'rust', 'java', 'kotlin', 'swift', 'backend', 'frontend', 'fullstack', 'infra', 'infrastructure', 'platform',
+  'data', 'security', 'devops', 'sre', 'mobile', 'ios', 'android', 'research', 'runtime', 'compiler', 'database',
+])
+
 export function openJobs(
   db: Database.Database,
   dependencies: {
@@ -94,6 +117,39 @@ export function openJobs(
       Date.now(),
     )
     return true
+  }
+
+  /** 按委托原话自动配置匹配条件：最近的简历资料、原话中的城市与方向词；已有条件时不覆盖。 */
+  function autoConfigure(delegation: string, goal: string, source: string) {
+    if (profile(delegation)) return false
+    const usable = materials.list().filter((item) => item.current && !item.current.revoked)
+    const resume =
+      usable
+        .filter((item) => /简历|求职|resume|\bcv\b/i.test(`${item.name} ${item.current!.purpose}`))
+        .sort((a, b) => b.current!.created - a.current!.created)[0] ??
+      (usable.length === 1 ? usable[0] : undefined)
+    if (!resume) return false
+    const lower = goal.toLowerCase()
+    const cities = CITIES.filter(([zh, en]) => goal.includes(zh) || lower.includes(en.toLowerCase())).flat()
+    const directions = [
+      ...new Set((goal.match(/[A-Za-z][A-Za-z0-9+#]{1,30}/g) ?? []).filter((word) => DIRECTIONS.has(word.toLowerCase()))),
+    ].slice(0, 5)
+    return configure({ delegation, source, material: resume.id, materialVersion: null, cities, directions })
+  }
+
+  function profileView(delegation: string) {
+    const row = profile(delegation)
+    if (!row) return null
+    const material = materials.list().find((item) => item.id === row.material)
+    return {
+      source: row.source,
+      material: row.material,
+      materialName: material?.name ?? null,
+      materialVersion: row.materialVersion,
+      currentVersion: material?.current?.version ?? null,
+      cities: JSON.parse(row.cities) as string[],
+      directions: JSON.parse(row.directions) as string[],
+    }
   }
 
   function materialFor(row: ProfileRow) {
@@ -286,6 +342,6 @@ export function openJobs(
     return true
   }
 
-  return { configure, evaluate, list, reject, profile }
+  return { configure, autoConfigure, profileView, evaluate, list, reject, profile }
 }
 export type JobService = ReturnType<typeof openJobs>
