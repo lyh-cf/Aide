@@ -473,6 +473,8 @@ export const Delegation = z.object({
   runState: z.string().nullable(),
   futureStopped: z.boolean(),
   schedule: ScheduleState.nullable(),
+  // 草稿确认时建议的运行计划；岗位草稿为每天 09:00 检查岗位来源
+  suggestedPlan: SchedulePlan.nullable().default(null),
   revisions: z.array(AgreementVersion),
   pending: PendingRevision.nullable(),
   usage: z

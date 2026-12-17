@@ -208,10 +208,23 @@ app.post('/api/private/delegations/:id/confirm', async (c) => {
   const plan = raw?.plan === undefined ? undefined : SchedulePlan.safeParse(raw.plan)
   if (!terms.success || (plan && !plan.success))
     return c.body(null, 400)
-  return c.body(
-    null,
-    delegations.confirm(c.req.param('id'), terms.data, plan?.data),
+  const status = delegations.confirm(c.req.param('id'), terms.data, plan?.data)
+  // 岗位委托确认时按“项目与版本”中的企业标识或招聘地址建立岗位来源
+  if (
+    status === 204 &&
+    plan?.data?.purpose === 'jobs' &&
+    terms.data.source &&
+    !observations.overview(c.req.param('id')).sources.length
   )
+    observations.configure({
+      delegation: c.req.param('id'),
+      kind: 'jobs',
+      url: terms.data.source,
+      label: terms.data.source + ' 岗位',
+      firstBehavior: 'baseline',
+      notifyPolicy: 'manual',
+    })
+  return c.body(null, status)
 })
 app.post('/api/private/delegations/:id/save', async (c) => {
   const terms = Terms.safeParse(await c.req.json().catch(() => null))

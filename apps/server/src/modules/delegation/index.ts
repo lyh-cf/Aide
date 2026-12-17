@@ -48,6 +48,7 @@ export function openDelegations(db: Database.Database) {
       .map((raw) => {
         const row = raw as {
           id: string
+          state: string
           terms: string
           futureStopped: number
           scheduleStatus: string | null
@@ -106,6 +107,16 @@ export function openDelegations(db: Database.Database) {
           terms: current,
           futureStopped: !!row.futureStopped,
           schedule,
+          suggestedPlan:
+            row.state === 'Draft' && current.deliverable === draftTerms('jobs', '-', '').deliverable
+              ? SchedulePlan.parse({
+                  purpose: 'jobs',
+                  kind: 'calendar',
+                  timezone: 'Asia/Shanghai',
+                  timeOfDay: '09:00',
+                  firstBehavior: 'baseline',
+                })
+              : null,
           usage: usage.runs
             ? {
                 runs: usage.runs,
@@ -282,16 +293,17 @@ export function openDelegations(db: Database.Database) {
       `INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed)
        VALUES(?,1,?,?,?,NULL,0)
        ON CONFLICT(delegation) DO UPDATE SET
-         status=excluded.status,plan=excluded.plan,nextRun=excluded.nextRun,missed=0`,
+         revision=excluded.revision,status=excluded.status,plan=excluded.plan,nextRun=excluded.nextRun,missed=0`,
     ).run(
       id,
       plan ? 'active' : 'awaiting_access',
       JSON.stringify(storedPlan),
       nextRun,
     )
-    db.prepare(
-      'INSERT INTO runs(id,delegation,revision,created) VALUES(?,?,1,?)',
-    ).run(randomUUID(), id, Date.now())
+    if (storedPlan.purpose === 'research')
+      db.prepare(
+        'INSERT INTO runs(id,delegation,revision,created) VALUES(?,?,1,?)',
+      ).run(randomUUID(), id, Date.now())
     return 204
   })
   /** 对话中直接生效的定时委托：约定、计划一并提交，不创建研究 Run，用户可随时取消。 */

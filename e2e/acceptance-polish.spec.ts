@@ -271,6 +271,29 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     await expect(jobDraftCard).toBeVisible()
     await expect(jobDraftCard.getByLabel('交付物')).toHaveValue(/持续岗位匹配清单/)
     await expect(jobDraftCard.getByLabel('项目与版本')).toHaveValue('stripe')
+    await expect(jobDraftCard.getByLabel('运行用途')).toHaveValue('jobs')
+    await expect(jobDraftCard.getByLabel('执行方式')).toHaveValue('calendar')
+    await jobDraftCard.getByRole('button', { name: '确认委托' }).click()
+    const jobCard = page.locator('section.agreement').filter({ hasText: '结合我的简历，帮我持续关注 Stripe' })
+    await expect(jobCard.getByText('约定已生效').first()).toBeVisible()
+    const jobDelegation = (
+      await (await page.request.get(server.address + '/api/private/delegations')).json()
+    ).find((item: any) => item.terms.goal.includes('Stripe'))
+    expect(jobDelegation.schedule).toMatchObject({ purpose: 'jobs', kind: 'calendar', timeOfDay: '09:00', status: 'active' })
+    await page.waitForTimeout(1500)
+    const jobResearch = await page.request.get(server.address + '/api/private/research/' + jobDelegation.id)
+    expect(jobResearch.status()).toBe(404)
+    const jobSources = (
+      await (await page.request.get(server.address + '/api/private/observations/' + jobDelegation.id)).json()
+    ).sources
+    expect(jobSources).toEqual([
+      expect.objectContaining({
+        kind: 'jobs',
+        label: 'stripe 岗位',
+        url: 'https://boards-api.greenhouse.io/v1/boards/stripe/jobs?content=true',
+      }),
+    ])
+    await expect(jobCard.getByText('研究资料')).toHaveCount(0)
 
     // 6. 普通对话带入个性化身份 + 零复选框自然语言历史决定自动回查
     await chatInput.fill('持久化和 Durable 路线应该怎么选？')
