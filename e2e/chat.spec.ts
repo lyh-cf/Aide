@@ -268,3 +268,19 @@ test('回答中刷新，后续片段无需反复下载完整历史', async ({ pa
     await app.close()
   }
 })
+
+test('回答写完后可以一键复制原文，按钮短暂显示“已复制”', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const text = '王老师您好：\n\n孩子明天上午要去看牙，**请假半天**，下午正常到校。'
+  const app = await chat(page, (res) => chunk(res, text, true))
+  try {
+    await app.ask('帮我写一段请假消息')
+    await expect(page.getByText('请假半天')).toBeVisible()
+    await page.getByRole('button', { name: '复制回答' }).click()
+    await expect(page.getByRole('button', { name: '复制回答' })).toHaveText('已复制')
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(text)
+    await expect(page.getByRole('button', { name: '复制回答' })).toHaveText('复制', { timeout: 4000 })
+  } finally {
+    await app.close()
+  }
+})

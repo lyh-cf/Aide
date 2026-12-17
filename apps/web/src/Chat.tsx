@@ -766,6 +766,7 @@ export function Chat({
 
                 <div className="turn-footer-actions">
                   <div className="controls">
+                    {t.answer.trim() && t.state !== 'writing' && <CopyAnswer text={t.answer} />}
                     {t.state === 'done' && (
                       <button
                         type="button"
@@ -1301,6 +1302,30 @@ export function Chat({
 }
 
 type Activity = { label: string; status: 'running' | 'done' | 'error' }[]
+
+/** 复制一轮回答的原文（Markdown），复制后按钮短暂显示结果。 */
+function CopyAnswer({ text }: { text: string }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  useEffect(() => {
+    if (state === 'idle') return
+    const timer = setTimeout(() => setState('idle'), 2000)
+    return () => clearTimeout(timer)
+  }, [state])
+  return (
+    <button
+      type="button"
+      className="quiet btn-sm"
+      aria-label="复制回答"
+      onClick={() =>
+        navigator.clipboard
+          ?.writeText(text)
+          .then(() => setState('copied'), () => setState('failed')) ?? setState('failed')
+      }
+    >
+      {state === 'copied' ? '已复制' : state === 'failed' ? '复制失败' : '复制'}
+    </button>
+  )
+}
 
 function ToolChips({ activity }: { activity: Activity }) {
   return (
