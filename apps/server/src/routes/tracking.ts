@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { ReportTrack, ReportTrackInput, TrackingContinueResult } from '@aide/contracts'
+import { ReportTrack, ReportTrackCreated, ReportTrackInput, TrackingContinueResult } from '@aide/contracts'
 import type { TrackingService } from '../modules/tracking/index.js'
 
 export function trackingRoutes(tracking: TrackingService) {
@@ -7,8 +7,8 @@ export function trackingRoutes(tracking: TrackingService) {
   api.post('/', async (c) => {
     const body = ReportTrackInput.safeParse(await c.req.json().catch(() => null))
     if (!body.success) return c.body(null, 400)
-    const id = tracking.configure(body.data)
-    return id ? c.json({ id }, 201) : c.body(null, 422)
+    const created = tracking.configure(body.data)
+    return created ? c.json(ReportTrackCreated.parse(created), 201) : c.body(null, 422)
   })
   api.get('/:delegation', (c) => {
     const track = tracking.list(c.req.param('delegation'))

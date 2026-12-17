@@ -14,6 +14,7 @@ import { openJobs } from '../apps/server/src/modules/jobs/index.js'
 import { openResources } from '../apps/server/src/modules/resources/index.js'
 import { openResearch } from '../apps/server/src/modules/research/index.js'
 import { openTracking } from '../apps/server/src/modules/tracking/index.js'
+import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 
 function delegation(db: ReturnType<typeof openDatabase>) {
   const tasks = openDelegations(db)
@@ -163,7 +164,8 @@ test('报告追踪只在关注词命中时通知，并可从通知幂等发起�
   const research = openResearch(db, resources, account.model, tasks)
   const notifications = openNotifications(db)
   const observations = openObservations(db, { notifications })
-  const tracking = openTracking(db, { delegations: tasks, observations, notifications, research })
+  const scheduler = openScheduler(db)
+  const tracking = openTracking(db, { delegations: tasks, observations, notifications, research, configureSchedule: (id, plan) => scheduler.configure(id, plan) })
   let snapshot: FetchResult = { state: 'complete', items: [job('r1', 'Docs typo', '', 'normal release')] }
   const fetcher = async () => snapshot
   try {
@@ -197,13 +199,20 @@ test('报告追踪只在关注词命中时通知，并可从通知幂等发起�
       firstBehavior: 'baseline',
       notifyPolicy: 'manual',
     })
-    expect(tracking.configure({
+    const trackInput = {
       delegation: trackDelegation,
       reportDelegation: researchDraft.id,
       reportVersion: report.id,
       conclusion: '采用 Pi Core，删除旧缓存，保留轮次保存',
       keywords: ['breaking change'],
-    })).toBeTruthy()
+    }
+    expect(tracking.configure(trackInput)).toMatchObject({ schedule: 'daily' })
+    const plan = () =>
+      JSON.parse(String(db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(trackDelegation)))
+    expect(plan()).toMatchObject({ purpose: 'track', kind: 'calendar', timeOfDay: '09:00' })
+    scheduler.configure(trackDelegation, { ...plan(), timeOfDay: '21:30' })
+    expect(tracking.configure(trackInput)).toMatchObject({ schedule: 'kept' })
+    expect(plan()).toMatchObject({ purpose: 'track', timeOfDay: '21:30' })
     await observations.checkDelegation(trackDelegation, 1000, fetcher)
     expect(tracking.handlePending(trackDelegation, 1000)).toBe(0)
     expect(notifications.overview().pending).toBe(0)

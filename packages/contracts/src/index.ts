@@ -431,6 +431,11 @@ export const ReportTrack = z.object({
   keywords: z.array(z.string()),
   created: z.number().int(),
 })
+export const ReportTrackCreated = z.object({
+  id: z.uuid(),
+  // daily：已安排每天 09:00 检查来源；kept：沿用委托已有的计划
+  schedule: z.enum(['daily', 'kept']),
+})
 export const TrackingContinueResult = z.object({
   delegation: z.uuid(),
   origin: z.uuid(),

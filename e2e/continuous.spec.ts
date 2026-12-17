@@ -222,7 +222,17 @@ test('从报告结论建立追踪，收到重要更新后从通知发起后续�
     await page.getByLabel('需要守住的原结论').fill('采用 Pi Core')
     await page.getByLabel('关注词').fill('breaking change')
     await page.getByRole('button', { name: '以后影响这个设计再告诉我' }).click()
-    await expect(page.getByText('已建立报告影响追踪')).toBeVisible()
+    await expect(page.getByText(/已建立报告影响追踪.*每天 09:00/)).toBeVisible()
+    const tracked = (
+      await (await page.request.get(server.address + '/api/private/delegations')).json()
+    ).find((item: any) => item.id === reportDelegation)
+    expect(tracked.schedule).toMatchObject({
+      purpose: 'track',
+      kind: 'calendar',
+      timeOfDay: '09:00',
+      status: 'active',
+    })
+    expect(tracked.schedule.nextRun).toBeGreaterThan(Date.now())
 
     releases = [
       ...releases,

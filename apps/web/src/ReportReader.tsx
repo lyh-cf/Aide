@@ -8,6 +8,7 @@ import {
 } from '@aide/contracts'
 import Markdown from 'react-markdown'
 import './reader-ux.css'
+import { trackingScheduleText } from './TrackingPanel.js'
 import gfm from 'remark-gfm'
 
 const TOC_SECTIONS = ['用户陈述', '来源事实', '模型判断'] as const
@@ -697,7 +698,7 @@ export function ReportReader({
                     }
                     setTrackRepo('')
                     setTrackNote(
-                      '已绑定当前报告版本建立设计影响追踪；无关更新保持安静，命中关键变化时将通过站内通知提醒。',
+                      `已绑定当前报告版本建立设计影响追踪，${await trackingScheduleText(res)}；无关更新保持安静，命中关键变化时将通过站内通知提醒。`,
                     )
                     await Promise.all([
                       client.invalidateQueries({
@@ -706,6 +707,7 @@ export function ReportReader({
                       client.invalidateQueries({
                         queryKey: ['observations', delegation],
                       }),
+                      client.invalidateQueries({ queryKey: ['delegations'] }),
                     ])
                   } finally {
                     setTrackBusy(false)

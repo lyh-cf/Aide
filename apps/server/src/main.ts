@@ -150,6 +150,7 @@ const tracking = openTracking(db, {
   observations,
   notifications,
   research,
+  configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
 })
 app.route('/api/private/materials', materialRoutes(materials))
 app.route('/api/private/memories', memoryRoutes(memory))

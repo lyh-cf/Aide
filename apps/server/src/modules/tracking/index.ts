@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { ReportTrack, ReportTrackInput, TrackingContinueResult } from '@aide/contracts'
+import { ReportTrack, ReportTrackInput, SchedulePlan, TrackingContinueResult } from '@aide/contracts'
 import type { DelegationService } from '../delegation/index.js'
 import type { NotificationService } from '../notifications/index.js'
 import type { ObservationService } from '../observations/index.js'
@@ -31,9 +31,25 @@ export function openTracking(
     observations: ObservationService
     notifications: NotificationService
     research: ResearchService
+    configureSchedule: (delegation: string, plan: typeof SchedulePlan._output) => boolean
   },
 ) {
-  const { delegations, observations, notifications, research } = dependencies
+  const { delegations, observations, notifications, research, configureSchedule } = dependencies
+  // 委托只有默认的手动研究计划时，改为每天 09:00 检查来源，否则追踪永远不会自动检查
+  function ensureDailyCheck(delegation: string) {
+    const raw = db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(delegation)
+    const plan = raw ? SchedulePlan.safeParse(JSON.parse(String(raw))) : null
+    if (plan?.success && !(plan.data.purpose === 'research' && plan.data.kind === 'once'))
+      return 'kept' as const
+    const daily = SchedulePlan.parse({
+      purpose: 'track',
+      kind: 'calendar',
+      timezone: 'Asia/Shanghai',
+      timeOfDay: '09:00',
+      firstBehavior: 'baseline',
+    })
+    return configureSchedule(delegation, daily) ? ('daily' as const) : ('kept' as const)
+  }
   function row(delegation: string) {
     return db.prepare('SELECT * FROM report_tracks WHERE delegation=?').get(delegation) as
       | TrackRow
@@ -58,7 +74,7 @@ export function openTracking(
       JSON.stringify(input.keywords),
       Date.now(),
     )
-    return id
+    return { id, schedule: ensureDailyCheck(input.delegation) }
   }
 
   function list(delegation: string) {

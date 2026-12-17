@@ -1,6 +1,14 @@
 import React, { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ReportTrack, ResearchStatus } from '@aide/contracts'
+import { ReportTrack, ReportTrackCreated, ResearchStatus } from '@aide/contracts'
+
+/** 建立追踪后说明来源多久检查一次 */
+export async function trackingScheduleText(response: Response) {
+  const created = ReportTrackCreated.safeParse(await response.json().catch(() => null))
+  return created.success && created.data.schedule === 'daily'
+    ? '每天 09:00（Asia/Shanghai）自动检查来源'
+    : '按委托现有计划检查来源'
+}
 
 export function TrackingPanel({ delegation }: { delegation: string }) {
   const [note, setNote] = useState('')
@@ -49,9 +57,16 @@ export function TrackingPanel({ delegation }: { delegation: string }) {
                 .filter(Boolean),
             }),
           }).catch(() => null)
-          setNote(response?.ok ? '已建立报告影响追踪' : '建立追踪失败')
+          setNote(
+            response?.ok
+              ? `已建立报告影响追踪，${await trackingScheduleText(response)}`
+              : '建立追踪失败',
+          )
           if (response?.ok)
-            await client.invalidateQueries({ queryKey: ['tracking', delegation] })
+            await Promise.all([
+              client.invalidateQueries({ queryKey: ['tracking', delegation] }),
+              client.invalidateQueries({ queryKey: ['delegations'] }),
+            ])
         }}
       >
         <label>
