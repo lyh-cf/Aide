@@ -906,6 +906,22 @@ export function openChat(
       }
       if (!model.connection()) return settleFailure(runId, run, '模型未配置')
       const terms = Terms.parse(JSON.parse(row.terms))
+      // 周期委托每次执行都带上上次交付，模型据此判断哪些是新的，避免把同样的内容再报一遍
+      const previous = db
+        .prepare(
+          `SELECT t.scheduledAt AS at, u.answer AS answer FROM task_runs t JOIN turns u ON u.id=t.turn
+           WHERE t.delegation=? AND t.state='succeeded' AND t.id<>? ORDER BY t.rowid DESC LIMIT 1`,
+        )
+        .get(run.delegation, runId) as { at: number; answer: string } | undefined
+      const zone = (() => {
+        const plan = db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(run.delegation)
+        return typeof plan === 'string' ? SchedulePlan.parse(JSON.parse(plan)).timezone : 'Asia/Shanghai'
+      })()
+      const recap = previous?.answer.trim()
+        ? `\n上次交付（${new Date(previous.at).toLocaleString('zh-CN', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })} 那次执行，已经告诉用户）：\n${
+            previous.answer.length > 6000 ? previous.answer.slice(0, 6000) + '\n……（以下省略）' : previous.answer
+          }\n据此判断哪些是新的、避免重复；委托要求只报告新变化时以上次交付为基准，没有新变化就明确说明。`
+        : ''
       const turn = randomUUID()
       db.prepare(
         "INSERT INTO turns(id,question,state,kind,topic,created) SELECT ?,?,'writing','task',topic,? FROM current_topic",
@@ -916,7 +932,7 @@ export function openChat(
       try {
         delivered = await respond(
           turn,
-          `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}`,
+          `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}${recap}`,
           [],
           true,
           workTools(),

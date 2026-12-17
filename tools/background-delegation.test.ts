@@ -157,6 +157,38 @@ test('每天执行的委托：到点触发一次，结果写入时间线并只�
   }
 })
 
+test('周期委托的每次执行都能看到上次交付的内容与时间，第一次执行没有上次交付', async () => {
+  const app = await fixture((prompt) =>
+    prompt.includes('上次交付')
+      ? [{ answer: () => '与上次相比没有新变化。' }]
+      : [{ answer: () => '今日要点：A 发布 1.0，B 修复安全问题。' }],
+  )
+  try {
+    const created = app.delegations.createScheduled(
+      app.origin('每天早上看看 A 和 B 有没有新发布'),
+      terms('A 与 B 每日动态', '汇总 A 与 B 的新发布'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    app.clock.now = created.nextRun + 1000
+    await app.scheduler.tick()
+    app.clock.now = Date.parse('2026-12-18T01:00:01Z')
+    await app.scheduler.tick()
+    const firstPrompt = JSON.stringify(app.model.requests[0]!.messages)
+    const secondPrompt = JSON.stringify(app.model.requests.at(-1)!.messages)
+    expect(firstPrompt).not.toContain('上次交付')
+    expect(secondPrompt).toContain('上次交付')
+    expect(secondPrompt).toContain('今日要点：A 发布 1.0，B 修复安全问题。')
+    expect(secondPrompt).toContain('2026/12/17 09:00')
+    expect(app.chat.timeline().filter((t) => t.kind === 'task').map((t) => t.answer)).toEqual([
+      '今日要点：A 发布 1.0，B 修复安全问题。',
+      '与上次相比没有新变化。',
+    ])
+  } finally {
+    app.close()
+  }
+})
+
 test('立即执行的一次性委托：只读取允许外部模型处理的资料，执行一次后不再触发', async () => {
   let versionId = ''
   const app = await fixture(() => [
