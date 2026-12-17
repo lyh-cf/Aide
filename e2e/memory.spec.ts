@@ -20,6 +20,10 @@ test('在设置里只填一句话就能记住，默认长期；可纠正、遗�
     await expect(page.getByLabel('纠正依据的用户原话')).toHaveCount(0)
     await page.getByLabel('纠正后的记忆内容').fill('偏好上海和杭州的 Agent 岗位')
     await page.getByRole('button', { name: '保存纠正' }).click()
+    const history = page.getByRole('group', { name: '记忆历史' })
+    await expect(history.locator('summary')).toHaveText('历史：1 条已取代或已遗忘')
+    await expect(card).toBeHidden()
+    await history.locator('summary').click()
     await expect(card).toContainText('已取代')
     await expect(card).toContainText('已被「偏好上海和杭州的 Agent 岗位」取代')
     await expect(card).toContainText('至')
@@ -31,6 +35,7 @@ test('在设置里只填一句话就能记住，默认长期；可纠正、遗�
     }
 
     await corrected.getByRole('button', { name: '遗忘' }).click()
+    await expect(history.locator('summary')).toHaveText('历史：2 条已取代或已遗忘')
     await expect(corrected).toContainText('已遗忘')
     await corrected.getByRole('button', { name: '彻底删除此范围' }).click()
     const dialog = page.getByRole('dialog', { name: '删除记忆范围确认' })

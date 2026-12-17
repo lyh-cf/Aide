@@ -734,6 +734,8 @@ async function driveMaterialsAndMemory(page, meta) {
   })
   await corrected.waitFor()
   await corrected.getByRole('button', { name: '遗忘' }).click()
+  const history = page.getByRole('group', { name: '记忆历史' })
+  if (!(await history.evaluate((el) => el.open))) await history.locator('summary').click()
   await corrected.getByText(/已遗忘/).waitFor()
 
   const overflow = await assertNoHorizontalOverflow(

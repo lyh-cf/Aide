@@ -95,3 +95,15 @@
   color: var(--text-muted);
   overflow-wrap: anywhere;
 }
+.memory-history > summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-muted);
+  padding: 0.25rem 0;
+}
+.memory-history[open] > summary {
+  margin-bottom: 0.5rem;
+}
+.memory-history > .memory-card {
+  opacity: 0.85;
+}

@@ -94,6 +94,164 @@ export function Memories() {
     await refresh()
   }
 
+  const active = (data.data ?? []).filter((item) => item.status === 'active')
+  const history = (data.data ?? []).filter((item) => item.status !== 'active')
+
+  function memoryCard(item: (typeof MemoriesSchema._output)[number]) {
+    const turn = item.sourceTurn
+      ? timeline.data?.find((t) => t.id === item.sourceTurn)
+      : undefined
+    const previous = item.supersedes
+      ? data.data?.find((m) => m.id === item.supersedes)
+      : undefined
+    const next = data.data?.find((m) => m.supersedes === item.id)
+    const delegation =
+      item.scope === 'delegation'
+        ? delegations.data?.find((d) => d.id === item.scopeRef)
+        : undefined
+    return (
+    <section
+      key={item.id}
+      className="agreement memory-card"
+      aria-label={'记忆 ' + item.text}
+    >
+      <div className="card-header-row">
+        <small className="meta-line">
+          {item.scope === 'exchange'
+            ? '仅用于那次交流'
+            : delegation
+              ? `委托「${delegation.terms.goal}」`
+              : scopeLabel(item.scope)}{' '}
+          · {statusLabel[item.status]} · 有效自{' '}
+          {formatTime(item.validFrom)}
+          {item.validUntil
+            ? ' 至 ' + formatTime(item.validUntil)
+            : ''}
+        </small>
+      </div>
+      <h3>{item.text}</h3>
+      {item.quote.trim() !== item.text.trim() && <div>原话：{item.quote}</div>}
+      <small className="meta-line">
+        {item.sourceTurn ? (
+          turn ? (
+            <button
+              type="button"
+              className="btn-sm quiet"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent('aide:view', {
+                    detail: { view: '助手', origin: turn.id },
+                  }),
+                )
+              }
+            >
+              来自 {formatTime(turn.created)} 的对话
+            </button>
+          ) : (
+            '来自一段已不在时间线中的对话'
+          )
+        ) : item.supersedes ? (
+          '在设置中更正'
+        ) : (
+          '在设置中添加'
+        )}
+        {item.materialVersion ? ` · 资料版本 ${item.materialVersion}` : ''}
+      </small>
+      {item.supersedes && (
+        <small className="meta-line">
+          更正自「{previous?.text ?? '一条已删除的记忆'}」
+        </small>
+      )}
+      {next && (
+        <small className="meta-line">已被「{next.text}」取代</small>
+      )}
+      {editing === item.id ? (
+        <form
+          className="compact-form"
+          onSubmit={async (e) => {
+            e.preventDefault()
+            const fd = new FormData(e.currentTarget)
+            const corrected = String(fd.get('text') ?? '').trim()
+            const response = await fetch(
+              '/api/private/memories/' + item.id + '/supersede',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text: corrected, quote: corrected }),
+              },
+            ).catch(() => null)
+            setNote(
+              response?.ok ? '已纠正，旧版本保留历史时间' : '纠正失败',
+            )
+            if (response?.ok) setEditing(null)
+            await refresh()
+          }}
+        >
+          <label>
+            纠正后的记忆内容
+            <input name="text" required defaultValue={item.text} />
+          </label>
+          <div className="controls">
+            <button type="submit">保存纠正</button>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => setEditing(null)}
+            >
+              取消纠正
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div className="controls">
+          {item.status !== 'forgotten' && (
+            <>
+              {item.status === 'active' && (
+                <button
+                  type="button"
+                  className="quiet btn-sm"
+                  onClick={() => setEditing(item.id)}
+                >
+                  纠正
+                </button>
+              )}
+              <button
+                type="button"
+                className="quiet btn-sm"
+                onClick={async () => {
+                  const res = await fetch(
+                    '/api/private/memories/' + item.id + '/forget',
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: '{}',
+                    },
+                  )
+                  setNote(
+                    res.ok
+                      ? '已遗忘，不再用于后续上下文'
+                      : '遗忘失败',
+                  )
+                  await refresh()
+                }}
+              >
+                遗忘
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="quiet btn-sm"
+            onClick={() => void openDelete(item.scope, item.scopeRef)}
+          >
+            彻底删除此范围
+          </button>
+        </div>
+      )}
+    </section>
+    )
+  }
+
   return (
     <section className="settings-section">
       <form
@@ -177,160 +335,13 @@ export function Memories() {
         </div>
       </form>
 
-      {data.data?.map((item) => {
-        const turn = item.sourceTurn
-          ? timeline.data?.find((t) => t.id === item.sourceTurn)
-          : undefined
-        const previous = item.supersedes
-          ? data.data?.find((m) => m.id === item.supersedes)
-          : undefined
-        const next = data.data?.find((m) => m.supersedes === item.id)
-        const delegation =
-          item.scope === 'delegation'
-            ? delegations.data?.find((d) => d.id === item.scopeRef)
-            : undefined
-        return (
-        <section
-          key={item.id}
-          className="agreement memory-card"
-          aria-label={'记忆 ' + item.text}
-        >
-          <div className="card-header-row">
-            <small className="meta-line">
-              {item.scope === 'exchange'
-                ? '仅用于那次交流'
-                : delegation
-                  ? `委托「${delegation.terms.goal}」`
-                  : scopeLabel(item.scope)}{' '}
-              · {statusLabel[item.status]} · 有效自{' '}
-              {formatTime(item.validFrom)}
-              {item.validUntil
-                ? ' 至 ' + formatTime(item.validUntil)
-                : ''}
-            </small>
-          </div>
-          <h3>{item.text}</h3>
-          {item.quote.trim() !== item.text.trim() && <div>原话：{item.quote}</div>}
-          <small className="meta-line">
-            {item.sourceTurn ? (
-              turn ? (
-                <button
-                  type="button"
-                  className="btn-sm quiet"
-                  onClick={() =>
-                    window.dispatchEvent(
-                      new CustomEvent('aide:view', {
-                        detail: { view: '助手', origin: turn.id },
-                      }),
-                    )
-                  }
-                >
-                  来自 {formatTime(turn.created)} 的对话
-                </button>
-              ) : (
-                '来自一段已不在时间线中的对话'
-              )
-            ) : item.supersedes ? (
-              '在设置中更正'
-            ) : (
-              '在设置中添加'
-            )}
-            {item.materialVersion ? ` · 资料版本 ${item.materialVersion}` : ''}
-          </small>
-          {item.supersedes && (
-            <small className="meta-line">
-              更正自「{previous?.text ?? '一条已删除的记忆'}」
-            </small>
-          )}
-          {next && (
-            <small className="meta-line">已被「{next.text}」取代</small>
-          )}
-          {editing === item.id ? (
-            <form
-              className="compact-form"
-              onSubmit={async (e) => {
-                e.preventDefault()
-                const fd = new FormData(e.currentTarget)
-                const corrected = String(fd.get('text') ?? '').trim()
-                const response = await fetch(
-                  '/api/private/memories/' + item.id + '/supersede',
-                  {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: corrected, quote: corrected }),
-                  },
-                ).catch(() => null)
-                setNote(
-                  response?.ok ? '已纠正，旧版本保留历史时间' : '纠正失败',
-                )
-                if (response?.ok) setEditing(null)
-                await refresh()
-              }}
-            >
-              <label>
-                纠正后的记忆内容
-                <input name="text" required defaultValue={item.text} />
-              </label>
-              <div className="controls">
-                <button type="submit">保存纠正</button>
-                <button
-                  type="button"
-                  className="quiet"
-                  onClick={() => setEditing(null)}
-                >
-                  取消纠正
-                </button>
-              </div>
-            </form>
-          ) : (
-            <div className="controls">
-              {item.status !== 'forgotten' && (
-                <>
-                  {item.status === 'active' && (
-                    <button
-                      type="button"
-                      className="quiet btn-sm"
-                      onClick={() => setEditing(item.id)}
-                    >
-                      纠正
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="quiet btn-sm"
-                    onClick={async () => {
-                      const res = await fetch(
-                        '/api/private/memories/' + item.id + '/forget',
-                        {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: '{}',
-                        },
-                      )
-                      setNote(
-                        res.ok
-                          ? '已遗忘，不再用于后续上下文'
-                          : '遗忘失败',
-                      )
-                      await refresh()
-                    }}
-                  >
-                    遗忘
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                className="quiet btn-sm"
-                onClick={() => void openDelete(item.scope, item.scopeRef)}
-              >
-                彻底删除此范围
-              </button>
-            </div>
-          )}
-        </section>
-        )
-      })}
+      {active.map(memoryCard)}
+      {history.length > 0 && (
+        <details className="memory-history" aria-label="记忆历史">
+          <summary>历史：{history.length} 条已取代或已遗忘</summary>
+          {history.map(memoryCard)}
+        </details>
+      )}
 
       <dialog
         ref={dialog}
