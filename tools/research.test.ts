@@ -312,28 +312,64 @@ test('固定 Pi 版本用符号搜索查到应用与 SDK 的真实调用位置',
   }
 })
 
-test('同名文件来源不明确时不能覆盖证据路径或调用模型', async () => {
-  const f = await prepared('alpha', 1, false)
+test('应用与 SDK 两份目录都有 package.json 时，按目录名区分路径，各自读到自己的文件并能展开引用', async () => {
+  const sourceRoot = mkdtempSync(join(tmpdir(), 'aide-research-src-'))
+  for (const [name, text] of Object.entries({
+    'app/package.json': '{"name":"app","dependencies":{"sdk":"1.0.0"}}',
+    'app/src/main.ts': 'import { runAgentLoop } from "sdk"\nrunAgentLoop()',
+    'sdk/package.json': '{"name":"sdk","version":"1.0.0"}',
+    'sdk/dist/loop.js': 'export function runAgentLoop() { executeTool() }',
+  })) {
+    mkdirSync(join(sourceRoot, name, '..'), { recursive: true })
+    writeFileSync(join(sourceRoot, name), text)
+  }
+  const read = (path: string) => ({ name: 'read_source', args: { path, line: 1 } })
+  const mock = await scriptedServer((results) =>
+    [read('sdk/package.json'), read('app/src/main.ts'), read('sdk/dist/loop.js')][results.length],
+  )
+  mock.answer =
+    '研究草稿：应用调用 SDK 的研究循环。\n' +
+    '[应用] app/src/main.ts:2 runAgentLoop 应用调用研究循环\n' +
+    '[SDK] sdk/dist/loop.js:1 runAgentLoop SDK 在循环里执行工具'
+  vi.stubEnv('AIDE_MODEL_BASE', mock.base)
+  vi.stubEnv('AIDE_CALL_MAX_USD', '0.10')
+  vi.stubEnv('AIDE_SOURCE_ROOT', sourceRoot)
+  const f = fixture()
   try {
-    await f.resources.grant({
-      delegation: f.id,
-      scope: 'once',
-      model: true,
-      recipient: f.account.model.info(),
-      file: { name: 'sdk.ts', text: 'different' },
-    })
-    f.worker.ready(
-      f.id,
-      f.resources
-        .list(f.id)
-        .filter((g) => g.recipient)
-        .map((g) => g.id),
-    )
+    f.confirm()
+    await f.account.model.verify({ key: 'sample', model: 'test' }, () => true)
+    for (const directory of ['app', 'sdk'])
+      expect(
+        await f.resources.grant({
+          delegation: f.id,
+          scope: 'once',
+          model: true,
+          recipient: f.account.model.info(),
+          directory,
+        }),
+      ).not.toBe(false)
+    const grants = f.resources.list(f.id)
+    const grantOf = (label: string) => grants.find((g) => g.label === label)!.id
+    f.worker.ready(f.id, grants.map((g) => g.id))
     await f.worker.scan()
-    expect(f.mock.requests).toHaveLength(0)
-    expect(f.worker.status(f.id)?.gap).toMatch(/重名/)
+    const status = f.worker.status(f.id)!
+    expect(status.gap ?? '').not.toMatch(/重名/)
+    expect(mock.requests[0]).toContain('app/package.json')
+    expect(mock.requests[0]).toContain('sdk/package.json')
+    expect(mock.requests[1]).toContain('\\"name\\":\\"sdk\\"')
+    expect(status.evidence.map((e) => [e.path, e.grant])).toEqual([
+      ['sdk/package.json', grantOf('sdk')],
+      ['app/src/main.ts', grantOf('app')],
+      ['sdk/dist/loop.js', grantOf('sdk')],
+    ])
+    const version = f.worker.report(f.id)!.id
+    expect(f.worker.evidenceLine(f.id, version, 0)).toContain('2 runAgentLoop()')
+    expect(f.worker.evidenceLine(f.id, version, 1)).toContain('executeTool')
   } finally {
+    mock.close()
     f.close()
+    vi.unstubAllEnvs()
+    rmSync(sourceRoot, { recursive: true, force: true })
   }
 })
 

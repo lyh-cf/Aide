@@ -11,7 +11,9 @@ export type Rework = {
 
 export type Evidence = {
   grant: string
+  // 模型看到并引用的路径；与资料内原始文件名不同时，name 记录原始文件名
   path: string
+  name?: string
   digest: string
   line: number
   end: number

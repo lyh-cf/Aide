@@ -37,6 +37,36 @@ type ReportAnswer = {
   question: string
   answer: string
 }
+// 多份资料含同名文件时，给这些资料的全部文件加上资料名前缀，让模型看到的路径唯一且能对应回原资料
+function sourceIndex(grants: { id: string; label: string; names: string[] }[]) {
+  const owners = new Map<string, number>()
+  for (const g of grants)
+    for (const name of g.names) owners.set(name, (owners.get(name) ?? 0) + 1)
+  const shared = (g: (typeof grants)[number]) => g.names.some((n) => owners.get(n)! > 1)
+  const ordered = [...grants].sort(
+    (a, b) => Number(shared(a)) - Number(shared(b)) || a.id.localeCompare(b.id),
+  )
+  const files = new Map<string, { grant: string; name: string }>()
+  const used = new Set<string>()
+  for (const g of ordered) {
+    let prefix = ''
+    if (shared(g)) {
+      const base =
+        g.label
+          .replace(/ 等 \d+ 个文件$/, '')
+          .split('/')
+          .filter(Boolean)
+          .at(-1)
+          ?.replace(/[\s:`]+/g, '-') || '资料'
+      prefix = base + '/'
+      for (let i = 2; used.has(prefix) || g.names.some((n) => files.has(prefix + n)); i++)
+        prefix = `${base}-${i}/`
+      used.add(prefix)
+    }
+    for (const name of g.names) files.set(prefix + name, { grant: g.id, name })
+  }
+  return files
+}
 export function openResearch(
   db: Database.Database,
   resources: ResourceService,
@@ -240,13 +270,14 @@ export function openResearch(
   function resolveCitation(ref:Citation,evidence:Evidence[],delegation:string,run:string){
     const item=evidence.find(e=>e.path===ref.path && e.line<=ref.line && e.end>=ref.line)
     if(!item)return null
-    const line=resources.excerpt(item.grant,delegation,run,ref.path,item.digest,ref.line)
+    const name=item.name??item.path
+    const line=resources.excerpt(item.grant,delegation,run,name,item.digest,ref.line)
     if(!line?.includes(ref.symbol))return null
     const start=Math.max(item.line,ref.line-2)
     const end=Math.min(item.end,ref.line+2)
     const snippet:string[]=[]
     for(let ln=start;ln<=end;ln++){
-      const row=resources.excerpt(item.grant,delegation,run,ref.path,item.digest,ln)
+      const row=resources.excerpt(item.grant,delegation,run,name,item.digest,ln)
       if(row!==null)snippet.push(ln+' '+row)
     }
     return snippet.length?snippet.join('\n'):ref.line+' '+line
@@ -510,15 +541,13 @@ export function openResearch(
         } catch {}
       }
       debugLog({ phase: 'attempt-start' })
-      const files = new Map<string, string>()
-      for (const g of grants) {
-        const manifest = resources.forModel(g.id, use)
-        if (!manifest) block('资料授权已变化')
-        for (const file of manifest) {
-          if (files.has(file.name)) block('资料路径重名，请核对来源')
-          files.set(file.name, g.id)
-        }
-      }
+      const files = sourceIndex(
+        grants.map((g) => {
+          const manifest = resources.forModel(g.id, use)
+          if (!manifest) block('资料授权已变化')
+          return { id: g.id, label: g.label, names: manifest.map((f) => f.name) }
+        }),
+      )
       const raw = db
         .prepare(
           'SELECT terms FROM agreements WHERE delegation=? AND revision=?',
@@ -609,8 +638,8 @@ export function openResearch(
             return '接近单次读取上限，请停止检索并基于已读证据输出 Markdown 报告，注明未查范围与缺口。'
           reads++
           const hits: string[] = []
-          for (const [filePath, grant] of files.entries()) {
-            const file = resources.readForModel(grant, use, filePath)
+          for (const [filePath, source] of files.entries()) {
+            const file = resources.readForModel(source.grant, use, source.name)
             if (!file) continue
             const lines = file.text.split('\n')
             for (let idx = 0; idx < lines.length; idx++) {
@@ -633,9 +662,9 @@ export function openResearch(
             block('达到资料读取上限')
           }
           reads++
-          const grant = files.get(path)
-          const file = grant && resources.readForModel(grant, use, path)
-          if (!file || !Number.isSafeInteger(line) || line < 1)
+          const source = files.get(path)
+          const file = source && resources.readForModel(source.grant, use, source.name)
+          if (!source || !file || !Number.isSafeInteger(line) || line < 1)
             return '无法读取'
           if (query !== undefined) {
             if (!query.trim() || query.length > 200) return '关键词无效'
@@ -656,8 +685,9 @@ export function openResearch(
           }
           if (complete) {
             const evidence: Evidence = {
-              grant,
+              grant: source.grant,
               path,
+              ...(source.name === path ? {} : { name: source.name }),
               digest: file.digest,
               line,
               end: line + complete - 1,
