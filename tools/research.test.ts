@@ -224,6 +224,34 @@ test('只拿到锁文件不能作为完整研究，保留缺口', async () => {
   }
 })
 
+test('等待用户决定的研究不会被扫描自动重跑，选择“补充资料后继续”后才重新执行', async () => {
+  const f = await prepared('alpha', 1, false)
+  try {
+    for (const g of f.resources.list(f.id))
+      if (g.label !== 'package-lock.json') f.resources.revoke(g.id)
+    f.worker.ready(
+      f.id,
+      f.resources.list(f.id).map((g) => g.id),
+    )
+    await f.worker.scan()
+    const spent = f.mock.requests.length
+    expect(spent).toBeGreaterThan(0)
+    const waiting = f.worker.status(f.id)!
+    expect(waiting).toMatchObject({ state: 'waiting_for_input', gap: '缺少可核验的源码证据' })
+    for (let i = 0; i < 3; i++) await f.worker.scan()
+    expect(f.mock.requests).toHaveLength(spent)
+    expect(f.worker.status(f.id)).toMatchObject({
+      state: 'waiting_for_input',
+      decision: { id: waiting.decision!.id },
+    })
+    expect(f.worker.respondDecision(f.id, waiting.decision!.id, 'supply')).toBe(202)
+    await f.worker.scan()
+    expect(f.mock.requests.length).toBeGreaterThan(spent)
+  } finally {
+    f.close()
+  }
+})
+
 test('资料未备齐不推理，提交后仅使用当时选定的资料', async () => {
   const f = await prepared('alpha', 1, false)
   try {

@@ -513,7 +513,7 @@ export function openResearch(
     if (
       !db
         .prepare(
-          "UPDATE runs SET state='running',attempt=?,gap=NULL,retryAt=NULL WHERE id=? AND attempt IS NULL AND control IS NULL AND (state IN ('queued','waiting_for_input') OR (state='retry_scheduled' AND (retryAt IS NULL OR retryAt<=?)))",
+          "UPDATE runs SET state='running',attempt=?,gap=NULL,retryAt=NULL WHERE id=? AND attempt IS NULL AND control IS NULL AND (state='queued' OR (state='retry_scheduled' AND (retryAt IS NULL OR retryAt<=?)))",
         )
         .run(attempt, run.id, Date.now()).changes
     )
@@ -829,7 +829,7 @@ export function openResearch(
     }
     const rows = db
       .prepare(
-        "SELECT runs.* FROM runs JOIN delegations d ON d.id=runs.delegation AND d.revision=runs.revision WHERE d.state='Active' AND runs.attempt IS NULL AND (runs.state IN ('queued','waiting_for_input') OR (runs.state='retry_scheduled' AND (runs.retryAt IS NULL OR runs.retryAt<=?)))",
+        "SELECT runs.* FROM runs JOIN delegations d ON d.id=runs.delegation AND d.revision=runs.revision WHERE d.state='Active' AND runs.attempt IS NULL AND (runs.state='queued' OR (runs.state='retry_scheduled' AND (runs.retryAt IS NULL OR runs.retryAt<=?)))",
       )
       .all(Date.now()) as Row[]
     await Promise.all(rows.map(execute))
