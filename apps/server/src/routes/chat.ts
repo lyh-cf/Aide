@@ -1,7 +1,7 @@
 import { getCookie } from 'hono/cookie'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
-import { Ask } from '@aide/contracts'
+import { Ask, SuggestionAction } from '@aide/contracts'
 import type { Chat } from '../modules/chat/index.js'
 
 export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
@@ -18,6 +18,14 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
   })
   routes.post('/:id/retry', (c) => c.body(null, chat.retry(c.req.param('id'))))
   routes.post('/:id/stop', (c) => c.body(null, chat.stop(c.req.param('id'))))
+  routes.post('/:id/suggestions/:index', async (c) => {
+    const input = SuggestionAction.safeParse(await c.req.json().catch(() => null))
+    const index = Number(c.req.param('index'))
+    if (!input.success || !Number.isInteger(index) || index < 0) return c.body(null, 400)
+    const result = chat.resolveSuggestion(c.req.param('id'), index, input.data.action)
+    if (!result) return c.body(null, 409)
+    return c.json(result, result.status === 'stored' || result.status === 'dismissed' ? 200 : 422)
+  })
   routes.get('/:id/events', (c) =>
     streamSSE(c, async (stream) => {
       let last = ''

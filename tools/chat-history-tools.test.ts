@@ -295,6 +295,72 @@ test('明确要求记住时作用范围必填：模型没给范围就让它补�
   }
 })
 
+test('顺带提到的长期事实：模型用 suggest_memory 在回答下方建议记住，用户确认前不写入；确认后按原话写入，忽略后不写入', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('我是做后端的')
+      ? [
+          { tool: 'suggest_memory', args: { text: '用户是后端工程师，主要写 Go', quote: '我是做后端的，平时主要写 Go' } },
+          { tool: 'suggest_memory', args: { text: '用户喜欢读书', quote: '推荐两本书' } },
+          { answer: (r) => r.join('§') },
+        ]
+      : q.startsWith('我女儿')
+        ? [
+            { tool: 'suggest_memory', args: { text: '用户的女儿上小学一年级', quote: '女儿上一年级' } },
+            { tool: 'suggest_memory', args: { text: '用户的女儿上小学一年级', quote: '我女儿今年上小学一年级' } },
+            { answer: (r) => r.join('§') },
+          ]
+        : [{ answer: () => '好的' }],
+  )
+  try {
+    const turn = await app.say('我是做后端的，平时主要写 Go。推荐两本书')
+    const [first, second] = turn.answer.split('§')
+    expect(first).toContain('回答下方')
+    expect(second).toContain('只能建议一条')
+    expect(turn.suggestions).toEqual([{ text: '用户是后端工程师，主要写 Go', quote: '我是做后端的，平时主要写 Go', state: 'pending', memory: null }])
+    expect(app.memory.list()).toHaveLength(0)
+
+    const saved = app.chat.resolveSuggestion(turn.id, 0, 'save')
+    expect(saved).toMatchObject({ status: 'stored' })
+    const memory = app.memory.list()[0]!
+    expect(memory).toMatchObject({ scope: 'global', text: '用户是后端工程师，主要写 Go', sourceTurn: turn.id, status: 'active' })
+    expect(app.chat.get(turn.id)!.suggestions[0]).toMatchObject({ state: 'saved', memory: memory.id })
+    expect(app.chat.resolveSuggestion(turn.id, 0, 'save')).toBeNull()
+
+    const other = await app.say('我女儿今年上小学一年级，周末去哪')
+    expect(other.answer.split('§')[0]).toContain('逐字')
+    expect(app.chat.resolveSuggestion(other.id, 0, 'dismiss')).toMatchObject({ status: 'dismissed' })
+    expect(app.chat.get(other.id)!.suggestions[0]!.state).toBe('dismissed')
+    expect(app.memory.list()).toHaveLength(1)
+
+    const tools = app.requests.at(-1)!.tools
+    expect(tools).toContain('suggest_memory')
+    const id = randomUUID()
+    expect(app.chat.ask({ id, question: '我是做后端的，临时交流', memoryDisabled: true })).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(app.requests.at(-1)!.tools).not.toContain('suggest_memory')
+  } finally {
+    app.close()
+  }
+})
+
+test('已遗忘的事实不再被建议记住', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('我住在上海')
+      ? [{ tool: 'suggest_memory', args: { text: '我住在上海', quote: '我住在上海' } }, { answer: (r) => r[0]! }]
+      : [{ answer: () => '好的' }],
+  )
+  try {
+    const origin = await app.say('我以后长期住在上海')
+    const id = app.memory.consider({ text: '我住在上海', quote: '我以后长期住在上海', source: 'user', sourceTurn: origin.id }).memory!.id
+    app.memory.forget(id)
+    const turn = await app.say('我住在上海，附近有什么好吃的')
+    expect(turn.answer).toContain('忘记')
+    expect(turn.suggestions).toEqual([])
+  } finally {
+    app.close()
+  }
+})
+
 test('系统提示中的每条记忆带记下的日期，模型能据此换算记忆里的“上个月”这类相对时间', async () => {
   const app = await fixture(() => [{ answer: () => '好的' }])
   try {

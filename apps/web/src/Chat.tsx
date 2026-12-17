@@ -727,6 +727,20 @@ export function Chat({
                           }
                         />
                       )}
+                      {t.state === 'done' &&
+                        t.suggestions.map((s, index) =>
+                          s.state === 'dismissed' ? null : (
+                            <MemorySuggestion
+                              key={index}
+                              turnId={t.id}
+                              index={index}
+                              suggestion={s}
+                              onChanged={() =>
+                                client.invalidateQueries({ queryKey: ['chat'] })
+                              }
+                            />
+                          ),
+                        )}
                     </div>
                   </div>
                 )}
@@ -1243,6 +1257,62 @@ export function Chat({
         </form>
       </section>
     </div>
+  )
+}
+
+/** 模型建议记住的长期事实：用户点记住才写入个人记忆。 */
+function MemorySuggestion({
+  turnId,
+  index,
+  suggestion,
+  onChanged,
+}: {
+  turnId: string
+  index: number
+  suggestion: { text: string; state: 'pending' | 'saved' | 'dismissed' }
+  onChanged: () => Promise<unknown>
+}) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  async function act(action: 'save' | 'dismiss') {
+    setBusy(true)
+    const response = await fetch(
+      `/api/private/chat/${turnId}/suggestions/${index}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      },
+    ).catch(() => null)
+    setBusy(false)
+    if (response?.status === 401) return notifyExpiredSession()
+    if (!response?.ok) {
+      const body = await response?.json().catch(() => null)
+      return setError(body?.reason ? '没有记住：' + body.reason : '操作失败，请重试')
+    }
+    setError('')
+    await onChanged()
+  }
+  if (suggestion.state === 'saved')
+    return (
+      <aside className="clarify-box" aria-label="建议记住">
+        <small>已记住：{suggestion.text.replace(/[。.]$/, '')}。可在「设置 → 个人记忆」查看或修改。</small>
+      </aside>
+    )
+  return (
+    <aside className="clarify-box" aria-label="建议记住">
+      <small>要把这条记为长期记忆吗？以后的对话和委托都会参考它。</small>
+      <strong>{suggestion.text}</strong>
+      <div className="controls">
+        <button type="button" className="btn-sm" disabled={busy} onClick={() => void act('save')}>
+          记住
+        </button>
+        <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void act('dismiss')}>
+          不用
+        </button>
+      </div>
+      {error && <small role="alert">{error}</small>}
+    </aside>
   )
 }
 

@@ -393,9 +393,16 @@ export function openMemory(
   function rebuild(input: { delegation?: string; exchange?: string } = {}) {
     return contextForModel(input)
   }
+  // 已遗忘、已纠正或已删除的事实
+  function suppressed(text: string) {
+    return Boolean(
+      db.prepare('SELECT 1 FROM memory_suppressions WHERE fingerprint=?').get(fingerprint(text)),
+    )
+  }
   return {
     list,
     consider,
+    suppressed,
     supersede,
     forget,
     impact,

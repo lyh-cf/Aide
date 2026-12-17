@@ -259,6 +259,7 @@ test('后台执行使用用户的长期记忆与本委托的记忆，不带某�
     expect(system).not.toContain('这次不限格式')
     expect(app.model.requests[0]!.tools).not.toContain('remember')
     expect(app.model.requests[0]!.tools).not.toContain('forget_memory')
+    expect(app.model.requests[0]!.tools).not.toContain('suggest_memory')
   } finally {
     app.close()
   }

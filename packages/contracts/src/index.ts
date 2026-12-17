@@ -188,8 +188,23 @@ export const Turn = Ask.extend({
   created: z.coerce.number().int().default(0),
   history: HistoryResult.nullable().default(null),
   stopped: z.coerce.boolean().default(false),
+  // 模型建议记住、等待用户确认的长期事实
+  suggestions: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
+      z
+        .object({
+          text: z.string(),
+          quote: z.string(),
+          state: z.enum(['pending', 'saved', 'dismissed']),
+          memory: z.uuid().nullable(),
+        })
+        .array(),
+    )
+    .default([]),
 })
 export const Timeline = z.array(Turn)
+export const SuggestionAction = z.object({ action: z.enum(['save', 'dismiss']) })
 
 function validTimeZone(value: string) {
   try {

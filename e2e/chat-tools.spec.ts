@@ -55,6 +55,9 @@ async function scriptedModel() {
           },
         }
       else answer = '好的。' + results[0]
+    } else if (question.includes('我是做后端的') && tools.includes('suggest_memory')) {
+      if (!results.length) call = { name: 'suggest_memory', args: { text: '用户是后端工程师，主要写 Go', quote: '我是做后端的，平时主要写 Go' } }
+      else answer = '推荐《Go 语言设计与实现》。'
     } else if (question.includes('我对花生过敏') && tools.includes('remember')) {
       if (!results.length) call = { name: 'remember', args: { text: '对花生过敏', quote: '我对花生过敏', scope: 'global' } }
       else answer = results[0]!
@@ -200,6 +203,7 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
       'update_delegation',
       'draft_delegation',
       'search_history',
+      'suggest_memory',
       'remember',
       'forget_memory',
       'create_delegation',
@@ -280,6 +284,28 @@ test('对话中记住的事在设置里显示来源对话，点一下回到那�
     await card.getByRole('button', { name: /^来自 .+ 的对话$/ }).click()
     const turn = page.locator('article:focus, [id]:focus')
     await expect(turn).toContainText('记住，我对花生过敏')
+  } finally {
+    await app.close()
+  }
+})
+
+test('顺带提到的长期事实在回答下方建议记住：点「记住」写入个人记忆，点「不用」不写入', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.ask('我是做后端的，平时主要写 Go。推荐一本书')
+    const box = page.getByRole('complementary', { name: '建议记住' })
+    await expect(box).toContainText('用户是后端工程师，主要写 Go')
+    await box.getByRole('button', { name: '记住' }).click()
+    await expect(box).toContainText('已记住：用户是后端工程师，主要写 Go')
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(page.getByRole('region', { name: '记忆 用户是后端工程师，主要写 Go' })).toContainText('长期 · 生效中')
+
+    await app.ask('我是做后端的，平时主要写 Go。再推荐一本')
+    const second = page.getByRole('complementary', { name: '建议记住' }).filter({ hasText: '要把这条记为长期记忆吗' })
+    await second.getByRole('button', { name: '不用' }).click()
+    await expect(second).toHaveCount(0)
+    const memories = (await (await page.request.get(app.server.address + '/api/private/memories/all')).json()) as unknown[]
+    expect(memories).toHaveLength(1)
   } finally {
     await app.close()
   }

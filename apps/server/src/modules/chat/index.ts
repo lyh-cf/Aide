@@ -115,6 +115,7 @@ function activityLabel(tool: string, args: unknown) {
   if (tool === 'draft_delegation') return `起草委托：${String(value.goal ?? '').slice(0, 40)}`
   if (tool === 'remember') return `记住：${String(value.text ?? '').slice(0, 40)}`
   if (tool === 'forget_memory') return '忘记一条记忆'
+  if (tool === 'suggest_memory') return `建议记住：${String(value.text ?? '').slice(0, 40)}`
   if (tool === 'notify_user')
     return `${value.worth_notifying === false ? '无需提醒' : '需要提醒'}：${String(value.headline ?? '').slice(0, 40)}`
   return tool
@@ -287,7 +288,10 @@ function systemPrompt(input: {
       ? '- 查看、控制与修改委托（list_delegations、control_delegation、update_delegation）：回答“我有哪些任务”，按用户要求暂停、恢复、取消、停止后续执行，或修改委托的内容与执行时间。指向不明时先让用户选择。能否在对话中修改只看 list_delegations 返回的类型：类型为「后台委托」的都可以直接修改，不论主题是岗位、新闻还是别的；类型为源码研究、岗位匹配、版本追踪、来源观察的，约定要由用户在「我的委托」中修改并确认。删除委托也只能在「我的委托」中操作。'
       : '',
     has('remember')
-      ? '- 个人记忆（remember、forget_memory）：用户明确说“记住……”或“忘掉……”时调用，原话要逐字引用。只有工具返回“已记住”或“已忘记”时，才能告诉用户已经记下或忘掉。'
+      ? '- 个人记忆（remember、forget_memory）：用户明确说“记住……”或“忘掉……”时调用，原话要逐字引用。只有工具返回“已记住”或“已忘记”时，才能告诉用户已经记下或忘掉。' +
+        (has('suggest_memory')
+          ? '用户只是顺带提到关于自己、之后仍然成立的事实（职业、所在城市、家人、长期偏好），没有要求记住时，用 suggest_memory 在回答下方请用户确认，不要用 remember。'
+          : '')
       : input.background
         ? ''
         : '- 本次是临时交流，不能写入或删除个人记忆。用户要求记住时，如实说明本次不会保存。',
@@ -342,6 +346,11 @@ const RememberArgs = z.object({
 })
 
 const ForgetArgs = z.object({ id: z.string().uuid() })
+
+const SuggestArgs = z.object({
+  text: z.string().trim().min(1).max(2000),
+  quote: z.string().trim().min(1).max(4000),
+})
 
 const NotifyArgs = z.object({
   worth_notifying: z.boolean(),
@@ -727,6 +736,39 @@ export function openChat(
   function memoryTools(turn: string): ConverseTool[] {
     const store = memory!
     return [
+      {
+        name: 'suggest_memory',
+        label: '建议记住',
+        description:
+          '用户在本轮顺带说了关于他自己、之后仍然成立的事实或偏好（职业、所在城市、家人情况、长期偏好），但没有要求你记住时调用。不会直接写入：回答下方会出现一个按钮，由用户决定要不要记住。用户已经说了“记住”时用 remember；已有记忆里有的、一次性的要求、当下的情绪、别人的信息都不要建议。每轮最多一条。',
+        parameters: {
+          type: 'object',
+          properties: {
+            text: { type: 'string', description: '建议记住的内容，一句话' },
+            quote: { type: 'string', description: '逐字摘自用户本轮原话' },
+          },
+          required: ['text', 'quote'],
+        },
+        async execute(args) {
+          const parsed = SuggestArgs.safeParse(args)
+          if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+          const row = db.prepare('SELECT question,suggestions FROM turns WHERE id=?').get(turn) as
+            | { question: string; suggestions: string }
+            | undefined
+          if (!row) return '找不到本轮对话。'
+          if (!row.question.includes(parsed.data.quote))
+            return '没有建议：quote 必须能在用户本轮原话中逐字找到。'
+          if (store.suppressed(parsed.data.text))
+            return '没有建议：用户已经忘记或纠正过这条信息，不要再提。'
+          const current = JSON.parse(row.suggestions) as unknown[]
+          if (current.length) return '没有建议：每轮只能建议一条，已经建议过了。'
+          db.prepare('UPDATE turns SET suggestions=? WHERE id=?').run(
+            JSON.stringify([{ text: parsed.data.text, quote: parsed.data.quote, state: 'pending', memory: null }]),
+            turn,
+          )
+          return `已在回答下方询问用户是否记住「${parsed.data.text}」；用户确认前不会写入，回答里不用再问。`
+        },
+      },
       {
         name: 'remember',
         label: '记住',
@@ -1152,6 +1194,24 @@ export function openChat(
     },
     newTopic() {
       db.exec('UPDATE current_topic SET topic=topic+1')
+    },
+
+    /** 用户对建议记住的事实点了记住或不用；已处理过的建议返回 null。 */
+    resolveSuggestion(id: string, index: number, action: 'save' | 'dismiss') {
+      const turn = this.get(id)
+      const item = turn?.suggestions[index]
+      if (!turn || !item || item.state !== 'pending' || !memory) return null
+      const suggestions = turn.suggestions.slice()
+      if (action === 'dismiss') {
+        suggestions[index] = { ...item, state: 'dismissed' }
+        db.prepare('UPDATE turns SET suggestions=? WHERE id=?').run(JSON.stringify(suggestions), id)
+        return { status: 'dismissed' as const, reason: null }
+      }
+      const result = memory.consider({ text: item.text, quote: item.quote, source: 'user', sourceTurn: id, scope: 'global' })
+      if (result.status !== 'stored') return { status: result.status, reason: result.reason }
+      suggestions[index] = { ...item, state: 'saved', memory: result.memory!.id }
+      db.prepare('UPDATE turns SET suggestions=? WHERE id=?').run(JSON.stringify(suggestions), id)
+      return { status: 'stored' as const, reason: null }
     },
 
     retry(id: string) {

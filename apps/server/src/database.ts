@@ -499,7 +499,12 @@ export function openDatabase(home: string): Database.Database {
       ALTER TABLE task_runs ADD COLUMN cacheTokens INTEGER NOT NULL DEFAULT 0;
       PRAGMA user_version=31;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 31)
+    if (db.pragma('user_version', { simple: true }) === 31)
+      db.exec(`
+      ALTER TABLE turns ADD COLUMN suggestions TEXT NOT NULL DEFAULT '[]';
+      PRAGMA user_version=32;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 32)
       throw Error('不支持的数据版本')
   }).immediate()
   return db
