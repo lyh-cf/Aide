@@ -623,6 +623,8 @@ export const MemoryInput = z.object({
   sourceTurn: z.string().optional(),
   validUntil: z.number().int().optional(),
   materialVersion: z.uuid().optional(),
+  // 用户更正已有记忆时，被取代的那条记忆
+  supersedes: z.uuid().optional(),
 })
 export const MemoryRecord = z.object({
   id: z.uuid(),

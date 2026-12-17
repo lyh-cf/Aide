@@ -17,8 +17,9 @@ type MemoryInputValue = {
   sourceTurn?: string
   validUntil?: number
   materialVersion?: string
+  supersedes?: string
 }
-const record = (row: any) => MemoryRecord.parse({ ...row, materialVersion: row.materialVersion ?? null })
+const record =(row: any) => MemoryRecord.parse({ ...row, materialVersion: row.materialVersion ?? null })
 const fingerprint = (text: string) =>
   createHash('sha256').update(text.trim().toLowerCase()).digest('hex')
 
@@ -204,23 +205,38 @@ export function openMemory(
     }
     const now = Date.now()
     const id = randomUUID()
-    const createdAt = now
-    db.prepare(
-      'INSERT INTO memories(id,scope,scopeRef,text,quote,source,sourceTurn,status,validFrom,validUntil,materialVersion,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-    ).run(
-      id,
-      scope,
-      scopeRef,
-      input.text,
-      input.quote,
-      input.source,
-      input.sourceTurn ?? null,
-      'active',
-      now,
-      input.validUntil ?? null,
-      input.materialVersion ?? null,
-      createdAt,
-    )
+    const stored = db.transaction(() => {
+      if (input.supersedes) {
+        const old = from(input.supersedes)
+        if (!old || old.status !== 'active') return false
+        db.prepare("UPDATE memories SET status='superseded',validUntil=? WHERE id=?").run(now, old.id)
+        suppress(old.text, 'superseded', now)
+      }
+      db.prepare(
+        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,sourceTurn,status,supersedes,validFrom,validUntil,materialVersion,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      ).run(
+        id,
+        scope,
+        scopeRef,
+        input.text,
+        input.quote,
+        input.source,
+        input.sourceTurn ?? null,
+        'active',
+        input.supersedes ?? null,
+        now,
+        input.validUntil ?? null,
+        input.materialVersion ?? null,
+        now,
+      )
+      return true
+    }).immediate()
+    if (!stored)
+      return MemoryConsiderResult.parse({
+        status: 'rejected',
+        memory: null,
+        reason: '要取代的记忆不存在或已不再生效',
+      })
     return MemoryConsiderResult.parse({
       status: 'stored',
       memory: from(id),

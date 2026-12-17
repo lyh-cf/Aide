@@ -338,6 +338,7 @@ const RememberArgs = z.object({
   text: z.string().trim().min(1).max(2000),
   quote: z.string().trim().min(1).max(4000),
   scope: z.enum(['global', 'exchange']),
+  replaces: z.uuid().nullish(),
 })
 
 const ForgetArgs = z.object({ id: z.string().uuid() })
@@ -734,22 +735,25 @@ export function openChat(
             text: { type: 'string', description: '要记住的内容，一句话' },
             quote: { type: 'string', description: '逐字摘自用户本轮原话' },
             scope: { type: 'string', enum: ['global', 'exchange'], description: '关于用户本人、之后仍然成立的事实或偏好（住在哪、喜欢什么、长期约束）用 global；只针对眼前这件事（这次的岗位、这份文档）用 exchange' },
+            replaces: { type: 'string', description: '用户更正或更新某条已有记忆（例如搬家、偏好变了）时，填那条记忆的 id；旧记忆标为已取代并保留历史。已有记忆意思相同就不要再记' },
           },
           required: ['text', 'quote', 'scope'],
         },
         async execute(args) {
           const parsed = RememberArgs.safeParse(args)
           if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+          const replaced = parsed.data.replaces ? store.list().find((m) => m.id === parsed.data.replaces) : undefined
           const result = store.consider({
             text: parsed.data.text,
             quote: parsed.data.quote,
             source: 'user',
             sourceTurn: turn,
-            ...(parsed.data.scope ? { scope: parsed.data.scope } : {}),
+            scope: parsed.data.scope,
             ...(parsed.data.scope === 'exchange' ? { exchange: turn } : {}),
+            ...(parsed.data.replaces ? { supersedes: parsed.data.replaces } : {}),
           })
           if (result.status === 'stored')
-            return `已记住（${result.memory!.scope === 'global' ? '长期' : '仅当前交流'}）：${result.memory!.text}。用户可在「设置 → 个人记忆」查看、纠正或删除。`
+            return `已记住（${result.memory!.scope === 'global' ? '长期' : '仅当前交流'}）：${result.memory!.text}。${replaced ? `原来的「${replaced.text}」已被取代，历史中保留。` : ''}用户可在「设置 → 个人记忆」查看、纠正或删除。`
           if (result.status === 'clarify') return `暂未记住：${result.reason}。请向用户确认后再调用。`
           return `没有记住：${result.reason}。`
         },
@@ -758,7 +762,7 @@ export function openChat(
         name: 'forget_memory',
         label: '忘记',
         description:
-          '用户要求忘掉某条个人记忆时调用。id 取自系统提示中“有效的个人记忆”列出的 id；可能对应多条时先让用户确认。忘记后这条信息不再使用，也不会被自动重新写入。',
+          '用户要求忘掉某条个人记忆时调用。id 取自系统提示中“有效的个人记忆”列出的 id；可能对应多条时先让用户确认。忘记后这条信息不再使用，也不会被自动重新写入。用户是在更正为新内容时，改用 remember 并填 replaces，不要先忘记再记住。',
         parameters: {
           type: 'object',
           properties: { id: { type: 'string', description: '记忆 id' } },

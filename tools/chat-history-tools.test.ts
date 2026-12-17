@@ -295,6 +295,43 @@ test('明确要求记住时作用范围必填：模型没给范围就让它补�
   }
 })
 
+test('对话中更正已有记忆：remember 带 replaces 时旧记忆标为已取代并保留历史，新记忆记下来源；目标无效或原话不符时不写入', async () => {
+  let oldId = ''
+  const app = await fixture((q) =>
+    q.startsWith('更正')
+      ? [{ tool: 'remember', args: { text: '我住在北京', quote: '我上个月搬到北京了', scope: 'global', replaces: oldId } }, { answer: (r) => r[0]! }]
+      : q.startsWith('再更正')
+        ? [
+            { tool: 'remember', args: { text: '我住在广州', quote: '我搬到广州了', scope: 'global', replaces: oldId } },
+            { tool: 'remember', args: { text: '我住在广州', quote: '没说过的话', scope: 'global', replaces: app.memory.list().find((m) => m.status === 'active')!.id } },
+            { answer: (r) => r.join('§') },
+          ]
+        : [{ answer: () => '好的' }],
+  )
+  try {
+    const origin = await app.say('我以后长期住在上海')
+    oldId = app.memory.consider({ text: '我住在上海', quote: '我以后长期住在上海', source: 'user', sourceTurn: origin.id }).memory!.id
+    const before = Date.now()
+    await new Promise((r) => setTimeout(r, 5))
+    const turn = await app.say('更正一下，我上个月搬到北京了，记住')
+    expect(turn.answer).toContain('取代')
+    const all = app.memory.list()
+    expect(all.find((m) => m.id === oldId)).toMatchObject({ status: 'superseded' })
+    const next = all.find((m) => m.status === 'active')!
+    expect(next).toMatchObject({ text: '我住在北京', scope: 'global', supersedes: oldId, sourceTurn: turn.id })
+    expect(app.memory.resolve({ at: before }).memories.map((m) => m.text)).toEqual(['我住在上海'])
+    expect(app.memory.resolve().memories.map((m) => m.text)).toEqual(['我住在北京'])
+
+    const again = await app.say('再更正：我搬到广州了')
+    const [stale, unverified] = again.answer.split('§')
+    expect(stale).toContain('没有记住')
+    expect(unverified).toContain('逐字核验')
+    expect(app.memory.list().filter((m) => m.status === 'active').map((m) => m.text)).toEqual(['我住在北京'])
+  } finally {
+    app.close()
+  }
+})
+
 test('对话中要求忘掉：模型按记忆 id 调用 forget_memory，记忆停止使用且不能被重新写入；无痕交流不提供记忆工具', async () => {
   let memoryId = ''
   const app = await fixture((q) =>
