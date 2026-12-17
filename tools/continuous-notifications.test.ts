@@ -159,3 +159,25 @@ test('按上海时间跨夜免打扰，随机入队后到点只投递一次', ()
     fixture.close()
   }
 })
+
+test('未读计数：送达后计为未读，标记已读后清零，之后的新通知重新计数；标记只影响已送达的通知', () => {
+  const fixture = setup()
+  const notifications = openNotifications(fixture.db)
+  try {
+    const at = Date.parse('2026-12-17T04:00:00Z')
+    for (const key of ['a', 'b'])
+      notifications.enqueue({ delegation: fixture.delegation, kind: 'task', title: '结果 ' + key, body: '内容', dedupeKey: 'unread:' + key, action: null }, at)
+    notifications.dispatch(at)
+    expect(notifications.overview()).toMatchObject({ unread: 2 })
+    expect(notifications.overview().items.every((item) => item.read === false)).toBe(true)
+    expect(notifications.markRead(at + 1000)).toBe(2)
+    expect(notifications.overview()).toMatchObject({ unread: 0 })
+    expect(notifications.overview().items.every((item) => item.read)).toBe(true)
+    notifications.enqueue({ delegation: fixture.delegation, kind: 'task', title: '结果 c', body: '内容', dedupeKey: 'unread:c', action: null }, at + 2000)
+    expect(notifications.markRead(at + 2500)).toBe(0)
+    notifications.dispatch(at + 3000)
+    expect(notifications.overview()).toMatchObject({ unread: 1 })
+  } finally {
+    fixture.close()
+  }
+})

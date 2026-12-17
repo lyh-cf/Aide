@@ -49,7 +49,23 @@ export function Notifications() {
   async function refresh() {
     await client.invalidateQueries({ queryKey: ['notifications'] })
   }
-  const totalCount = (data?.items.length ?? 0) + (data?.pending ?? 0)
+  const unread = data?.unread ?? 0
+  const [fresh, setFresh] = useState<Set<string>>(() => new Set())
+  const [open, setOpen] = useState(false)
+
+  // 抽屉打开时看到的通知都算已读，包括打开期间新到的
+  useEffect(() => {
+    if (!open || !unread || !data) return
+    const seen = data.items.filter((item) => !item.read).map((item) => item.id)
+    setFresh((prior) => new Set([...prior, ...seen]))
+    void fetch('/api/private/notifications/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+      .catch(() => null)
+      .then(() => refresh())
+  }, [open, unread, data])
   return (
     <div className="notifications-host">
       {continueNote && (
@@ -57,12 +73,20 @@ export function Notifications() {
           {continueNote}
         </span>
       )}
-      <details ref={detailsRef} className="notifications">
+      <details
+        ref={detailsRef}
+        className="notifications"
+        onToggle={(event) => {
+          const next = event.currentTarget.open
+          setOpen(next)
+          if (!next) setFresh(new Set())
+        }}
+      >
       <summary className="topbar-chip quiet">
         <span>站内通知</span>
-        {totalCount > 0 && (
+        {(unread > 0 || (data?.pending ?? 0) > 0) && (
           <span className="notif-badge" aria-hidden="true">
-            {data?.pending ? `${data.pending} 待发` : data?.items.length}
+            {unread > 0 ? unread : `${data!.pending} 待发`}
           </span>
         )}
       </summary>
@@ -115,12 +139,34 @@ export function Notifications() {
               {data.items.map((item) => (
                 <section
                   key={item.id}
-                  className="notification-item"
+                  className={'notification-item' + (fresh.has(item.id) || !item.read ? ' unread' : '')}
                   aria-label="站内通知项"
                 >
-                  <strong>{item.title}</strong>
+                  <strong>
+                    {(fresh.has(item.id) || !item.read) && (
+                      <span className="status-badge badge-ok">新</span>
+                    )}{' '}
+                    {item.title}
+                  </strong>
                   <div>{item.body}</div>
                   <small>{new Date(item.created).toLocaleString()}</small>
+                  {item.action && !item.action.startsWith('continue:') && (
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={async () => {
+                        if (detailsRef.current) detailsRef.current.open = false
+                        await client.invalidateQueries({ queryKey: ['chat'] })
+                        window.dispatchEvent(
+                          new CustomEvent('aide:view', {
+                            detail: { view: '助手', origin: item.action },
+                          }),
+                        )
+                      }}
+                    >
+                      查看结果
+                    </button>
+                  )}
                   {item.action?.startsWith('continue:') && (
                     <button
                       type="button"

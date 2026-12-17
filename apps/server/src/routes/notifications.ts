@@ -12,5 +12,6 @@ export function notificationRoutes(notifications: NotificationService) {
   })
   api.post('/dispatch', (c) => c.json({ delivered: notifications.dispatch() }))
   api.post('/summary', (c) => c.json({ delivered: notifications.summary() }))
+  api.post('/read', (c) => c.json({ marked: notifications.markRead() }))
   return api
 }

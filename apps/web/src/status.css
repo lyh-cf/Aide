@@ -1047,6 +1047,10 @@ textarea {
   gap: 0.35rem;
 }
 
+.notification-item.unread {
+  border-left: 3px solid var(--accent);
+}
+
 .notif-prefs-disclosure {
   border-top: 1px solid var(--border);
   padding-top: 0.6rem;

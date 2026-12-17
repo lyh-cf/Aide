@@ -91,6 +91,33 @@ test('后台委托执行期间主对话仍可用：可以继续发消息并得�
   }
 })
 
+test('通知抽屉打开期间新到的通知：显示为新通知并计为已读，关闭后与刷新后不再显示未读', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await send(page, '睡前把今天的要点交给你整理')
+    await expect(page.getByText('委托「夜间整理」 · 后台执行')).toBeVisible({ timeout: 10000 })
+    await page.getByText('站内通知', { exact: true }).click()
+    await expect(page.getByText('暂无站内通知。', { exact: false })).toBeVisible()
+    app.model.releaseTask()
+    const notice = page.getByRole('region', { name: '站内通知项' }).filter({ hasText: '夜间整理 已完成' })
+    await expect(notice).toBeVisible({ timeout: 10000 })
+    await expect(notice.getByText('新', { exact: true })).toBeVisible()
+    await expect
+      .poll(async () => ((await (await page.request.get(app.server.address + '/api/private/notifications')).json()) as { unread: number }).unread)
+      .toBe(0)
+    await page.getByRole('button', { name: '收起' }).click()
+    await expect(page.locator('.notif-badge')).toBeHidden()
+    await page.reload()
+    await expect(page.getByText('站内通知', { exact: true })).toBeVisible()
+    await page.waitForTimeout(2500)
+    await expect(page.locator('.notif-badge')).toBeHidden()
+  } finally {
+    app.model.releaseTask()
+    await app.server.stop()
+    app.model.close()
+  }
+})
+
 test('回答过程中可以停止：保留已写出的部分并标为未完成，模型请求被中止，输入框恢复可用', async ({ page }) => {
   const app = await boot(page)
   try {

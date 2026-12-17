@@ -84,12 +84,16 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   useEffect(() => {
     const onView = (event: Event) => {
       const detail = (
-        event as CustomEvent<string | { view: ViewName; target?: string }>
+        event as CustomEvent<string | { view: ViewName; target?: string; origin?: string }>
       ).detail
       if (typeof detail === 'string' && detail) {
         setView(detail as ViewName)
       } else if (detail && typeof detail === 'object' && detail.view) {
         setView(detail.view)
+        if (detail.origin) {
+          setOrigin(detail.origin)
+          location.hash = 'chat'
+        }
         if (detail.target) {
           setTimeout(() => {
             document

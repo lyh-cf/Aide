@@ -378,11 +378,13 @@ export const InboxNotification = z.object({
   changeId: z.uuid().nullable(),
   action: z.string().nullable().default(null),
   created: z.number().int(),
+  read: z.coerce.boolean().default(false),
 })
 export const NotificationOverview = z.object({
   preferences: NotificationPreferences,
   items: z.array(InboxNotification),
   pending: z.number().int(),
+  unread: z.number().int().default(0),
 })
 export const JobProfileInput = z.object({
   delegation: z.uuid(),

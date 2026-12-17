@@ -282,7 +282,7 @@ export function openNotifications(db: Database.Database) {
   function overview() {
     const items = db
       .prepare(
-        `SELECT id,delegation,kind,title,body,changeId,action,created
+        `SELECT id,delegation,kind,title,body,changeId,action,created,readAt IS NOT NULL AS read
          FROM inbox_notifications ORDER BY created DESC, rowid DESC LIMIT 100`,
       )
       .all()
@@ -292,9 +292,17 @@ export function openNotifications(db: Database.Database) {
         .pluck()
         .get(),
     )
-    return NotificationOverview.parse({ preferences: preferences(), items, pending })
+    const unread = Number(
+      db.prepare('SELECT COUNT(*) FROM inbox_notifications WHERE readAt IS NULL').pluck().get(),
+    )
+    return NotificationOverview.parse({ preferences: preferences(), items, pending, unread })
   }
 
-  return { preferences, configure, enqueue, dispatch, summary, overview }
+  /** 把已送达的通知全部标为已读，返回本次标记的条数。 */
+  function markRead(now = Date.now()) {
+    return db.prepare('UPDATE inbox_notifications SET readAt=? WHERE readAt IS NULL').run(now).changes
+  }
+
+  return { preferences, configure, enqueue, dispatch, summary, overview, markRead }
 }
 export type NotificationService = ReturnType<typeof openNotifications>
