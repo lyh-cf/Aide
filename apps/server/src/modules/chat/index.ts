@@ -113,6 +113,8 @@ function activityLabel(tool: string, args: unknown) {
   if (tool === 'search_history') return `查找历史：${String(value.query ?? '').slice(0, 40)}`
   if (tool === 'update_delegation') return '修改委托'
   if (tool === 'draft_delegation') return `起草委托：${String(value.goal ?? '').slice(0, 40)}`
+  if (tool === 'remember') return `记住：${String(value.text ?? '').slice(0, 40)}`
+  if (tool === 'forget_memory') return '忘记一条记忆'
   return tool
 }
 
@@ -275,6 +277,9 @@ function systemPrompt(input: {
       ? '- 读取网页（fetch_page）：打开公开链接阅读正文，搜索摘要不够时用它核实细节。'
       : '',
     '- 查看、控制与修改委托（list_delegations、control_delegation、update_delegation）：回答“我有哪些任务”，按用户要求暂停、恢复、取消、停止后续执行，或修改委托的内容与执行时间。指向不明时先让用户选择。能否在对话中修改只看 list_delegations 返回的类型：类型为「后台委托」的都可以直接修改，不论主题是岗位、新闻还是别的；类型为源码研究、岗位匹配、版本追踪、来源观察的，约定要由用户在「我的委托」中修改并确认。删除委托也只能在「我的委托」中操作。',
+    has('remember')
+      ? '- 个人记忆（remember、forget_memory）：用户明确说“记住……”或“忘掉……”时调用，原话要逐字引用。只有工具返回“已记住”或“已忘记”时，才能告诉用户已经记下或忘掉。'
+      : '- 本次是临时交流，不能写入或删除个人记忆。用户要求记住时，如实说明本次不会保存。',
     has('search_history')
       ? '- 查找历史（search_history）：用户问之前、上次、当时讨论或决定过什么时先检索再回答，区分“讨论过”和“最终决定”，没有证据就说没有记录。'
       : '',
@@ -309,7 +314,15 @@ const DraftArgs = z.object({
   source: z.string().trim().max(512).nullish(),
 })
 
-const draftLabels = { research: '源码研究', jobs: '岗位匹配', tracking: '版本追踪' } as const
+const RememberArgs = z.object({
+  text: z.string().trim().min(1).max(2000),
+  quote: z.string().trim().min(1).max(4000),
+  scope: z.enum(['global', 'exchange']).nullish(),
+})
+
+const ForgetArgs = z.object({ id: z.string().uuid() })
+
+const draftLabels ={ research: '源码研究', jobs: '岗位匹配', tracking: '版本追踪' } as const
 const draftNeeds = {
   research: '核对项目与版本、授权只读资料',
   jobs: '确认招聘来源并绑定简历版本',
@@ -436,7 +449,7 @@ export function openChat(
       system: systemPrompt({
         name: profile?.name?.trim() || 'Aide',
         nickname: profile?.nickname?.trim() || '',
-        memories: recalled.map((item) => `[${item.scope}] ${item.text}`),
+        memories: recalled.map((item) => `id=${item.id}｜${item.scope === 'global' ? '长期' : item.scope === 'delegation' ? '委托' : '当前交流'}｜${item.text}`),
         tools: tools.map((tool) => tool.name),
         now: Date.now(),
       }),
@@ -678,9 +691,68 @@ export function openChat(
     }
   }
 
+  /** 用户在对话中明确要求记住或忘掉：原话须在本轮逐字出现，写入规则由记忆模块核验。 */
+  function memoryTools(turn: string): ConverseTool[] {
+    const store = memory!
+    return [
+      {
+        name: 'remember',
+        label: '记住',
+        description:
+          '用户明确要求你记住某件关于他自己的事（偏好、事实、约束）时调用。quote 必须逐字摘自用户本轮的原话，text 用一句话概括要记住的内容。只记用户本人明确说的，不记你的推断、网页内容或他人资料。一次拒绝（例如“这个岗位不感兴趣”）只影响当前交流。',
+        parameters: {
+          type: 'object',
+          properties: {
+            text: { type: 'string', description: '要记住的内容，一句话' },
+            quote: { type: 'string', description: '逐字摘自用户本轮原话' },
+            scope: { type: 'string', enum: ['global', 'exchange'], description: '用户说“以后、一直、长期”时用 global；只针对眼前这件事时用 exchange；不确定就不填' },
+          },
+          required: ['text', 'quote'],
+        },
+        async execute(args) {
+          const parsed = RememberArgs.safeParse(args)
+          if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+          const result = store.consider({
+            text: parsed.data.text,
+            quote: parsed.data.quote,
+            source: 'user',
+            sourceTurn: turn,
+            ...(parsed.data.scope ? { scope: parsed.data.scope } : {}),
+            ...(parsed.data.scope === 'exchange' ? { exchange: turn } : {}),
+          })
+          if (result.status === 'stored')
+            return `已记住（${result.memory!.scope === 'global' ? '长期' : '仅当前交流'}）：${result.memory!.text}。用户可在「设置 → 个人记忆」查看、纠正或删除。`
+          if (result.status === 'clarify') return `暂未记住：${result.reason}。请向用户确认后再调用。`
+          return `没有记住：${result.reason}。`
+        },
+      },
+      {
+        name: 'forget_memory',
+        label: '忘记',
+        description:
+          '用户要求忘掉某条个人记忆时调用。id 取自系统提示中“有效的个人记忆”列出的 id；可能对应多条时先让用户确认。忘记后这条信息不再使用，也不会被自动重新写入。',
+        parameters: {
+          type: 'object',
+          properties: { id: { type: 'string', description: '记忆 id' } },
+          required: ['id'],
+        },
+        async execute(args) {
+          const parsed = ForgetArgs.safeParse(args)
+          if (!parsed.success) return '记忆 id 无效'
+          const item = store.list().find((m) => m.id === parsed.data.id)
+          if (!item) return '找不到这条记忆，请核对 id。'
+          return store.forget(parsed.data.id)
+            ? `已忘记：${item.text}。之后不会再使用，也不会被自动重新写入。`
+            : '这条记忆已经忘记过了。'
+        },
+      },
+    ]
+  }
+
   function chatTools(origin: string, memoryDisabled: boolean): ConverseTool[] {
     const tools: ConverseTool[] = [...workTools(), ...delegationTools(), updateTool(), draftTool(origin)]
     if (historyResolver && !memoryDisabled) tools.push(historyTool(origin))
+    if (memory && !memoryDisabled) tools.push(...memoryTools(origin))
     tools.push({
       name: 'create_delegation',
       label: '建立委托',

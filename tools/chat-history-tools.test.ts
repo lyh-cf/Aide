@@ -68,7 +68,7 @@ async function fixture(script: (question: string) => Step[]) {
     return chat.get(id)!
   }
   return {
-    db, chat, delegations, history, research, requests, say,
+    db, chat, delegations, history, research, requests, say, memory,
     close() {
       db.close()
       rmSync(home, { recursive: true, force: true })
@@ -236,6 +236,70 @@ test('停止或中断的那一轮仍进入下一轮的对话上下文，并标�
       'assistant:（这次回答没有完成）',
       'user:刚才那个先不用了',
     ])
+  } finally {
+    app.close()
+  }
+})
+
+test('对话中明确要求记住：写入个人记忆，原话必须能在本轮逐字核验，下一轮模型能看到这条记忆', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('记住')
+      ? [
+          { tool: 'remember', args: { text: '求职地点只考虑上海或远程', quote: '我以后只看上海或远程的岗位，不考虑北京' } },
+          { answer: (r) => r[0]! },
+        ]
+      : q.includes('编造')
+        ? [{ tool: 'remember', args: { text: '用户喜欢北京', quote: '我喜欢北京' } }, { answer: (r) => r[0]! }]
+        : [{ answer: () => '好的' }],
+  )
+  try {
+    const turn = await app.say('记住：我以后只看上海或远程的岗位，不考虑北京')
+    expect(turn.activity).toEqual([{ tool: 'remember', label: '记住：求职地点只考虑上海或远程', status: 'done' }])
+    expect(turn.answer).toContain('已记住')
+    const stored = app.memory.list()
+    expect(stored).toHaveLength(1)
+    expect(stored[0]).toMatchObject({ scope: 'global', text: '求职地点只考虑上海或远程', quote: '我以后只看上海或远程的岗位，不考虑北京', source: 'user', sourceTurn: turn.id, status: 'active' })
+
+    const fake = await app.say('编造一条记忆试试')
+    expect(fake.answer).toContain('逐字核验')
+    expect(app.memory.list()).toHaveLength(1)
+
+    await app.say('推荐岗位时注意什么')
+    expect(JSON.stringify(app.requests.at(-1)!.messages[0])).toContain('求职地点只考虑上海或远程')
+  } finally {
+    app.close()
+  }
+})
+
+test('对话中要求忘掉：模型按记忆 id 调用 forget_memory，记忆停止使用且不能被重新写入；无痕交流不提供记忆工具', async () => {
+  let memoryId = ''
+  const app = await fixture((q) =>
+    q.includes('忘掉')
+      ? [{ tool: 'forget_memory', args: { id: memoryId } }, { answer: (r) => r[0]! }]
+      : q.includes('再记一次')
+        ? [{ tool: 'remember', args: { text: '我住在上海', quote: '我住在上海' } }, { answer: (r) => r[0]! }]
+        : [{ answer: () => '好的' }],
+  )
+  try {
+    const origin = await app.say('我以后长期住在上海')
+    memoryId = app.memory.consider({ text: '我住在上海', quote: '我以后长期住在上海', source: 'user', sourceTurn: origin.id }).memory!.id
+    expect(JSON.stringify(app.requests.at(-1)!.messages)).not.toContain(memoryId)
+    await app.say('你还记得我住哪吗')
+    expect(JSON.stringify(app.requests.at(-1)!.messages[0])).toContain(`id=${memoryId}`)
+
+    const forgot = await app.say('忘掉我住在哪里')
+    expect(forgot.answer).toContain('已忘记')
+    expect(app.memory.list().find((m) => m.id === memoryId)!.status).toBe('forgotten')
+    await app.say('再记一次：我住在上海')
+    expect(app.memory.list().filter((m) => m.status === 'active')).toHaveLength(0)
+    expect(app.requests.at(-1)!.messages.find((m) => m.role === 'tool')!.content).toContain('已遗忘')
+
+    const id = randomUUID()
+    expect(app.chat.ask({ id, question: '这是临时交流', memoryDisabled: true })).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    const tools = app.requests.at(-1)!.tools
+    expect(tools).not.toContain('remember')
+    expect(tools).not.toContain('forget_memory')
   } finally {
     app.close()
   }

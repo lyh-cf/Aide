@@ -191,6 +191,8 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
       'update_delegation',
       'draft_delegation',
       'search_history',
+      'remember',
+      'forget_memory',
       'create_delegation',
     ])
     expect(JSON.stringify(last.messages)).toContain('不要说自己无法联网')
