@@ -245,11 +245,11 @@ test('对话中明确要求记住：写入个人记忆，原话必须能在本�
   const app = await fixture((q) =>
     q.startsWith('记住')
       ? [
-          { tool: 'remember', args: { text: '求职地点只考虑上海或远程', quote: '我以后只看上海或远程的岗位，不考虑北京' } },
+          { tool: 'remember', args: { text: '求职地点只考虑上海或远程', quote: '我以后只看上海或远程的岗位，不考虑北京', scope: 'global' } },
           { answer: (r) => r[0]! },
         ]
       : q.includes('编造')
-        ? [{ tool: 'remember', args: { text: '用户喜欢北京', quote: '我喜欢北京' } }, { answer: (r) => r[0]! }]
+        ? [{ tool: 'remember', args: { text: '用户喜欢北京', quote: '我喜欢北京', scope: 'global' } }, { answer: (r) => r[0]! }]
         : [{ answer: () => '好的' }],
   )
   try {
@@ -271,13 +271,37 @@ test('对话中明确要求记住：写入个人记忆，原话必须能在本�
   }
 })
 
+test('明确要求记住时作用范围必填：模型没给范围就让它补上再调用，不转给用户确认；给了长期范围直接记住', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('记住')
+      ? [
+          { tool: 'remember', args: { text: '我住在上海', quote: '我住在上海' } },
+          { tool: 'remember', args: { text: '我住在上海', quote: '我住在上海', scope: 'global' } },
+          { answer: (r) => r.join('§') },
+        ]
+      : [{ answer: () => '好的' }],
+  )
+  try {
+    const turn = await app.say('记住，我住在上海')
+    const [first, second] = turn.answer.split('§')
+    expect(first).toContain('scope')
+    expect(first).not.toContain('请确认')
+    expect(second).toContain('已记住（长期）')
+    expect(app.memory.list().map((m) => [m.scope, m.text, m.status])).toEqual([['global', '我住在上海', 'active']])
+    const remember = app.requests[0]!.tools.includes('remember')
+    expect(remember).toBe(true)
+  } finally {
+    app.close()
+  }
+})
+
 test('对话中要求忘掉：模型按记忆 id 调用 forget_memory，记忆停止使用且不能被重新写入；无痕交流不提供记忆工具', async () => {
   let memoryId = ''
   const app = await fixture((q) =>
     q.includes('忘掉')
       ? [{ tool: 'forget_memory', args: { id: memoryId } }, { answer: (r) => r[0]! }]
       : q.includes('再记一次')
-        ? [{ tool: 'remember', args: { text: '我住在上海', quote: '我住在上海' } }, { answer: (r) => r[0]! }]
+        ? [{ tool: 'remember', args: { text: '我住在上海', quote: '我住在上海', scope: 'global' } }, { answer: (r) => r[0]! }]
         : [{ answer: () => '好的' }],
   )
   try {

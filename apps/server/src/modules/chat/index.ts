@@ -337,7 +337,7 @@ const DraftArgs = z.object({
 const RememberArgs = z.object({
   text: z.string().trim().min(1).max(2000),
   quote: z.string().trim().min(1).max(4000),
-  scope: z.enum(['global', 'exchange']).nullish(),
+  scope: z.enum(['global', 'exchange']),
 })
 
 const ForgetArgs = z.object({ id: z.string().uuid() })
@@ -733,9 +733,9 @@ export function openChat(
           properties: {
             text: { type: 'string', description: '要记住的内容，一句话' },
             quote: { type: 'string', description: '逐字摘自用户本轮原话' },
-            scope: { type: 'string', enum: ['global', 'exchange'], description: '用户说“以后、一直、长期”时用 global；只针对眼前这件事时用 exchange；不确定就不填' },
+            scope: { type: 'string', enum: ['global', 'exchange'], description: '关于用户本人、之后仍然成立的事实或偏好（住在哪、喜欢什么、长期约束）用 global；只针对眼前这件事（这次的岗位、这份文档）用 exchange' },
           },
-          required: ['text', 'quote'],
+          required: ['text', 'quote', 'scope'],
         },
         async execute(args) {
           const parsed = RememberArgs.safeParse(args)
