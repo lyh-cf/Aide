@@ -101,7 +101,12 @@ export function openDelegations(db: Database.Database) {
             'SELECT COUNT(*) AS runs,SUM(calls) AS calls,SUM(inputTokens) AS inputTokens,SUM(outputTokens) AS outputTokens,SUM(cacheTokens) AS cacheTokens FROM task_runs WHERE delegation=?',
           )
           .get(row.id) as { runs: number; calls: number | null; inputTokens: number | null; outputTokens: number | null; cacheTokens: number | null }
+        const latestTurn = db
+          .prepare("SELECT turn FROM task_runs WHERE delegation=? AND state='succeeded' AND turn IS NOT NULL ORDER BY rowid DESC LIMIT 1")
+          .pluck()
+          .get(row.id) as string | undefined
         return Delegation.parse({
+          latestTurn: latestTurn ?? null,
           ...row,
           terms: current,
           futureStopped: !!row.futureStopped,

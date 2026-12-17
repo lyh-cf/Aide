@@ -5,7 +5,7 @@ import { ObservationPanel } from './Observations.js'
 import { JobPanel } from './JobPanel.js'
 import { TrackingPanel } from './TrackingPanel.js'
 import React, { useState } from 'react'
-import { Delegation, Delegations, DeletionImpact } from '@aide/contracts'
+import { Delegation, Delegations, DeletionImpact, describeCadence } from '@aide/contracts'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { formatTime } from './time.js'
 
@@ -277,6 +277,31 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
       </div>
 
       <h3>{item.terms.goal}</h3>
+      {background && item.schedule && (
+        <div className="muted-hint">
+          <strong aria-label="执行规律">{describeCadence(item.schedule)}</strong>
+          <p aria-label="每次要做的事" className="delegation-task">
+            {item.terms.deliverable}
+          </p>
+        </div>
+      )}
+      {background && item.latestTurn && (
+        <div className="controls">
+          <button
+            type="button"
+            className="quiet btn-sm"
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent('aide:view', {
+                  detail: { view: '助手', origin: item.latestTurn },
+                }),
+              )
+            }
+          >
+            查看最近一次结果
+          </button>
+        </div>
+      )}
       {item.usage && (
         <small className="muted-hint" aria-label="执行用量">
           已执行 {item.usage.runs} 次 · 模型调用 {item.usage.calls} 次 · 输入{' '}

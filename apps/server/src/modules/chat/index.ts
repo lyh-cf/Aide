@@ -2,7 +2,7 @@ import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { Ask, Profile, SchedulePlan, Terms, Timeline, Turn } from '@aide/contracts'
+import { Ask, Profile, SchedulePlan, Terms, Timeline, Turn, describeCadence } from '@aide/contracts'
 import type { Account } from '../account/index.js'
 import type { MemoryService } from '../memory/index.js'
 import type { SearchService } from '../search/index.js'
@@ -542,13 +542,7 @@ export function openChat(
               const s = d.schedule
               const when = (ms: number | null | undefined) =>
                 ms ? new Date(ms).toLocaleString('zh-CN', { timeZone: s?.timezone ?? 'Asia/Shanghai' }) : '无'
-              const kind = !s
-                ? ''
-                : s.kind === 'calendar'
-                  ? `每${s.weekdays?.length ? '周 ' + s.weekdays.join('、') : '天'} ${s.timeOfDay}`
-                  : s.kind === 'at' || s.kind === 'once'
-                    ? '执行一次'
-                    : `${s.kind === 'after_completion' ? '每次完成后间隔' : '每隔'} ${Math.round((s.everyMs ?? 0) / 60000)} 分钟`
+              const kind = s ? describeCadence(s) : ''
               const plan = s
                 ? `；计划 ${kind}（${s.status}），下次执行 ${when(s.nextRun)}，上次执行 ${when(s.lastRun)}（${s.timezone}）`
                 : ''

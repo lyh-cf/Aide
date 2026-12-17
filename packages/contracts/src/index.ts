@@ -269,6 +269,30 @@ export const ScheduleState = SchedulePlan.extend({
 })
 export const ConfigureSchedule = z.object({ plan: SchedulePlan })
 
+const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
+
+/** 执行计划的中文描述，例如“每天 08:00”“每周一、三 09:30”“每隔 6 小时”。 */
+export function describeCadence(plan: {
+  kind: 'once' | 'at' | 'calendar' | 'fixed_interval' | 'after_completion'
+  timeOfDay?: string | null
+  weekdays?: number[] | null
+  everyMs?: number | null
+}) {
+  if (plan.kind === 'calendar') {
+    const days = plan.weekdays?.length
+      ? '每周' + [...plan.weekdays].sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7)).map((d) => weekdayNames[d]).join('、')
+      : '每天'
+    return `${days} ${plan.timeOfDay}`
+  }
+  if (plan.kind === 'fixed_interval' || plan.kind === 'after_completion') {
+    const minutes = Math.round((plan.everyMs ?? 0) / 60000)
+    const span =
+      minutes % 1440 === 0 ? `${minutes / 1440} 天` : minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`
+    return (plan.kind === 'after_completion' ? '每次完成后隔 ' : '每隔 ') + span
+  }
+  return '执行一次'
+}
+
 export const SearchConfig = z.object({
   key: z.string().trim().regex(/^[!-~]{8,256}$/),
 })
@@ -506,6 +530,8 @@ export const Delegation = z.object({
     })
     .nullable()
     .default(null),
+  // 最近一次成功交付所在的对话轮次
+  latestTurn: z.string().nullable().default(null),
 })
 export const ConfirmRevision = z.object({ confirm: z.literal(true) })
 export const DelegationControl = z.object({
