@@ -51,6 +51,12 @@ test('个人记忆保留原话和范围，可纠正、遗忘并按范围删除�
     await page.getByRole('button', { name: '请求记住' }).click()
     await expect(page.getByRole('status').filter({ hasText: '交流标识' })).toBeVisible()
     await expect(page.getByRole('region', { name: '记忆 不考虑外包' })).toHaveCount(0)
+
+    await page.getByLabel('记忆内容').fill('偏好上海和杭州的 Agent 岗位')
+    await page.getByLabel('用户原话').fill('以后我只找上海和杭州的 Agent 岗位')
+    await page.getByLabel('作用范围').selectOption('global')
+    await page.getByRole('button', { name: '请求记住' }).click()
+    await expect(page.getByRole('region', { name: '记忆 偏好上海和杭州的 Agent 岗位' })).toContainText('长期 · 生效中')
   } finally {
     await server.stop()
   }

@@ -359,6 +359,33 @@ test('建议记住的内容可以先修改再记住：写入修改后的内容�
   }
 })
 
+test('忘记或更正过的事，用户之后在新的一轮重新明确说出时可以再记住；从旧对话迟到写入仍被拦下', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('我搞错了')
+      ? [{ tool: 'remember', args: { text: '我对花生过敏', quote: '我确实对花生过敏', scope: 'global' } }, { answer: (r) => r[0]! }]
+      : [{ answer: () => '好的' }],
+  )
+  try {
+    const origin = await app.say('我以后长期对花生过敏')
+    const id = app.memory.consider({ text: '我对花生过敏', quote: '我以后长期对花生过敏', source: 'user', sourceTurn: origin.id }).memory!.id
+    app.memory.forget(id)
+    await new Promise((r) => setTimeout(r, 5))
+    expect(app.memory.consider({ text: '我对花生过敏', quote: '我以后长期对花生过敏', source: 'user', sourceTurn: origin.id, scope: 'global' })).toMatchObject({ status: 'rejected' })
+    expect(app.memory.consider({ text: '我对花生过敏', quote: '我对花生过敏', source: 'user', scope: 'global' })).toMatchObject({ status: 'rejected' })
+
+    const again = await app.say('我搞错了，我确实对花生过敏，记住')
+    expect(again.answer).toContain('已记住（长期）：我对花生过敏')
+    expect(app.memory.list().filter((m) => m.status === 'active').map((m) => m.text)).toEqual(['我对花生过敏'])
+
+    await new Promise((r) => setTimeout(r, 5))
+    app.memory.forget(app.memory.list().find((m) => m.status === 'active')!.id)
+    expect(app.memory.consider({ text: '我对花生过敏', quote: '我确实对花生过敏', source: 'user', sourceTurn: again.id, scope: 'global' })).toMatchObject({ status: 'rejected' })
+    expect(app.memory.consider({ text: '我对花生过敏', quote: '我对花生过敏', source: 'user', scope: 'global' }, { fresh: true })).toMatchObject({ status: 'stored' })
+  } finally {
+    app.close()
+  }
+})
+
 test('已遗忘的事实不再被建议记住', async () => {
   const app = await fixture((q) =>
     q.startsWith('我住在上海')
@@ -441,14 +468,12 @@ test('对话中更正已有记忆：remember 带 replaces 时旧记忆标为已�
   }
 })
 
-test('对话中要求忘掉：模型按记忆 id 调用 forget_memory，记忆停止使用且不能被重新写入；无痕交流不提供记忆工具', async () => {
+test('对话中要求忘掉：模型按记忆 id 调用 forget_memory，记忆停止使用，旧对话里的原话不能让它重新写入；无痕交流不提供记忆工具', async () => {
   let memoryId = ''
   const app = await fixture((q) =>
     q.includes('忘掉')
       ? [{ tool: 'forget_memory', args: { id: memoryId } }, { answer: (r) => r[0]! }]
-      : q.includes('再记一次')
-        ? [{ tool: 'remember', args: { text: '我住在上海', quote: '我住在上海', scope: 'global' } }, { answer: (r) => r[0]! }]
-        : [{ answer: () => '好的' }],
+      : [{ answer: () => '好的' }],
   )
   try {
     const origin = await app.say('我以后长期住在上海')
@@ -460,9 +485,8 @@ test('对话中要求忘掉：模型按记忆 id 调用 forget_memory，记忆�
     const forgot = await app.say('忘掉我住在哪里')
     expect(forgot.answer).toContain('已忘记')
     expect(app.memory.list().find((m) => m.id === memoryId)!.status).toBe('forgotten')
-    await app.say('再记一次：我住在上海')
+    expect(app.memory.consider({ text: '我住在上海', quote: '我以后长期住在上海', source: 'user', sourceTurn: origin.id, scope: 'global' }).status).toBe('rejected')
     expect(app.memory.list().filter((m) => m.status === 'active')).toHaveLength(0)
-    expect(app.requests.at(-1)!.messages.find((m) => m.role === 'tool')!.content).toContain('已遗忘')
 
     const id = randomUUID()
     expect(app.chat.ask({ id, question: '这是临时交流', memoryDisabled: true })).toBe(202)

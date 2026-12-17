@@ -36,7 +36,7 @@ export function memoryRoutes(memory: MemoryService) {
   api.post('/consider', async (c) => {
     const body = MemoryInput.safeParse(await c.req.json().catch(() => null))
     if (!body.success) return c.body(null, 400)
-    return c.json(memory.consider(body.data))
+    return c.json(memory.consider(body.data, { fresh: true }))
   })
   api.post('/:id/supersede', async (c) => {
     const body = MemorySupersede.safeParse(await c.req.json().catch(() => null))

@@ -38,10 +38,11 @@ export function openMemory(
   }
   function suppress(text: string, reason: string, at: number) {
     const key = fingerprint(text)
+    // 只保留最近一次的遗忘时间，用来区分迟到写入与之后重新说出的事
     if (
       db
-        .prepare('SELECT 1 FROM memory_suppressions WHERE fingerprint=? LIMIT 1')
-        .get(key)
+        .prepare('UPDATE memory_suppressions SET reason=?,createdAt=MAX(createdAt,?) WHERE fingerprint=?')
+        .run(reason, at, key).changes
     )
       return
     db.prepare(
@@ -104,7 +105,8 @@ export function openMemory(
       ],
     })
   }
-  function consider(input: MemoryInputValue) {
+  // fresh：用户此刻在设置中亲手提交，不是从旧记录写入
+  function consider(input: MemoryInputValue, options: { fresh?: boolean } = {}) {
     if (input.source !== 'user')
       return MemoryConsiderResult.parse({
         status: 'rejected',
@@ -121,11 +123,14 @@ export function openMemory(
         memory: null,
         reason: '资料版本已撤权或不可用，不能据此写入记忆',
       })
-    if (
-      db
-        .prepare('SELECT 1 FROM memory_suppressions WHERE fingerprint=?')
-        .get(fingerprint(input.text))
-    )
+    const suppressedAt = db
+      .prepare('SELECT MAX(createdAt) FROM memory_suppressions WHERE fingerprint=?')
+      .pluck()
+      .get(fingerprint(input.text)) as number | null
+    const spokenAt = input.sourceTurn
+      ? (db.prepare('SELECT created FROM turns WHERE id=?').pluck().get(input.sourceTurn) as number | undefined)
+      : undefined
+    if (suppressedAt !== null && !options.fresh && !(spokenAt !== undefined && spokenAt > suppressedAt))
       return MemoryConsiderResult.parse({
         status: 'rejected',
         memory: null,
