@@ -115,6 +115,8 @@ function activityLabel(tool: string, args: unknown) {
   if (tool === 'draft_delegation') return `起草委托：${String(value.goal ?? '').slice(0, 40)}`
   if (tool === 'remember') return `记住：${String(value.text ?? '').slice(0, 40)}`
   if (tool === 'forget_memory') return '忘记一条记忆'
+  if (tool === 'notify_user')
+    return `${value.worth_notifying === false ? '无需提醒' : '需要提醒'}：${String(value.headline ?? '').slice(0, 40)}`
   return tool
 }
 
@@ -291,6 +293,9 @@ function systemPrompt(input: {
     has('search_history')
       ? '- 查找历史（search_history）：用户问之前、上次、当时讨论或决定过什么时先检索再回答，区分“讨论过”和“最终决定”，没有证据就说没有记录。'
       : '',
+    has('notify_user')
+      ? '- 提醒判断（notify_user）：交付前调用一次，判断这次结果是否值得主动提醒用户，并用一句话概括结果。'
+      : '',
     has('read_material')
       ? '- 个人资料（list_materials、read_material）：读取用户在「设置 → 个人资料」中保存并允许外部模型处理的资料（例如简历、笔记）。任务与用户本人背景有关时先查看有哪些资料，只按资料标注的用途使用。'
       : '',
@@ -331,6 +336,11 @@ const RememberArgs = z.object({
 })
 
 const ForgetArgs = z.object({ id: z.string().uuid() })
+
+const NotifyArgs = z.object({
+  worth_notifying: z.boolean(),
+  headline: z.string().trim().min(1).max(200),
+})
 
 const draftLabels ={ research: '源码研究', jobs: '岗位匹配', tracking: '版本追踪' } as const
 const draftNeeds = {
@@ -934,6 +944,28 @@ export function openChat(
             previous.answer.length > 6000 ? previous.answer.slice(0, 6000) + '\n……（以下省略）' : previous.answer
           }\n据此判断哪些是新的、避免重复；委托要求只报告新变化时以上次交付为基准，没有新变化就明确说明。`
         : ''
+      // 是否值得主动提醒由模型判断；有上次交付时才采纳“不提醒”，第一次交付总会通知
+      let decision: z.infer<typeof NotifyArgs> | null = null
+      const notifyTool: ConverseTool = {
+        name: 'notify_user',
+        label: '判断是否提醒',
+        description:
+          '交付前调用一次，说明这次结果是否值得主动提醒用户。出现上次交付之后的新变化、需要用户处理的事项，或这是第一次交付时值得提醒；与上次相比没有新内容时 worth_notifying 填 false，结果仍会写入对话时间线。headline 用一句话概括这次结果，作为站内通知正文。',
+        parameters: {
+          type: 'object',
+          properties: {
+            worth_notifying: { type: 'boolean' },
+            headline: { type: 'string', description: '一句话概括这次结果，60 字以内' },
+          },
+          required: ['worth_notifying', 'headline'],
+        },
+        async execute(args) {
+          const parsed = NotifyArgs.safeParse(args)
+          if (!parsed.success) return '参数无效：需要 worth_notifying（布尔值）与 headline'
+          decision = parsed.data
+          return parsed.data.worth_notifying ? '已记录：会提醒用户。' : '已记录：本次不主动提醒，结果仍写入对话时间线。'
+        },
+      }
       const turn = randomUUID()
       db.prepare(
         "INSERT INTO turns(id,question,state,kind,topic,created) SELECT ?,?,'writing','task',topic,? FROM current_topic",
@@ -947,7 +979,7 @@ export function openChat(
           `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}${recap}`,
           [],
           true,
-          workTools(),
+          [...workTools(), notifyTool],
           LIMITS.task,
           undefined,
           (usage) =>
@@ -980,14 +1012,16 @@ export function openChat(
         const plan = db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(run.delegation)
         if (typeof plan === 'string' && SchedulePlan.parse(JSON.parse(plan)).kind === 'at')
           db.prepare("UPDATE delegations SET state='Completed' WHERE id=? AND state='Active'").run(run.delegation)
-        options.notify?.({
-          delegation: run.delegation,
-          kind: 'task',
-          title: `${terms.goal} 已完成`,
-          body: (delivered || answer).replace(/\s+/g, ' ').trim().slice(0, 160),
-          dedupeKey: `task:${runId}`,
-          action: turn,
-        })
+        const chosen = decision as z.infer<typeof NotifyArgs> | null
+        if (!(previous && chosen?.worth_notifying === false))
+          options.notify?.({
+            delegation: run.delegation,
+            kind: 'task',
+            title: `${terms.goal} 已完成`,
+            body: chosen?.headline ?? (delivered || answer).replace(/\s+/g, ' ').trim().slice(0, 160),
+            dedupeKey: `task:${runId}`,
+            action: turn,
+          })
       }).immediate()
       return true
     } finally {

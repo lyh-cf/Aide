@@ -147,7 +147,7 @@ test('每天执行的委托：到点触发一次，结果写入时间线并只�
     for (const absent of ['list_delegations', 'control_delegation', 'draft_delegation', '临时交流'])
       expect(system).not.toContain(absent)
     expect(system).toContain('后台执行')
-    expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_materials', 'read_material'])
+    expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_materials', 'read_material', 'notify_user'])
     expect(app.db.prepare("SELECT title,action FROM notification_queue WHERE kind='task'").all()).toEqual([
       { title: 'AI 圈早报 已完成', action: turn.id },
     ])
@@ -190,6 +190,44 @@ test('周期委托的每次执行都能看到上次交付的内容与时间，�
       '今日要点：A 发布 1.0，B 修复安全问题。',
       '与上次相比没有新变化。',
     ])
+  } finally {
+    app.close()
+  }
+})
+
+test('周期委托由模型判断是否值得提醒：没有新内容的执行只写入时间线不发通知，首次执行照常通知并用一句话概括作通知正文', async () => {
+  const app = await fixture((prompt) =>
+    prompt.includes('上次交付')
+      ? [
+          { tool: 'notify_user', args: { worth_notifying: false, headline: '没有新变化' } },
+          { answer: () => '与上次相比没有新变化。' },
+        ]
+      : [
+          { tool: 'notify_user', args: { worth_notifying: true, headline: 'A 发布 1.0，B 修复安全问题' } },
+          { answer: () => '今日要点：A 发布 1.0，B 修复安全问题。' },
+        ],
+  )
+  try {
+    const created = app.delegations.createScheduled(
+      app.origin('每天早上看看 A 和 B 有没有新发布'),
+      terms('A 与 B 每日动态', '汇总 A 与 B 的新发布'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    app.clock.now = created.nextRun + 1000
+    await app.scheduler.tick()
+    app.clock.now = Date.parse('2026-12-18T01:00:01Z')
+    await app.scheduler.tick()
+    expect(app.model.requests[0]!.tools).toContain('notify_user')
+    expect(app.chat.timeline().filter((t) => t.kind === 'task').map((t) => t.answer)).toEqual([
+      '今日要点：A 发布 1.0，B 修复安全问题。',
+      '与上次相比没有新变化。',
+    ])
+    expect(app.db.prepare("SELECT title,body FROM notification_queue WHERE kind='task'").all()).toEqual([
+      { title: 'A 与 B 每日动态 已完成', body: 'A 发布 1.0，B 修复安全问题' },
+    ])
+    const second = app.chat.timeline().filter((t) => t.kind === 'task')[1]!
+    expect(second.activity).toEqual([{ tool: 'notify_user', label: '无需提醒：没有新变化', status: 'done' }])
   } finally {
     app.close()
   }
