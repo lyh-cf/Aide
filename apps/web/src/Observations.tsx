@@ -1,6 +1,9 @@
 import React, { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ObservationOverview } from '@aide/contracts'
+import {
+  normalizeObservationUrl,
+  ObservationOverview,
+} from '@aide/contracts'
 
 const coverageLabels: Record<string, string> = {
   complete: '完整',
@@ -16,9 +19,26 @@ const changeLabels: Record<string, string> = {
   reappeared: '重新出现',
 }
 
+const JOB_SOURCE_PRESETS = [
+  { label: 'Stripe 招聘', url: 'stripe' },
+  { label: 'Anthropic 招聘', url: 'anthropic' },
+  { label: 'Cloudflare 招聘', url: 'cloudflare' },
+  { label: 'Vercel 招聘', url: 'vercel' },
+] as const
+
+const RELEASE_SOURCE_PRESETS = [
+  { label: 'OpenAI Node SDK', url: 'openai/openai-node' },
+  { label: 'Anthropic TS SDK', url: 'anthropics/anthropic-sdk-typescript' },
+  { label: 'Hono Web 框架', url: 'honojs/hono' },
+] as const
+
 export function ObservationPanel({ delegation }: { delegation: string }) {
   const client = useQueryClient()
   const [note, setNote] = useState('')
+  const [kind, setKind] = useState<'jobs' | 'releases'>('jobs')
+  const [label, setLabel] = useState('')
+  const [url, setUrl] = useState('')
+
   const query = useQuery({
     queryKey: ['observations', delegation],
     queryFn: async () =>
@@ -30,7 +50,11 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
   })
   const data = query.data
   async function refresh() {
-    await client.invalidateQueries({ queryKey: ['observations', delegation] })
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ['observations', delegation] }),
+      client.invalidateQueries({ queryKey: ['jobs', delegation] }),
+      client.invalidateQueries({ queryKey: ['tracking', delegation] }),
+    ])
   }
   async function check() {
     const response = await fetch(
@@ -44,9 +68,16 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
     setNote(response?.ok ? '已检查来源' : '检查失败')
     await refresh()
   }
+
+  const normalizedPreview = normalizeObservationUrl(kind, url)
+  const presets = kind === 'jobs' ? JOB_SOURCE_PRESETS : RELEASE_SOURCE_PRESETS
+
   return (
     <details className="observation-panel">
-      <summary>持续观察来源</summary>
+      <summary>
+        持续观察来源
+        {data && data.sources.length > 0 ? `（${data.sources.length}）` : ''}
+      </summary>
       <div className="controls">
         <button type="button" className="quiet" onClick={() => void check()}>
           立即检查来源
@@ -64,9 +95,9 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               delegation,
-              kind: fd.get('kind'),
-              url: fd.get('url'),
-              label: fd.get('label'),
+              kind,
+              url,
+              label,
               firstBehavior: fd.get('firstBehavior'),
               notifyPolicy: fd.get('notifyPolicy'),
             }),
@@ -75,30 +106,79 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
             response?.ok
               ? '来源已配置'
               : response?.status === 422
-                ? '来源配置失败：请输入公开 HTTP(S) 地址'
+                ? '来源配置失败：请输入公开 HTTP(S) 地址、GitHub owner/repo 或 Greenhouse 公司标识'
                 : '来源配置失败',
           )
-          if (response?.ok) form.reset()
+          if (response?.ok) {
+            form.reset()
+            setUrl('')
+            setLabel('')
+          }
           await refresh()
         }}
       >
         <div className="form-grid-2">
           <label>
             来源类型
-            <select name="kind">
-              <option value="jobs">公开招聘岗位 JSON</option>
-              <option value="releases">公开版本发布 JSON</option>
+            <select
+              name="kind"
+              value={kind}
+              onChange={(e) => setKind(e.target.value as 'jobs' | 'releases')}
+            >
+              <option value="jobs">公开招聘岗位（Greenhouse / Lever / JSON）</option>
+              <option value="releases">公开版本发布（GitHub 仓库 / Releases JSON）</option>
             </select>
           </label>
           <label>
             来源名称
-            <input name="label" required placeholder="如：Stripe 招聘 / Runtime 发布" />
+            <input
+              name="label"
+              required
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder="如：Stripe 招聘 / Runtime 发布"
+            />
           </label>
         </div>
+
+        <div className="preset-bar">
+          <small>快捷填入：</small>
+          {presets.map((preset) => (
+            <button
+              key={preset.url}
+              type="button"
+              className="quiet preset-chip"
+              onClick={() => {
+                setLabel(preset.label)
+                setUrl(preset.url)
+                setNote('')
+              }}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+
         <label>
           来源地址
-          <input name="url" required placeholder="https://..." />
+          <input
+            name="url"
+            required
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            placeholder={
+              kind === 'jobs'
+                ? '输入公司标识（如 stripe）、Greenhouse/Lever 链接或公开 JSON 地址'
+                : '输入 owner/repo、https://github.com/owner/repo 或 Releases JSON 地址'
+            }
+          />
+          {url.trim() && normalizedPreview !== url.trim() && (
+            <small className="muted-hint">
+              将自动解析为公开结构化接口：<code>{normalizedPreview}</code>
+            </small>
+          )}
         </label>
+
         <div className="form-grid-2">
           <label>
             首次行为
@@ -116,15 +196,20 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
           </label>
         </div>
         <div className="form-actions">
-          <button type="submit" className="btn-sm">添加来源</button>
+          <button type="submit" className="btn-sm">
+            添加来源
+          </button>
         </div>
       </form>
       {data?.sources.map((source) => (
         <section key={source.id} aria-label={'观察来源 ' + source.label}>
           <strong>{source.label}</strong>
           <div>
-            覆盖：{coverageLabels[source.coverage]} · 对象 {source.objects} · 待分析 {source.pending}
-            {source.lastUnchanged !== null ? ` · 本次未变 ${source.lastUnchanged}` : ''}
+            覆盖：{coverageLabels[source.coverage]} · 对象 {source.objects} ·
+            待分析 {source.pending}
+            {source.lastUnchanged !== null
+              ? ` · 本次未变 ${source.lastUnchanged}`
+              : ''}
           </div>
           {source.unverifiedSince !== null && (
             <div role="alert">
@@ -135,25 +220,43 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
             </div>
           )}
           <small>
-            最近检查：{source.lastChecked ? new Date(source.lastChecked).toLocaleString() : '尚未'}
-            {' · '}上次成功：{source.lastSuccess ? new Date(source.lastSuccess).toLocaleString() : '尚未'}
+            最近检查：
+            {source.lastChecked
+              ? new Date(source.lastChecked).toLocaleString()
+              : '尚未'}
+            {' · '}上次成功：
+            {source.lastSuccess
+              ? new Date(source.lastSuccess).toLocaleString()
+              : '尚未'}
             {source.consecutiveFailures > 0
               ? ` · 连续失败 ${source.consecutiveFailures} 次`
               : ''}
-            {source.nextAttempt ? ` · 下次重试 ${new Date(source.nextAttempt).toLocaleString()}` : ''}
+            {source.nextAttempt
+              ? ` · 下次重试 ${new Date(source.nextAttempt).toLocaleString()}`
+              : ''}
           </small>
           {source.lastError && <div role="alert">{source.lastError}</div>}
         </section>
       ))}
       {data?.changes.map((change) => (
         <div key={change.id} className="observation-change">
-          <strong>{changeLabels[change.kind] ?? change.kind}</strong> · {change.title}
+          <strong>{changeLabels[change.kind] ?? change.kind}</strong> ·{' '}
+          {change.title}
           <small>
-            {[change.company, change.city, change.fields.join('、')].filter(Boolean).join(' · ')}
-            {' · '}{change.analysisState === 'notified' ? '已通知' : change.analysisState === 'analyzed' ? '仅保留' : '待分析'}
+            {[change.company, change.city, change.fields.join('、')]
+              .filter(Boolean)
+              .join(' · ')}
+            {' · '}
+            {change.analysisState === 'notified'
+              ? '已通知'
+              : change.analysisState === 'analyzed'
+                ? '仅保留'
+                : '待分析'}
           </small>
           {change.url && (
-            <a href={change.url} target="_blank" rel="noreferrer">原文链接</a>
+            <a href={change.url} target="_blank" rel="noreferrer">
+              原文链接
+            </a>
           )}
         </div>
       ))}

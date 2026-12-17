@@ -5,6 +5,7 @@ import { JobMatches, Materials, ObservationOverview } from '@aide/contracts'
 export function JobPanel({ delegation }: { delegation: string }) {
   const client = useQueryClient()
   const [note, setNote] = useState('')
+  const [showMatchedOnly, setShowMatchedOnly] = useState(false)
   const jobs = useQuery({
     queryKey: ['jobs', delegation],
     queryFn: async () =>
@@ -35,9 +36,16 @@ export function JobPanel({ delegation }: { delegation: string }) {
     await client.invalidateQueries({ queryKey: ['jobs', delegation] })
   }
   if (!sources.length && !(jobs.data?.length ?? 0)) return null
+  const allJobs = jobs.data ?? []
+  const matchedCount = allJobs.filter((m) => m.matched).length
+  const visibleJobs = showMatchedOnly
+    ? allJobs.filter((m) => m.matched)
+    : allJobs
   return (
     <details className="job-panel">
-      <summary>岗位匹配结果（{jobs.data?.length ?? 0}）</summary>
+      <summary>
+        岗位匹配结果（匹配 {matchedCount} / 已评估 {allJobs.length}）
+      </summary>
       <div className="controls">
         <button
           type="button"
@@ -57,6 +65,15 @@ export function JobPanel({ delegation }: { delegation: string }) {
         >
           重新匹配
         </button>
+        {allJobs.length > 0 && (
+          <button
+            type="button"
+            className={showMatchedOnly ? 'preset-chip active' : 'quiet preset-chip'}
+            onClick={() => setShowMatchedOnly((v) => !v)}
+          >
+            {showMatchedOnly ? `仅看匹配 (${matchedCount})` : '筛选仅看匹配'}
+          </button>
+        )}
         {note && <span role="status">{note}</span>}
       </div>
       {sources.length > 0 && (materials.data?.length ?? 0) > 0 && (
@@ -123,7 +140,7 @@ export function JobPanel({ delegation }: { delegation: string }) {
           </div>
         </form>
       )}
-      {jobs.data?.map((match) => (
+      {visibleJobs.map((match) => (
         <section
           key={match.id}
           className="job-match"

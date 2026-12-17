@@ -167,7 +167,12 @@ app.route('/api/private/diagnostics', diagnosticsRoutes(diagnostics))
 app.route('/api/private/notifications', notificationRoutes(notifications))
 app.route(
   '/api/private/chat',
-  chatRoutes(openChat(db, account.model, delegations, memory, history), account.valid),
+  chatRoutes(
+    openChat(db, account.model, delegations, memory, history, () =>
+      account.profile(),
+    ),
+    account.valid,
+  ),
 )
 app.get('/api/private/delegations', (c) => c.json(delegations.list()))
 app.post('/api/private/delegations/:id/confirm', async (c) => {

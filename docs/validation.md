@@ -1,8 +1,8 @@
 # Aide 首版验收记录
 
-2026-12-16 · [开发索引](Aide-Tickets.md) · [决策索引](Decisions.md) · [ADR 036](adr/036.md) · [ADR 037](adr/037.md) · [ADR 038](adr/038.md)
+2026-12-17 · [开发索引](Aide-Tickets.md) · [决策索引](Decisions.md) · [ADR 036](adr/036.md) · [ADR 037](adr/037.md) · [ADR 038](adr/038.md) · [ADR 040](adr/040.md) · [ADR 041](adr/041.md)
 
-2026-12-16 最终门禁：`npm run verify` 通过 130 项 Vitest、50 项 Chromium、依赖检查 69 个模块 / 215 条依赖且 0 违规。
+2026-12-17 最终门禁：`npm run verify` 通过 136 项 Vitest、58 项 Chromium、依赖检查 74 个模块 / 223 条依赖且 0 违规；`verify-aide` 五大旅程与 48 次视口布局检查（320px–1280px）零横向溢出、零页面异常。
 
 ## 场景与自动化证据
 
@@ -14,15 +14,16 @@
 | B1 跨进程研究 | `tools/recovery.test.ts`、`e2e/research.spec.ts` | 关闭网页后继续、重启恢复、预算不重置，旧结果不能覆盖 |
 | B2 报告返工 | `tools/rework.test.ts`、`e2e/research.spec.ts` | 追问不建版本，返工保留原版并核对 v1/v2 |
 | C1 报告追踪 | `e2e/continuous.spec.ts`、`docs/experiments/34-results.json` | 无关更新安静，重要更新通知旧结论/新证据，继续研究创建草稿；真实 GitHub 两轮覆盖 5/5、重复 0 |
-| 真实招聘来源 | `docs/experiments/32-results.json` | Stripe Greenhouse 735/735 带链接岗位 complete；脱敏简历本地匹配 30 个、705 个不匹配；来源请求不含简历 |
+| 真实招聘来源 | `docs/experiments/32-results.json`、`npm run bench:jobs-real` | Stripe Greenhouse 737/737 带链接岗位 complete（1154ms）；脱敏简历本地匹配 27 个、710 个不匹配（313ms）；来源请求不含简历 |
 | 全项目 empirical fuzz | `docs/adr/037.md`、`experiments/empirical/real-model-smoke.ts`、各组回归 | 四个隔离子 Agent 从登录页用真实浏览器与真实 DeepSeek 模型做模糊测试；修复 20 余项状态、外键、授权、安全与体验缺陷；真实源码研究验收 complete（4 条引用、5 次调用、版本下载摘要一致） |
 | 产品形态重构与 `verify-aide` 模糊测试 | `docs/adr/038.md`、`.agents/skills/verify-aide/`、`e2e/product-ux.spec.ts` | 双栏工作台、顶栏消息抽屉与手动外观切换；网页可配置模型服务地址（同地址复用密钥、跨地址隔离密钥与资料接收方、拦截 IPv6 映射元数据地址）；保存反馈视口内坐标断言（`y=355px` 对比修复前 `y=2834px`）；`verify-aide` 五大旅程与 142 项对抗模糊测试 0 异常、360–1440px 零横向溢出 |
+| 三场景零环境变量闭环与胶囊工作台打磨 | `docs/adr/041.md`、`tools/product-polish.test.ts`、`e2e/acceptance-polish.spec.ts` | 网页配置 `callMaxUsd`、浏览器整目录只读快照上传、流式 `finish_reason`/`usage` 尾块兼容、`grep_sources` 跨文件检索、报告原生 Markdown 渲染与 ±2 行高亮核验、胶囊式 Agent Composer（消除裸露复选框）、晨间三问简报卡、报告内一键建立场景 C 追踪、公开源 URL 归一与自然语言历史决定自动回查 |
 
 ## 界面与主题
 
 | 矩阵 | 测试 |
 |---|---|
-| 桌面浅色：对话、委托控制、待办、报告阅读与返工 | 全量 50 项 Chromium（默认浅色桌面，含 `e2e/product-ux.spec.ts`） |
+| 桌面浅色：对话、委托控制、待办、报告阅读与返工 | 全量 58 项 Chromium（默认浅色桌面，含 `e2e/acceptance-polish.spec.ts`、`e2e/product-ux.spec.ts`） |
 | 移动深色：报告阅读、下载、委托控制与验收 | `e2e/research.spec.ts`（390px、dark） |
 | 移动深色/浅色：对话、历史、待决定、取消/删除、设置 | `e2e/responsive.spec.ts`（390px，主题切换，无横向溢出） |
 

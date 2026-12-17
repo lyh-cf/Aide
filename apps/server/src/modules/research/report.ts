@@ -26,6 +26,46 @@ function literal(text: string) {
     .replace(/[\\`*_{}[\]()<>#+.!|~-]/g, '\\$&')
 }
 
+const reservedSections = /^(?:源码研究报告|目录|用户陈述|来源事实|模型判断)(?:$|\s|[：:·(（-])/
+
+function sanitizeDraftMarkdown(draft: string) {
+  const out: string[] = []
+  let fence: string | null = null
+  for (const raw of draft.split(/\r?\n/)) {
+    const trimmed = raw.trimStart()
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed)
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!
+      if (!fence) {
+        fence = marker[0]!
+      } else if (marker.startsWith(fence)) {
+        fence = null
+      }
+      out.push(raw)
+      continue
+    }
+    if (fence) {
+      out.push(raw)
+      continue
+    }
+    const headingMatch = /^(\s*)(#{1,2})(\s+)(.*)$/.exec(raw)
+    if (headingMatch) {
+      const [, indent, hashes, space, title] = headingMatch
+      if (reservedSections.test((title ?? '').trim())) {
+        out.push(
+          `${indent}${hashes!.replace(/#/g, '\\#')}${space}${title}`,
+        )
+      } else {
+        out.push(`${indent}###${space}${title}`)
+      }
+      continue
+    }
+    out.push(raw)
+  }
+  if (fence) out.push(fence.repeat(3))
+  return out.join('\n')
+}
+
 export function prepareReport(
   root: string,
   terms: typeof Terms._output,
@@ -71,10 +111,7 @@ export function prepareReport(
       .map((line) => '    ' + line)
       .join('\n'),
     '## 模型判断',
-    draft
-      .split(/\r?\n/)
-      .map(literal)
-      .join('  \n'),
+    sanitizeDraftMarkdown(draft),
     '',
   ].join('\n\n')
   const digest = hash(markdown)
@@ -97,38 +134,42 @@ export function readReport(root: string, id: string, digest: string) {
   }
 }
 
-function normalizeCitationLine(text: string) {
+function parseCitationLine(text: string) {
   let line = text.trim()
   line = line.replace(/^(?:>\s*)+/, '')
   line = line.replace(/^(?:[-+*]\s+|\d+[.)]\s+)/, '')
-  line = line.replace(
-    /^(?:\*\*|__)?\[(?:\*\*|__)?(SDK|应用)(?:\*\*|__)?\](?:\*\*|__)?\s*/,
-    '[$1] ',
-  )
-  return line
+  const head =
+    /^(?:\*\*|__)?\[(?:\*\*|__)?(SDK|应用)(?:\*\*|__)?\](?:\*\*|__)?(?:\s*[:：\-—]\s*|\s+)(.+)$/.exec(
+      line,
+    )
+  if (!head) return null
+  const owner = head[1]!
+  const rest = head[2]!.trim()
+  const detail =
+    /^`?([^`:\r\n]+?)`?:L?([1-9]\d{0,8})(?:[-–]\d+)?`?(?:\s*[,，]\s*|\s+)(?:\(\s*`?([^\s`()]+)`?\s*\)|`?([^\s`:：]+)`?)(?:\s*(?:[:：]|—|--|-(?=\s))\s*|\s+)(.+)$/.exec(
+      rest,
+    )
+  if (!detail) return null
+  const symbol = (detail[3] ?? detail[4] ?? '').replace(/^`|`$/g, '')
+  const path = detail[1]!.trim().replace(/^`|`$/g, '')
+  const claim = detail[5]!.trim()
+  if (!path || !symbol || !claim) return null
+  return {
+    owner,
+    path,
+    line: Number(detail[2]),
+    symbol,
+    claim,
+  }
 }
 
 export function isCitationLine(text: string) {
-  return /^\[(?:SDK|应用)\]\s+/.test(normalizeCitationLine(text))
+  return parseCitationLine(text) !== null
 }
 
 export function citations(draft: string) {
   return draft.split(/\r?\n/).flatMap((text) => {
-    const line = normalizeCitationLine(text)
-    const match =
-      /^\[(SDK|应用)\]\s+(.+?):([1-9]\d{0,8})`?\s+`?([^\s`]+)`?\s+(.+)$/.exec(
-        line,
-      )
-    return match
-      ? [
-          {
-            owner: match[1]!,
-            path: match[2]!.replace(/^`|`$/g, ''),
-            line: Number(match[3]),
-            symbol: match[4]!.replace(/^`|`$/g, ''),
-            claim: match[5]!,
-          },
-        ]
-      : []
+    const parsed = parseCitationLine(text)
+    return parsed ? [parsed] : []
   })
 }

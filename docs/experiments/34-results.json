@@ -1,6 +1,6 @@
 {
   "experiment": "E03-C",
-  "recordedAt": "2026-12-16T08:21:01.300Z",
+  "recordedAt": "2026-12-17T04:23:36.730Z",
   "node": "v22.23.2",
   "source": {
     "url": "https://api.github.com/repos/nodejs/node/releases?per_page=5",
@@ -11,17 +11,17 @@
     "poll1": {
       "state": "complete",
       "count": 5,
-      "ms": 433
+      "ms": 801
     },
     "poll2": {
       "state": "complete",
       "count": 5,
-      "ms": 112
+      "ms": 103
     },
     "coverage": "complete",
     "liveCount": 5,
-    "realPoll1Ms": 433,
-    "realPoll2Ms": 112,
+    "realPoll1Ms": 801,
+    "realPoll2Ms": 103,
     "idsEqual": true,
     "changesAfterSecondPoll": 0,
     "notificationsAfterSecondPoll": 0
@@ -36,7 +36,7 @@
     "titleOnlyChanges": 0,
     "repeatChanges": 0,
     "notificationsEnqueued": 1,
-    "simulatedMs": 15,
+    "simulatedMs": 3,
     "expectedMissed": 0
   },
   "comparison": {
@@ -53,9 +53,9 @@
       "simulated": 0
     },
     "latencyMs": {
-      "realPoll1": 433,
-      "realPoll2": 112,
-      "simulated": 15
+      "realPoll1": 801,
+      "realPoll2": 103,
+      "simulated": 3
     }
   },
   "limitations": [

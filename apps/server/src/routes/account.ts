@@ -72,7 +72,13 @@ export function accountRoutes(account: Account) {
     account.update(data.data)
     return c.body(null, 204)
   })
-  routes.get('/private/model', (c) => c.json(account.model.info()))
+  routes.get('/private/model', (c) => {
+    const callMaxUsd = account.model.callMaxUsd()
+    return c.json({
+      ...account.model.info(),
+      ...(callMaxUsd !== null ? { callMaxUsd } : {}),
+    })
+  })
   routes.post('/private/model/list', async (c) => {
     const input = ModelListRequest.safeParse(
       await c.req.json().catch(() => null),

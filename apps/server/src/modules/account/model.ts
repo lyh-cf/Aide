@@ -19,9 +19,12 @@ const StoredSecret = z.object({
     .string()
     .trim()
     .regex(/^[!-~]{1,1024}$/),
+  callMaxUsd: z.number().positive().max(100).nullable().optional(),
 })
 
-export function modelAccess(home: string) {
+export type FetchLike = typeof fetch
+
+export function modelAccess(home: string, customFetch: FetchLike = fetch) {
   const defaultBase = normalizeModelBase(
     process.env.AIDE_MODEL_BASE ?? 'https://api.openai.com/v1',
   )
@@ -58,7 +61,7 @@ export function modelAccess(home: string) {
     if (typeof target === 'number') return target
     const signal = AbortSignal.timeout(10000)
     try {
-      const result = await fetch(target.targetBase + '/models', {
+      const result = await customFetch(target.targetBase + '/models', {
         redirect: 'error',
         signal,
         headers: {
@@ -104,8 +107,23 @@ export function modelAccess(home: string) {
       return signal.aborted ? (504 as const) : (502 as const)
     }
   }
+  function callMaxUsd(): number | null {
+    if (Object.prototype.hasOwnProperty.call(process.env, 'AIDE_CALL_MAX_USD')) {
+      const raw = process.env.AIDE_CALL_MAX_USD
+      if (raw === undefined || raw === 'undefined' || !raw.trim()) return null
+      const parsed = Number(raw)
+      return Number.isFinite(parsed) && parsed > 0 && parsed <= 100
+        ? parsed
+        : null
+    }
+    const saved = current()
+    return typeof saved?.callMaxUsd === 'number' && saved.callMaxUsd > 0
+      ? saved.callMaxUsd
+      : null
+  }
   return {
     list,
+    callMaxUsd,
     async *reply(messages: { role: 'user' | 'assistant'; content: string }[]) {
       const config = current()
       if (!config) throw Error('模型未配置')
@@ -113,18 +131,28 @@ export function modelAccess(home: string) {
         apiKey: config.key,
         baseURL: config.base,
         maxRetries: 0,
+        fetch: customFetch,
         fetchOptions: { redirect: 'error' },
       })
       const stream = await client.chat.completions.create(
         { model: config.model, messages, stream: true },
         { signal: AbortSignal.timeout(120000) },
       )
+      let finished = false
       for await (const chunk of stream) {
-        const choice = chunk.choices[0]
-        if (choice?.delta.content) yield choice.delta.content
-        if (choice?.finish_reason === 'stop') return
+        const choice = chunk.choices?.[0]
+        if (choice?.delta?.content) yield choice.delta.content
+        const reason = String(choice?.finish_reason ?? '')
+        if (
+          reason === 'stop' ||
+          reason === 'length' ||
+          reason === 'end_turn' ||
+          reason === 'eos'
+        ) {
+          finished = true
+        }
       }
-      throw Error('回答未完成')
+      if (!finished) throw Error('回答未完成')
     },
     connection() {
       return current()
@@ -137,11 +165,12 @@ export function modelAccess(home: string) {
       const target = resolve(config)
       if (typeof target === 'number') return target
       const { targetBase, key } = target
+      const savedBefore = current()
       const signal = AbortSignal.timeout(
         Number(process.env.AIDE_MODEL_TIMEOUT ?? 15000),
       )
       try {
-        const result = await fetch(targetBase + '/chat/completions', {
+        const result = await customFetch(targetBase + '/chat/completions', {
           method: 'POST',
           redirect: 'error',
           signal,
@@ -169,10 +198,21 @@ export function modelAccess(home: string) {
         return signal.aborted ? 504 : 502
       }
       if (!valid()) return 401
+      const nextCallMaxUsd =
+        config.callMaxUsd !== undefined
+          ? config.callMaxUsd
+          : savedBefore?.base === targetBase
+            ? (savedBefore.callMaxUsd ?? null)
+            : null
       const tmp = file + '.' + randomUUID()
       writeFileSync(
         tmp,
-        JSON.stringify({ base: targetBase, model: config.model, key }),
+        JSON.stringify({
+          base: targetBase,
+          model: config.model,
+          key,
+          ...(nextCallMaxUsd ? { callMaxUsd: nextCallMaxUsd } : {}),
+        }),
         {
           mode: 0o600,
           flag: 'wx',

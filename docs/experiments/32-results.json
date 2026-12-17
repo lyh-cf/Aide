@@ -1,20 +1,20 @@
 {
   "experiment": "E03-B-real-source",
-  "recordedAt": "2026-12-16T08:25:40.583Z",
+  "recordedAt": "2026-12-17T04:23:54.947Z",
   "node": "v22.23.2",
   "source": {
     "url": "https://boards-api.greenhouse.io/v1/boards/stripe/jobs",
     "authorization": "公开匿名 GET，未登录，未提交任何个人资料",
     "coverage": "complete",
-    "responseItems": 735,
-    "urls": 735,
-    "liveFetchMs": 859,
+    "responseItems": 737,
+    "urls": 737,
+    "liveFetchMs": 1154,
     "error": null,
-    "note": "Greenhouse 返回 735 条结构化岗位；来源请求只含 URL，不含简历"
+    "note": "Greenhouse 返回 737 条结构化岗位；来源请求只含 URL，不含简历"
   },
   "matching": {
     "resumeSentToSource": false,
-    "materialVersion": "83e18d5d-d6f1-4aa9-a4e6-85f8110c4765",
+    "materialVersion": "5cca8b86-deb8-42c3-a6bc-b4a65b556462",
     "cities": [
       "San Francisco",
       "Singapore",
@@ -23,32 +23,21 @@
     "directions": [
       "Engineer"
     ],
-    "evaluated": 735,
-    "matched": 30,
-    "unmatched": 705,
+    "evaluated": 737,
+    "matched": 27,
+    "unmatched": 710,
     "gaps": {
-      "city": 541,
-      "direction": 573,
-      "resume": 576
+      "city": 545,
+      "direction": 579,
+      "resume": 582
     },
-    "matchMs": 266,
+    "matchMs": 313,
     "evaluation": {
-      "evaluated": 735,
+      "evaluated": 737,
       "gap": null
     },
-    "notifyQueued": 30,
+    "notifyQueued": 27,
     "sampleMatched": [
-      {
-        "id": "8477185",
-        "title": "Staff Software Engineer, Core Infrastructure",
-        "city": "Seattle, San Francisco, New York",
-        "url": "https://stripe.com/jobs/search?gh_jid=8477185",
-        "reasons": [
-          "城市匹配：San Francisco",
-          "方向匹配：Engineer",
-          "简历依据：software、engineer"
-        ]
-      },
       {
         "id": "8474306",
         "title": "Staff Software Engineer, Terminal Developer Productivity",
@@ -70,9 +59,30 @@
           "方向匹配：Engineer",
           "简历依据：engineer"
         ]
+      },
+      {
+        "id": "8407673",
+        "title": "Network Engineer",
+        "city": "San Francisco",
+        "url": "https://stripe.com/jobs/search?gh_jid=8407673",
+        "reasons": [
+          "城市匹配：San Francisco",
+          "方向匹配：Engineer",
+          "简历依据：engineer"
+        ]
       }
     ],
     "sampleUnmatched": [
+      {
+        "id": "8486956",
+        "title": "GTM Business Operations, Manager",
+        "city": "Chicago, Remote",
+        "gaps": [
+          "工作城市不符合公开条件",
+          "岗位方向不符合公开条件",
+          "简历中没有可核对的匹配依据"
+        ]
+      },
       {
         "id": "8486948",
         "title": "Payments Fraud Investigator",
@@ -87,16 +97,6 @@
         "id": "8486684",
         "title": "Security GRC, Staff Program Manager",
         "city": "US - Premium",
-        "gaps": [
-          "工作城市不符合公开条件",
-          "岗位方向不符合公开条件",
-          "简历中没有可核对的匹配依据"
-        ]
-      },
-      {
-        "id": "8486680",
-        "title": "Monetization and Contract Success (MACS) Specialist",
-        "city": "SEA",
         "gaps": [
           "工作城市不符合公开条件",
           "岗位方向不符合公开条件",

@@ -23,7 +23,7 @@ test('确认原子保存计划，指定时间只触发一次且重启不重复',
     const origin = randomUUID()
     tasks.propose({ id: origin, question: '请研究项目 alpha 的源码' })
     const draft = tasks.list().find((item) => item.origin === origin)!
-    const due = Date.parse('2026-12-17T01:00:00Z')
+    const due = Date.now() + 3600000
     const plan = SchedulePlan.parse({
       kind: 'at',
       at: due,
@@ -135,7 +135,7 @@ test('暂停竞争、只停未来和自然到期不会产生未经许可的运�
   const research = openResearch(db, resources, account.model, tasks)
   const scheduler = openScheduler(db)
   try {
-    const due = Date.parse('2026-12-20T00:00:00Z')
+    const due = Date.now() + 3600000
     const origin = randomUUID()
     tasks.propose({ id: origin, question: '请研究项目 stop 的源码' })
     const draft = tasks.list().find((item) => item.origin === origin)!

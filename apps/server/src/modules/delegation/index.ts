@@ -29,7 +29,8 @@ export function openDelegations(db: Database.Database) {
   const list = () =>
     db
       .prepare(
-        `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,r.control AS control,r.state AS runState,
+        `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,r.control AS control,
+          COALESCE(r.state,(SELECT r2.state FROM runs r2 WHERE r2.delegation=d.id AND r2.revision=d.revision ORDER BY r2.rowid DESC LIMIT 1)) AS runState,
           CASE WHEN s.status='future_stopped' THEN 1 ELSE 0 END AS futureStopped,
           s.status AS scheduleStatus,s.plan AS schedulePlan,s.nextRun AS scheduleNextRun,
           s.lastRun AS scheduleLastRun,s.missed AS scheduleMissed
@@ -104,20 +105,104 @@ export function openDelegations(db: Database.Database) {
           pending,
         })
       })
+  function inferProposalTerms(question: string): {
+    kind: 'research' | 'jobs' | 'tracking'
+    reply: string
+    terms: typeof Terms._output
+  } | null {
+    const isResearch =
+      /(请|帮我|交给你|委托|明早|睡前)/.test(question) &&
+      /(读|研究|分析|梳理|查看|调研).{0,24}(源码|源代码|代码库|仓库|开源项目)/s.test(
+        question,
+      )
+    if (isResearch) {
+      return {
+        kind: 'research',
+        reply: '请指定要研究的项目与版本。确认前不会执行。',
+        terms: Terms.parse({
+          goal: question,
+          source: '',
+          budget: 0,
+          deliverable: 'Markdown 研究报告',
+          acceptance:
+            '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
+          stop: '完成验收、预算耗尽或授权撤销时停止。',
+        }),
+      }
+    }
+    const isJobs =
+      (/(请|帮我|替我|委托|持续|长期|以后|结合.{0,10}简历)/.test(question) &&
+        /(关注|追踪|筛选|盯着|留意|监控|推荐|匹配).{0,24}(岗位|职位|招聘|机会)/s.test(
+          question,
+        )) ||
+      (/简历/.test(question) &&
+        /(筛选|关注|追踪|推荐|匹配).{0,20}(岗位|职位|招聘)/s.test(question))
+    if (isJobs) {
+      const knownCompany =
+        /\b(stripe|anthropic|cloudflare|vercel|figma|linear)\b/i.exec(
+          question,
+        )?.[1]?.toLowerCase() ?? ''
+      return {
+        kind: 'jobs',
+        reply:
+          '已为你起草持续岗位筛选约定。确认目标来源后即可绑定简历版本并在本地匹配在招岗位；确认前不会后台运行。',
+        terms: Terms.parse({
+          goal: question,
+          source: knownCompany,
+          budget: 0,
+          deliverable: '持续岗位匹配清单（附原始岗位链接、匹配依据与能力缺口）',
+          acceptance:
+            '先按公开城市与方向条件过滤，再依据有效简历版本本地匹配，区分采集异常与无新增。',
+          stop: '主动暂停、取消或到达计划终止条件时停止。',
+        }),
+      }
+    }
+    const isTracking =
+      /(以后|后续|持续|长期|接下来).{0,20}(帮我|替我)?(关注|盯着|追踪|留意|监控)(它|这个|该|此|项目|仓库|版本|发布|设计|报告)/.test(
+        question,
+      ) ||
+      /影响.{0,16}(设计|结论|报告|架构).{0,16}(更新|变化|发布)?.{0,12}(再)?告诉我/.test(
+        question,
+      )
+    if (isTracking) {
+      const latestSource =
+        list().find((d) => d.state === 'Active' && d.terms.source)?.terms
+          .source ?? ''
+      return {
+        kind: 'tracking',
+        reply:
+          '已起草基于研究结论的持续追踪约定。确认追踪对象并绑定报告版本与原结论后生效；确认前不会后台轮询。',
+        terms: Terms.parse({
+          goal: question,
+          source: latestSource,
+          budget: 0,
+          deliverable:
+            '设计影响追踪提醒（列出受影响报告版本、旧结论、新发布证据与待核实处）',
+          acceptance:
+            '绑定确切报告版本与原结论，无关常规更新保持安静，仅在命中关键设计变化时通知并支持一键继续研究。',
+          stop: '主动停止追踪、取消委托或计划到期时停止。',
+        }),
+      }
+    }
+    return null
+  }
   function reference(id: string) {
     const question = db
       .prepare('SELECT question FROM turns WHERE id=?')
       .pluck()
       .get(id)
     if (typeof question !== 'string') return false
-    const terms = Terms.parse({
-      goal: question,
-      source: '',
-      budget: 0,
-      deliverable: 'Markdown 研究报告',
-      acceptance: '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
-      stop: '完成验收、预算耗尽或授权撤销时停止。',
-    })
+    const inferred = inferProposalTerms(question)
+    const terms =
+      inferred?.terms ??
+      Terms.parse({
+        goal: question,
+        source: '',
+        budget: 0,
+        deliverable: 'Markdown 研究报告',
+        acceptance: '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
+        stop: '完成验收、预算耗尽或授权撤销时停止。',
+      })
     db.prepare(
       "INSERT OR IGNORE INTO delegations(id,origin,state,terms) VALUES(?,?,'Draft',?)",
     ).run(randomUUID(), id, JSON.stringify(terms))
@@ -139,22 +224,14 @@ export function openDelegations(db: Database.Database) {
       ).run(input.id, input.question, '请先选择要修改的委托', Date.now())
       return true
     }
-    if (
-      !/(请|帮我|交给你|委托|明早|睡前)/.test(input.question) ||
-      !/(读|研究|分析|梳理|查看|调研).{0,16}(源码|源代码|代码库|仓库)/s.test(
-        input.question,
-      )
-    )
-      return false
+    const inferred = inferProposalTerms(input.question)
+    if (!inferred) return false
     db.prepare(
       "INSERT INTO turns(id,question,answer,state,kind,topic,created) SELECT ?,?,?,'done','proposal',topic,? FROM current_topic",
-    ).run(
-      input.id,
-      input.question,
-      '请指定要研究的项目与版本。确认前不会执行。',
-      Date.now(),
-    )
-    reference(input.id)
+    ).run(input.id, input.question, inferred.reply, Date.now())
+    db.prepare(
+      "INSERT OR IGNORE INTO delegations(id,origin,state,terms) VALUES(?,?,'Draft',?)",
+    ).run(randomUUID(), input.id, JSON.stringify(inferred.terms))
     return true
   })
   const confirm = db.transaction((id: string, terms: typeof Terms._output, plan?: typeof SchedulePlan._output) => {

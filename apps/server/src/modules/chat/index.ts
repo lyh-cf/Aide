@@ -1,8 +1,25 @@
 import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
-import { Ask, Timeline, Turn } from '@aide/contracts'
+import { Ask, Profile, Timeline, Turn } from '@aide/contracts'
 import type { Account } from '../account/index.js'
 import type { MemoryService } from '../memory/index.js'
+
+function detectAutoHistoryTemporal(
+  question: string,
+): 'then' | 'now' | 'compare' | null {
+  const q = question.trim()
+  const asksPast =
+    /(我们|咱们)?(之前|上次|过去|以前|当时|早先|先前|历史)/.test(q) &&
+    /(决定|定下|选定|采纳|否决|讨论|提议|约定|结论|报告|资料|简历|记忆|说过|聊过|选了|怎么定)/.test(
+      q,
+    )
+  const asksDecisionState =
+    /(已经|是否|有没有)(选定|决定|敲定|采纳|否决)/.test(q)
+  if (!asksPast && !asksDecisionState) return null
+  if (/当时.*现在|现在还有效|还有效吗|后来改了|对比/.test(q)) return 'compare'
+  if (/当时|那时候/.test(q) && !/现在/.test(q)) return 'then'
+  return 'now'
+}
 
 type HistoryResolver = {
   ask(input: {
@@ -70,6 +87,7 @@ export function openChat(
   delegations: DelegationService,
   memory?: MemoryService,
   historyResolver?: HistoryResolver,
+  getProfile?: () => typeof Profile._output | null,
 ) {
   db.exec("UPDATE turns SET state='interrupted' WHERE state='writing'")
   const timeline = () =>
@@ -92,19 +110,27 @@ export function openChat(
         { role: 'assistant' as const, content: t.answer },
       ])
     const active = history[index]
-    if (memory && !active?.memoryDisabled) {
-      const recalled = memory.contextForModel({ exchange: input.id }).memories
-      if (recalled.length)
-        messages.push({
-          role: 'user',
-          content:
-            '以下是有效的个人记忆（仅作背景，不覆盖当前明确要求）：\n' +
-            recalled.map((item) => `- [${item.scope}] ${item.text}`).join('\n') +
-            '\n\n用户问题：' +
-            input.question,
-        })
-      else messages.push({ role: 'user', content: input.question })
-    } else messages.push({ role: 'user', content: input.question })
+    const profile = getProfile?.() ?? null
+    const customIdentity =
+      profile && (profile.nickname.trim() !== '' || profile.name.trim() !== 'Aide')
+        ? `你的名字是「${profile.name}」${profile.nickname ? `，请在合适时自然称呼用户为「${profile.nickname}」` : ''}。你是用户的单用户自托管持续性委托私人助手。\n`
+        : ''
+    const recalled =
+      memory && !active?.memoryDisabled
+        ? memory.contextForModel({ exchange: input.id }).memories
+        : []
+    const memoryBlock = recalled.length
+      ? '以下是有效的个人记忆（仅作背景，不覆盖当前明确要求）：\n' +
+        recalled.map((item) => `- [${item.scope}] ${item.text}`).join('\n') +
+        '\n\n'
+      : ''
+    messages.push({
+      role: 'user',
+      content:
+        customIdentity || memoryBlock
+          ? `${customIdentity}${memoryBlock}用户问题：${input.question}`
+          : input.question,
+    })
     try {
       for await (const part of model.reply(messages)) {
         db.prepare('UPDATE turns SET answer=answer||? WHERE id=?').run(
@@ -199,6 +225,40 @@ export function openChat(
         return 202
       }
       if (delegations.propose(input)) return 202
+      if (!input.memoryDisabled && historyResolver) {
+        const autoTemporal = detectAutoHistoryTemporal(input.question)
+        if (autoTemporal) {
+          const result = historyResolver.ask({
+            question: input.question,
+            temporal: autoTemporal,
+            auto: true,
+          })
+          if (
+            result.status === 'resolved' ||
+            result.status === 'ambiguous' ||
+            /(决定|选定|敲定|采纳|否决)/.test(input.question)
+          ) {
+            db.prepare(
+              "INSERT INTO turns(id,question,answer,state,topic,memoryDisabled,created,history) SELECT ?,?,?,'done',topic,?,?,? FROM current_topic",
+            ).run(
+              input.id,
+              input.question,
+              result.answer,
+              0,
+              Date.now(),
+              JSON.stringify({
+                ...result,
+                request: {
+                  reference: null,
+                  temporal: autoTemporal,
+                  auto: true,
+                },
+              }),
+            )
+            return 202
+          }
+        }
+      }
       if (!model.info().model) return 422
       db.prepare(
         "INSERT INTO turns(id,question,state,topic,memoryDisabled,created) SELECT ?,?,'writing',topic,?,? FROM current_topic",

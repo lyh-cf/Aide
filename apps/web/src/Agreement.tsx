@@ -37,36 +37,57 @@ function termsIssue(terms: AgreementTerms, confirm: boolean) {
   return ''
 }
 
-export function useDelegations() {
+const progressStreams = new WeakMap<
+  ReturnType<typeof useQueryClient>,
+  { events: EventSource; refs: number }
+>()
+
+export function useDelegations(enabled = true) {
   const client = useQueryClient()
   React.useEffect(() => {
-    const events = new EventSource('/api/private/progress')
-    let last = -1
-    events.onopen = () => {
-      last = -1
+    if (!enabled) return
+    let entry = progressStreams.get(client)
+    if (!entry) {
+      const events = new EventSource('/api/private/progress')
+      let last = -1
+      events.onopen = () => {
+        last = -1
+      }
+      events.onmessage = (event) => {
+        const version = Number(event.data)
+        if (!Number.isSafeInteger(version) || version <= last) return
+        last = version
+        for (const key of [
+          'delegations',
+          'resources',
+          'research',
+          'observations',
+          'jobs',
+          'tracking',
+        ]) {
+          const filter = { queryKey: [key] }
+          void client
+            .cancelQueries(filter)
+            .then(() => client.invalidateQueries(filter))
+        }
+      }
+      entry = { events, refs: 0 }
+      progressStreams.set(client, entry)
     }
-    events.onmessage = (event) => {
-      const version = Number(event.data)
-      if (!Number.isSafeInteger(version) || version <= last) return
-      last = version
-      for (const key of [
-        'delegations',
-        'resources',
-        'research',
-        'observations',
-        'jobs',
-        'tracking',
-      ]) {
-        const filter = { queryKey: [key] }
-        void client
-          .cancelQueries(filter)
-          .then(() => client.invalidateQueries(filter))
+    entry.refs += 1
+    return () => {
+      const current = progressStreams.get(client)
+      if (!current) return
+      current.refs -= 1
+      if (current.refs <= 0) {
+        current.events.close()
+        progressStreams.delete(client)
       }
     }
-    return () => events.close()
-  }, [client])
+  }, [client, enabled])
   return useQuery({
     queryKey: ['delegations'],
+    enabled,
     gcTime: 0,
     queryFn: async () => Delegations.parse(await (await fetch(base)).json()),
   })
@@ -647,6 +668,22 @@ function DraftAgreement({ item }: { item: typeof Delegation._output }) {
               setTerms({ ...terms, budget: Number(e.target.value) })
             }
           />
+          <span className="budget-quick-chips">
+            {[1, 2, 5, 10].map((usd) => (
+              <button
+                key={usd}
+                type="button"
+                className={
+                  terms.budget === usd
+                    ? 'preset-chip active'
+                    : 'quiet preset-chip'
+                }
+                onClick={() => setTerms({ ...terms, budget: usd })}
+              >
+                ${usd}
+              </button>
+            ))}
+          </span>
         </label>
       </div>
 

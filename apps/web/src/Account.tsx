@@ -1,6 +1,6 @@
 import { ModelPicker } from './ModelPicker.js'
 import './settings.css'
-import { DelegationList } from './Agreement.js'
+import { DelegationList, useDelegations } from './Agreement.js'
 import { Chat, useDraft } from './Chat.js'
 import React, { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -136,9 +136,21 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   }, [client])
 
   const draft = useDraft(Boolean(session.data?.profile))
+  const delegationsSummary = useDelegations(Boolean(session.data?.profile))
   const data = session.data
   if (!data) return null
   const profile = data.profile
+  const activeOrPendingCount =
+    delegationsSummary.data?.filter(
+      (d) =>
+        d.state === 'Draft' ||
+        d.pending !== null ||
+        (d.state === 'Active' &&
+          d.runState !== null &&
+          ['queued', 'running', 'waiting_for_input', 'retry_scheduled'].includes(
+            d.runState,
+          )),
+    ).length ?? 0
 
   function switchView(next: ViewName, targetId?: string) {
     setOrigin('')
@@ -311,7 +323,12 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
                   }
                 />
               </svg>
-              {item}
+              <span>{item}</span>
+              {item === '我的委托' && activeOrPendingCount > 0 && (
+                <span className="nav-count-badge" aria-hidden="true">
+                  {activeOrPendingCount}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -348,6 +365,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
             profile={profile}
             modelConnected={Boolean(modelSummary.data?.model)}
             onOpenSettings={(target) => switchView('设置', target)}
+            onOpenDelegations={() => switchView('我的委托')}
             draft={draft}
           />
         ) : view === '我的委托' ? (
@@ -586,6 +604,7 @@ function ModelSettings() {
   const [base, setBase] = useState('')
   const [model, setModel] = useState('')
   const [key, setKey] = useState('')
+  const [callMaxUsd, setCallMaxUsd] = useState('0.05')
   const [revision, resetList] = React.useReducer((n) => n + 1, 0)
   function changeBase(next: string) {
     if (normalizeModelBase(next) !== normalizeModelBase(base)) {
@@ -623,7 +642,12 @@ function ModelSettings() {
     setKey('')
     setBase(data.base)
     setModel(data.model ?? '')
-  }, [data?.base, data?.model])
+    setCallMaxUsd(
+      typeof data.callMaxUsd === 'number' && data.callMaxUsd > 0
+        ? String(data.callMaxUsd)
+        : '0.05',
+    )
+  }, [data?.base, data?.model, data?.callMaxUsd])
 
   if (!data) return <div className="settings-card">正在读取模型配置…</div>
 
@@ -645,6 +669,7 @@ function ModelSettings() {
         const submittedBase = base.trim()
         const submittedModel = model.trim()
         const submittedKey = key.trim()
+        const parsedCallMax = Number(callMaxUsd)
         resetList()
         setKey('')
         if (!normalizeModelBase(submittedBase)) {
@@ -656,6 +681,17 @@ function ModelSettings() {
         }
         if (!submittedModel) {
           setFeedback({ kind: 'error', text: '请填写模型名称' })
+          return
+        }
+        if (
+          !Number.isFinite(parsedCallMax) ||
+          parsedCallMax <= 0 ||
+          parsedCallMax > 100
+        ) {
+          setFeedback({
+            kind: 'error',
+            text: '单次调用费用上界需在 0.001–100 美元之间',
+          })
           return
         }
         if (!submittedKey && !canReuseSavedKey) {
@@ -675,6 +711,7 @@ function ModelSettings() {
               base: submittedBase,
               model: submittedModel,
               key: submittedKey,
+              callMaxUsd: parsedCallMax,
             }),
           }).catch(() => null)
           if (response?.ok) {
@@ -792,6 +829,22 @@ function ModelSettings() {
           setFeedback(null)
         }}
       />
+      <label>
+        单次调用费用上界（美元）
+        <input
+          name="callMaxUsd"
+          type="number"
+          min="0.001"
+          max="100"
+          step="0.001"
+          disabled={busy}
+          value={callMaxUsd}
+          onChange={(e) => {
+            setCallMaxUsd(e.target.value)
+            setFeedback(null)
+          }}
+        />
+      </label>
       {data.model &&
         !busy &&
         (normalizedInputBase !== data.base ||

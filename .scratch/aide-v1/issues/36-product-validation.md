@@ -20,4 +20,4 @@
 
 综合验收 US1–US43，逐项核对索引。
 
-2026-12-16 · npm run verify 通过 105 项 Vitest、35 项 Chromium 与依赖检查（66 个模块、208 条依赖，无违规）。43 条故事与 A1–A3、B1–B2、C1、控制/隐私/恢复场景已按实现票和自动化回归核对；桌面 35 项 Chromium、390px 移动与深色主题无横向溢出通过。A1 五岗位 SIGKILL 回放、真实 GitHub 两轮轮询与 Stripe 735 岗位真实来源本地匹配已补做；真实使用记录、实际费用/核验耗时、长期上游传播、真实 embedding 与真实设备迁移仍未有足够样本，全部标为未验证，不作为面试成绩。[逐条验收记录](../../../docs/validation.md) · [ADR 036](../../../docs/adr/036.md) · [开发索引](../../../docs/Aide-Tickets.md)
+2026-12-17 · `npm run verify` 通过 136 项 Vitest、58 项 Chromium 与依赖检查（74 个模块、223 条依赖，无违规）；`verify-aide` 五大真实浏览器旅程与 48 次多视口（320px–1280px）布局检查零横向溢出、零异常。43 条故事与 A1–A3、B1–B2、C1、控制/隐私/恢复场景及零环境变量三场景开箱闭环（`e2e/acceptance-polish.spec.ts`、`tools/product-polish.test.ts`）均已核对；A1 五岗位 SIGKILL 回放、真实 GitHub `nodejs/node` 两轮轮询（5/5 complete）与 Stripe Greenhouse 737 岗位真实来源本地匹配（27 命中、来源请求零简历）已复跑验证；真实使用记录、实际账单费用/核验耗时、长期上游传播、真实 embedding 与真实设备迁移仍标为未验证，不作为面试成绩。[逐条验收记录](../../../docs/validation.md) · [ADR 036](../../../docs/adr/036.md) · [ADR 041](../../../docs/adr/041.md) · [开发索引](../../../docs/Aide-Tickets.md)

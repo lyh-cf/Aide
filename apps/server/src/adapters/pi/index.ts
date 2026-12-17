@@ -10,6 +10,7 @@ export interface ResearchTask {
   signal: AbortSignal
   authorize: () => { model: string; key: string; base: string }
   read: (path: string, line: number, query?: string) => string
+  grep?: (query: string) => string
   record: (kind: string, payload: unknown) => void
   fail: (reason: string) => void
   initialProgress?: string[]
@@ -53,6 +54,23 @@ export async function investigate(task: ResearchTask) {
       }
     },
   }
+  const grepSchema = obj({ query: str() })
+  const grep: AgentTool<typeof grepSchema> | null = task.grep
+    ? {
+        name: 'grep_sources',
+        label: '跨文件检索',
+        description:
+          '在所有已授权文件中按字面搜索关键词或符号，返回匹配路径与行号；正式引用前请再用 read_source 读取对应行上下文。',
+        parameters: grepSchema,
+        async execute(_id, { query }) {
+          const text = task.grep!(query)
+          return {
+            content: [{ type: 'text', text }],
+            details: {},
+          }
+        },
+      }
+    : null
   const config = task.authorize()
   const model: Model<'openai-completions'> = {
     api: 'openai-completions',
@@ -62,15 +80,16 @@ export async function investigate(task: ResearchTask) {
     name: config.model,
     reasoning: false,
     input: ['text'],
-    contextWindow: 32768,
-    maxTokens: 2048,
+    contextWindow: 65536,
+    maxTokens: 4096,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }
   let first = true,
     answer = ''
+  const tools = grep ? [read, search, grep] : [read, search]
   await runAgentLoop(
     [{ role: 'user', timestamp: Date.now(), content: task.prompt }],
-    { messages: [], tools: [read, search] },
+    { messages: [], tools },
     {
       model,
       convertToLlm: (messages) => messages,
@@ -120,7 +139,7 @@ export async function investigate(task: ResearchTask) {
         ...options,
         apiKey: config.key,
         maxRetries: 0,
-        maxTokens: 2048,
+        maxTokens: 4096,
         fetch: (url, init) => {
           task.check()
           return fetch(url, { ...init, redirect: 'error' })

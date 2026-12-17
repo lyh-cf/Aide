@@ -60,6 +60,7 @@ export const ModelConfig = z.object({
     .max(1024)
     .refine((v) => v === '' || /^[!-~]{1,1024}$/.test(v))
     .optional(),
+  callMaxUsd: z.number().positive().max(100).nullable().optional(),
 })
 export const ModelListRequest = ModelConfig.pick({
   base: true,
@@ -70,6 +71,7 @@ export const ModelList = z.object({ models: z.array(ModelConfig.shape.model) })
 export const ModelInfo = z.object({
   base: z.string(),
   model: z.string().nullable(),
+  callMaxUsd: z.number().positive().max(100).nullable().optional(),
 })
 
 export const HistoryReference = z.object({
@@ -231,6 +233,60 @@ export const ScheduleState = SchedulePlan.extend({
   missed: z.number().int(),
 })
 export const ConfigureSchedule = z.object({ plan: SchedulePlan })
+
+export function normalizeObservationUrl(
+  kind: 'jobs' | 'releases',
+  raw: string,
+): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (kind === 'releases') {
+    const shorthand = /^([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?$/.exec(
+      trimmed,
+    )
+    if (shorthand) {
+      return `https://api.github.com/repos/${shorthand[1]}/${shorthand[2]}/releases`
+    }
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.hostname.toLowerCase() === 'github.com') {
+        const parts = parsed.pathname
+          .split('/')
+          .filter(Boolean)
+        if (parts.length >= 2) {
+          const owner = parts[0]!
+          const repo = parts[1]!.replace(/\.git$/, '')
+          return `https://api.github.com/repos/${owner}/${repo}/releases`
+        }
+      }
+    } catch {}
+    return trimmed
+  }
+  const slug = /^[a-zA-Z0-9_-]{2,80}$/.exec(trimmed)
+  if (slug) {
+    return `https://boards-api.greenhouse.io/v1/boards/${slug[0].toLowerCase()}/jobs?content=true`
+  }
+  try {
+    const parsed = new URL(trimmed)
+    const host = parsed.hostname.toLowerCase()
+    const parts = parsed.pathname.split('/').filter(Boolean)
+    if (
+      (host === 'boards.greenhouse.io' ||
+        host === 'job-boards.greenhouse.io') &&
+      parts[0]
+    ) {
+      const board = parts[0] === 'embed' ? parts[2] : parts[0]
+      if (board && /^[a-zA-Z0-9_-]{2,80}$/.test(board)) {
+        return `https://boards-api.greenhouse.io/v1/boards/${board.toLowerCase()}/jobs?content=true`
+      }
+    }
+    if (host === 'jobs.lever.co' && parts[0]) {
+      return `https://api.lever.co/v0/postings/${parts[0].toLowerCase()}?mode=json`
+    }
+  } catch {}
+  return trimmed
+}
+
 export const ObservationCoverage = z.enum(['complete', 'partial', 'failed', 'unknown'])
 export const ObservationItem = z.object({
   id: z.string().min(1).max(200),
@@ -410,6 +466,26 @@ export const DeletionImpact = z.object({
 export const DeleteDelegation = z.object({ confirm: z.literal(true) })
 export const Delegations = Delegation.array()
 
+const RelativeSourcePath = z
+  .string()
+  .min(1)
+  .max(512)
+  .regex(/^(?!\/)(?!.*\/\/)(?!.*\\)(?!.*\0)[!-~ \u4e00-\u9fff]+$/)
+  .refine(
+    (p) =>
+      !p
+        .split('/')
+        .some(
+          (seg) =>
+            !seg ||
+            seg === '.' ||
+            seg === '..' ||
+            seg.startsWith('.') ||
+            ['node_modules', 'dist', 'vendor'].includes(seg),
+        ),
+    '包含不允许的相对路径段',
+  )
+
 const Scope = z.enum(['once', 'delegation', 'research'])
 export const GrantInput = z
   .object({
@@ -417,6 +493,7 @@ export const GrantInput = z
     scope: Scope,
     model: z.boolean(),
     recipient: ModelInfo.optional(),
+    label: z.string().trim().min(1).max(200).optional(),
     directory: z.string().trim().min(1).max(512).optional(),
     file: z
       .object({
@@ -428,8 +505,20 @@ export const GrantInput = z
         text: z.string().min(1).max(524288),
       })
       .optional(),
+    files: z
+      .array(
+        z.object({
+          name: RelativeSourcePath,
+          text: z.string().min(1).max(524288),
+        }),
+      )
+      .min(1)
+      .max(2000)
+      .optional(),
   })
-  .refine((v) => !!v.file !== !!v.directory)
+  .refine(
+    (v) => Number(!!v.file) + Number(!!v.directory) + Number(!!v.files) === 1,
+  )
 export const Resource = z.object({
   id: z.uuid(),
   label: z.string(),

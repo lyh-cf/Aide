@@ -63,21 +63,30 @@ function searchSnippet(text: string, term: string) {
 const STARTER_PROMPTS = [
   {
     title: '示例：异步源码研究',
-    desc: '睡前交代代码仓研究，区分 SDK 与应用职责并输出可核验报告',
+    tag: '场景 B · 离线交付',
+    desc: '睡前交付代码仓，区分 Pi SDK 与应用职责，明早核对带源码行号引用的报告',
     prompt:
       '睡前我把一个开源项目交给你。请读源码，解释 Agent Loop 怎样调用工具、怎样处理执行中断。把 Pi 提供的机制和应用自己实现的部分分开，给我一份能逐条核对源码的 Markdown 报告。明早我来看。',
   },
   {
-    title: '示例：架构与工程探讨',
-    desc: '直接提问技术方案取舍，无需建立长期委托',
+    title: '示例：持续岗位筛选',
+    tag: '场景 A · 简历匹配',
+    desc: '结合已上传简历关注 Stripe 等公开招聘源的上海 Agent 工程岗位，按反馈重评',
     prompt:
-      '在单用户自托管 Agent 服务中，SQLite WAL 模式配合本地只读快照有哪些需要注意的事务边界？',
+      '结合我的简历，帮我持续关注 Stripe 的上海 Agent 工程岗位，按匹配依据和缺口筛选推荐。',
   },
   {
     title: '示例：跨时间复盘提问',
-    desc: '按当时或现在的有效授权与决定记录回查依据',
+    tag: '记忆与证据 · 自动回查',
+    desc: '无需手动切换模式，自动区分历史讨论建议、已确认约定与后来否决的决定',
     prompt: '我们之前关于运行时恢复策略做过什么决定？现在还有效吗？',
-    history: true,
+  },
+  {
+    title: '示例：架构与工程探讨',
+    tag: '日常对话 · 即时探讨',
+    desc: '直接交流技术方案与设计取舍，无需建立长期后台委托',
+    prompt:
+      '在单用户自托管 Agent 服务中，SQLite WAL 模式配合本地只读快照有哪些需要注意的事务边界？',
   },
 ] as const
 
@@ -121,12 +130,14 @@ export function Chat({
   profile,
   modelConnected = true,
   onOpenSettings,
+  onOpenDelegations,
   draft,
 }: {
   origin: string
   profile?: typeof Profile._output
   modelConnected?: boolean
   onOpenSettings?: (target?: string) => void
+  onOpenDelegations?: () => void
   draft: ReturnType<typeof useDraft>
 }) {
   const {
@@ -149,6 +160,13 @@ export function Chat({
   const [search, setSearch] = useState('')
   const [note, setNote] = useState('')
   const [retrying, setRetrying] = useState<string | null>(null)
+  const [briefCollapsed, setBriefCollapsed] = useState(false)
+  const [materialOpen, setMaterialOpen] = useState(false)
+  const [matName, setMatName] = useState('')
+  const [matText, setMatText] = useState('')
+  const [matSource, setMatSource] = useState('')
+  const [matAllowModel, setMatAllowModel] = useState(true)
+  const [matBusy, setMatBusy] = useState(false)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const retryLock = useRef<string | null>(null)
 
@@ -266,7 +284,6 @@ export function Chat({
     : []
 
   const thread = useRef<HTMLDivElement>(null)
-  const [awayFromTools, setAwayFromTools] = useState(false)
   const latest = data?.at(-1)?.id
   useEffect(() => {
     if (!latest || origin) return
@@ -274,20 +291,80 @@ export function Chat({
     if (el && thread.current) thread.current.scrollTop = el.offsetTop
   }, [latest, origin])
 
+  const allDelegations = agreements.data ?? []
+  const liveDelegations = allDelegations.filter((d) => d.state !== 'Cancelled')
+  const runningDelegations = liveDelegations.filter(
+    (d) =>
+      d.runState === 'running' ||
+      d.runState === 'queued' ||
+      d.runState === 'retry_scheduled',
+  )
+  const decisionDelegations = liveDelegations.filter(
+    (d) =>
+      d.state === 'Draft' ||
+      d.pending !== null ||
+      d.runState === 'waiting_for_input',
+  )
+  const deliveredDelegations = liveDelegations.filter(
+    (d) =>
+      d.state === 'Active' &&
+      (d.runState === 'succeeded' ||
+        (d.schedule !== null &&
+          d.schedule.status === 'active' &&
+          d.schedule.purpose !== 'research')),
+  )
+
+  const pulseTone =
+    runningDelegations.length > 0
+      ? 'running'
+      : decisionDelegations.length > 0
+        ? 'decision'
+        : deliveredDelegations.length > 0
+          ? 'delivered'
+          : 'idle'
+  const pulseLabel =
+    runningDelegations.length > 0
+      ? `${runningDelegations.length} 项委托后台执行中`
+      : decisionDelegations.length > 0
+        ? `${decisionDelegations.length} 项待你决定`
+        : deliveredDelegations.length > 0
+          ? `${deliveredDelegations.length} 项已就绪可验收`
+          : '持续在线 · 随时可交代'
+
   return (
     <div className="chat-workspace">
       <section className="chat">
-        <div
-          className="conversation-scroll"
-          ref={thread}
-          onScroll={(e) => setAwayFromTools(e.currentTarget.scrollTop > 64)}
-        >
-          <div className="chat-header-card">
+        <div className="chat-utility-bar">
+          <div className="chat-utility-inner">
+            <button
+              type="button"
+              className={'quiet activity-pulse-pill tone-' + pulseTone}
+              onClick={() => {
+                const target =
+                  decisionDelegations[0] ??
+                  runningDelegations[0] ??
+                  deliveredDelegations[0]
+                if (target) {
+                  const node = document.getElementById(
+                    'delegation-' + target.id,
+                  )
+                  if (node) {
+                    focusElement('delegation-' + target.id)
+                    return
+                  }
+                }
+                onOpenDelegations?.()
+              }}
+            >
+              <span className="pulse-dot" aria-hidden="true" />
+              <span>{pulseLabel}</span>
+            </button>
+
             <div className="toolbar">
               <input
                 type="search"
                 aria-label="搜索记录"
-                placeholder="搜索对话记录…"
+                placeholder="搜索对话…"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
@@ -320,126 +397,118 @@ export function Chat({
                 新话题
               </button>
             </div>
+          </div>
 
-            {search.trim() && (
-              <aside className="search-results">
-                {searchHits.length === 0 ? (
-                  <small className="muted-hint">未找到匹配的对话记录</small>
-                ) : (
-                  searchHits.map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      aria-label="定位消息"
-                      className="quiet search-hit-btn"
-                      onClick={() => {
-                        setSearch('')
-                        focusElement(t.id)
-                      }}
-                    >
-                      <strong>
-                        {searchSnippet(t.question, search.trim())}
-                      </strong>
-                      {t.answer && (
-                        <small>{searchSnippet(t.answer, search.trim())}</small>
-                      )}
-                    </button>
-                  ))
-                )}
-              </aside>
-            )}
-
-            <section className="history-query" aria-label="历史与引用">
-              <div className="history-bar-top">
-                <label className="checkbox-inline">
-                  <input
-                    type="checkbox"
-                    checked={historyMode}
-                    onChange={(e) =>
-                      e.target.checked ? setHistoryMode(true) : exitHistory()
-                    }
-                  />
-                  <span>启用历史提问</span>
-                </label>
-                {historyMode && (
-                  <small className="history-caption">
-                    按当前授权、范围与时间过滤，区分历史提议与已确认决定
-                  </small>
-                )}
-              </div>
-              {historyMode && (
-                <div className="history-filters">
-                  <label>
-                    引用对象
-                    <select
-                      ref={referenceInput}
-                      value={referenceKey}
-                      onChange={(e) => setReferenceKey(e.target.value)}
-                    >
-                      <option value="">自动查找历史（模糊问题）</option>
-                      {Object.entries(kindLabels).map(([kind, label]) => {
-                        const items =
-                          references.data?.filter(
-                            (item) => item.reference.kind === kind,
-                          ) ?? []
-                        return items.length ? (
-                          <optgroup key={kind} label={label}>
-                            {items.map((item) => (
-                              <option key={item.key} value={item.key}>
-                                {item.label} · {item.detail}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ) : null
-                      })}
-                    </select>
-                  </label>
-                  <label>
-                    时间范围
-                    <select
-                      value={temporal}
-                      onChange={(e) =>
-                        setTemporal(
-                          e.target.value as 'then' | 'now' | 'compare',
-                        )
-                      }
-                    >
-                      <option value="now">现在</option>
-                      <option value="then">当时</option>
-                      <option value="compare">对比当时与现在</option>
-                    </select>
-                  </label>
+          {search.trim() && (
+            <aside className="search-results chat-utility-inner">
+              {searchHits.length === 0 ? (
+                <small className="muted-hint">未找到匹配的对话记录</small>
+              ) : (
+                searchHits.map((t) => (
                   <button
+                    key={t.id}
                     type="button"
-                    className="quiet"
-                    disabled={sending}
-                    onClick={async () => {
-                      const response = await fetch(historyApi + '/rebuild', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: '{}',
-                      }).catch(() => null)
-                      if (response?.status === 401)
-                        return notifyExpiredSession()
-                      setNote(
-                        response?.ok
-                          ? '历史索引已按当前授权重建'
-                          : '重建历史索引失败',
-                      )
+                    aria-label="定位消息"
+                    className="quiet search-hit-btn"
+                    onClick={() => {
+                      setSearch('')
+                      focusElement(t.id)
                     }}
                   >
-                    重建历史索引
+                    <strong>{searchSnippet(t.question, search.trim())}</strong>
+                    {t.answer && (
+                      <small>{searchSnippet(t.answer, search.trim())}</small>
+                    )}
                   </button>
-                </div>
+                ))
               )}
+            </aside>
+          )}
+        </div>
+
+        <div className="conversation-scroll" ref={thread}>
+          {historyMode && (
+            <section
+              className="composer-tray history-top-panel"
+              aria-label="历史与引用"
+            >
+              <div className="history-bar-top">
+                <strong>历史引用与时间口径</strong>
+                <small className="history-caption">
+                  按当前授权、范围与时间过滤，区分历史提议与已确认决定
+                </small>
+              </div>
+              <div className="history-filters">
+                <label>
+                  引用对象
+                  <select
+                    ref={referenceInput}
+                    value={referenceKey}
+                    onChange={(e) => setReferenceKey(e.target.value)}
+                  >
+                    <option value="">自动查找历史（模糊问题）</option>
+                    {Object.entries(kindLabels).map(([kind, label]) => {
+                      const items =
+                        references.data?.filter(
+                          (item) => item.reference.kind === kind,
+                        ) ?? []
+                      return items.length ? (
+                        <optgroup key={kind} label={label}>
+                          {items.map((item) => (
+                            <option key={item.key} value={item.key}>
+                              {item.label} · {item.detail}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : null
+                    })}
+                  </select>
+                </label>
+                <label>
+                  时间范围
+                  <select
+                    value={temporal}
+                    onChange={(e) =>
+                      setTemporal(
+                        e.target.value as 'then' | 'now' | 'compare',
+                      )
+                    }
+                  >
+                    <option value="now">现在</option>
+                    <option value="then">当时</option>
+                    <option value="compare">对比当时与现在</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="quiet btn-sm"
+                  disabled={sending}
+                  onClick={async () => {
+                    const response = await fetch(historyApi + '/rebuild', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: '{}',
+                    }).catch(() => null)
+                    if (response?.status === 401)
+                      return notifyExpiredSession()
+                    setNote(
+                      response?.ok
+                        ? '历史索引已按当前授权重建'
+                        : '重建历史索引失败',
+                    )
+                  }}
+                >
+                  重建历史索引
+                </button>
+              </div>
             </section>
-          </div>
+          )}
 
           {!modelConnected && (
             <div className="onboarding-banner">
               <div>
                 <strong>当前尚未配置模型服务</strong>
-                <span>可以先起草委托，日常问答需要连接模型。</span>
+                <span>可以先起草委托或回查历史记录，日常问答与后台研究需连接模型。</span>
               </div>
               {onOpenSettings && (
                 <button
@@ -451,6 +520,83 @@ export function Chat({
                 </button>
               )}
             </div>
+          )}
+
+          {(deliveredDelegations.length > 0 ||
+            decisionDelegations.filter((d) => d.state !== 'Draft').length > 0 ||
+            runningDelegations.length > 0) && (
+            <section className="morning-brief-card" aria-label="委托进展简报">
+              <div className="morning-brief-header">
+                <div>
+                  <strong>回来简报 · 委托进展总览</strong>
+                  <small>在同一个对话里快速核对交付成果、可信依据与待决定事项</small>
+                </div>
+                <button
+                  type="button"
+                  className="quiet btn-sm"
+                  onClick={() => setBriefCollapsed((v) => !v)}
+                >
+                  {briefCollapsed ? '展开简报' : '收起简报'}
+                </button>
+              </div>
+              {!briefCollapsed && (
+                <div className="morning-brief-grid">
+                  <div className="brief-pillar">
+                    <small className="pillar-kicker">1 · 交付了什么</small>
+                    <strong>
+                      {deliveredDelegations.length > 0
+                        ? `${deliveredDelegations.length} 项成果已就绪`
+                        : runningDelegations.length > 0
+                          ? `${runningDelegations.length} 项正在后台推进`
+                          : '等待资料或指示后交付'}
+                    </strong>
+                    <span>
+                      {deliveredDelegations[0]
+                        ? (deliveredDelegations[0].terms.source ||
+                            deliveredDelegations[0].terms.goal.slice(0, 28)) +
+                          ' 可直接阅读或核查匹配结果'
+                        : '关闭网页期间服务端持续推进并保留独立版本'}
+                    </span>
+                  </div>
+                  <div className="brief-pillar">
+                    <small className="pillar-kicker">2 · 我凭什么相信</small>
+                    <strong>快照摘要 + 逐条源码定位</strong>
+                    <span>
+                      所有引用绑定只读 SHA-256 快照，来源异常与未核实区间独立标注，语义支撑留给你抽查
+                    </span>
+                  </div>
+                  <div className="brief-pillar">
+                    <small className="pillar-kicker">3 · 还有什么需要我决定</small>
+                    <strong>
+                      {decisionDelegations.filter((d) => d.state !== 'Draft')
+                        .length > 0
+                        ? `${decisionDelegations.filter((d) => d.state !== 'Draft').length} 项等待你的决定`
+                        : '当前无需人工介入'}
+                    </strong>
+                    {decisionDelegations.find((d) => d.state !== 'Draft') ? (
+                      <button
+                        type="button"
+                        className="quiet btn-sm"
+                        onClick={() => {
+                          const first = decisionDelegations.find(
+                            (d) => d.state !== 'Draft',
+                          )!
+                          const el = document.getElementById(
+                            'delegation-' + first.id,
+                          )
+                          if (el) focusElement('delegation-' + first.id)
+                          else onOpenDelegations?.()
+                        }}
+                      >
+                        前往处理待办 →
+                      </button>
+                    ) : (
+                      <span>仅在你的介入能改变结果或承诺受阻时提醒</span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
           )}
 
           <div className="chat-timeline">
@@ -465,25 +611,28 @@ export function Chat({
                       你好{profile?.nickname ? `，${profile.nickname}` : ''}
                       ，我是 {profile?.name ?? 'Aide'}
                     </strong>
-                    <span>今天想聊什么，或交给我做什么？</span>
+                    <span>
+                      交代目标后可以放心离开；回来时直接核对交付了什么、凭什么相信、还有什么需要你决定。
+                    </span>
                   </div>
                 </div>
-                <div className="starter-grid">
+                <div className="starter-cards-grid">
                   {STARTER_PROMPTS.map((item) => (
                     <button
                       key={item.title}
                       aria-label={item.title}
-                      title={item.desc}
                       type="button"
-                      className="quiet starter-card"
+                      className="quiet starter-scenario-card"
                       onClick={() => {
                         setQuestion(item.prompt)
                         setId(crypto.randomUUID())
-                        setHistoryMode('history' in item)
+                        exitHistory()
                         textarea.current?.focus()
                       }}
                     >
-                      {item.title.slice(3)}
+                      <small className="scenario-tag">{item.tag}</small>
+                      <strong>{item.title.slice(3)}</strong>
+                      <span>{item.desc}</span>
                     </button>
                   ))}
                 </div>
@@ -531,7 +680,7 @@ export function Chat({
                         </div>
                       ) : null}
                       {t.state === 'writing' && (
-                        <small className="writing-pill">回答中…</small>
+                        <small className="writing-pill">正在思考与撰写…</small>
                       )}
                       {t.history && (
                         <HistoryAnswer
@@ -661,8 +810,11 @@ export function Chat({
             ))}
           </div>
         </div>
+
         <form
-          className="chat-composer"
+          className={
+            'chat-composer' + (temporary ? ' composer-incognito' : '')
+          }
           onSubmit={async (e) => {
             e.preventDefault()
             if (sending || changingTopic) return
@@ -716,101 +868,285 @@ export function Chat({
             ])
           }}
         >
-          {(awayFromTools || historyMode) && (
-            <div className="conversation-tools">
-              {awayFromTools && !historyMode && (
-                <button
-                  type="button"
-                  className="quiet btn-sm"
-                  onClick={() => {
-                    if (thread.current) thread.current.scrollTop = 0
-                    thread.current
-                      ?.querySelector<HTMLInputElement>('input[type=search]')
-                      ?.focus()
-                  }}
-                >
-                  回到搜索栏 ↑
-                </button>
-              )}
-              {historyMode && (
-                <div className="history-context">
-                  <button
-                    type="button"
-                    className="quiet btn-sm"
-                    onClick={() => referenceInput.current?.focus()}
-                  >
-                    {temporalLabels[temporal]} ·{' '}
-                    {selectedItem?.label ??
-                      (referenceKey ? '检查所选引用' : '自动查找历史')}
-                  </button>
-                  <button
-                    type="button"
-                    className="quiet btn-sm"
-                    aria-label="退出历史提问"
-                    onClick={exitHistory}
-                  >
-                    ×
-                  </button>
-                </div>
-              )}
+          {historyMode && (
+            <div className="history-context">
+              <button
+                type="button"
+                className="quiet btn-sm"
+                onClick={() => {
+                  if (thread.current) thread.current.scrollTop = 0
+                  referenceInput.current?.focus()
+                }}
+              >
+                {temporalLabels[temporal]} ·{' '}
+                {selectedItem?.label ??
+                  (referenceKey ? '检查所选引用' : '自动查找历史')}
+              </button>
+              <button
+                type="button"
+                className="quiet btn-sm"
+                aria-label="退出历史提问"
+                onClick={exitHistory}
+              >
+                ×
+              </button>
             </div>
           )}
-          <textarea
-            ref={textarea}
-            aria-label="输入消息"
-            value={question}
-            disabled={sending}
-            rows={1}
-            title="Enter 发送，Shift + Enter 换行"
-            onChange={(e) => {
-              setQuestion(e.target.value)
-              setId(crypto.randomUUID())
-            }}
-            onKeyDown={(e) => {
-              if (
-                e.key === 'Enter' &&
-                !e.shiftKey &&
-                !e.ctrlKey &&
-                !e.metaKey &&
-                !e.altKey &&
-                !e.nativeEvent.isComposing
-              ) {
-                e.preventDefault()
-                if (!sending && !writing && trimmedQuestion && !overLimit) {
-                  e.currentTarget.form?.requestSubmit()
+
+          <div className="composer-scroll-area">
+            {materialOpen && (
+              <section
+                className="composer-tray"
+                aria-label="在对话中快捷上传简历或资料"
+              >
+                <div className="composer-tray-head">
+                  <strong>上传简历或背景资料（生成只读版本）</strong>
+                  <div className="controls">
+                    <label className="quiet btn-sm file-import-btn">
+                      选择文本/Markdown
+                      <input
+                        type="file"
+                        accept=".txt,.md,.markdown,.json"
+                        hidden
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0]
+                          if (!file) return
+                          if (file.size > 524288) {
+                            setNote('资料文件不能超过 512 KiB')
+                            e.target.value = ''
+                            return
+                          }
+                          const text = await file.text()
+                          setMatText(text)
+                          setMatSource(file.name)
+                          if (!matName.trim()) {
+                            setMatName(file.name.replace(/\.[^.]+$/, ''))
+                          }
+                          e.target.value = ''
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="quiet btn-sm"
+                      onClick={() => setMaterialOpen(false)}
+                    >
+                      收起
+                    </button>
+                  </div>
+                </div>
+                <div className="form-grid-2">
+                  <label>
+                    资料名称
+                    <input
+                      value={matName}
+                      onChange={(e) => setMatName(e.target.value)}
+                      placeholder="例如：个人简历"
+                    />
+                  </label>
+                  <label className="checkbox-inline" style={{ alignSelf: 'end' }}>
+                    <input
+                      type="checkbox"
+                      checked={matAllowModel}
+                      onChange={(e) => setMatAllowModel(e.target.checked)}
+                    />
+                    <span>允许已验证模型读取（公开招聘源绝不接收简历）</span>
+                  </label>
+                </div>
+                <textarea
+                  className="bordered-textarea"
+                  rows={2}
+                  value={matText}
+                  onChange={(e) => setMatText(e.target.value)}
+                  placeholder="粘贴或选择本地简历与技术背景…"
+                />
+                <div className="controls">
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={matBusy || !matName.trim() || !matText.trim()}
+                    onClick={async () => {
+                      if (matBusy) return
+                      setMatBusy(true)
+                      const res = await fetch('/api/private/materials', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          name: matName.trim(),
+                          text: matText,
+                          source: matSource.trim() || '对话快捷导入',
+                          purpose: '求职与个人背景',
+                          allowModel: matAllowModel,
+                        }),
+                      }).catch(() => null)
+                      setMatBusy(false)
+                      if (res?.status === 401) return notifyExpiredSession()
+                      if (!res?.ok) {
+                        setNote('资料保存失败，请检查内容大小（上限 512 KiB）')
+                        return
+                      }
+                      const savedName = matName.trim()
+                      setMatName('')
+                      setMatText('')
+                      setMatSource('')
+                      setMaterialOpen(false)
+                      setNote(`已保存资料「${savedName}」，可直接让我结合简历筛选岗位`)
+                      await Promise.all([
+                        client.invalidateQueries({ queryKey: ['materials'] }),
+                        references.refetch(),
+                      ])
+                    }}
+                  >
+                    {matBusy ? '保存中…' : '保存资料版本'}
+                  </button>
+                </div>
+              </section>
+            )}
+
+            <textarea
+              ref={textarea}
+              aria-label="输入消息"
+              value={question}
+              disabled={sending}
+              rows={1}
+              title="Enter 发送，Shift + Enter 换行"
+              onChange={(e) => {
+                setQuestion(e.target.value)
+                setId(crypto.randomUUID())
+              }}
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  !e.ctrlKey &&
+                  !e.metaKey &&
+                  !e.altKey &&
+                  !e.nativeEvent.isComposing
+                ) {
+                  e.preventDefault()
+                  if (!sending && !writing && trimmedQuestion && !overLimit) {
+                    e.currentTarget.form?.requestSubmit()
+                  }
                 }
+              }}
+              placeholder={
+                historyMode
+                  ? '针对所引对象或历史决定提问…'
+                  : temporary
+                    ? '无痕交流：不会记入个人记忆…'
+                    : '发消息，或直接交代源码研究、岗位筛选与持续追踪…'
               }
-            }}
-            placeholder={historyMode ? '回查历史…' : '发消息，或交代一件事…'}
-          />
-          {temporary && (
-            <span className="composer-notice">
-              本次对话仍保存在历史记录中，附件也保留；不会形成个人记忆。
-            </span>
-          )}
-          {overLimit && (
-            <span role="alert" className="inline-feedback error">
-              最多输入 {maxQuestionLength} 个字符（当前 {trimmedQuestion.length}
-              ）
-            </span>
-          )}
-          {note && (
-            <span role="status" className="composer-status">
-              {note}
-            </span>
-          )}
+            />
+
+            {temporary && (
+              <span className="composer-notice">
+                本次对话仍保存在历史记录中，附件也保留；不会形成个人记忆。
+              </span>
+            )}
+            {overLimit && (
+              <span role="alert" className="inline-feedback error">
+                最多输入 {maxQuestionLength} 个字符（当前 {trimmedQuestion.length}
+                ）
+              </span>
+            )}
+            {note && (
+              <span role="status" className="composer-status">
+                {note}
+              </span>
+            )}
+          </div>
+
           <div className="composer-bar">
-            <label className="checkbox-inline">
-              <input
-                type="checkbox"
-                aria-label="临时交流（禁止写入记忆）"
-                checked={temporary}
-                onChange={(e) => setTemporary(e.target.checked)}
-              />
-              <span>临时交流</span>
-            </label>
+            <div className="composer-pills">
+              <button
+                type="button"
+                className={
+                  'quiet composer-pill' + (materialOpen ? ' active' : '')
+                }
+                onClick={() => setMaterialOpen((v) => !v)}
+                title="上传简历或个人背景资料"
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+                <span>资料</span>
+              </button>
+
+              <label
+                className={
+                  'composer-pill' + (historyMode ? ' active' : '')
+                }
+                title="引用消息、委托、报告或按时间维度对比历史"
+              >
+                <input
+                  type="checkbox"
+                  className="pill-checkbox-overlay"
+                  aria-label="启用历史提问"
+                  checked={historyMode}
+                  onChange={(e) =>
+                    e.target.checked ? setHistoryMode(true) : exitHistory()
+                  }
+                />
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
+                </svg>
+                <span>引用</span>
+              </label>
+
+              <label
+                className={
+                  'composer-pill' + (temporary ? ' active incognito' : '')
+                }
+                title="无痕交流：本次对话不读取也不写入个人记忆"
+              >
+                <input
+                  type="checkbox"
+                  className="pill-checkbox-overlay"
+                  aria-label="临时交流（禁止写入记忆）"
+                  checked={temporary}
+                  onChange={(e) => setTemporary(e.target.checked)}
+                />
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+                  <line x1="1" y1="1" x2="23" y2="23" />
+                </svg>
+                <span>无痕</span>
+              </label>
+            </div>
+
             <div className="composer-submit-group">
-              {trimmedQuestion.length > 0 && !overLimit && (
+              {trimmedQuestion.length > 400 && !overLimit && (
                 <small className="char-count">
                   {trimmedQuestion.length} / {maxQuestionLength}
                 </small>

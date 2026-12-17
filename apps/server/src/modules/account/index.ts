@@ -1,4 +1,4 @@
-import { modelAccess } from './model.js'
+import { modelAccess, type FetchLike } from './model.js'
 import Database from 'better-sqlite3'
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { Profile } from '@aide/contracts'
@@ -15,7 +15,11 @@ function derive(password: string, salt: string) {
   )
 }
 
-export function openAccount(home: string, db: Database.Database) {
+export function openAccount(
+  home: string,
+  db: Database.Database,
+  customFetch?: FetchLike,
+) {
   const initialized = () => !!db.prepare('SELECT 1 FROM account').get()
   const sessions = new Map<string, number>()
   function issue() {
@@ -28,7 +32,11 @@ export function openAccount(home: string, db: Database.Database) {
   const valid = (token: string) => (sessions.get(token) ?? 0) > Date.now()
   return {
     valid,
-    model: modelAccess(home),
+    model: modelAccess(home, customFetch),
+    profile() {
+      const raw = db.prepare('SELECT profile FROM account').pluck().get()
+      return typeof raw === 'string' ? Profile.parse(JSON.parse(raw)) : null
+    },
     async setup(password: string) {
       if (initialized()) return null
       const salt = randomBytes(16).toString('hex')

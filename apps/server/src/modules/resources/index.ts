@@ -7,6 +7,9 @@ import { join } from 'node:path'
 import { GrantInput, Resources, Search, Matches } from '@aide/contracts'
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex')
+const canonicalRecipient = (info: { base: string; model: string | null }) =>
+  JSON.stringify({ base: info.base, model: info.model })
+
 export function openResources(
   db: Database.Database,
   home: string,
@@ -41,13 +44,29 @@ export function openResources(
     const id = randomUUID()
     const files = input.file
       ? [input.file]
-      : await snapshot(input.directory!, home)
+      : input.files
+        ? input.files
+        : await snapshot(input.directory!, home)
     if (!files.length) return false
+    const seenNames = new Set<string>()
+    let totalBytes = 0
+    for (const entry of files) {
+      const baseName = entry.name.split('/').at(-1) ?? entry.name
+      if (
+        seenNames.has(entry.name) ||
+        /^(?:credentials|secrets?)[.]/i.test(baseName)
+      )
+        return false
+      seenNames.add(entry.name)
+      const size = Buffer.byteLength(entry.text)
+      totalBytes += size
+      if (entry.text.includes('\0') || size > 524288 || totalBytes > 16777216)
+        return false
+    }
     const records: { name: string; hash: string }[] = []
     const seen = new Set<string>()
     await mkdir(join(root, id), { mode: 0o700 })
     for (const { name, text } of files) {
-      if (text.includes('\0') || Buffer.byteLength(text) > 524288) return false
       const hash = digest(text)
       if (!seen.has(hash))
         await writeFile(join(root, id, hash), text, {
@@ -58,7 +77,14 @@ export function openResources(
       seen.add(hash)
       records.push({ name, hash })
     }
-    const label = input.file?.name ?? input.directory!
+    const label =
+      input.label ??
+      input.file?.name ??
+      (input.files
+        ? input.files.length === 1
+          ? input.files[0]!.name
+          : `${input.files[0]!.name.split('/')[0]} 等 ${input.files.length} 个文件`
+        : input.directory!)
     db.transaction(() => {
       db.prepare(
         'INSERT INTO grants(id,delegation,scope,label,recipient) VALUES(?,?,?,?,?)',
@@ -67,7 +93,7 @@ export function openResources(
         input.delegation,
         input.scope,
         label,
-        input.model ? JSON.stringify(info) : null,
+        input.model ? canonicalRecipient(info) : null,
       )
       const insert = db.prepare('INSERT INTO sources VALUES(?,?,?)')
       for (const record of records) insert.run(id, record.name, record.hash)
@@ -119,7 +145,7 @@ export function openResources(
       WHERE id=? AND revoked IS NULL AND recipient=? AND
       (scope='research' OR (delegation=? AND (scope='delegation' OR (scope='once' AND (run IS NULL OR run=?)))))`,
       )
-      .run(use.run, id, JSON.stringify(info), use.delegation, use.run)
+      .run(use.run, id, canonicalRecipient(info), use.delegation, use.run)
     if (!permitted.changes) return null
     return db
       .prepare('SELECT name,digest FROM sources WHERE grantId=? ORDER BY name')

@@ -3,11 +3,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
 import {
+  normalizeObservationUrl,
   ObservationCoverage,
   ObservationItem,
   ObservationOverview,
   ObservationSourceInput,
 } from '@aide/contracts'
+export { normalizeObservationUrl } from '@aide/contracts'
 import type { NotificationService } from '../notifications/index.js'
 
 type Item = typeof ObservationItem._output
@@ -206,7 +208,10 @@ export async function fetchPublicSource(
     for (let redirects = 0; ; redirects++) {
       await assertPublicHost(current, lookup, allowLocal)
       response = await fetch(current, {
-        headers: { accept: 'application/json' },
+        headers: {
+          accept: 'application/vnd.github+json, application/json',
+          'user-agent': 'Aide-Personal-Agent/1.0',
+        },
         redirect: 'manual',
         signal: AbortSignal.timeout(10000),
       })
@@ -240,6 +245,35 @@ export async function fetchPublicSource(
           url: item.html_url ? String(item.html_url) : source.url,
           summary: item.body ? String(item.body).slice(0, 4000) : '',
           updatedAt: item.published_at ? Date.parse(item.published_at) : null,
+        }))
+      return { state: 'complete', items }
+    }
+    if (Array.isArray(data)) {
+      const items: Item[] = data
+        .filter(
+          (item: any) => item && item.id !== undefined && (item.text || item.title),
+        )
+        .map((item: any) => ({
+          id: String(item.id),
+          title: String(item.text ?? item.title),
+          company: String(source.label),
+          city: item.categories?.location
+            ? String(item.categories.location)
+            : item.location
+              ? String(item.location)
+              : null,
+          url: item.hostedUrl
+            ? String(item.hostedUrl)
+            : item.applyUrl
+              ? String(item.applyUrl)
+              : source.url,
+          summary: item.descriptionPlain
+            ? String(item.descriptionPlain).slice(0, 4000)
+            : item.description
+              ? String(item.description).slice(0, 4000)
+              : '',
+          updatedAt:
+            typeof item.createdAt === 'number' ? item.createdAt : null,
         }))
       return { state: 'complete', items }
     }
@@ -289,8 +323,9 @@ export function openObservations(
       .all() as SourceRow[]
 
   function configure(input: typeof ObservationSourceInput._output, at = Date.now()) {
+    const normalizedUrl = normalizeObservationUrl(input.kind, input.url)
     try {
-      publicSourceUrl(input.url)
+      publicSourceUrl(normalizedUrl)
     } catch {
       return null
     }
@@ -308,7 +343,7 @@ export function openObservations(
       id,
       input.delegation,
       input.kind,
-      input.url,
+      normalizedUrl,
       input.label,
       JSON.stringify(config),
       at,

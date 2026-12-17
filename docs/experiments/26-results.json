@@ -1,6 +1,6 @@
 {
   "experiment": "E02",
-  "recordedAt": "2026-12-16T07:50:32.485Z",
+  "recordedAt": "2026-12-17T04:22:31.012Z",
   "environment": {
     "node": "v22.23.2",
     "sqlite": "3.53.2",
@@ -1320,9 +1320,9 @@
       },
       "latency": {
         "samples": 1140,
-        "meanMs": 0.03414763157894726,
-        "medianMs": 0.030790999999993574,
-        "p95Ms": 0.04925000000000068
+        "meanMs": 0.03539867807017526,
+        "medianMs": 0.0313329999999894,
+        "p95Ms": 0.05087499999999068
       },
       "indexCost": {
         "strategy": "structured-keyword",
@@ -2918,9 +2918,9 @@
       },
       "latency": {
         "samples": 1140,
-        "meanMs": 0.05848353421052665,
-        "medianMs": 0.05370800000000031,
-        "p95Ms": 0.07604200000000105
+        "meanMs": 0.05222045526315787,
+        "medianMs": 0.04991699999999355,
+        "p95Ms": 0.0625829999999894
       },
       "indexCost": {
         "strategy": "segmented-fts5",
@@ -2929,7 +2929,7 @@
         ],
         "extraRows": 38,
         "extraBytes": 2408,
-        "buildMs": 2.5312080000000208,
+        "buildMs": 6.538083,
         "sqliteFileBytes": 40960,
         "evidenceOnlyFileBytes": 20480,
         "sqliteExtraFileBytes": 20480
@@ -4510,9 +4510,9 @@
       },
       "latency": {
         "samples": 1140,
-        "meanMs": 0.02668432982456129,
-        "medianMs": 0.024249999999994998,
-        "p95Ms": 0.032416999999981044
+        "meanMs": 0.02516428333333416,
+        "medianMs": 0.02358299999997371,
+        "p95Ms": 0.029291999999998097
       },
       "indexCost": {
         "strategy": "vector-hash",
@@ -4521,7 +4521,7 @@
         ],
         "extraRows": 38,
         "extraBytes": 29184,
-        "buildMs": 2.4918329999999855,
+        "buildMs": 1.9240839999999935,
         "sqliteFileBytes": 61440,
         "evidenceOnlyFileBytes": 20480,
         "sqliteExtraFileBytes": 40960
@@ -6553,9 +6553,9 @@
       },
       "latency": {
         "samples": 1140,
-        "meanMs": 0.06177273333333316,
-        "medianMs": 0.0564160000000129,
-        "p95Ms": 0.08224999999998772
+        "meanMs": 0.05678066403508708,
+        "medianMs": 0.05412499999999909,
+        "p95Ms": 0.06670800000000554
       },
       "indexCost": {
         "strategy": "hybrid",
@@ -6565,7 +6565,7 @@
         ],
         "extraRows": 76,
         "extraBytes": 31592,
-        "buildMs": 2.7887079999999855,
+        "buildMs": 2.4872499999999036,
         "sqliteFileBytes": 81920,
         "evidenceOnlyFileBytes": 20480,
         "sqliteExtraFileBytes": 61440

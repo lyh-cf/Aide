@@ -4,7 +4,7 @@ import { GrantInput, Search } from '@aide/contracts'
 import type { ResourceService } from '../modules/resources/index.js'
 export function resourceRoutes(service: ResourceService) {
   const api = new Hono()
-  api.use('*', bodyLimit({ maxSize: 3200000 }))
+  api.use('*', bodyLimit({ maxSize: 20971520 }))
   api.get('/:delegation', (c) =>
     c.json(service.list(c.req.param('delegation'))),
   )
