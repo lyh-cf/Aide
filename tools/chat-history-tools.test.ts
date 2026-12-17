@@ -123,6 +123,27 @@ test('询问过去的决定：工具结果标出已采纳与说明，回答附�
   }
 })
 
+test('查看委托的工具结果用中文状态与规律，id 标明只供调用工具，不念给用户', async () => {
+  const app = await fixture((q) =>
+    q.includes('有哪些委托') ? [{ tool: 'list_delegations', args: {} }, { answer: (r) => r[0]! }] : [{ answer: () => '好的' }],
+  )
+  try {
+    const origin = await app.say('每天推送新闻')
+    app.delegations.createScheduled(
+      origin.id,
+      { goal: '每日新闻', source: '联网搜索与已授权资料', budget: 0, deliverable: '整理新闻', acceptance: '附链接', stop: '取消时停止' },
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '08:00', weekdays: [5], firstBehavior: 'notify' },
+      Date.now(),
+    )
+    const turn = await app.say('我有哪些委托')
+    expect(turn.answer).toContain('每日新闻｜后台委托｜生效中｜每周五 08:00')
+    expect(turn.answer).not.toMatch(/Active|（active）/)
+    expect(turn.answer).toContain('id 只用于调用工具，不要告诉用户')
+  } finally {
+    app.close()
+  }
+})
+
 test('在对话里修改后台委托：改说明与计划后立即生效；源码研究委托只能在「我的委托」里修改', async () => {
   let agentId = ''
   let researchId = ''

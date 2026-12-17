@@ -212,6 +212,7 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     const morningBrief = page.getByRole('region', { name: '委托进展简报' })
     await expect(morningBrief).toContainText('1 · 交付了什么')
     await expect(morningBrief).toContainText('2 · 我凭什么相信')
+    await expect(morningBrief).toContainText('逐条源码定位')
     await expect(morningBrief).toContainText('3 · 还有什么需要我决定')
 
     await page.getByRole('button', { name: '阅读报告' }).click()

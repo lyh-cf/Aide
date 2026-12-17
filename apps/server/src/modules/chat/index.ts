@@ -364,6 +364,14 @@ const draftNeeds = {
   tracking: '确认追踪对象并绑定报告版本',
 } as const
 
+const stateLabels: Record<string, string> = {
+  Draft: '草稿',
+  Active: '生效中',
+  Paused: '已暂停',
+  Completed: '已完成',
+  Cancelled: '已取消',
+}
+
 const purposeLabels: Record<string, string> = {
   research: '源码研究',
   observe: '来源观察',
@@ -537,20 +545,23 @@ export function openChat(
         async execute() {
           const items = delegations.list().filter((d) => d.state !== 'Draft')
           if (!items.length) return '目前没有委托。'
-          return items
-            .map((d) => {
-              const s = d.schedule
-              const when = (ms: number | null | undefined) =>
-                ms ? new Date(ms).toLocaleString('zh-CN', { timeZone: s?.timezone ?? 'Asia/Shanghai' }) : '无'
-              const kind = s ? describeCadence(s) : ''
-              const plan = s
-                ? `；计划 ${kind}（${s.status}），下次执行 ${when(s.nextRun)}，上次执行 ${when(s.lastRun)}（${s.timezone}）`
-                : ''
-              const type = purposeLabels[s?.purpose ?? 'research'] ?? '源码研究'
-              const target = d.terms.source && s?.purpose !== 'agent' ? `｜对象 ${d.terms.source.slice(0, 60)}` : ''
-              return `- id=${d.id}｜${type}｜${d.terms.goal.slice(0, 80)}${target}｜状态 ${d.state}${plan}`
-            })
-            .join('\n')
+          return (
+            '每行一项委托；id 只用于调用工具，不要告诉用户。\n' +
+            items
+              .map((d) => {
+                const s = d.schedule
+                const when = (ms: number | null | undefined) =>
+                  ms ? new Date(ms).toLocaleString('zh-CN', { timeZone: s?.timezone ?? 'Asia/Shanghai' }) : '无'
+                const plan = s
+                  ? `｜${describeCadence(s)}｜下次执行 ${when(s.nextRun)}，上次执行 ${when(s.lastRun)}（${s.timezone}）`
+                  : ''
+                const type = purposeLabels[s?.purpose ?? 'research'] ?? '源码研究'
+                const target = d.terms.source && s?.purpose !== 'agent' ? `｜对象 ${d.terms.source.slice(0, 60)}` : ''
+                const state = d.state === 'Active' && s?.status === 'paused' ? '已暂停' : stateLabels[d.state]
+                return `- ${d.terms.goal.slice(0, 80)}｜${type}${target}｜${state}${plan}｜id=${d.id}`
+              })
+              .join('\n')
+          )
         },
       },
     ]

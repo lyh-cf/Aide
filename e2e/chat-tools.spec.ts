@@ -73,7 +73,7 @@ async function scriptedModel() {
     } else if (question.includes('不要再推送')) {
       if (!results.length) call = { name: 'list_delegations', args: {} }
       else if (results.length === 1) {
-        const id = /id=([0-9a-f-]{36})｜后台委托｜AI 圈早报/.exec(results[0]!)?.[1]
+        const id = /- AI 圈早报｜后台委托｜.*｜id=([0-9a-f-]{36})/.exec(results[0]!)?.[1]
         call = { name: 'control_delegation', args: { id, action: 'cancel' } }
       } else answer = results[1]!
     } else if (question.includes('读一下') && tools.includes('fetch_page')) {
@@ -240,6 +240,11 @@ test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委�
     await expect(card.getByLabel('执行规律')).toHaveText('每天 09:00')
     await expect(card.getByLabel('每次要做的事')).toContainText('搜索过去一天 AI 圈的重要新闻')
     await expect(card.getByRole('button', { name: '查看最近一次结果' })).toHaveCount(0)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await expect(page.getByLabel('输入消息')).toBeVisible()
+    await expect(page.getByRole('region', { name: '委托进展简报' })).toHaveCount(0)
+    await expect(page.getByText('已就绪可验收')).toHaveCount(0)
+    await page.getByRole('button', { name: '我的委托', exact: true }).click()
     await card.getByRole('button', { name: '暂停', exact: true }).click()
     await expect(card.getByText('已暂停', { exact: true })).toBeVisible()
     await page.reload()

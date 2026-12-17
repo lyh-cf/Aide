@@ -330,8 +330,29 @@ export function Chat({
       (d.runState === 'succeeded' ||
         (d.schedule !== null &&
           d.schedule.status === 'active' &&
-          d.schedule.purpose !== 'research')),
+          d.schedule.purpose !== 'research' &&
+          d.schedule.purpose !== 'agent')),
   )
+  // 简报第二栏按最新一项交付的类型说明依据，只有源码研究才有快照与逐条源码定位
+  const briefSubject = deliveredDelegations[0]
+  const briefEvidence =
+    !briefSubject || briefSubject.schedule?.purpose === 'research' || !briefSubject.schedule
+      ? {
+          title: '快照摘要 + 逐条源码定位',
+          detail: '所有引用绑定只读 SHA-256 快照，来源异常与未核实区间独立标注，语义支撑留给你抽查',
+          action: ' 可直接阅读或核查引用',
+        }
+      : briefSubject.schedule.purpose === 'jobs'
+        ? {
+            title: '岗位原文 + 匹配理由',
+            detail: '每个岗位附招聘页链接与对照简历的匹配说明，未核实的条件单独标注',
+            action: ' 可直接查看或核对匹配结果',
+          }
+        : {
+            title: '交付里的来源链接',
+            detail: '外部信息附原始链接，找不到可靠依据时在交付里写明缺口',
+            action: ' 可在对话里查看',
+          }
 
   const pulseTone =
     runningDelegations.length > 0
@@ -570,19 +591,17 @@ export function Chat({
                           : '等待资料或指示后交付'}
                     </strong>
                     <span>
-                      {deliveredDelegations[0]
-                        ? (deliveredDelegations[0].terms.source ||
-                            deliveredDelegations[0].terms.goal.slice(0, 28)) +
-                          ' 可直接阅读或核查匹配结果'
+                      {briefSubject
+                        ? (briefSubject.schedule?.purpose === 'agent'
+                            ? briefSubject.terms.goal.slice(0, 28)
+                            : briefSubject.terms.source || briefSubject.terms.goal.slice(0, 28)) + briefEvidence.action
                         : '关闭网页期间服务端持续推进并保留独立版本'}
                     </span>
                   </div>
                   <div className="brief-pillar">
                     <small className="pillar-kicker">2 · 我凭什么相信</small>
-                    <strong>快照摘要 + 逐条源码定位</strong>
-                    <span>
-                      所有引用绑定只读 SHA-256 快照，来源异常与未核实区间独立标注，语义支撑留给你抽查
-                    </span>
+                    <strong>{briefEvidence.title}</strong>
+                    <span>{briefEvidence.detail}</span>
                   </div>
                   <div className="brief-pillar">
                     <small className="pillar-kicker">3 · 还有什么需要我决定</small>
