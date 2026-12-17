@@ -350,6 +350,36 @@ test('一轮用了很多次工具时，答完后收成一行摘要，点开才�
   }
 })
 
+test('免打扰期间送达的结果：抽屉写明通知何时送达，可以现在就看，标题保持原样', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    const now = new Date(Date.now() + 8 * 3600000)
+    const hhmm = (h: number) => String((h + 24) % 24).padStart(2, '0') + ':' + String(now.getUTCMinutes()).padStart(2, '0')
+    const end = hhmm(now.getUTCHours() + 2)
+    const set = await page.request.put(app.server.address + '/api/private/notifications/preferences', {
+      headers: { origin: app.server.address },
+      data: { timezone: 'Asia/Shanghai', dndStart: hhmm(now.getUTCHours() - 1), dndEnd: end, digestMinutes: 0 },
+    })
+    expect(set.status()).toBe(204)
+    await app.ask('睡前把今天讨论的要点交给你整理，明早我来看')
+    await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible({ timeout: 10000 })
+    await expect(page.locator('.notif-badge')).toHaveText('1 待送达', { timeout: 5000 })
+    await page.getByText('站内通知', { exact: true }).click()
+    const drawer = page.locator('.notifications-drawer')
+    await expect(drawer).toContainText(new RegExp(`免打扰中，1 条通知将在 (明天 )?${end} 送达`))
+    await expect(drawer).not.toContainText('暂无站内通知')
+    const close = await drawer.getByRole('button', { name: '收起' }).boundingBox()
+    expect(close!.height).toBeLessThan(40)
+    await drawer.getByRole('button', { name: '现在就看' }).click()
+    const notice = page.getByRole('region', { name: '站内通知项' }).filter({ hasText: '夜间整理 已完成' })
+    await expect(notice).toBeVisible()
+    await expect(notice.getByRole('button', { name: '查看结果' })).toBeVisible()
+    await expect(drawer).not.toContainText('待发送通知摘要')
+  } finally {
+    await app.close()
+  }
+})
+
 test('对话中读取用户给的网页正文：去掉脚本只保留正文；指向本机的地址被拒绝', async ({ page }) => {
   const site = await pageServer()
   const allowed = await boot(page, { AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1' })

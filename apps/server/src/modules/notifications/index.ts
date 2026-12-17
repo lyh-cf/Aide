@@ -243,7 +243,8 @@ export function openNotifications(db: Database.Database) {
       let delivered = 0
       for (const items of groups.values()) {
         const first = items[0]!
-        const keepAction = items.length === 1 && !!first.action
+        // 只有一条时原样送达，多条才合并成摘要
+        const keepAction = items.length === 1
         const dedupeKey = 'summary:' + items.map((item) => item.id).sort().join(',')
         const title = keepAction
           ? first.title
@@ -295,7 +296,11 @@ export function openNotifications(db: Database.Database) {
     const unread = Number(
       db.prepare('SELECT COUNT(*) FROM inbox_notifications WHERE readAt IS NULL').pluck().get(),
     )
-    return NotificationOverview.parse({ preferences: preferences(), items, pending, unread })
+    const nextAt = db
+      .prepare('SELECT MIN(visibleAt) FROM notification_queue WHERE deliveredAt IS NULL')
+      .pluck()
+      .get() as number | null
+    return NotificationOverview.parse({ preferences: preferences(), items, pending, unread, nextAt })
   }
 
   /** 把已送达的通知全部标为已读，返回本次标记的条数。 */

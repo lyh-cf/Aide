@@ -430,6 +430,8 @@ export const NotificationOverview = z.object({
   items: z.array(InboxNotification),
   pending: z.number().int(),
   unread: z.number().int().default(0),
+  // 最早一条待送达通知按免打扰或合并设置送达的时间
+  nextAt: z.number().int().nullable().default(null),
 })
 export const JobProfileInput = z.object({
   delegation: z.uuid(),

@@ -297,7 +297,7 @@ test('站内通知持久化去重，跨夜免打扰延后并在摘要窗口合�
     )
     expect(restarted.summary(day + 3600001)).toBe(1)
     expect(restarted.overview().pending).toBe(0)
-    expect(restarted.overview().items[0]?.body).toContain('用户要求摘要')
+    expect(restarted.overview().items[0]).toMatchObject({ title: '用户要求摘要', body: '立即汇总', kind: 'important' })
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })

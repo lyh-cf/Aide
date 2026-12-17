@@ -3,6 +3,21 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { NotificationOverview } from '@aide/contracts'
 import { formatTime } from './time.js'
 
+/** 待送达通知的说明，例如“免打扰中，1 条通知将在 明天 07:00 送达”。 */
+function heldNote(data: typeof NotificationOverview._output) {
+  const zone = data.preferences.timezone
+  const day = (ms: number) => new Date(ms).toLocaleDateString('sv-SE', { timeZone: zone })
+  const at = data.nextAt
+  const when = at
+    ? (day(at) === day(Date.now()) ? '' : '明天 ') +
+      new Date(at).toLocaleTimeString('zh-CN', { timeZone: zone, hour: '2-digit', minute: '2-digit', hour12: false })
+    : ''
+  const reason = data.preferences.digestMinutes > 0 ? '合并后' : '免打扰中，'
+  return when
+    ? `${reason}${data.pending} 条通知将在 ${when} 送达`
+    : `${data.pending} 条通知等待送达`
+}
+
 export function Notifications() {
   const client = useQueryClient()
   const detailsRef = useRef<HTMLDetailsElement>(null)
@@ -87,7 +102,7 @@ export function Notifications() {
         <span>站内通知</span>
         {(unread > 0 || (data?.pending ?? 0) > 0) && (
           <span className="notif-badge" aria-hidden="true">
-            {unread > 0 ? unread : `${data!.pending} 待发`}
+            {unread > 0 ? unread : `${data!.pending} 待送达`}
           </span>
         )}
       </summary>
@@ -96,7 +111,7 @@ export function Notifications() {
           <div>
             <strong>站内消息中心</strong>{' '}
             {data?.pending ? (
-              <small>{data.pending} 条待合并发送</small>
+              <small>{heldNote(data)}</small>
             ) : (
               <small>低打扰异步反馈</small>
             )}
@@ -126,15 +141,15 @@ export function Notifications() {
                       body: '{}',
                     },
                   ).catch(() => null)
-                  setNote(response?.ok ? '已生成待发送摘要' : '生成摘要失败')
+                  setNote(response?.ok ? '' : '送达失败，请重试')
                   await refresh()
                 }}
               >
-                立即生成摘要
+                现在就看
               </button>
             )}
             <div className="notification-list">
-              {data.items.length === 0 && (
+              {data.items.length === 0 && data.pending === 0 && (
                 <p className="muted-hint">暂无站内通知。助手只在有重要结果或需你决定时提醒。</p>
               )}
               {data.items.map((item) => (

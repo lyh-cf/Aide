@@ -1032,6 +1032,10 @@ textarea {
   padding-bottom: 0.5rem;
   border-bottom: 1px solid var(--border);
 }
+.drawer-header > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 
 .notification-list {
   display: grid;
