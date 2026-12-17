@@ -49,7 +49,8 @@ async function scriptedModel() {
           name: 'create_delegation',
           args: {
             title: 'AI 圈早报',
-            instruction: '搜索过去一天 AI 圈的重要新闻，重点关注 @poteto 的公开动态，附原始链接。',
+            instruction:
+              '搜索过去一天 AI 圈的重要新闻，重点关注 @poteto 的公开动态，附原始链接。\n选题要求：\n- 不选融资类新闻\n- 优先开源模型进展\n- 每条 2–4 句说明\n输出格式：标题注明日期，按重要性排序编号。',
             schedule: 'daily',
             time_of_day: '09:00',
           },
@@ -241,7 +242,15 @@ test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委�
     await expect(card.getByLabel('下一次执行')).toContainText('状态：生效中')
     await expect(card.getByLabel('下一次执行')).toContainText(/下次执行：\d{4}\/\d{2}\/\d{2} 09:00 ·/)
     await expect(card.getByLabel('执行规律')).toHaveText('每天 09:00')
-    await expect(card.getByLabel('每次要做的事')).toContainText('搜索过去一天 AI 圈的重要新闻')
+    const instruction = card.getByLabel('每次要做的事')
+    await expect(instruction).toContainText('搜索过去一天 AI 圈的重要新闻')
+    const clipped = () => instruction.evaluate((el) => el.scrollHeight > el.clientHeight + 1)
+    expect(await clipped()).toBe(true)
+    await card.getByRole('button', { name: '展开全部' }).click()
+    expect(await clipped()).toBe(false)
+    expect(await instruction.innerText()).toContain('选题要求：\n- 不选融资类新闻\n- 优先开源模型进展')
+    await card.getByRole('button', { name: '收起' }).click()
+    expect(await clipped()).toBe(true)
     await expect(card.getByRole('button', { name: '查看最近一次结果' })).toHaveCount(0)
     await page.getByRole('button', { name: '助手', exact: true }).click()
     await expect(page.getByLabel('输入消息')).toBeVisible()

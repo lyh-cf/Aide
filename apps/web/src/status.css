@@ -1163,6 +1163,20 @@ textarea {
   display: block;
 }
 
+/* 保留模型写的换行与列表；长指令默认只显示前 3 行 */
+.delegation-task,
+.terms-grid > div > div {
+  white-space: pre-line;
+}
+
+.delegation-task.clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+
 .controls {
   display: flex;
   flex-wrap: wrap;

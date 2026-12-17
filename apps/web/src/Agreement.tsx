@@ -110,6 +110,10 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
   const [editing, setEditing] = useState(false)
   const [revTerms, setRevTerms] = useState(item.terms)
   const [busy, setBusy] = useState(false)
+  const [taskOpen, setTaskOpen] = useState(false)
+  // 执行指令超过约 3 行时默认折叠，避免卡片被长指令撑满
+  const longTask =
+    item.terms.deliverable.length > 140 || item.terms.deliverable.split('\n').length > 3
 
   React.useEffect(() => setRevTerms(item.terms), [item.terms])
 
@@ -280,9 +284,22 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
       {background && item.schedule && (
         <div className="muted-hint">
           <strong aria-label="执行规律">{describeCadence(item.schedule)}</strong>
-          <p aria-label="每次要做的事" className="delegation-task">
+          <p
+            aria-label="每次要做的事"
+            className={'delegation-task' + (longTask && !taskOpen ? ' clamped' : '')}
+          >
             {item.terms.deliverable}
           </p>
+          {longTask && (
+            <button
+              type="button"
+              className="btn-sm quiet"
+              aria-expanded={taskOpen}
+              onClick={() => setTaskOpen(!taskOpen)}
+            >
+              {taskOpen ? '收起' : '展开全部'}
+            </button>
+          )}
         </div>
       )}
       {background && item.latestTurn && (
