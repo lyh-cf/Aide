@@ -94,8 +94,30 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     }
 
     seenChatMessages.push(body.messages)
-    const reply =
-      '建议先验证 Pi Agent Core 与应用侧 SQLite 持久化，暂不直接绑定 Pi Durable。'
+    const messages = (body.messages || []) as { role: string; content: unknown }[]
+    const question = String(messages.filter((m) => m.role === 'user').at(-1)?.content ?? '')
+    const lastUser = messages.map((m) => m.role).lastIndexOf('user')
+    const recalled = messages.slice(lastUser).find((m) => m.role === 'tool')
+    if (question.includes('做过什么决定') && !recalled) {
+      res.end(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [{ index: 0, id: 'call_history', type: 'function', function: { name: 'search_history', arguments: JSON.stringify({ query: 'Pi Durable 决定' }) } }],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        })}\n\ndata: [DONE]\n\n`,
+      )
+      return
+    }
+    const reply = recalled
+      ? '依据历史记录：' + String(recalled.content).match(/已采纳[\s\S]*?E01 实测通过[^\n]*/)?.[0]
+      : '建议先验证 Pi Agent Core 与应用侧 SQLite 持久化，暂不直接绑定 Pi Durable。'
     res.write(
       `data: ${JSON.stringify({
         choices: [{ index: 0, delta: { content: reply }, finish_reason: 'stop' }],

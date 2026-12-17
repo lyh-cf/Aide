@@ -67,7 +67,7 @@ async function scriptedModel() {
     } else if (question.includes('不要再推送')) {
       if (!results.length) call = { name: 'list_delegations', args: {} }
       else if (results.length === 1) {
-        const id = /id=([0-9a-f-]{36})｜AI 圈早报/.exec(results[0]!)?.[1]
+        const id = /id=([0-9a-f-]{36})｜后台委托｜AI 圈早报/.exec(results[0]!)?.[1]
         call = { name: 'control_delegation', args: { id, action: 'cancel' } }
       } else answer = results[1]!
     } else if (question.includes('读一下') && tools.includes('fetch_page')) {
@@ -188,6 +188,8 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
       'read_material',
       'list_delegations',
       'control_delegation',
+      'update_delegation',
+      'search_history',
       'create_delegation',
     ])
     expect(JSON.stringify(last.messages)).toContain('不要说自己无法联网')

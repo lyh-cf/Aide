@@ -216,15 +216,6 @@ export function openDelegations(db: Database.Database) {
     )
   }
   const propose = db.transaction((input: typeof Ask._output) => {
-    const change =
-      /(修改|改成|改为|调整)/.test(input.question) &&
-      /(研究|委托|预算|任务|它|那个)/.test(input.question)
-    if (change && list().length) {
-      db.prepare(
-        "INSERT INTO turns(id,question,answer,state,kind,topic,created) SELECT ?,?,?,'done','clarify',topic,? FROM current_topic",
-      ).run(input.id, input.question, '请先选择要修改的委托', Date.now())
-      return true
-    }
     const inferred = inferProposalTerms(input.question)
     if (!inferred) return false
     db.prepare(
@@ -409,6 +400,12 @@ export function openDelegations(db: Database.Database) {
         pending.terms,
         id,
       )
+      const plan = db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(id)
+      if (typeof plan === 'string' && SchedulePlan.parse(JSON.parse(plan)).purpose === 'agent') {
+        db.prepare('UPDATE schedules SET revision=? WHERE delegation=?').run(newRevision, id)
+        db.prepare('UPDATE revisions SET appliedAt=? WHERE id=?').run(created, pending.id)
+        return true
+      }
       const latest = db
         .prepare('SELECT * FROM runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1')
         .get(id) as

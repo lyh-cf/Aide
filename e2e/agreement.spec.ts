@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { setup, start } from './fixture.js'
+import { scriptedServer } from './model-fixture.js'
 
 const request =
   '睡前我把一个开源项目交给你。请读源码，解释 Agent Loop 怎样调用工具、怎样处理执行中断。把 Pi 提供的机制和应用自己实现的部分分开，给我一份能逐条核对源码的 Markdown 报告。明早我来看。'
@@ -92,8 +93,24 @@ test('放弃草稿保留原话，可从原消息引用后重新起草', async ({
 test('两项相似的委托需要明确修改对象，不能自动改写任一约定', async ({
   page,
 }) => {
-  const server = await begin(page)
+  const mock = await scriptedServer((results, raw) =>
+    raw.includes('预算改成') && raw.includes('"list_delegations"') && !results.length
+      ? { name: 'list_delegations', args: {} }
+      : undefined,
+  )
+  mock.answerFor = (raw) => {
+    const listed = JSON.parse(raw).messages.find((m: { role: string }) => m.role === 'tool')
+    const names = String(listed?.content ?? '').match(/alpha@v\d/g) ?? []
+    return names.length > 1 ? `有两项相似的研究委托：${names.join('、')}。请问要改哪一项？` : '好的'
+  }
+  const server = await start('0', { AIDE_MODEL_BASE: mock.base })
   try {
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('test')
+    await page.getByLabel('API 密钥').fill('test-secret')
+    await page.getByText('验证并保存').click()
+    await expect(page.getByText('已验证 · test')).toBeVisible()
+    await page.getByRole('button', { name: '助手', exact: true }).click()
     for (const version of ['v1', 'v2']) {
       await send(page, '请研究项目 ' + version + ' 的源码')
       await page.getByLabel('项目与版本').fill('alpha@' + version)
@@ -108,11 +125,9 @@ test('两项相似的委托需要明确修改对象，不能自动改写任一�
       ).json()
     const before = await list()
     await send(page, '把那个研究的预算改成 5 美元')
-    await expect(page.getByText('请先选择要修改的委托')).toBeVisible({
-      timeout: 2000,
-    })
-    await page.getByRole('button', { name: '选择 alpha@v1' }).click()
-    await expect(page.locator('article:focus')).toContainText('alpha@v1')
+    await expect(
+      page.getByText(/有两项相似的研究委托：alpha@v[12]、alpha@v[12]。请问要改哪一项？/),
+    ).toBeVisible()
     const stable = (items: any[]) =>
       items.map(({ id, origin, revision, state, terms }) => ({
         id,
@@ -124,6 +139,7 @@ test('两项相似的委托需要明确修改对象，不能自动改写任一�
     expect(stable(await list())).toEqual(stable(before))
   } finally {
     await server.stop()
+    mock.close()
   }
 })
 

@@ -13,6 +13,8 @@ import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openSearch } from '../apps/server/src/modules/search/index.js'
 import { openMaterials } from '../apps/server/src/modules/materials/index.js'
+import { openResources } from '../apps/server/src/modules/resources/index.js'
+import { openResearch } from '../apps/server/src/modules/research/index.js'
 
 type Step = { tool: string; args: object; say?: string } | { answer: (results: string[]) => string }
 
@@ -91,7 +93,7 @@ async function fixture(script: (prompt: string) => Step[]) {
     return id
   }
   return {
-    db, chat, delegations, materials, scheduler, clock, model, searches, origin,
+    db, chat, delegations, materials, scheduler, clock, model, searches, origin, account, home,
     close() {
       if (previous === undefined) delete process.env.AIDE_SEARCH_BASE
       else process.env.AIDE_SEARCH_BASE = previous
@@ -317,6 +319,32 @@ test('中间说明只与正文空一行分隔；通知摘要取最终交付，�
     const turn = app.chat.timeline().find((t) => t.kind === 'task')!
     expect(turn.answer).toBe('我先检索一下。\n\n最终报告正文')
     expect(app.db.prepare("SELECT body FROM notification_queue WHERE kind='task'").pluck().get()).toBe('最终报告正文')
+  } finally {
+    app.close()
+  }
+})
+
+test('修改通用委托的约定：确认后立即生效，不会生成研究 Run，下一次执行按新约定进行', async () => {
+  const app = await fixture((prompt) => [{ answer: () => '按约定执行：' + (prompt.includes('只看 Anthropic') ? '新' : '旧') }])
+  try {
+    const created = app.delegations.createScheduled(
+      app.origin('每天整理岗位'),
+      terms('岗位周报', '整理 Anthropic 与 OpenAI 的岗位'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    const research = openResearch(app.db, openResources(app.db, app.home), app.account.model, app.delegations)
+    expect(app.delegations.proposeRevision(created.id, terms('岗位周报', '只看 Anthropic 的岗位'))).toBe(202)
+    const pending = app.delegations.list().find((d) => d.id === created.id)!.pending!
+    expect(app.delegations.confirmRevision(created.id, pending.id)).toBe(202)
+    await research.scan()
+    const after = app.delegations.list().find((d) => d.id === created.id)!
+    expect(after).toMatchObject({ state: 'Active', revision: 2, pending: null })
+    expect(after.terms.deliverable).toBe('只看 Anthropic 的岗位')
+    expect(app.db.prepare('SELECT count(*) FROM runs').pluck().get()).toBe(0)
+    app.clock.now = created.nextRun + 1000
+    await app.scheduler.tick()
+    expect(app.chat.timeline().find((t) => t.kind === 'task')!.answer).toBe('按约定执行：新')
   } finally {
     app.close()
   }

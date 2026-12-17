@@ -9,11 +9,6 @@ import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openResources } from '../apps/server/src/modules/resources/index.js'
-import { openResearch } from '../apps/server/src/modules/research/index.js'
-import { openMaterials } from '../apps/server/src/modules/materials/index.js'
-import { openMemory } from '../apps/server/src/modules/memory/index.js'
-import { openHistory } from '../apps/server/src/modules/history/index.js'
-import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { citations, prepareReport } from '../apps/server/src/modules/research/report.js'
 import { normalizeObservationUrl } from '../apps/server/src/modules/observations/index.js'
 
@@ -225,45 +220,6 @@ describe('产品打磨与真实模型联通回归', () => {
       ).toBe(true)
       const trackDraft = delegations.list().find((d) => d.origin === trackTurn)!
       expect(trackDraft.terms.deliverable).toContain('追踪')
-    } finally {
-      db.close()
-      rmSync(home, { recursive: true, force: true })
-    }
-  })
-
-  it('无需勾选启用历史提问即可在普通对话中自动召回历史决定依据并排除遗忘/临时记录', () => {
-    const home = mkdtempSync(join(tmpdir(), 'aide-polish-history-'))
-    const db = openDatabase(home)
-    try {
-      const account = openAccount(home, db)
-      const delegations = openDelegations(db)
-      const resources = openResources(db, home, account.model.info)
-      const research = openResearch(db, resources, account.model, delegations)
-      const materials = openMaterials(db, home)
-      const memory = openMemory(db, (v) => materials.isAvailable(v))
-      const history = openHistory(db, { delegations, materials, research, memory })
-      const chat = openChat(db, account.model, delegations, memory, history)
-
-      const seedId = randomUUID()
-      db.prepare(
-        "INSERT INTO turns(id,question,answer,state,kind,topic,created) VALUES(?,?,?,'done','chat',1,?)",
-      ).run(seedId, '我们要选 Pi Durable 吗？', '建议先实验验证 Pi Core 与 Pi Durable。', Date.now() - 5000)
-      history.recordDecision({
-        subjectKind: 'message',
-        subjectId: seedId,
-        decision: 'rejected',
-        note: 'E01 实验后选定 Pi Core 加应用持久化，否决 Pi Durable',
-      })
-
-      const askId = randomUUID()
-      const status = chat.ask({
-        id: askId,
-        question: '我们之前关于 Pi Durable 做过什么决定？现在还有效吗？',
-      })
-      expect(status).toBe(202)
-      const turn = chat.get(askId)!
-      expect(turn.history).not.toBeNull()
-      expect(turn.history?.evidence.some((e) => e.decision === 'rejected')).toBe(true)
     } finally {
       db.close()
       rmSync(home, { recursive: true, force: true })

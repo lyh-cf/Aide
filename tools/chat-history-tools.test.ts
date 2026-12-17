@@ -1,0 +1,167 @@
+import { test, expect } from 'vitest'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { openDatabase } from '../apps/server/src/database.js'
+import { openAccount } from '../apps/server/src/modules/account/index.js'
+import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
+import { openChat } from '../apps/server/src/modules/chat/index.js'
+import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
+import { openResources } from '../apps/server/src/modules/resources/index.js'
+import { openResearch } from '../apps/server/src/modules/research/index.js'
+import { openMaterials } from '../apps/server/src/modules/materials/index.js'
+import { openMemory } from '../apps/server/src/modules/memory/index.js'
+import { openHistory } from '../apps/server/src/modules/history/index.js'
+
+type Step = { tool: string; args: object } | { answer: (results: string[]) => string }
+type Request = { tools: string[]; messages: { role: string; content: unknown }[] }
+
+/** 可控模型：按当前问题与已有工具结果数量走脚本中的下一步。 */
+async function fixture(script: (question: string) => Step[]) {
+  const requests: Request[] = []
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    const input = JSON.parse(raw)
+    if (!input.stream) {
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }))
+      return
+    }
+    requests.push({ tools: (input.tools ?? []).map((t: any) => t.function.name), messages: input.messages })
+    const users = input.messages.filter((m: { role: string }) => m.role === 'user')
+    const question = String(users.at(-1)?.content ?? '')
+    const lastUser = input.messages.map((m: { role: string }) => m.role).lastIndexOf('user')
+    const results = input.messages.slice(lastUser).filter((m: { role: string }) => m.role === 'tool').map((m: { content: string }) => String(m.content))
+    const step = script(question)[results.length] ?? { answer: () => '默认回答' }
+    const delta =
+      'tool' in step
+        ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c' + results.length, type: 'function', function: { name: step.tool, arguments: JSON.stringify(step.args) } }] }
+        : { role: 'assistant', content: step.answer(results) }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'tool' in step ? 'tool_calls' : 'stop' }] }) + '\n\ndata: [DONE]\n\n')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  if (!address || typeof address === 'string') throw Error()
+  const home = mkdtempSync(join(tmpdir(), 'aide-chat-tools-'))
+  const db = openDatabase(home)
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: `http://127.0.0.1:${address.port}/v1`, model: 'sample', key: 'sk-test' }), { mode: 0o600 })
+  const account = openAccount(home, db)
+  const delegations = openDelegations(db)
+  const research = openResearch(db, openResources(db, home, account.model.info), account.model, delegations)
+  const materials = openMaterials(db, home)
+  const memory = openMemory(db, (version) => materials.isAvailable(version))
+  const history = openHistory(db, { delegations, materials, research, memory })
+  const scheduler = openScheduler(db)
+  const chat = openChat(db, account.model, delegations, memory, history, undefined, {
+    control: (id, action) => research.control(id, action),
+    configureSchedule: (id, plan) => scheduler.configure(id, plan),
+  })
+  async function say(question: string) {
+    const id = randomUUID()
+    expect(chat.ask({ id, question })).toBe(202)
+    for (let i = 0; i < 200 && chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    return chat.get(id)!
+  }
+  return {
+    db, chat, delegations, history, research, requests, say,
+    close() {
+      db.close()
+      rmSync(home, { recursive: true, force: true })
+      server.close()
+    },
+  }
+}
+
+test('询问过去讨论过什么：交给模型调用 search_history 作答，没有相关记录时如实说明，不直接拼接无关片段', async () => {
+  const app = await fixture((q) =>
+    q.includes('上下文压缩')
+      ? [{ tool: 'search_history', args: { query: '上下文压缩' } }, { answer: (r) => (r[0]!.includes('没有找到') ? '没有找到讨论过上下文压缩的记录。' : '找到了：' + r[0]) }]
+      : [{ answer: () => '0.26.2 修了工具审批的安全问题。' }],
+  )
+  try {
+    await app.say('帮我看看 openai-agents-python 最近的变化')
+    const turn = await app.say('我们之前讨论过上下文压缩吗？结论是什么？')
+    expect(turn).toMatchObject({ kind: 'chat', state: 'done', answer: '没有找到讨论过上下文压缩的记录。' })
+    expect(turn.activity).toEqual([{ tool: 'search_history', label: '查找历史：上下文压缩', status: 'done' }])
+    expect(app.requests.at(-1)!.tools).toContain('search_history')
+  } finally {
+    app.close()
+  }
+})
+
+test('询问过去的决定：工具结果标出已采纳与说明，回答附可定位的证据，且不把本轮提问当作证据', async () => {
+  const app = await fixture((q) =>
+    q.includes('做过什么决定')
+      ? [{ tool: 'search_history', args: { query: 'Pi Durable 决定' } }, { answer: (r) => '依据历史：' + (r[0]!.includes('已采纳') ? '已采纳' : '无决定') }]
+      : [{ answer: () => '建议先验证 Pi Agent Core 与应用侧持久化，暂不绑定 Pi Durable。' }],
+  )
+  try {
+    const advice = await app.say('持久化和 Pi Durable 路线应该怎么选？')
+    expect(app.history.recordDecision({ subjectKind: 'message', subjectId: advice.id, decision: 'accepted', note: 'E01 实测通过，正式采纳 Pi Core 加应用侧持久化' })).toBe(true)
+    const turn = await app.say('我们之前关于 Pi Durable 做过什么决定？')
+    expect(turn.answer).toBe('依据历史：已采纳')
+    expect(turn.history?.evidence.map((e) => e.objectId)).toContain(advice.id)
+    expect(turn.history?.evidence.some((e) => e.objectId === turn.id)).toBe(false)
+    expect(turn.history?.evidence.find((e) => e.objectId === advice.id)?.decision).toBe('accepted')
+    const toolText = String(app.requests.at(-1)!.messages.find((m) => m.role === 'tool')!.content)
+    expect(toolText).toContain('E01 实测通过')
+
+    const durable = await app.say('要不要直接上 Pi Durable 做持久化？')
+    expect(app.history.recordDecision({ subjectKind: 'message', subjectId: durable.id, decision: 'rejected', note: '否决 Pi Durable 直接绑定' })).toBe(true)
+    await app.say('我们之前关于 Pi Durable 做过什么决定？现在还有效吗？')
+    const second = String(app.requests.at(-1)!.messages.filter((m) => m.role === 'tool').at(-1)!.content)
+    expect(second).toContain('已否决')
+    expect(second).toContain('已采纳')
+    expect(app.chat.ask({ id: turn.id, question: '我们之前关于 Pi Durable 做过什么决定？' })).toBe(204)
+  } finally {
+    app.close()
+  }
+})
+
+test('在对话里修改后台委托：改说明与计划后立即生效；源码研究委托只能在「我的委托」里修改', async () => {
+  let agentId = ''
+  let researchId = ''
+  const app = await fixture((q) =>
+    q.includes('只看 Anthropic')
+      ? [
+          { tool: 'list_delegations', args: {} },
+          { tool: 'update_delegation', args: { id: agentId, instruction: '只整理 Anthropic 的上海岗位', schedule: 'weekly', weekdays: [1], time_of_day: '08:00' } },
+          { answer: (r) => r[1]! },
+        ]
+      : q.includes('研究的预算')
+        ? [{ tool: 'update_delegation', args: { id: researchId, instruction: '预算改成 5 美元' } }, { answer: (r) => r[0]! }]
+        : [{ answer: () => '好的' }],
+  )
+  try {
+    const origin = await app.say('每天整理岗位')
+    agentId = app.delegations.createScheduled(
+      origin.id,
+      { goal: '岗位周报', source: '联网搜索与已授权资料', budget: 0, deliverable: '整理 Anthropic 与 OpenAI 的岗位', acceptance: '附链接', stop: '取消时停止' },
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      Date.now(),
+    )!.id
+    const turn = await app.say('把刚才那个岗位关注改成只看 Anthropic，每周一早上 8 点')
+    expect(turn.kind).toBe('chat')
+    expect(turn.answer).toContain('已修改')
+    const updated = app.delegations.list().find((d) => d.id === agentId)!
+    expect(updated).toMatchObject({ state: 'Active', revision: 2, pending: null })
+    expect(updated.terms.deliverable).toBe('只整理 Anthropic 的上海岗位')
+    expect(updated.schedule).toMatchObject({ purpose: 'agent', kind: 'calendar', timeOfDay: '08:00', weekdays: [1], status: 'active' })
+    expect(app.db.prepare('SELECT count(*) FROM runs').pluck().get()).toBe(0)
+
+    app.delegations.propose({ id: randomUUID(), question: '请研究项目 alpha 的源码' })
+    researchId = app.delegations.list().find((d) => d.state === 'Draft')!.id
+    const before = JSON.stringify(app.delegations.list().find((d) => d.id === researchId))
+    const refused = await app.say('把那个研究的预算改成 5 美元')
+    expect(refused.kind).toBe('chat')
+    expect(refused.answer).toContain('我的委托')
+    expect(JSON.stringify(app.delegations.list().find((d) => d.id === researchId))).toBe(before)
+  } finally {
+    app.close()
+  }
+})
