@@ -218,6 +218,11 @@ test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委�
     expect(task).toMatchObject({ state: 'Active', schedule: { purpose: 'agent', kind: 'calendar', timeOfDay: '09:00', status: 'active' } })
 
     const card = page.locator('#delegation-' + task.id)
+    await expect(card.getByText('后台委托', { exact: true })).toBeVisible()
+    await expect(card.getByText('研究资料', { exact: true })).toHaveCount(0)
+    await expect(card.getByText('持续观察来源')).toHaveCount(0)
+    await expect(card.getByText(/执行时可读取「设置 → 个人资料」中允许外部模型处理的资料/)).toBeVisible()
+    await expect(card.getByLabel('下一次执行')).toContainText('状态：生效中')
     await card.getByRole('button', { name: '暂停', exact: true }).click()
     await expect(card.getByText('已暂停', { exact: true })).toBeVisible()
     await page.reload()

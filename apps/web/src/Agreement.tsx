@@ -112,6 +112,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
 
   React.useEffect(() => setRevTerms(item.terms), [item.terms])
 
+  const background = item.schedule?.purpose === 'agent'
   const live =
     !!item.runState &&
     ['queued', 'running', 'waiting_for_input', 'retry_scheduled'].includes(
@@ -262,8 +263,15 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
           <strong className={'status-badge ' + statusTone}>{status}</strong>
         </div>
         <div className="agreement-meta-chips">
-          {item.terms.source} · 约定 v{item.revision} · 上限 $
-          {item.terms.budget}
+          {background ? (
+            <>
+              <span className="status-badge badge-muted">后台委托</span> · 约定 v{item.revision}
+            </>
+          ) : (
+            <>
+              {item.terms.source} · 约定 v{item.revision} · 上限 ${item.terms.budget}
+            </>
+          )}
         </div>
       </div>
 
@@ -526,13 +534,23 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
         </section>
       )}
 
-      <Access delegation={item.id} />
+      {background ? (
+        <p className="muted-hint">
+          执行时可读取「设置 → 个人资料」中允许外部模型处理的资料，并可联网搜索和读取公开网页。
+        </p>
+      ) : (
+        <Access delegation={item.id} />
+      )}
       {item.schedule && (
         <SchedulePanel delegation={item.id} schedule={item.schedule} />
       )}
-      <ObservationPanel delegation={item.id} />
-      <JobPanel delegation={item.id} />
-      <TrackingPanel delegation={item.id} />
+      {!background && (
+        <>
+          <ObservationPanel delegation={item.id} />
+          <JobPanel delegation={item.id} />
+          <TrackingPanel delegation={item.id} />
+        </>
+      )}
 
       <dialog ref={dialog} aria-label="删除委托确认" className="confirm-dialog">
         {impact && (

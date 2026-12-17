@@ -254,6 +254,15 @@ export function ScheduleFields({
   )
 }
 
+const scheduleStatusLabels: Record<string, string> = {
+  active: '生效中',
+  paused: '已暂停',
+  cancelled: '已取消',
+  future_stopped: '后续已停止',
+  expired: '已到期',
+  awaiting_access: '等待授权',
+}
+
 export function SchedulePanel({
   delegation,
   schedule,
@@ -294,7 +303,7 @@ export function SchedulePanel({
       <div className="schedule-summary-row">
         <div aria-label="下一次执行" className="meta-line">
           下次执行：{formatTime(schedule.nextRun, schedule.timezone)} · 状态：
-          {schedule.status}
+          {scheduleStatusLabels[schedule.status] ?? schedule.status}
           {schedule.missed > 0 ? ` · 已跳过漏跑 ${schedule.missed} 次` : ''}
         </div>
       </div>
