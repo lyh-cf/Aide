@@ -189,6 +189,7 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
       'list_delegations',
       'control_delegation',
       'update_delegation',
+      'draft_delegation',
       'search_history',
       'create_delegation',
     ])

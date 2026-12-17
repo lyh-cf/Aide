@@ -112,6 +112,7 @@ function activityLabel(tool: string, args: unknown) {
     return `${controlLabels[String(value.action)] ?? '控制'}委托`
   if (tool === 'search_history') return `查找历史：${String(value.query ?? '').slice(0, 40)}`
   if (tool === 'update_delegation') return '修改委托'
+  if (tool === 'draft_delegation') return `起草委托：${String(value.goal ?? '').slice(0, 40)}`
   return tool
 }
 
@@ -280,7 +281,7 @@ function systemPrompt(input: {
     has('read_material')
       ? '- 个人资料（list_materials、read_material）：读取用户在「设置 → 个人资料」中保存并允许外部模型处理的资料（例如简历、笔记）。任务与用户本人背景有关时先查看有哪些资料，只按资料标注的用途使用。'
       : '',
-    '- 「我的委托」里还可以发起需要逐条核对源码的研究委托，用户需要时可以提示。',
+    '- 起草专用委托（draft_delegation）：逐条核对源码的研究报告、结合简历的持续岗位匹配、基于研究报告的版本追踪，这三类由你起草，用户在回答下方的草稿里确认后才执行。用户的请求属于这三类时直接起草，不要让用户自己去别处创建，也不要用 create_delegation 代替。',
     '## 边界',
     '- 结果只能投递到 Aide 站内，不能发邮件、微信、飞书或短信。',
     '- 不登录任何网站，不绕过验证码或反爬；需要登录的平台只能通过搜索引擎收录的公开页面获取信息，要说明覆盖不完整。',
@@ -301,6 +302,19 @@ const HistoryArgs = z.object({
 })
 
 const UpdateArgs = DelegationArgs.partial().extend({ id: z.string().uuid() })
+
+const DraftArgs = z.object({
+  kind: z.enum(['research', 'jobs', 'tracking']),
+  goal: z.string().trim().min(1).max(2000),
+  source: z.string().trim().max(512).nullish(),
+})
+
+const draftLabels = { research: '源码研究', jobs: '岗位匹配', tracking: '版本追踪' } as const
+const draftNeeds = {
+  research: '核对项目与版本、授权只读资料',
+  jobs: '确认招聘来源并绑定简历版本',
+  tracking: '确认追踪对象并绑定报告版本',
+} as const
 
 const purposeLabels: Record<string, string> = {
   research: '源码研究',
@@ -633,8 +647,38 @@ export function openChat(
     }
   }
 
+  function draftTool(origin: string): ConverseTool {
+    return {
+      name: 'draft_delegation',
+      label: '起草委托',
+      description:
+        '起草一项需要用户确认后才执行的专用委托，草稿显示在这条回答下方：research 是逐条核对固定版本源码的研究报告；jobs 是结合用户简历持续匹配公开招聘岗位，只通知有价值的变化；tracking 是基于已有研究报告追踪新版本，判断是否影响原结论。用户要的是这三类工作时调用它，不要改用 create_delegation；其他后台工作用 create_delegation。每轮最多起草一项。',
+      parameters: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['research', 'jobs', 'tracking'] },
+          goal: { type: 'string', description: '用用户的话概括目标' },
+          source: {
+            type: 'string',
+            description: '只填一个标识或地址，不要附加说明：research 与 tracking 填 owner/repo@版本 或仓库地址；jobs 填公司招聘标识（例如 stripe、anthropic）或 Greenhouse/Lever 地址；不知道就留空',
+          },
+        },
+        required: ['kind', 'goal'],
+      },
+      async execute(args) {
+        const parsed = DraftArgs.safeParse(args)
+        if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+        const { kind, goal } = parsed.data
+        const source = (parsed.data.source ?? '').split(/[\s（(，,；;]/)[0]!
+        if (!delegations.draft(origin, kind, goal, source))
+          return '本轮已经起草过一项委托，不能再起草；请让用户先处理已有草稿。'
+        return `已起草「${goal}」的${draftLabels[kind]}草稿，显示在这条回答下方。用户需要${draftNeeds[kind]}，再点「确认委托」；确认前不会执行。`
+      },
+    }
+  }
+
   function chatTools(origin: string, memoryDisabled: boolean): ConverseTool[] {
-    const tools: ConverseTool[] = [...workTools(), ...delegationTools(), updateTool()]
+    const tools: ConverseTool[] = [...workTools(), ...delegationTools(), updateTool(), draftTool(origin)]
     if (historyResolver && !memoryDisabled) tools.push(historyTool(origin))
     tools.push({
       name: 'create_delegation',

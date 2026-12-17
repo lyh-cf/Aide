@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path'
 import { Ask, Delegation, DeletionImpact, SchedulePlan, ScheduleState, Terms } from '@aide/contracts'
 import { nextRunFor } from '../scheduler/index.js'
 
+export type DraftKind = 'research' | 'jobs' | 'tracking'
+
 const fieldLabels: Record<keyof typeof Terms._output, string> = {
   goal: '研究目标',
   source: '项目与版本',
@@ -106,29 +108,42 @@ export function openDelegations(db: Database.Database) {
           pending,
         })
       })
+  /** 三类专用委托的草稿约定：目标与对象来自用户，交付物、验收与终止条件按类型固定。 */
+  function draftTerms(kind: DraftKind, goal: string, source: string) {
+    const fixed = {
+      research: {
+        deliverable: 'Markdown 研究报告',
+        acceptance: '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
+        stop: '完成验收、预算耗尽或授权撤销时停止。',
+      },
+      jobs: {
+        deliverable: '持续岗位匹配清单（附原始岗位链接、匹配依据与能力缺口）',
+        acceptance: '先按公开城市与方向条件过滤，再依据有效简历版本本地匹配，区分采集异常与无新增。',
+        stop: '主动暂停、取消或到达计划终止条件时停止。',
+      },
+      tracking: {
+        deliverable: '设计影响追踪提醒（列出受影响报告版本、旧结论、新发布证据与待核实处）',
+        acceptance: '绑定确切报告版本与原结论，无关常规更新保持安静，仅在命中关键设计变化时通知并支持一键继续研究。',
+        stop: '主动停止追踪、取消委托或计划到期时停止。',
+      },
+    }[kind]
+    return Terms.parse({ goal, source, budget: 0, ...fixed })
+  }
   function inferProposalTerms(question: string): {
-    kind: 'research' | 'jobs' | 'tracking'
+    kind: DraftKind
     reply: string
     terms: typeof Terms._output
   } | null {
     const isResearch =
       /(请|帮我|交给你|委托|明早|睡前)/.test(question) &&
-      /(读|研究|分析|梳理|查看|调研).{0,24}(源码|源代码|代码库|仓库|开源项目)/s.test(
+      /(读|研究|分析|梳理|调研).{0,24}(源码|源代码|代码库|仓库|开源项目)/s.test(
         question,
       )
     if (isResearch) {
       return {
         kind: 'research',
         reply: '请指定要研究的项目与版本。确认前不会执行。',
-        terms: Terms.parse({
-          goal: question,
-          source: '',
-          budget: 0,
-          deliverable: 'Markdown 研究报告',
-          acceptance:
-            '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
-          stop: '完成验收、预算耗尽或授权撤销时停止。',
-        }),
+        terms: draftTerms('research', question, ''),
       }
     }
     const isJobs =
@@ -147,15 +162,7 @@ export function openDelegations(db: Database.Database) {
         kind: 'jobs',
         reply:
           '已为你起草持续岗位筛选约定。确认目标来源后即可绑定简历版本并在本地匹配在招岗位；确认前不会后台运行。',
-        terms: Terms.parse({
-          goal: question,
-          source: knownCompany,
-          budget: 0,
-          deliverable: '持续岗位匹配清单（附原始岗位链接、匹配依据与能力缺口）',
-          acceptance:
-            '先按公开城市与方向条件过滤，再依据有效简历版本本地匹配，区分采集异常与无新增。',
-          stop: '主动暂停、取消或到达计划终止条件时停止。',
-        }),
+        terms: draftTerms('jobs', question, knownCompany),
       }
     }
     const isTracking =
@@ -173,16 +180,7 @@ export function openDelegations(db: Database.Database) {
         kind: 'tracking',
         reply:
           '已起草基于研究结论的持续追踪约定。确认追踪对象并绑定报告版本与原结论后生效；确认前不会后台轮询。',
-        terms: Terms.parse({
-          goal: question,
-          source: latestSource,
-          budget: 0,
-          deliverable:
-            '设计影响追踪提醒（列出受影响报告版本、旧结论、新发布证据与待核实处）',
-          acceptance:
-            '绑定确切报告版本与原结论，无关常规更新保持安静，仅在命中关键设计变化时通知并支持一键继续研究。',
-          stop: '主动停止追踪、取消委托或计划到期时停止。',
-        }),
+        terms: draftTerms('tracking', question, latestSource),
       }
     }
     return null
@@ -674,6 +672,15 @@ export function openDelegations(db: Database.Database) {
       plan?: typeof SchedulePlan._output,
     ) => confirm.immediate(id, terms, plan),
     propose: (input: typeof Ask._output) => propose.immediate(input),
+    /** 模型起草的专用委托：每个对话轮次最多一项，确认前不执行。 */
+    draft(origin: string, kind: DraftKind, goal: string, source: string) {
+      const terms = draftTerms(kind, goal, source)
+      return (
+        db
+          .prepare("INSERT OR IGNORE INTO delegations(id,origin,state,terms) VALUES(?,?,'Draft',?)")
+          .run(randomUUID(), origin, JSON.stringify(terms)).changes === 1
+      )
+    },
     createScheduled: (
       origin: string,
       terms: typeof Terms._output,

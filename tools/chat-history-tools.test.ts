@@ -165,3 +165,53 @@ test('在对话里修改后台委托：改说明与计划后立即生效；源�
     app.close()
   }
 })
+
+test('专用委托由模型起草：没有命中关键词的源码研究请求也生成待确认草稿，挂在本轮下方，确认前不执行', async () => {
+  const app = await fixture((q) =>
+    q.includes('LangGraph')
+      ? [
+          { tool: 'draft_delegation', args: { kind: 'research', goal: '研究 LangGraph checkpoint 的源码实现', source: 'langchain-ai/langgraph@0.6.0' } },
+          { tool: 'draft_delegation', args: { kind: 'research', goal: '重复起草', source: 'x' } },
+          { answer: (r) => r.join('\n') },
+        ]
+      : q.includes('简历')
+        ? [{ tool: 'draft_delegation', args: { kind: 'jobs', goal: '结合简历持续关注 Anthropic 的 Agent 工程岗位', source: 'anthropic（Greenhouse：job-boards.greenhouse.io/anthropic）' } }, { answer: (r) => r[0]! }]
+        : [{ answer: () => '好的' }],
+  )
+  try {
+    const turn = await app.say('我想系统研究一下 LangGraph 的代码实现，特别是 checkpoint 那块，出一份能逐条核对源码的报告')
+    expect(turn.kind).toBe('chat')
+    expect(turn.activity.map((a) => `${a.label}:${a.status}`)).toEqual(['起草委托：研究 LangGraph checkpoint 的源码实现:done', '起草委托：重复起草:done'])
+    expect(turn.answer).toContain('已起草')
+    expect(turn.answer).toContain('本轮已经起草过')
+    const drafts = app.delegations.list().filter((d) => d.origin === turn.id)
+    expect(drafts).toHaveLength(1)
+    expect(drafts[0]).toMatchObject({ state: 'Draft', terms: { goal: '研究 LangGraph checkpoint 的源码实现', source: 'langchain-ai/langgraph@0.6.0', budget: 0, deliverable: 'Markdown 研究报告' } })
+    expect(drafts[0]!.terms.acceptance).toContain('逐条引用固定版本源码')
+    expect(app.db.prepare('SELECT count(*) FROM runs').pluck().get()).toBe(0)
+
+    const jobs = await app.say('结合我的简历，帮我持续关注 Anthropic 和 OpenAI 的上海 Agent 工程岗位')
+    const jobDraft = app.delegations.list().find((d) => d.origin === jobs.id)!
+    expect(jobDraft).toMatchObject({ state: 'Draft', terms: { source: 'anthropic', deliverable: '持续岗位匹配清单（附原始岗位链接、匹配依据与能力缺口）' } })
+    expect(app.delegations.list().filter((d) => d.state !== 'Draft')).toEqual([])
+
+    const system = JSON.stringify(app.requests.at(-1)!.messages[0])
+    expect(system).toContain('draft_delegation')
+    expect(system).not.toContain('「我的委托」里还可以发起')
+  } finally {
+    app.close()
+  }
+})
+
+test('只是看看仓库内容的问题交给模型直接回答，不再被关键词当成源码研究起草', async () => {
+  const app = await fixture(() => [{ answer: () => 'README 介绍了一个极简的 Agent 框架。' }])
+  try {
+    const turn = await app.say('帮我查看一下这个仓库的 README 讲了什么')
+    expect(turn).toMatchObject({ kind: 'chat', answer: 'README 介绍了一个极简的 Agent 框架。' })
+    expect(app.delegations.list()).toEqual([])
+    const research = await app.say('睡前帮我研究一下 pi-mono 的源码，明早给我报告')
+    expect(research.kind).toBe('proposal')
+  } finally {
+    app.close()
+  }
+})
