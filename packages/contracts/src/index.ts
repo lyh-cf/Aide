@@ -7,6 +7,8 @@ export const Profile = z.object({
   name: z.string().trim().min(1).max(40),
   avatar: z.enum(['🌿', '🌰', '🌙', '🪐', '🐈']),
   nickname: z.string().trim().max(40),
+  // 用户本人写的长期回答要求，只由用户在设置中编辑；省略时保留原值
+  instructions: z.string().trim().max(3000).optional(),
 })
 export const Session = z.object({
   initialized: z.boolean(),

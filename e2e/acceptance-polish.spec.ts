@@ -163,8 +163,11 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     // 1. 设置助手个性化身份与网页单次费用上界
     await page.getByLabel('助手名称').fill('知微')
     await page.getByLabel('如何称呼我').fill('老罗')
+    await page.getByLabel('回答要求').fill('先给结论再展开，不用表情符号')
     await page.getByRole('button', { name: '保存资料' }).click()
     await expect(page.getByText('资料已保存')).toBeVisible()
+    await page.reload()
+    await expect(page.getByLabel('回答要求')).toHaveValue('先给结论再展开，不用表情符号')
 
     await page.getByLabel('服务地址').fill(modelBase)
     await page.getByLabel('模型名称').fill('real-compat-model')
@@ -281,6 +284,7 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     await expect(adviceTurn).toBeVisible()
     expect(JSON.stringify(seenChatMessages[0])).toContain('知微')
     expect(JSON.stringify(seenChatMessages[0])).toContain('老罗')
+    expect(JSON.stringify(seenChatMessages[0])).toContain('先给结论再展开，不用表情符号')
 
     await adviceTurn.getByText('记录这条建议的决定').click()
     await adviceTurn.getByLabel('决定', { exact: true }).selectOption('accepted')

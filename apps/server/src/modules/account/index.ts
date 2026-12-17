@@ -74,8 +74,12 @@ export function openAccount(
       }
     },
     update(profile: typeof Profile._output) {
+      // 旧版页面提交的资料不带回答要求，此时沿用已保存的内容，避免被清空
+      const raw = db.prepare('SELECT profile FROM account').pluck().get()
+      const previous = typeof raw === 'string' ? Profile.parse(JSON.parse(raw)) : null
+      const instructions = profile.instructions ?? previous?.instructions
       db.prepare('UPDATE account SET profile=? WHERE id=1').run(
-        JSON.stringify(profile),
+        JSON.stringify({ ...profile, ...(instructions ? { instructions } : {}) }),
       )
     },
   }

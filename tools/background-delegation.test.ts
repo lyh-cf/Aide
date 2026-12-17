@@ -85,7 +85,8 @@ async function fixture(script: (prompt: string) => Step[]) {
   const notifications = openNotifications(db)
   const materials = openMaterials(db, home)
   const memory = openMemory(db)
-  const chat = openChat(db, account.model, delegations, memory, undefined, undefined, {
+  const profile = { current: null as null | { name: string; avatar: '🌿'; nickname: string; instructions?: string } }
+  const chat = openChat(db, account.model, delegations, memory, undefined, () => profile.current, {
     search: openSearch(home),
     materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id) },
     notify: (input) => notifications.enqueue(input),
@@ -99,7 +100,7 @@ async function fixture(script: (prompt: string) => Step[]) {
     return id
   }
   return {
-    db, chat, delegations, materials, memory, scheduler, clock, model, searches, origin, account, home,
+    db, chat, delegations, materials, memory, profile, scheduler, clock, model, searches, origin, account, home,
     close() {
       if (previous === undefined) delete process.env.AIDE_SEARCH_BASE
       else process.env.AIDE_SEARCH_BASE = previous
@@ -258,6 +259,36 @@ test('后台执行使用用户的长期记忆与本委托的记忆，不带某�
     expect(system).not.toContain('这次不限格式')
     expect(app.model.requests[0]!.tools).not.toContain('remember')
     expect(app.model.requests[0]!.tools).not.toContain('forget_memory')
+  } finally {
+    app.close()
+  }
+})
+
+test('用户在设置里写的回答要求进入对话与后台执行的系统提示，并说明本轮要求与委托约定优先；没写时不出现这一节', async () => {
+  const app = await fixture(() => [{ answer: () => '好的。' }])
+  try {
+    const ask = async (question: string) => {
+      const id = randomUUID()
+      expect(app.chat.ask({ id, question })).toBe(202)
+      for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    }
+    app.profile.current = { name: 'Aide', avatar: '🌿', nickname: '' }
+    await ask('你好')
+    expect(JSON.stringify(app.model.requests.at(-1)!.messages[0])).not.toContain('回答要求')
+    app.profile.current = { name: 'Aide', avatar: '🌿', nickname: '', instructions: '先给结论再展开；不用表情符号' }
+    await ask('今天适合做什么')
+    const chatSystem = JSON.stringify(app.model.requests.at(-1)!.messages[0])
+    expect(chatSystem).toContain('先给结论再展开；不用表情符号')
+    expect(chatSystem).toContain('以后者为准')
+    const created = app.delegations.createScheduled(
+      app.origin('每天早上整理 AI 新闻'),
+      terms('AI 早报', '汇总 AI 新闻'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    app.clock.now = created.nextRun + 1000
+    await app.scheduler.tick()
+    expect(JSON.stringify(app.model.requests.at(-1)!.messages[0])).toContain('先给结论再展开；不用表情符号')
   } finally {
     app.close()
   }

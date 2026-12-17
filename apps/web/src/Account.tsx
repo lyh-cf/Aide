@@ -461,6 +461,7 @@ function ProfileSettings({
   const [name, setName] = useState(profile.name)
   const [avatar, setAvatar] = useState(profile.avatar)
   const [nickname, setNickname] = useState(profile.nickname)
+  const [instructions, setInstructions] = useState(profile.instructions ?? '')
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{
     kind: 'ok' | 'error'
@@ -471,7 +472,8 @@ function ProfileSettings({
     setName(profile.name)
     setAvatar(profile.avatar)
     setNickname(profile.nickname)
-  }, [profile.name, profile.avatar, profile.nickname])
+    setInstructions(profile.instructions ?? '')
+  }, [profile.name, profile.avatar, profile.nickname, profile.instructions])
 
   return (
     <form
@@ -498,6 +500,7 @@ function ProfileSettings({
               name: trimmedName,
               avatar,
               nickname: nickname.trim(),
+              instructions: instructions.trim(),
             }),
           }).catch(() => null)
           if (response?.ok) {
@@ -578,6 +581,24 @@ function ProfileSettings({
             setFeedback(null)
           }}
         />
+      </label>
+
+      <label>
+        回答要求
+        <textarea
+          name="instructions"
+          rows={4}
+          maxLength={3000}
+          value={instructions}
+          placeholder="例如：先给结论再展开；默认用中文；技术问题附可运行的示例（可选）"
+          onChange={(e) => {
+            setInstructions(e.target.value)
+            setFeedback(null)
+          }}
+        />
+        <small className="muted-hint">
+          对话和后台执行都会遵守；某次对话里的明确要求和委托约定优先于这里。
+        </small>
       </label>
 
       {feedback && (

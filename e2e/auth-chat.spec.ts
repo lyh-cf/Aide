@@ -123,6 +123,17 @@ test('带 charset 参数的 JSON 写请求可用', async ({ page }) => {
     expect(status).toBe(204)
     await page.reload()
     await expect(page.getByLabel('助手名称')).toHaveValue('栗子')
+    // 不带回答要求的提交（例如尚未刷新的旧页面）不会清空已保存的回答要求
+    const post = (body: object) =>
+      page.evaluate(async (data) => (await fetch('/api/private/profile', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })).status, body)
+    expect(await post({ name: '栗子', avatar: '🌰', nickname: '小林', instructions: '回答用要点列表' })).toBe(204)
+    expect(await post({ name: '栗子二号', avatar: '🌰', nickname: '小林' })).toBe(204)
+    await page.reload()
+    await expect(page.getByLabel('助手名称')).toHaveValue('栗子二号')
+    await expect(page.getByLabel('回答要求')).toHaveValue('回答用要点列表')
+    expect(await post({ name: '栗子二号', avatar: '🌰', nickname: '小林', instructions: '' })).toBe(204)
+    await page.reload()
+    await expect(page.getByLabel('回答要求')).toHaveValue('')
   } finally {
     await server.stop()
   }
