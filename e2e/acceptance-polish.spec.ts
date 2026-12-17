@@ -186,8 +186,10 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
       )
     expect(checkboxOpacities).toEqual([0, 0])
 
-    // 3. 场景 B：点击欢迎卡片发起异步源码研究 -> 快捷预算胶囊 -> 浏览器直接上传项目文件夹
-    await page.getByRole('button', { name: '示例：异步源码研究' }).click()
+    // 3. 场景 B：在输入框交代异步源码研究 -> 快捷预算胶囊 -> 浏览器直接上传项目文件夹
+    await page
+      .getByLabel('输入消息')
+      .fill('睡前我把一个开源项目交给你。请读源码，解释 Agent Loop 怎样调用工具、怎样处理执行中断。把 Pi 提供的机制和应用自己实现的部分分开，给我一份能逐条核对源码的 Markdown 报告。明早我来看。')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText('委托草稿')).toBeVisible()
     await page.getByLabel('项目与版本').fill('aide-sample@1.0')

@@ -988,7 +988,7 @@ export function DelegationList({
             <div>
               <strong>还没有委托。在助手里说说想交给我的事。</strong>
               <span>
-                你可以交代异步源码研究、报告结论版本追踪或简历岗位持续筛选，确认约定后关闭网页也会继续推进。
+                比如每天定时推送、到点提醒，或者需要查很多资料的调研，关掉网页也会继续做。
               </span>
             </div>
             {onStartInChat && (
