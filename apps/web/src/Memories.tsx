@@ -256,7 +256,19 @@ export function Memories() {
         </div>
       </form>
 
-      {data.data?.map((item) => (
+      {data.data?.map((item) => {
+        const turn = item.sourceTurn
+          ? timeline.data?.find((t) => t.id === item.sourceTurn)
+          : undefined
+        const previous = item.supersedes
+          ? data.data?.find((m) => m.id === item.supersedes)
+          : undefined
+        const next = data.data?.find((m) => m.supersedes === item.id)
+        const delegation =
+          item.scope === 'delegation'
+            ? delegations.data?.find((d) => d.id === item.scopeRef)
+            : undefined
+        return (
         <section
           key={item.id}
           className="agreement memory-card"
@@ -264,8 +276,12 @@ export function Memories() {
         >
           <div className="card-header-row">
             <small className="meta-line">
-              {scopeLabel(item.scope)} ({item.scope}) ·{' '}
-              {statusLabel[item.status]} ({item.status}) · 有效自{' '}
+              {item.scope === 'exchange'
+                ? '仅用于那次交流'
+                : delegation
+                  ? `委托「${delegation.terms.goal}」`
+                  : scopeLabel(item.scope)}{' '}
+              · {statusLabel[item.status]} · 有效自{' '}
               {formatTime(item.validFrom)}
               {item.validUntil
                 ? ' 至 ' + formatTime(item.validUntil)
@@ -275,13 +291,38 @@ export function Memories() {
           <h3>{item.text}</h3>
           <div>原话：{item.quote}</div>
           <small className="meta-line">
-            来源 {item.source}
-            {item.scopeRef ? ` · 范围标识 ${item.scopeRef}` : ''}
-            {item.sourceTurn ? ` · 对话 ${item.sourceTurn}` : ''}
+            {item.sourceTurn ? (
+              turn ? (
+                <button
+                  type="button"
+                  className="btn-sm quiet"
+                  onClick={() =>
+                    window.dispatchEvent(
+                      new CustomEvent('aide:view', {
+                        detail: { view: '助手', origin: turn.id },
+                      }),
+                    )
+                  }
+                >
+                  来自 {formatTime(turn.created)} 的对话
+                </button>
+              ) : (
+                '来自一段已不在时间线中的对话'
+              )
+            ) : item.supersedes ? (
+              '在设置中更正'
+            ) : (
+              '在设置中添加'
+            )}
             {item.materialVersion ? ` · 资料版本 ${item.materialVersion}` : ''}
           </small>
           {item.supersedes && (
-            <small className="meta-line">取代 {item.supersedes}</small>
+            <small className="meta-line">
+              更正自「{previous?.text ?? '一条已删除的记忆'}」
+            </small>
+          )}
+          {next && (
+            <small className="meta-line">已被「{next.text}」取代</small>
           )}
           {editing === item.id ? (
             <form
@@ -375,7 +416,8 @@ export function Memories() {
             </div>
           )}
         </section>
-      ))}
+        )
+      })}
 
       <dialog
         ref={dialog}

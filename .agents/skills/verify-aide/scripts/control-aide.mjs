@@ -739,7 +739,7 @@ async function driveMaterialsAndMemory(page, meta) {
   })
   await corrected.waitFor()
   await corrected.getByRole('button', { name: '遗忘' }).click()
-  await corrected.getByText(/forgotten/).waitFor()
+  await corrected.getByText(/已遗忘/).waitFor()
 
   const overflow = await assertNoHorizontalOverflow(
     page,

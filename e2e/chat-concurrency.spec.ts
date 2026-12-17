@@ -65,6 +65,12 @@ async function boot(page: Page) {
   await page.getByLabel('API 密钥').fill('test-secret')
   await page.getByText('验证并保存').click()
   await expect(page.getByText('已验证 · sample')).toBeVisible()
+  // 默认免打扰为 22:00 至 07:00，关掉它，让通知立即可见，结果不随运行时刻变化
+  const off = await page.request.put(server.address + '/api/private/notifications/preferences', {
+    headers: { origin: server.address },
+    data: { timezone: 'Asia/Shanghai', dndStart: '00:00', dndEnd: '00:00', digestMinutes: 0 },
+  })
+  expect(off.status()).toBe(204)
   await page.getByRole('button', { name: '助手', exact: true }).click()
   return { model, server }
 }
