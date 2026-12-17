@@ -712,20 +712,15 @@ export function Chat({
                       {profile?.avatar ?? '🌿'}
                     </span>
                     <div className="assistant-bubble">
-                      {t.activity.length > 0 && (
-                        <ul className="tool-activity" aria-label="工具调用">
-                          {t.activity.map((item, index) => (
-                            <li key={index} className={'tool-chip ' + item.status}>
-                              {item.status === 'running'
-                                ? '⏳ '
-                                : item.status === 'error'
-                                  ? '⚠️ '
-                                  : '✓ '}
-                              {item.label}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
+                      {t.activity.length > 0 &&
+                        (t.state !== 'writing' && t.activity.length > 3 ? (
+                          <details className="tool-activity-summary" aria-label="工具调用摘要">
+                            <summary>{activitySummary(t.activity)}</summary>
+                            <ToolChips activity={t.activity} />
+                          </details>
+                        ) : (
+                          <ToolChips activity={t.activity} />
+                        ))}
                       {t.state === 'writing' ? (
                         <div className="streaming-text">{t.answer}</div>
                       ) : t.answer ? (
@@ -1276,6 +1271,41 @@ export function Chat({
         </form>
       </section>
     </div>
+  )
+}
+
+type Activity = { label: string; status: 'running' | 'done' | 'error' }[]
+
+function ToolChips({ activity }: { activity: Activity }) {
+  return (
+    <ul className="tool-activity" aria-label="工具调用">
+      {activity.map((item, index) => (
+        <li key={index} className={'tool-chip ' + item.status}>
+          {item.status === 'running' ? '⏳ ' : item.status === 'error' ? '⚠️ ' : '✓ '}
+          {item.label}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/** 一轮工具调用的一行摘要，例如“用了 13 次工具：读取网页 11 次、需要提醒 1 次（4 次失败）”。 */
+function activitySummary(activity: Activity) {
+  const counts = new Map<string, number>()
+  for (const item of activity) {
+    const kind = item.label.split('：')[0]!
+    counts.set(kind, (counts.get(kind) ?? 0) + 1)
+  }
+  const kinds = [...counts].sort((a, b) => b[1] - a[1])
+  const failed = activity.filter((item) => item.status === 'error').length
+  return (
+    `用了 ${activity.length} 次工具：` +
+    kinds
+      .slice(0, 3)
+      .map(([kind, n]) => `${kind} ${n} 次`)
+      .join('、') +
+    (kinds.length > 3 ? ' 等' : '') +
+    (failed ? `（${failed} 次失败）` : '')
   )
 }
 

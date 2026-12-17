@@ -55,6 +55,9 @@ async function scriptedModel() {
           },
         }
       else answer = '好的。' + results[0]
+    } else if (question.includes('反复核对委托') && tools.includes('list_delegations')) {
+      if (results.length < 4) call = { name: 'list_delegations', args: {} }
+      else answer = '核对完了，目前没有委托。'
     } else if (question.includes('我是做后端的') && tools.includes('suggest_memory')) {
       if (!results.length) call = { name: 'suggest_memory', args: { text: '用户是后端工程师，主要写 Go', quote: '我是做后端的，平时主要写 Go' } }
       else answer = '推荐《Go 语言设计与实现》。'
@@ -323,6 +326,25 @@ test('顺带提到的长期事实在回答下方建议记住：点「记住」�
     await expect(page.getByText('已记住：用户是 Go 后端工程师。')).toBeVisible()
     const after = (await (await page.request.get(app.server.address + '/api/private/memories/all')).json()) as { text: string; quote: string }[]
     expect(after.find((m) => m.text === '用户是 Go 后端工程师')?.quote).toBe('我是做后端的，平时主要写 Go')
+  } finally {
+    await app.close()
+  }
+})
+
+test('一轮用了很多次工具时，答完后收成一行摘要，点开才显示每一项；三次以内照常列出', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.ask('帮我反复核对委托')
+    await expect(page.getByText('核对完了，目前没有委托。')).toBeVisible()
+    const group = page.getByRole('group', { name: '工具调用摘要' })
+    await expect(group.locator('summary')).toHaveText('用了 4 次工具：查看我的委托 4 次')
+    const chips = group.getByRole('list', { name: '工具调用' })
+    await expect(chips).toBeHidden()
+    await group.locator('summary').click()
+    await expect(chips.getByRole('listitem')).toHaveCount(4)
+
+    await app.ask('每天早上推送 AI 新闻')
+    await expect(page.getByText('✓ 建立委托：AI 圈早报')).toBeVisible()
   } finally {
     await app.close()
   }
