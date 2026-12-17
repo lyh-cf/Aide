@@ -514,6 +514,8 @@ export const Terms = z.object({
   acceptance: clause,
   stop: clause,
 })
+// 后台委托在「我的委托」里能改的部分
+export const TaskTermsInput = z.object({ goal: clause, deliverable: clause, acceptance: clause })
 export const AgreementVersion = z.object({
   revision: z.number().int(),
   terms: Terms,

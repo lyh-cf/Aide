@@ -605,3 +605,27 @@ test('模型请求的常见失败翻译成用户能看懂、知道下一步怎�
   expect(other.kind).toBe('other')
   expect(other.message).not.toContain('sk-abcdefghijklmnopqrstuvwxyz123456')
 })
+
+test('在「我的委托」里修改后台委托的名称、每次要做的事和完成标准：保存后立即生效，不留待应用修订；源码研究委托不走这里', async () => {
+  const app = await fixture(() => [{ answer: () => '好的' }])
+  try {
+    const origin = await app.say('每天早上推送 AI 新闻')
+    const created = app.delegations.createScheduled(
+      origin.id,
+      { goal: 'AI 早报', source: '联网搜索与已授权资料', budget: 0, deliverable: '搜索 AI 新闻', acceptance: '三条带链接', stop: '用户取消时停止。' },
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '08:00', firstBehavior: 'notify' },
+      Date.now(),
+    )!
+    expect(app.chat.reviseTask(created.id, { goal: 'AI 早报（开源）', deliverable: '搜索 AI 新闻\n- 不放融资\n- 优先开源', acceptance: '三条带链接，附为什么重要' })).toBe(204)
+    const after = app.delegations.list().find((d) => d.id === created.id)!
+    expect(after).toMatchObject({ revision: 2, pending: null, terms: { goal: 'AI 早报（开源）', deliverable: '搜索 AI 新闻\n- 不放融资\n- 优先开源', acceptance: '三条带链接，附为什么重要', source: '联网搜索与已授权资料', stop: '用户取消时停止。' } })
+    expect(app.chat.reviseTask(created.id, { goal: 'AI 早报（开源）', deliverable: '搜索 AI 新闻\n- 不放融资\n- 优先开源', acceptance: '三条带链接，附为什么重要' })).toBe(204)
+    expect(app.delegations.list().find((d) => d.id === created.id)!.revision).toBe(2)
+    expect(app.chat.reviseTask(created.id, { goal: ' ', deliverable: 'x', acceptance: 'y' })).toBe(400)
+    app.delegations.propose({ id: randomUUID(), question: '请研究项目 alpha 的源码' })
+    const draft = app.delegations.list().find((d) => d.state === 'Draft')!
+    expect(app.chat.reviseTask(draft.id, { goal: 'x', deliverable: 'y', acceptance: 'z' })).toBe(404)
+  } finally {
+    app.close()
+  }
+})

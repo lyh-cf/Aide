@@ -111,6 +111,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
   const [revTerms, setRevTerms] = useState(item.terms)
   const [busy, setBusy] = useState(false)
   const [taskOpen, setTaskOpen] = useState(false)
+  const [saved, setSaved] = useState('')
   // 执行指令超过约 3 行时默认折叠，避免卡片被长指令撑满
   const longTask =
     item.terms.deliverable.length > 140 || item.terms.deliverable.split('\n').length > 3
@@ -205,6 +206,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
   async function proposeRevision(e: React.FormEvent) {
     e.preventDefault()
     if (busy) return
+    if (background) return reviseTask()
     const issue = termsIssue(revTerms, true)
     if (issue) return setError(issue)
     setBusy(true)
@@ -216,6 +218,30 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
       }).catch(() => null)
       setError(response?.ok ? '' : '保存修订失败，请检查当前状态')
       if (response?.ok) setEditing(false)
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 后台委托只改名称、每次要做的事与完成标准，保存后立即生效。 */
+  async function reviseTask() {
+    const fields = { goal: revTerms.goal.trim(), deliverable: revTerms.deliverable.trim(), acceptance: revTerms.acceptance.trim() }
+    if (!fields.goal) return setError('请填写名称')
+    if (!fields.deliverable) return setError('请填写每次要做的事')
+    if (!fields.acceptance) return setError('请填写完成标准')
+    setBusy(true)
+    try {
+      const response = await fetch(base + '/' + item.id + '/task-terms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fields),
+      }).catch(() => null)
+      setError(response?.ok ? '' : '保存失败，请刷新后重试')
+      if (response?.ok) {
+        setEditing(false)
+        setSaved('已保存，下次执行按新的要求')
+      }
       await refresh()
     } finally {
       setBusy(false)
@@ -335,9 +361,12 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
             <button
               type="button"
               className="quiet btn-sm"
-              onClick={() => setEditing(true)}
+              onClick={() => {
+                setSaved('')
+                setEditing(true)
+              }}
             >
-              提出修订
+              {background ? '修改' : '提出修订'}
             </button>
           )}
         {item.state === 'Active' && (live || (item.schedule?.purpose === 'agent' && hasFuture)) && !item.control && (
@@ -390,6 +419,11 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
         </button>
       </div>
 
+      {saved && !error && (
+        <span role="status" className="inline-feedback ok">
+          {saved}
+        </span>
+      )}
       {error && (
         <span role="alert" className="inline-feedback error">
           {error}
@@ -434,7 +468,57 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
         </details>
       </div>
 
-      {editing && (
+      {editing && background && (
+        <form className="revision-form compact-form" onSubmit={proposeRevision}>
+          <h3>修改这项委托</h3>
+          <label>
+            名称
+            <input
+              maxLength={maxClause}
+              value={revTerms.goal}
+              onChange={(e) => setRevTerms({ ...revTerms, goal: e.target.value })}
+            />
+          </label>
+          <label>
+            每次要做的事
+            <textarea
+              rows={8}
+              maxLength={maxClause}
+              className="bordered-textarea"
+              value={revTerms.deliverable}
+              onChange={(e) => setRevTerms({ ...revTerms, deliverable: e.target.value })}
+            />
+          </label>
+          <label>
+            完成标准
+            <textarea
+              rows={3}
+              maxLength={maxClause}
+              className="bordered-textarea"
+              value={revTerms.acceptance}
+              onChange={(e) => setRevTerms({ ...revTerms, acceptance: e.target.value })}
+            />
+          </label>
+          <small className="muted-hint">保存后立即生效，从下次执行开始按新的要求。执行时间在下方“设置持续运行计划”里改。</small>
+          <div className="controls">
+            <button type="submit" disabled={busy}>
+              保存
+            </button>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                setEditing(false)
+                setRevTerms(item.terms)
+              }}
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      )}
+
+      {editing && !background && (
         <form className="revision-form compact-form" onSubmit={proposeRevision}>
           <h3>提出新版本</h3>
           <label>

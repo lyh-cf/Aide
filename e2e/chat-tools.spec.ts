@@ -274,6 +274,21 @@ test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委�
     await page.locator('#delegation-' + task.id).getByRole('button', { name: '恢复', exact: true }).click()
     await expect(page.locator('#delegation-' + task.id).getByText('约定已生效', { exact: true })).toBeVisible()
 
+    // 在卡片上修改：只改名称、每次要做的事与完成标准，保存后立即生效
+    const card2 = page.locator('#delegation-' + task.id)
+    await card2.getByRole('button', { name: '修改', exact: true }).click()
+    const form = card2.locator('.revision-form')
+    await expect(form.getByLabel('名称')).toHaveValue('AI 圈早报')
+    await expect(form.getByLabel('每次要做的事')).toHaveValue(/选题要求：\n- 不选融资类新闻/)
+    await expect(form.getByLabel('项目与版本')).toHaveCount(0)
+    await expect(form.getByLabel('费用上限（美元）')).toHaveCount(0)
+    await form.getByLabel('每次要做的事').fill('搜索过去一天 AI 圈的重要新闻。\n- 只看开源模型')
+    await form.getByRole('button', { name: '保存', exact: true }).click()
+    await expect(card2.getByText('已保存，下次执行按新的要求')).toBeVisible()
+    await expect(card2.getByLabel('每次要做的事')).toHaveText('搜索过去一天 AI 圈的重要新闻。\n- 只看开源模型')
+    await expect(card2.getByRole('region', { name: '待应用修订' })).toHaveCount(0)
+    await expect(card2.getByText('约定 v2')).toBeVisible()
+
     await app.ask('以后不要再推送 AI 圈早报了')
     await expect(page.getByText('✓ 查看我的委托')).toBeVisible()
     await expect(page.getByText('✓ 取消委托')).toBeVisible()

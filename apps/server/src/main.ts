@@ -43,6 +43,7 @@ import {
   ReportFollowupResult,
   DeletionImpact,
   DeleteDelegation,
+  TaskTermsInput,
 } from '@aide/contracts'
 
 import { homedir } from 'node:os'
@@ -233,6 +234,12 @@ app.post('/api/private/delegations/:id/revisions', async (c) => {
   const terms = Terms.safeParse(await c.req.json().catch(() => null))
   if (!terms.success) return c.body(null, 400)
   return c.body(null, delegations.proposeRevision(c.req.param('id'), terms.data))
+})
+// 对话建立的后台委托：在「我的委托」里修改后立即生效
+app.post('/api/private/delegations/:id/task-terms', async (c) => {
+  const body = TaskTermsInput.safeParse(await c.req.json().catch(() => null))
+  if (!body.success) return c.body(null, 400)
+  return c.body(null, chat.reviseTask(c.req.param('id'), body.data))
 })
 app.post('/api/private/delegations/:id/revisions/:revision/confirm', async (c) => {
   const body = ConfirmRevision.safeParse(await c.req.json().catch(() => null))

@@ -665,6 +665,29 @@ export function openChat(
     }
   }
 
+  /** 后台委托的约定修改后立即生效：登记新版本并当场确认、应用，下次执行就按新约定。 */
+  function applyTaskTerms(id: string, next: typeof Terms._output) {
+    const status = delegations.proposeRevision(id, next)
+    if (status === 409) return 409
+    const pending = delegations.list().find((d) => d.id === id)?.pending
+    if (pending) {
+      delegations.confirmRevision(id, pending.id)
+      delegations.applyRevision(id)
+    }
+    return 204
+  }
+
+  /** 用户在「我的委托」里修改对话建立的后台委托：只改名称、每次要做的事与完成标准，立即生效。 */
+  function reviseTask(id: string, input: { goal: string; deliverable: string; acceptance: string }) {
+    const target = delegations.list().find((d) => d.id === id)
+    if (!target || target.schedule?.purpose !== 'agent') return 404
+    if (!['Active', 'Paused'].includes(target.state) || target.pending) return 409
+    const next = Terms.safeParse({ ...target.terms, ...input })
+    if (!next.success) return 400
+    if (JSON.stringify(next.data) === JSON.stringify(target.terms)) return 204
+    return applyTaskTerms(id, next.data)
+  }
+
   function updateTool(): ConverseTool {
     return {
       name: 'update_delegation',
@@ -713,15 +736,8 @@ export function openChat(
         })
         const termsChanged = JSON.stringify(next) !== JSON.stringify(target.terms)
         if (!termsChanged && !plan) return '没有需要修改的内容。'
-        if (termsChanged) {
-          const status = delegations.proposeRevision(target.id, next)
-          if (status === 409) return '这项委托有一处尚未处理的修改，请用户先在「我的委托」中确认或放弃。'
-          const pending = delegations.list().find((d) => d.id === target.id)?.pending
-          if (pending) {
-            delegations.confirmRevision(target.id, pending.id)
-            delegations.applyRevision(target.id)
-          }
-        }
+        if (termsChanged && applyTaskTerms(target.id, next) === 409)
+          return '这项委托有一处尚未处理的修改，请用户先在「我的委托」中确认或放弃。'
         if (plan && !options.configureSchedule?.(target.id, plan)) return '计划无效，未修改执行时间。'
         const after = delegations.list().find((d) => d.id === target.id)!
         const when = after.schedule?.nextRun
@@ -1265,6 +1281,7 @@ export function openChat(
     runDelegation,
     recoverDelegations,
     controlTask,
+    reviseTask,
     stop,
     timeline,
     get(id: string) {
