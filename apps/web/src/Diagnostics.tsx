@@ -1,5 +1,6 @@
 import React from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { formatTime } from './time.js'
 
 export function Diagnostics() {
   const [open, setOpen] = React.useState(false)
@@ -68,7 +69,7 @@ export function Diagnostics() {
             data.context.map((event: any, index: number) => (
               <div key={index} className="diagnostic-row">
                 <small>
-                  {new Date(event.at).toLocaleString()} · {event.payload}
+                  {formatTime(event.at)} · {event.payload}
                 </small>
               </div>
             ))

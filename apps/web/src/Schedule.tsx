@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { SchedulePlan } from '@aide/contracts'
+import { formatTime } from './time.js'
 
 type PlanValue = typeof SchedulePlan._output
 
@@ -93,15 +94,6 @@ export function fromLocalInput(
       : corrected + (guess - asUtc)
   } catch {
     return null
-  }
-}
-
-function formatTime(ms: number | null, timeZone: string) {
-  if (!ms) return '无'
-  try {
-    return new Date(ms).toLocaleString(undefined, { timeZone })
-  } catch {
-    return new Date(ms).toLocaleString()
   }
 }
 

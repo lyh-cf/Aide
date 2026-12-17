@@ -4,6 +4,7 @@ import {
   normalizeObservationUrl,
   ObservationOverview,
 } from '@aide/contracts'
+import { formatTime } from './time.js'
 
 const coverageLabels: Record<string, string> = {
   complete: '完整',
@@ -215,24 +216,24 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
             <div role="alert">
               无法核实区间：
               {source.lastSuccess
-                ? '自 ' + new Date(source.unverifiedSince).toLocaleString()
+                ? '自 ' + formatTime(source.unverifiedSince)
                 : '尚无成功检查'}
             </div>
           )}
           <small>
             最近检查：
             {source.lastChecked
-              ? new Date(source.lastChecked).toLocaleString()
+              ? formatTime(source.lastChecked)
               : '尚未'}
             {' · '}上次成功：
             {source.lastSuccess
-              ? new Date(source.lastSuccess).toLocaleString()
+              ? formatTime(source.lastSuccess)
               : '尚未'}
             {source.consecutiveFailures > 0
               ? ` · 连续失败 ${source.consecutiveFailures} 次`
               : ''}
             {source.nextAttempt
-              ? ` · 下次重试 ${new Date(source.nextAttempt).toLocaleString()}`
+              ? ` · 下次重试 ${formatTime(source.nextAttempt)}`
               : ''}
           </small>
           {source.lastError && <div role="alert">{source.lastError}</div>}

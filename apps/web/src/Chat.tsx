@@ -12,6 +12,7 @@ import {
   Timeline,
   Turn,
 } from '@aide/contracts'
+import { formatTime } from './time.js'
 
 type HistoryRef = typeof HistoryReference._output
 
@@ -1352,7 +1353,7 @@ function HistoryAnswer({
           <div className="evidence-header">
             <small>
               {kindLabels[item.kind] ?? item.kind} ·{' '}
-              {item.at ? new Date(item.at).toLocaleString() : '时间未知'}
+              {item.at ? formatTime(item.at) : '时间未知'}
               {item.version ? ` · 版本 ${item.version}` : ''}
             </small>
             {item.decision && (

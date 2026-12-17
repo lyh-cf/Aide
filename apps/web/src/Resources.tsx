@@ -8,6 +8,7 @@ import {
   ModelInfo,
   ResearchStatus,
 } from '@aide/contracts'
+import { formatTime } from './time.js'
 
 const api = '/api/private/resources'
 const scopes = {
@@ -539,7 +540,7 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
           </ul>
           <p>{data.acceptance.next}</p>
           <small>
-            验收时间 {new Date(data.acceptance.checkedAt).toLocaleString()}
+            验收时间 {formatTime(data.acceptance.checkedAt)}
           </small>
         </section>
       )}
@@ -655,7 +656,7 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
       <details className="nested-disclosure">
         <summary>执行记录</summary>
         <div className="exec-log-grid">
-          <div>创建于 {new Date(data.created).toLocaleString()}</div>
+          <div>创建于 {formatTime(data.created)}</div>
           <div>执行尝试 · {data.attempt ?? '尚未开始'}</div>
           <div>
             模型请求 {data.calls} 次 · 估算上界{' '}
@@ -671,7 +672,7 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
           </div>
           {data.retries > 0 && <div>技术重试 {data.retries} 次</div>}
           {data.retryAt && (
-            <div>下次重试 {new Date(data.retryAt).toLocaleString()}</div>
+            <div>下次重试 {formatTime(data.retryAt)}</div>
           )}
           {data.lastError && <div>最近错误：{data.lastError}</div>}
         </div>

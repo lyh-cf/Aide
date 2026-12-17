@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { JobMatches, Materials, ObservationOverview } from '@aide/contracts'
+import { formatTime } from './time.js'
 
 export function JobPanel({ delegation }: { delegation: string }) {
   const client = useQueryClient()
@@ -168,7 +169,7 @@ export function JobPanel({ delegation }: { delegation: string }) {
                 {prior.map((item) => (
                   <div key={item.id} className="job-history">
                     <small>
-                      {new Date(item.created).toLocaleString()} · 简历版本 {item.materialVersion} ·
+                      {formatTime(item.created)} · 简历版本 {item.materialVersion} ·
                       {item.matched ? '匹配' : '不匹配'} · 覆盖 {item.coverage}
                     </small>
                     {item.reasons.length > 0 && <div>依据：{item.reasons.join('；')}</div>}

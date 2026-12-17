@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { NotificationOverview } from '@aide/contracts'
+import { formatTime } from './time.js'
 
 export function Notifications() {
   const client = useQueryClient()
@@ -149,7 +150,7 @@ export function Notifications() {
                     {item.title}
                   </strong>
                   <div>{item.body}</div>
-                  <small>{new Date(item.created).toLocaleString()}</small>
+                  <small>{formatTime(item.created)}</small>
                   {item.action && !item.action.startsWith('continue:') && (
                     <button
                       type="button"

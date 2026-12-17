@@ -6,6 +6,7 @@ import {
   Delegations,
   Delegation,
 } from '@aide/contracts'
+import { formatTime } from './time.js'
 
 type MaterialRefRow = {
   id: string
@@ -291,7 +292,7 @@ function MaterialCard({
           <li key={v.id} className="version-item">
             <div>
               <strong>v{v.version}</strong> ·{' '}
-              {new Date(v.created).toLocaleString()} · {v.source} · {v.purpose}{' '}
+              {formatTime(v.created)} · {v.source} · {v.purpose}{' '}
               · {v.allowModel ? '允许模型处理' : '仅本地'} ·{' '}
               {v.revoked ? '已撤权' : '可用'} ·{' '}
               <code>{v.digest.slice(0, 12)}</code>

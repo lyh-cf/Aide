@@ -7,6 +7,7 @@ import { TrackingPanel } from './TrackingPanel.js'
 import React, { useState } from 'react'
 import { Delegation, Delegations, DeletionImpact } from '@aide/contracts'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { formatTime } from './time.js'
 
 const base = '/api/private/delegations'
 type AgreementTerms = (typeof Delegation._output)['terms']
@@ -378,7 +379,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
               <li key={version.revision}>
                 <strong>
                   v{version.revision} ·{' '}
-                  {new Date(version.created).toLocaleString()}
+                  {formatTime(version.created)}
                 </strong>
                 <div>{version.terms.goal}</div>
                 <small>
@@ -492,7 +493,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
                 : '待应用修订'}
           </h4>
           <small>
-            提交时间 {new Date(item.pending.created).toLocaleString()} · 基于 v
+            提交时间 {formatTime(item.pending.created)} · 基于 v
             {item.pending.baseRevision}
           </small>
           <ul>
