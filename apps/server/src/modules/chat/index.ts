@@ -117,6 +117,12 @@ const controlLabels: Record<string, string> = {
 
 const PAGE_CHARS = 8000
 
+/** 对话要尽快答复；后台委托无人等待，允许更多检索轮数与更长时间。 */
+const LIMITS = {
+  chat: { maxTurns: 8, softMs: 90000, hardMs: 180000 },
+  task: { maxTurns: 16, softMs: 360000, hardMs: 480000 },
+}
+
 function fetchPageTool(fetchPage: NonNullable<ChatOptions['fetchPage']>): ConverseTool {
   return {
     name: 'fetch_page',
@@ -384,6 +390,7 @@ export function openChat(
     history: { role: 'user' | 'assistant'; content: string }[],
     memoryDisabled: boolean,
     tools: ConverseTool[],
+    limits: (typeof LIMITS)[keyof typeof LIMITS],
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
@@ -393,7 +400,7 @@ export function openChat(
         ? memory.contextForModel({ exchange: id }).memories
         : []
     const activity: ActivityItem[] = []
-    await converse({
+    return converse({
       system: systemPrompt({
         name: profile?.name?.trim() || 'Aide',
         nickname: profile?.nickname?.trim() || '',
@@ -405,7 +412,8 @@ export function openChat(
       prompt,
       tools,
       config,
-      signal: AbortSignal.timeout(180000),
+      signal: AbortSignal.timeout(limits.hardMs),
+      limits,
       onText: (delta) => {
         db.prepare('UPDATE turns SET answer=answer||? WHERE id=?').run(delta, id)
       },
@@ -445,8 +453,18 @@ export function openChat(
           if (!items.length) return '目前没有委托。'
           return items
             .map((d) => {
-              const plan = d.schedule
-                ? `；计划 ${d.schedule.kind === 'calendar' ? `每${d.schedule.weekdays?.length ? '周 ' + d.schedule.weekdays.join('、') : '天'} ${d.schedule.timeOfDay}` : d.schedule.kind}（${d.schedule.status}）`
+              const s = d.schedule
+              const when = (ms: number | null | undefined) =>
+                ms ? new Date(ms).toLocaleString('zh-CN', { timeZone: s?.timezone ?? 'Asia/Shanghai' }) : '无'
+              const kind = !s
+                ? ''
+                : s.kind === 'calendar'
+                  ? `每${s.weekdays?.length ? '周 ' + s.weekdays.join('、') : '天'} ${s.timeOfDay}`
+                  : s.kind === 'at' || s.kind === 'once'
+                    ? '执行一次'
+                    : `${s.kind === 'after_completion' ? '每次完成后间隔' : '每隔'} ${Math.round((s.everyMs ?? 0) / 60000)} 分钟`
+              const plan = s
+                ? `；计划 ${kind}（${s.status}），下次执行 ${when(s.nextRun)}，上次执行 ${when(s.lastRun)}（${s.timezone}）`
                 : ''
               return `- id=${d.id}｜${d.terms.goal.slice(0, 80)}｜状态 ${d.state}${plan}`
             })
@@ -489,7 +507,7 @@ export function openChat(
       name: 'create_delegation',
       label: '建立委托',
       description:
-        '把一件事交给 Aide 在后台执行：可以立即开始（now）、在指定时间执行一次（at）、每天（daily）、每周（weekly）或每隔一段时间（interval）。委托立即生效，每次执行都能使用联网搜索、读取网页和用户授权的资料，结果写入对话时间线和站内通知，用户可随时取消。instruction 写清每次要完成的工作、关注对象和输出格式，不要写时间描述。',
+        '把一件事交给 Aide 在后台执行：可以立即开始（now）、在指定时间执行一次（at）、每天（daily）、每周（weekly）或每隔一段时间（interval）。委托立即生效，每次执行都能使用联网搜索、读取网页和用户授权的资料，结果写入对话时间线和站内通知，用户可随时取消。用户要求在某个时间之前交付（例如“明早给我”）时用 now 立即开始，不要等到截止时间才开始；只有用户要求在某个时刻才做的事才用 at。instruction 写清每次要完成的工作、关注对象和输出格式，不要写时间描述。',
       parameters: {
         type: 'object',
         properties: {
@@ -559,6 +577,7 @@ export function openChat(
         messages,
         Boolean(history[index]?.memoryDisabled),
         chatTools(input.id),
+        LIMITS.chat,
       )
       db.prepare(
         "UPDATE turns SET state=CASE WHEN length(trim(answer))>0 THEN 'done' ELSE 'interrupted' END WHERE id=?",
@@ -615,13 +634,15 @@ export function openChat(
       ).run(turn, `委托「${terms.goal}」${run.attempts > 1 ? `（第 ${run.attempts} 次尝试）` : ''}`, now)
       db.prepare('UPDATE task_runs SET turn=? WHERE id=?').run(turn, runId)
       let error: string | null = null
+      let delivered = ''
       try {
-        await respond(
+        delivered = await respond(
           turn,
           `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}`,
           [],
           true,
           workTools(),
+          LIMITS.task,
         )
       } catch (cause) {
         error = cause instanceof Error ? cause.message : '执行失败'
@@ -650,7 +671,7 @@ export function openChat(
           delegation: run.delegation,
           kind: 'task',
           title: `${terms.goal} 已完成`,
-          body: answer.replace(/\s+/g, ' ').slice(0, 160),
+          body: (delivered || answer).replace(/\s+/g, ' ').trim().slice(0, 160),
           dedupeKey: `task:${runId}`,
           action: turn,
         })

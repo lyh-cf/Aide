@@ -14,7 +14,7 @@ import { openNotifications } from '../apps/server/src/modules/notifications/inde
 import { openSearch } from '../apps/server/src/modules/search/index.js'
 import { openMaterials } from '../apps/server/src/modules/materials/index.js'
 
-type Step = { tool: string; args: object } | { answer: (results: string[]) => string }
+type Step = { tool: string; args: object; say?: string } | { answer: (results: string[]) => string }
 
 async function listen(handler: Parameters<typeof createServer>[1]) {
   const server = createServer(handler)
@@ -27,7 +27,7 @@ async function listen(handler: Parameters<typeof createServer>[1]) {
 
 /** 可控模型：按工具结果数量依次走脚本中的步骤。 */
 async function scriptedModel(script: (prompt: string) => Step[]) {
-  const requests: { tools: string[]; messages: { role: string; content: unknown }[] }[] = []
+  const requests: { tools: string[]; toolChoice?: unknown; messages: { role: string; content: unknown }[] }[] = []
   const control = { failures: 0, gate: Promise.resolve() as Promise<unknown> }
   const model = await listen(async (req, res) => {
     let raw = ''
@@ -40,13 +40,16 @@ async function scriptedModel(script: (prompt: string) => Step[]) {
       res.end('unavailable')
       return
     }
-    requests.push({ tools: (input.tools ?? []).map((t: any) => t.function.name), messages: input.messages })
+    requests.push({ tools: (input.tools ?? []).map((t: any) => t.function.name), toolChoice: input.tool_choice, messages: input.messages })
     const results = input.messages.filter((m: { role: string }) => m.role === 'tool').map((m: { content: string }) => String(m.content))
-    const prompt = String([...input.messages].reverse().find((m: { role: string }) => m.role === 'user')?.content ?? '')
-    const step = script(prompt)[results.length]!
+    const prompt = String([...input.messages].find((m: { role: string }) => m.role === 'user')?.content ?? '')
+    const step: Step =
+      input.tool_choice === 'none'
+        ? { answer: (r) => `收尾：基于 ${r.length} 条结果` }
+        : script(prompt)[results.length]!
     const delta =
       'tool' in step
-        ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c' + results.length, type: 'function', function: { name: step.tool, arguments: JSON.stringify(step.args) } }] }
+        ? { role: 'assistant', ...(step.say ? { content: step.say } : {}), tool_calls: [{ index: 0, id: 'c' + results.length, type: 'function', function: { name: step.tool, arguments: JSON.stringify(step.args) } }] }
         : { role: 'assistant', content: step.answer(results) }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'tool' in step ? 'tool_calls' : 'stop' }] }) + '\n\ndata: [DONE]\n\n')
@@ -270,6 +273,50 @@ test('执行期间用户取消：迟到的结果不推进状态、不发送通�
     expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'cancelled' })])
     expect(taskNotices(app)).toEqual([])
     expect(app.delegations.list().find((d) => d.id === created.id)!.state).toBe('Cancelled')
+  } finally {
+    app.close()
+  }
+})
+
+test('工具轮数用完时不判失败：最后一次请求禁用工具，模型基于已有结果收尾交付', async () => {
+  const app = await fixture(() =>
+    Array.from({ length: 60 }, (_, i) => ({ tool: 'web_search', args: { query: '持续检索 ' + i } })),
+  )
+  try {
+    const created = oneShot(app, '深度检索')
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    const turn = app.chat.timeline().find((t) => t.kind === 'task')!
+    const searched = app.searches.length
+    expect(searched).toBeGreaterThan(1)
+    expect(turn).toMatchObject({ state: 'done', answer: `收尾：基于 ${searched} 条结果` })
+    expect(turn.activity).toHaveLength(searched)
+    const last = app.model.requests.at(-1)!
+    expect(last.toolChoice).toBe('none')
+    expect(JSON.stringify(last.messages)).toContain('工具调用次数已用完')
+    expect(app.model.requests.slice(0, -1).every((r) => r.toolChoice === undefined)).toBe(true)
+    expect(taskRuns(app)).toEqual([{ state: 'succeeded', attempts: 1, lastError: null }])
+    expect(taskNotices(app)).toEqual(['深度检索 已完成'])
+    expect(app.delegations.list().find((d) => d.id === created.id)!.state).toBe('Completed')
+  } finally {
+    app.close()
+  }
+})
+
+test('中间说明只与正文空一行分隔；通知摘要取最终交付，不取开场说明', async () => {
+  const app = await fixture(() => [
+    { tool: 'web_search', args: { query: '第一次' }, say: '我先检索一下。' },
+    { tool: 'web_search', args: { query: '第二次' } },
+    { tool: 'web_search', args: { query: '第三次' } },
+    { answer: () => '最终报告正文' },
+  ])
+  try {
+    oneShot(app, '带说明的检索')
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    const turn = app.chat.timeline().find((t) => t.kind === 'task')!
+    expect(turn.answer).toBe('我先检索一下。\n\n最终报告正文')
+    expect(app.db.prepare("SELECT body FROM notification_queue WHERE kind='task'").pluck().get()).toBe('最终报告正文')
   } finally {
     app.close()
   }

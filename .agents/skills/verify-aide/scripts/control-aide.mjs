@@ -693,6 +693,7 @@ async function driveMaterialsAndMemory(page, meta) {
         '熟悉 TypeScript、SQLite 与 Agent Loop 运行时工程（上海）',
       ),
     })
+  await page.locator('#settings-materials').getByLabel('用途').first().fill('了解我的技术背景')
   await page.locator('#settings-materials').getByLabel('允许已授权模型处理').first().check()
   await page.getByRole('button', { name: '保存个人资料' }).click()
   await page.getByText('已保存个人资料新版本').waitFor()

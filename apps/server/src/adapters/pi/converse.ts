@@ -18,9 +18,41 @@ export type ConverseTask = {
   tools: ConverseTool[]
   config: { model: string; key: string; base: string }
   signal: AbortSignal
-  maxTurns?: number
+  /** 工具轮数与软时限：任一用完后，最后一次请求禁用工具，让模型基于已有结果收尾。 */
+  limits?: { maxTurns: number; softMs: number }
   onText: (delta: string) => void
   onTool: (event: { id: string; tool: string; args: unknown; status: 'running' | 'done' | 'error' }) => void
+}
+
+/** 推理模型的思考也计入输出上限，留足空间才不会只剩思考、没有正文。 */
+const MAX_OUTPUT_TOKENS = 16384
+const CONTEXT_WINDOW = 128000
+/** 工具结果在上下文中保留的总字数；超出时从最早的结果开始替换为占位说明。 */
+export const TOOL_RESULT_BUDGET = 48000
+
+/** 保留最近的工具结果，较早的替换为占位说明；工具调用与结果的配对不变。 */
+export function clearOldToolResults(messages: AgentMessage[], budget = TOOL_RESULT_BUDGET): AgentMessage[] {
+  let kept = 0
+  const out = [...messages]
+  for (let i = out.length - 1; i >= 0; i--) {
+    const message = out[i]!
+    if (message.role !== 'toolResult') continue
+    const chars = message.content.reduce((n, c) => n + (c.type === 'text' ? c.text.length : 0), 0)
+    if (kept + chars <= budget) {
+      kept += chars
+      continue
+    }
+    out[i] = {
+      ...message,
+      content: [
+        {
+          type: 'text',
+          text: `[这条较早的 ${message.toolName} 结果已移出上下文以控制长度（原 ${chars} 字）。如仍需要，重新调用该工具获取。]`,
+        },
+      ],
+    }
+  }
+  return out
 }
 
 const emptyUsage = {
@@ -42,8 +74,8 @@ export async function converse(task: ConverseTask) {
     name: task.config.model,
     reasoning: false,
     input: ['text'],
-    contextWindow: 65536,
-    maxTokens: 4096,
+    contextWindow: CONTEXT_WINDOW,
+    maxTokens: MAX_OUTPUT_TOKENS,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }
   const tools: AgentTool<any>[] = task.tools.map((tool) => ({
@@ -70,11 +102,14 @@ export async function converse(task: ConverseTask) {
           timestamp: 0,
         } as AgentMessage),
   )
-  const limit = task.maxTurns ?? 6
-  const turns = { count: 0 }
+  const limits = task.limits ?? { maxTurns: 8, softMs: 90000 }
+  const started = Date.now()
+  let toolTurns = 0
+  let wrapUp: 'pending' | 'sent' | null = null
   let answer = ''
   let failure: string | null = null
   let wroteText = false
+  let separate = false
   const controller = new AbortController()
   const abort = () => controller.abort()
   task.signal.addEventListener('abort', abort, { once: true })
@@ -83,16 +118,43 @@ export async function converse(task: ConverseTask) {
       [{ role: 'user', timestamp: Date.now(), content: task.prompt }],
       {
         messages: [{ role: 'system', content: task.system, timestamp: 0 }, ...history],
-        tools,
+        tools: tools.map((tool) => ({
+          ...tool,
+          execute: (id: string, params: unknown) =>
+            wrapUp === 'sent'
+              ? Promise.resolve({ content: [{ type: 'text' as const, text: '工具调用次数已用完，未执行。' }], details: {} })
+              : tool.execute(id, params),
+        })),
       },
-      { model, convertToLlm: (messages) => messages, toolExecution: 'sequential' },
+      {
+        model,
+        convertToLlm: (messages) => messages,
+        transformContext: async (messages) => clearOldToolResults(messages),
+        toolExecution: 'sequential',
+        getSteeringMessages: async () => {
+          if (wrapUp !== 'pending') return []
+          wrapUp = 'sent'
+          return [
+            {
+              role: 'user',
+              timestamp: Date.now(),
+              content:
+                '（Aide 提示）本次回答的工具调用次数已用完。不要再调用工具，直接根据上面已经拿到的结果回答；没有核实到的部分明确列为缺口，并说明可以怎样继续。',
+            },
+          ]
+        },
+        finishTurn: (turn) => (wrapUp === 'sent' && turn.message.role === 'assistant' && turn.message.stopReason === 'toolUse' ? { action: 'end' } : undefined),
+      },
       (event) => {
-        if (event.type === 'message_start' && event.message.role === 'assistant' && wroteText)
-          task.onText('\n\n')
+        if (event.type === 'message_start' && event.message.role === 'assistant')
+          separate = wroteText
         if (
           event.type === 'message_update' &&
-          event.assistantMessageEvent.type === 'text_delta'
+          event.assistantMessageEvent.type === 'text_delta' &&
+          event.assistantMessageEvent.delta
         ) {
+          if (separate) task.onText('\n\n')
+          separate = false
           wroteText = true
           task.onText(event.assistantMessageEvent.delta)
         }
@@ -113,7 +175,12 @@ export async function converse(task: ConverseTask) {
             answer = message.content
               .map((c) => (c.type === 'text' ? c.text : ''))
               .join('')
-          if (message.stopReason === 'toolUse' && ++turns.count >= limit) controller.abort()
+          if (
+            message.stopReason === 'toolUse' &&
+            wrapUp === null &&
+            (++toolTurns >= limits.maxTurns || Date.now() - started >= limits.softMs)
+          )
+            wrapUp = 'pending'
         }
       },
       controller.signal,
@@ -122,7 +189,8 @@ export async function converse(task: ConverseTask) {
           ...options,
           apiKey: task.config.key,
           maxRetries: 0,
-          maxTokens: 4096,
+          maxTokens: MAX_OUTPUT_TOKENS,
+          ...(wrapUp === 'sent' ? { toolChoice: 'none' as const } : {}),
           fetch: (url, init) => fetch(url, { ...init, redirect: 'error' }),
         }),
     )
