@@ -164,3 +164,28 @@ test('上下文压缩只替换旧工具正文并保留首条约束和调用配�
   expect(JSON.stringify(compacted.messages)).toContain('read_source call-1')
   expect(JSON.stringify(compacted.messages)).toContain('call-3')
 })
+
+test('超过阈值时只卸载最早的工具正文直到回到阈值内，同一批并行读取的较新结果保留原文', () => {
+  const long = 'x'.repeat(3000)
+  const messages = [
+    { role: 'user', content: '约定：研究 SDK 与应用', timestamp: 1 },
+    { role: 'assistant', content: [], stopReason: 'toolUse', api: 'x', provider: 'x', model: 'x', usage: {}, timestamp: 2 },
+    ...[1, 2, 3, 4, 5, 6].map((n) => ({
+      role: 'toolResult',
+      toolCallId: `call-${n}`,
+      toolName: 'read_source',
+      content: [{ type: 'text', text: long }],
+      isError: false,
+      timestamp: 2 + n,
+    })),
+  ] as any
+  expect(compactContext(messages, '结构化进度').stats.reason).toBe('none')
+  const compacted = compactContext(messages, '结构化进度', { maxChars: 10000, keepMessages: 2 })
+  expect(compacted.stats).toMatchObject({ reason: 'threshold', offloaded: 3 })
+  expect(compacted.stats.afterChars).toBeLessThanOrEqual(10000)
+  expect(
+    compacted.messages
+      .filter((m: any) => m.role === 'toolResult' && JSON.stringify(m.content).includes('xxxx'))
+      .map((m: any) => m.toolCallId),
+  ).toEqual(['call-4', 'call-5', 'call-6'])
+})
