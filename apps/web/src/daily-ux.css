@@ -138,6 +138,17 @@
   min-width: 0;
 }
 
+.search-hit-time {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+/* 从搜索结果定位过去后，对话里匹配的那几个字 */
+::highlight(search-hit) {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
 .search-hit-btn mark {
   background: var(--accent);
   color: var(--accent-fg);

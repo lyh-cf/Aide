@@ -284,3 +284,37 @@ test('回答写完后可以一键复制原文，按钮短暂显示“已复制�
     await app.close()
   }
 })
+
+test('搜索对话：最新的排在前面并显示时间，点开后滚到匹配的那句并高亮', async ({ page }) => {
+  const filler = '这是一段与关键词无关的说明文字。'.repeat(120)
+  const answers = ['第一轮提到松鼠。', filler + '这里藏着松鼠的线索。' + filler, '第三轮没有。', '第四轮也说到松鼠。']
+  const app = await chat(page, (res, n) => chunk(res, answers[n - 1] ?? '默认', true))
+  try {
+    for (const q of ['问题一', '问题二', '问题三', '问题四']) {
+      await app.ask(q)
+      await expect(page.getByRole('article').last().getByRole('button', { name: '复制回答' })).toBeVisible()
+    }
+    await page.getByLabel('搜索记录').fill('松鼠')
+    const hits = page.getByRole('button', { name: '定位消息' })
+    await expect(hits).toHaveCount(3)
+    await expect(hits.nth(0)).toContainText('问题四')
+    await expect(hits.nth(1)).toContainText('问题二')
+    await expect(hits.nth(2)).toContainText('问题一')
+    await expect(hits.nth(0)).toContainText(/\d{2}:\d{2}/)
+    await expect(page.getByText('3 条匹配')).toBeVisible()
+    await hits.nth(1).click()
+    await expect(page.locator('article:focus')).toContainText('问题二')
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const range = CSS.highlights.get('search-hit')?.values().next().value as Range | undefined
+          if (!range) return null
+          const box = range.getBoundingClientRect()
+          return { text: range.toString(), visible: box.top >= 0 && box.bottom <= innerHeight }
+        }),
+      )
+      .toEqual({ text: '松鼠', visible: true })
+  } finally {
+    await app.close()
+  }
+})

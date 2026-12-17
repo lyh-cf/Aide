@@ -45,6 +45,26 @@ function focusElement(id: string) {
   el.focus({ preventScroll: true })
 }
 
+/** 定位到一轮对话，并把其中第一处匹配的文字滚到视口中间、用高亮标出；找不到时退回定位整轮。 */
+function focusMatch(id: string, term: string) {
+  const el = document.getElementById(id)
+  if (!el) return
+  el.focus({ preventScroll: true })
+  const needle = term.toLowerCase()
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const at = (node.textContent ?? '').toLowerCase().indexOf(needle)
+    if (at < 0) continue
+    const range = document.createRange()
+    range.setStart(node, at)
+    range.setEnd(node, at + term.length)
+    node.parentElement?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    if ('highlights' in CSS) CSS.highlights.set('search-hit', new Highlight(range))
+    return
+  }
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+
 function searchSnippet(text: string, term: string) {
   const index = text.toLowerCase().indexOf(term.toLowerCase())
   if (index < 0) return text.slice(0, 64)
@@ -299,12 +319,13 @@ export function Chat({
   const maxQuestionLength = historyMode ? 8000 : 16000
   const overLimit = trimmedQuestion.length > maxQuestionLength
 
+  // 最近的对话排在前面
   const searchHits = search.trim()
     ? (data?.filter((t) =>
         (t.question + ' ' + t.answer)
           .toLowerCase()
           .includes(search.trim().toLowerCase()),
-      ) ?? [])
+      ) ?? []).reverse()
     : []
 
   const thread = useRef<HTMLDivElement>(null)
@@ -449,23 +470,28 @@ export function Chat({
               {searchHits.length === 0 ? (
                 <small className="muted-hint">未找到匹配的对话记录</small>
               ) : (
-                searchHits.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    aria-label="定位消息"
-                    className="quiet search-hit-btn"
-                    onClick={() => {
-                      setSearch('')
-                      focusElement(t.id)
-                    }}
-                  >
-                    <strong>{searchSnippet(t.question, search.trim())}</strong>
-                    {t.answer && (
-                      <small>{searchSnippet(t.answer, search.trim())}</small>
-                    )}
-                  </button>
-                ))
+                <>
+                  <small className="muted-hint">{searchHits.length} 条匹配，最近的在前</small>
+                  {searchHits.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      aria-label="定位消息"
+                      className="quiet search-hit-btn"
+                      onClick={() => {
+                        const term = search.trim()
+                        setSearch('')
+                        focusMatch(t.id, term)
+                      }}
+                    >
+                      <span className="search-hit-time">{formatTime(t.created)}</span>
+                      <strong>{searchSnippet(t.question, search.trim())}</strong>
+                      {t.answer && (
+                        <small>{searchSnippet(t.answer, search.trim())}</small>
+                      )}
+                    </button>
+                  ))}
+                </>
               )}
             </aside>
           )}
