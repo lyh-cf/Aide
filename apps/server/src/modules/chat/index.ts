@@ -6,7 +6,7 @@ import { Ask, Profile, SchedulePlan, Terms, Timeline, Turn, describeCadence } fr
 import type { Account } from '../account/index.js'
 import type { MemoryService } from '../memory/index.js'
 import type { SearchService } from '../search/index.js'
-import { converse, type ConverseTool } from '../../adapters/pi/index.js'
+import { converse, describeModelFailure, type ConverseTool } from '../../adapters/pi/index.js'
 import { htmlToText } from './page.js'
 import { nextRunFor } from '../scheduler/index.js'
 
@@ -926,8 +926,10 @@ export function openChat(
       db.prepare(
         "UPDATE turns SET state=CASE WHEN length(trim(answer))>0 THEN 'done' ELSE 'interrupted' END WHERE id=? AND state='writing'",
       ).run(input.id)
-    } catch {
-      db.prepare("UPDATE turns SET state='interrupted' WHERE id=? AND state='writing'").run(
+    } catch (cause) {
+      const failure = describeModelFailure(cause, model.connection()?.model ?? '')
+      db.prepare("UPDATE turns SET state='interrupted',failure=? WHERE id=? AND state='writing'").run(
+        JSON.stringify(failure),
         input.id,
       )
     } finally {
@@ -1049,7 +1051,7 @@ export function openChat(
               .run(usage.input, usage.output, usage.cache, runId),
         )
       } catch (cause) {
-        error = cause instanceof Error ? cause.message : '执行失败'
+        error = describeModelFailure(cause, model.connection()?.model ?? '').message
       }
       const answer = String(db.prepare('SELECT answer FROM turns WHERE id=?').pluck().get(turn) ?? '')
       if (!error && !answer.trim()) error = '模型没有给出结果'
@@ -1240,7 +1242,7 @@ export function openChat(
       if (
         !db
           .prepare(
-            "UPDATE turns SET state='writing',answer='',stopped=0 WHERE id=? AND state='interrupted'",
+            "UPDATE turns SET state='writing',answer='',stopped=0,failure=NULL WHERE id=? AND state='interrupted'",
           )
           .run(id).changes
       )

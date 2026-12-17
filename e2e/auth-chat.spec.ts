@@ -23,6 +23,7 @@ function chunk(res: ServerResponse, text: string, done = false) {
 async function withMockChat(
   page: import('@playwright/test').Page,
   respond: (res: ServerResponse, n: number) => Promise<void> | void,
+  options: { status?: (n: number) => number } = {},
 ) {
   let calls = 0
   const provider = createServer(async (req, res) => {
@@ -38,6 +39,12 @@ async function withMockChat(
       return
     }
     calls += 1
+    const status = options.status?.(calls) ?? 200
+    if (status !== 200) {
+      res.writeHead(status, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'Invalid token (request id: 7)', type: 'new_api_error' } }))
+      return
+    }
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     await respond(res, calls)
   })
@@ -299,6 +306,30 @@ test('快速连点重试只提交一次且不误报模型配置错误', async ({
     release()
     await expect(page.getByText('修复', { exact: true })).toBeVisible()
     expect(app.calls()).toBe(2)
+  } finally {
+    await app.close()
+  }
+})
+
+test('模型服务拒绝密钥时，回答下方写明原因，可直接打开模型设置，改好后重试成功', async ({
+  page,
+}) => {
+  const app = await withMockChat(page, (res) => chunk(res, '修好了', true), {
+    status: (n) => (n === 1 ? 401 : 200),
+  })
+  try {
+    await page.getByLabel('输入消息').fill('今天杭州天气怎么样')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(
+      page.getByText('回答未完成：模型服务拒绝了 API 密钥（401），请到「设置 → 模型服务」更新密钥后重试。'),
+    ).toBeVisible({ timeout: 5000 })
+    await expect(page.getByText(/request id/)).toHaveCount(0)
+    await page.getByRole('button', { name: '打开设置' }).click()
+    await expect(page.locator('#settings-model')).toBeInViewport()
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '重试' }).click()
+    await expect(page.getByText('修好了', { exact: true })).toBeVisible()
+    await expect(page.getByText(/回答未完成/)).toHaveCount(0)
   } finally {
     await app.close()
   }

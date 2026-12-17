@@ -188,6 +188,18 @@ export const Turn = Ask.extend({
   created: z.coerce.number().int().default(0),
   history: HistoryResult.nullable().default(null),
   stopped: z.coerce.boolean().default(false),
+  // 回答因模型服务出错而中断时，给用户看的原因与类别
+  failure: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? null)),
+      z
+        .object({
+          kind: z.enum(['auth', 'model', 'rate', 'server', 'network', 'timeout', 'config', 'other']),
+          message: z.string(),
+        })
+        .nullable(),
+    )
+    .default(null),
   // 模型建议记住、等待用户确认的长期事实
   suggestions: z
     .preprocess(

@@ -198,3 +198,4 @@ export async function investigate(task: ResearchTask) {
   return answer.trim()
 }
 export { converse, type ConverseTool } from './converse.js'
+export { describeModelFailure, type ModelFailure } from './failure.js'

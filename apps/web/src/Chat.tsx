@@ -832,7 +832,28 @@ export function Chat({
                 )}
                 {t.state === 'interrupted' && t.kind !== 'task' && (
                   <div className="interrupted-bar">
-                    <small>{t.stopped ? '已停止，以下为停止前写出的部分' : '回答未完成'}</small>
+                    <small role="status">
+                      {t.stopped
+                        ? '已停止，以下为停止前写出的部分'
+                        : t.failure
+                          ? '回答未完成：' + t.failure.message
+                          : '回答未完成'}
+                    </small>
+                    {t.failure && ['auth', 'model', 'network', 'config'].includes(t.failure.kind) && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        onClick={() =>
+                          window.dispatchEvent(
+                            new CustomEvent('aide:view', {
+                              detail: { view: '设置', target: 'settings-model' },
+                            }),
+                          )
+                        }
+                      >
+                        打开设置
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={!!writing || retrying === t.id}

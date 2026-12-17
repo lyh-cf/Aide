@@ -15,8 +15,9 @@ import { openResearch } from '../apps/server/src/modules/research/index.js'
 import { openMaterials } from '../apps/server/src/modules/materials/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openHistory } from '../apps/server/src/modules/history/index.js'
+import { describeModelFailure } from '../apps/server/src/adapters/pi/index.js'
 
-type Step = { tool: string; args: object } | { answer: (results: string[]) => string }
+type Step = { tool: string; args: object } | { answer: (results: string[]) => string } | { status: number; body: string }
 type Request = { tools: string[]; messages: { role: string; content: unknown }[] }
 
 /** 可控模型：按当前问题与已有工具结果数量走脚本中的下一步。 */
@@ -36,6 +37,11 @@ async function fixture(script: (question: string) => Step[]) {
     const lastUser = input.messages.map((m: { role: string }) => m.role).lastIndexOf('user')
     const results = input.messages.slice(lastUser).filter((m: { role: string }) => m.role === 'tool').map((m: { content: string }) => String(m.content))
     const step = script(question)[results.length] ?? { answer: () => '默认回答' }
+    if ('status' in step) {
+      res.writeHead(step.status, { 'content-type': 'application/json' })
+      res.end(step.body)
+      return
+    }
     const delta =
       'tool' in step
         ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c' + results.length, type: 'function', function: { name: step.tool, arguments: JSON.stringify(step.args) } }] }
@@ -518,4 +524,40 @@ test('对话中要求忘掉：模型按记忆 id 调用 forget_memory，记忆�
   } finally {
     app.close()
   }
+})
+
+test('模型服务拒绝密钥时，中断的回答写明原因和去哪里改；改好后重试清除原因', async () => {
+  let reject = true
+  const app = await fixture(() =>
+    reject ? [{ status: 401, body: '{"error":{"message":"Invalid token (request id: 2026)","type":"new_api_error"}}' }] : [{ answer: () => '杭州今天多云。' }],
+  )
+  try {
+    const turn = await app.say('今天杭州天气怎么样')
+    expect(turn).toMatchObject({ state: 'interrupted', answer: '', failure: { kind: 'auth' } })
+    expect(turn.failure!.message).toContain('「设置 → 模型服务」')
+    expect(turn.failure!.message).not.toContain('request id')
+    reject = false
+    expect(app.chat.retry(turn.id)).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(turn.id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(app.chat.get(turn.id)).toMatchObject({ state: 'done', answer: '杭州今天多云。', failure: null })
+  } finally {
+    app.close()
+  }
+})
+
+test('模型请求的常见失败翻译成用户能看懂、知道下一步怎么做的说明', () => {
+  const kind = (message: string) => describeModelFailure(Error(message), 'DeepSeek-X').kind
+  expect(kind('401: {"message":"Invalid token"}')).toBe('auth')
+  expect(kind('403: {"message":"forbidden"}')).toBe('auth')
+  expect(kind('503: {"code":"model_not_found","message":"No available channel for model x"}')).toBe('model')
+  expect(kind('404: {"message":"not found"}')).toBe('model')
+  expect(kind('429: {"message":"rate limited"}')).toBe('rate')
+  expect(kind('500 oops')).toBe('server')
+  expect(kind('Connection error.: bad port')).toBe('network')
+  expect(kind('Request was aborted')).toBe('timeout')
+  expect(kind('模型未配置')).toBe('config')
+  expect(describeModelFailure(Error('503: {"code":"model_not_found"}'), 'DeepSeek-X').message).toContain('「DeepSeek-X」')
+  const other = describeModelFailure(Error('weird failure with sk-abcdefghijklmnopqrstuvwxyz123456 inside'), 'm')
+  expect(other.kind).toBe('other')
+  expect(other.message).not.toContain('sk-abcdefghijklmnopqrstuvwxyz123456')
 })

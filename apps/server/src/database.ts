@@ -504,7 +504,12 @@ export function openDatabase(home: string): Database.Database {
       ALTER TABLE turns ADD COLUMN suggestions TEXT NOT NULL DEFAULT '[]';
       PRAGMA user_version=32;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 32)
+    if (db.pragma('user_version', { simple: true }) === 32)
+      db.exec(`
+      ALTER TABLE turns ADD COLUMN failure TEXT;
+      PRAGMA user_version=33;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 33)
       throw Error('不支持的数据版本')
   }).immediate()
   return db
