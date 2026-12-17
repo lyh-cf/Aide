@@ -100,7 +100,7 @@ export function Materials() {
                 kind: 'ok',
                 text: allowModel
                   ? '已保存个人资料新版本'
-                  : '已保存个人资料新版本。没有勾选“允许已授权模型处理”，助手在对话和委托里读不到这份资料；需要时在下方资料卡片的“更新为新版本”里勾选后再保存一版。',
+                  : '已保存个人资料新版本。没有勾选“允许已授权模型处理”，助手在对话和委托里读不到这份资料；需要时在下方资料卡片上点“允许模型处理”。',
               })
               await refreshAll()
             } else {
@@ -290,6 +290,25 @@ function MaterialCard({
             {item.current?.revoked ? '已撤权' : '可用'}
           </div>
         </div>
+        {item.current && !item.current.revoked && (
+          <button
+            type="button"
+            className="quiet btn-sm"
+            onClick={() => {
+              const allow = !item.current!.allowModel
+              const next = (item.current?.version ?? 0) + 1
+              void post(
+                '/' + item.id + '/model-access',
+                { allowModel: allow },
+                allow
+                  ? `已生成 v${next}，助手可以按用途读取这份资料`
+                  : `已生成 v${next}，助手不再读取这份资料`,
+              )
+            }}
+          >
+            {item.current.allowModel ? '改为仅本地' : '允许模型处理'}
+          </button>
+        )}
       </div>
 
       <ul className="version-list">

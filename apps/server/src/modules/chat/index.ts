@@ -186,7 +186,7 @@ function materialTools(materials: MaterialAccess): ConverseTool[] {
         const withheld = materials.withheld?.() ?? 0
         if (!items.length)
           return withheld
-            ? `用户在「设置 → 个人资料」保存了 ${withheld} 份资料，但都没有允许外部模型处理，你看不到名称和内容。如任务需要，请提示用户展开那份资料卡片的“更新为新版本”，勾选“允许已授权模型处理”并保存一版，再回来说一声；也可以请用户把要点直接发在对话里。`
+            ? `用户在「设置 → 个人资料」保存了 ${withheld} 份资料，但都没有允许外部模型处理，你看不到名称和内容。如任务需要，请提示用户在那份资料卡片上点“允许模型处理”（不用重新上传），再回来说一声；也可以请用户把要点直接发在对话里。`
             : '用户没有允许外部模型处理的资料。如任务需要，请提示用户在「设置 → 个人资料」上传并勾选“允许已授权模型处理”。'
         return [
           ...items.map((m) => `- id=${m.id}｜${m.name} v${m.version}｜用途：${m.purpose}｜来源：${m.source}｜${m.chars} 字`),

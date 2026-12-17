@@ -346,8 +346,8 @@ test('资料都没有允许外部模型处理时，工具结果说明已保存�
     await app.scheduler.tick()
     const listed = app.chat.timeline().find((t) => t.kind === 'task')!.answer
     expect(listed).toContain('保存了 1 份资料')
-    expect(listed).toContain('允许已授权模型处理')
-    expect(listed).toContain('更新为新版本')
+    expect(listed).toContain('点“允许模型处理”')
+    expect(listed).toContain('不用重新上传')
     expect(listed).not.toContain('我的简历')
     expect(listed).not.toContain('八年后端经验')
   } finally {

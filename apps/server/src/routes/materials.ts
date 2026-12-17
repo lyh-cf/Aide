@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { MaterialInput, MaterialReferenceInput, MaterialResolve } from '@aide/contracts'
+import { MaterialInput, MaterialModelAccess, MaterialReferenceInput, MaterialResolve } from '@aide/contracts'
 import type { MaterialService } from '../modules/materials/index.js'
 
 export function materialRoutes(materials: MaterialService) {
@@ -15,6 +15,12 @@ export function materialRoutes(materials: MaterialService) {
     if (!body.success) return c.body(null, 400)
     const id = materials.update(c.req.param('id'), body.data)
     return id ? c.json({ id }, 201) : c.body(null, 404)
+  })
+  api.post('/:id/model-access', async (c) => {
+    const body = MaterialModelAccess.safeParse(await c.req.json().catch(() => null))
+    if (!body.success) return c.body(null, 400)
+    const id = materials.setModelAccess(c.req.param('id'), body.data.allowModel)
+    return id ? c.json({ id }, 201) : c.body(null, 409)
   })
   api.post('/versions/:id/revoke', (c) =>
     c.body(null, materials.revoke(c.req.param('id')) ? 204 : 404),

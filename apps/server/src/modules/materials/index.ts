@@ -217,6 +217,25 @@ export function openMaterials(db: Database.Database, home: string) {
       }]
     })
   }
+  /** 改变资料是否允许外部模型处理：沿用当前版本的正文、来源和用途生成新版本；当前版本不可用或状态没变时返回 null。 */
+  function setModelAccess(materialId: string, allowModel: boolean) {
+    return db.transaction(() => {
+      const row = db.prepare('SELECT name FROM materials WHERE id=?').get(materialId) as { name: string } | undefined
+      const current = db
+        .prepare('SELECT id FROM material_versions WHERE material=? ORDER BY version DESC LIMIT 1')
+        .pluck()
+        .get(materialId) as string | undefined
+      const read = current ? readVersion(current) : null
+      if (!row || !read || read.version.allowModel === allowModel) return null
+      return saveVersion(materialId, {
+        name: row.name,
+        text: read.text,
+        source: read.version.source,
+        purpose: read.version.purpose,
+        allowModel,
+      })
+    }).immediate()
+  }
   /** 当前版本可用、但没有允许外部模型处理的资料份数；只给数量，不给名称和内容。 */
   function withheld() {
     return list().filter((item) => item.current && !item.current.revoked && !item.current.allowModel).length
@@ -226,6 +245,6 @@ export function openMaterials(db: Database.Database, home: string) {
     const read = item && readVersion(versionId)
     return item && read ? { name: item.name, version: item.version, text: read.text } : null
   }
-  return { list, create, update, revoke, readVersion, isAvailable, addReference, references, resolve, history, forModel, readForModel, withheld }
+  return { list, create, update, revoke, readVersion, isAvailable, addReference, references, resolve, history, forModel, readForModel, withheld, setModelAccess }
 }
 export type MaterialService = ReturnType<typeof openMaterials>

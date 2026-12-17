@@ -640,6 +640,8 @@ export const MaterialInput = z.object({
   purpose: z.string().trim().min(1).max(200),
   allowModel: z.boolean(),
 })
+// 只改变是否允许外部模型处理，正文、来源与用途沿用当前版本
+export const MaterialModelAccess = z.object({ allowModel: z.boolean() })
 export const MaterialVersion = z.object({
   id: z.uuid(),
   version: z.number().int(),

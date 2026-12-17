@@ -180,3 +180,30 @@ test('个人资料更新创建不可变新版本，动态与固定引用按 Run 
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('切换是否允许模型处理：沿用当前版本的正文、来源和用途生成新版本，旧版本不变；已撤权或状态没变时不生成', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-materials-'))
+  const db = openDatabase(home)
+  const materials = openMaterials(db, home)
+  try {
+    const id = materials.create({ name: '简历', text: '八年后端经验', source: '手动粘贴', purpose: '了解我的工作经历', allowModel: false })
+    const v1 = materials.list()[0]!.current!
+    expect(materials.forModel()).toEqual([])
+    const v2 = materials.setModelAccess(id, true)
+    expect(v2).toBeTruthy()
+    const item = materials.list()[0]!
+    expect(item.current).toMatchObject({ id: v2, version: 2, allowModel: true, source: '手动粘贴', purpose: '了解我的工作经历', digest: v1.digest })
+    expect(item.versions.find((v) => v.id === v1.id)).toMatchObject({ version: 1, allowModel: false })
+    expect(materials.readForModel(v2!)?.text).toBe('八年后端经验')
+    expect(materials.setModelAccess(id, true)).toBeNull()
+    const v3 = materials.setModelAccess(id, false)
+    expect(materials.list()[0]!.current).toMatchObject({ id: v3, version: 3, allowModel: false })
+    expect(materials.forModel()).toEqual([])
+    expect(materials.revoke(v3!)).toBe(true)
+    expect(materials.setModelAccess(id, true)).toBeNull()
+    expect(materials.setModelAccess(randomUUID(), true)).toBeNull()
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
