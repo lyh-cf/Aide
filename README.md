@@ -11,7 +11,7 @@ npm run verify
 npm start
 ```
 
-打开 http://127.0.0.1:3765 。可用 PORT 环境变量换端口。终止前台进程，保持页面打开，看到「连接失败」后以原端口重启，点击「重新连接」。状态仅代表 HTTP 接口可用。
+打开 http://127.0.0.1:3765 。可用 PORT 环境变量换端口。需要经代理访问外网时，在启动环境里设置 HTTP_PROXY、HTTPS_PROXY，读网页、联网搜索和模型调用都会经由代理，NO_PROXY 中的主机直连。终止前台进程，保持页面打开，看到「连接失败」后以原端口重启，点击「重新连接」。状态仅代表 HTTP 接口可用。
 
 改动后运行 npm run build 更新共享契约、服务和静态页面。npm test 运行 Vitest 与静态边界检查，npm run smoke 用 Chromium 和临时端口测试构建结果，npm run verify 按顺序执行三步。
 

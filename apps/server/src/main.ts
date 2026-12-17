@@ -49,7 +49,9 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { openAccount } from './modules/account/index.js'
 import { accountRoutes } from './routes/account.js'
+import { useEnvProxy } from './proxy.js'
 
+useEnvProxy()
 const home = process.env.AIDE_HOME ?? join(homedir(), '.aide')
 const app = new Hono()
 app.get('/api/status', (c) => {
