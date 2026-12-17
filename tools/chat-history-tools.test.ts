@@ -370,6 +370,48 @@ test('顺带提到的长期事实：模型用 suggest_memory 在回答下方建�
   }
 })
 
+test('回答下方有待确认的建议时，用户在对话里说“记一下”：按那条建议的原话写入并把卡片标为已记住，不再重复写入', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('我是左撇子')
+      ? [{ tool: 'suggest_memory', args: { text: '用户是左撇子', quote: '我是左撇子' } }, { answer: () => '推荐对称鼠标。' }]
+      : q.includes('帮我记一下')
+        ? [{ tool: 'remember', args: { text: '用户是左撇子。', quote: '帮我记一下', scope: 'global' } }, { answer: (r) => r[0]! }]
+        : [{ answer: () => '好的' }],
+  )
+  try {
+    const first = await app.say('我是左撇子，买什么鼠标合适')
+    const second = await app.say('对，刚才那个帮我记一下')
+    const history = JSON.stringify(app.requests.at(-2)!.messages)
+    expect(history).toContain('回答下方有一条待用户确认的记忆建议：「用户是左撇子」')
+    expect(second.answer).toContain('已记住')
+    const memories = app.memory.list()
+    expect(memories).toHaveLength(1)
+    expect(memories[0]).toMatchObject({ text: '用户是左撇子', quote: '我是左撇子', sourceTurn: first.id, scope: 'global' })
+    expect(app.chat.get(first.id)!.suggestions[0]).toMatchObject({ state: 'saved', memory: memories[0]!.id })
+    expect(app.chat.resolveSuggestion(first.id, 0, 'save')).toBeNull()
+  } finally {
+    app.close()
+  }
+})
+
+test('同样的内容已经在别处记住后，再点建议卡片上的记住：卡片标为已记住，不写入重复的记忆', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('我是左撇子')
+      ? [{ tool: 'suggest_memory', args: { text: '用户是左撇子', quote: '我是左撇子' } }, { answer: () => '推荐对称鼠标。' }]
+      : [{ answer: () => '好的' }],
+  )
+  try {
+    const turn = await app.say('我是左撇子，买什么鼠标合适')
+    expect(app.memory.consider({ text: '用户是左撇子', quote: '用户是左撇子', source: 'user', scope: 'global' }, { fresh: true })).toMatchObject({ status: 'stored' })
+    const existing = app.memory.list()[0]!
+    expect(app.chat.resolveSuggestion(turn.id, 0, 'save')).toMatchObject({ status: 'stored' })
+    expect(app.memory.list()).toHaveLength(1)
+    expect(app.chat.get(turn.id)!.suggestions[0]).toMatchObject({ state: 'saved', memory: existing.id })
+  } finally {
+    app.close()
+  }
+})
+
 test('建议记住的内容可以先修改再记住：写入修改后的内容，原话依据不变', async () => {
   const app = await fixture((q) =>
     q.startsWith('我女儿')

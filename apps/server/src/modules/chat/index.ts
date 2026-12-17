@@ -412,6 +412,12 @@ type HistoryResolver = {
   }): typeof import('@aide/contracts').HistoryResult._output
 }
 
+/** 两句记忆内容是否说的是同一件事：忽略首尾空白、大小写和句末标点。 */
+function sameFact(a: string, b: string) {
+  const norm = (s: string) => s.trim().toLowerCase().replace(/[。．.！!；;，,\s]+$/u, '')
+  return norm(a) === norm(b)
+}
+
 function parseTurn(row: any) {
   let history = row?.history ?? null
   if (typeof history === 'string') {
@@ -757,6 +763,39 @@ export function openChat(
   }
 
   /** 用户在对话中明确要求记住或忘掉：原话须在本轮逐字出现，写入规则由记忆模块核验。 */
+  /** 按建议的原话把一条待确认建议记为长期记忆；已有相同的生效记忆时只把卡片标为已记住。 */
+  function saveSuggestion(turnId: string, index: number, edited?: string) {
+    const row = db.prepare('SELECT * FROM turns WHERE id=?').get(turnId)
+    const turn = row ? parseTurn(row) : undefined
+    const item = turn?.suggestions[index]
+    if (!turn || !item || item.state !== 'pending' || !memory) return null
+    const text = edited?.trim() || item.text
+    const existing = memory
+      .list()
+      .find((m) => m.status === 'active' && m.scope === 'global' && sameFact(m.text, text))
+    const result = existing
+      ? { status: 'stored' as const, memory: existing, reason: null }
+      : memory.consider({ text, quote: item.quote, source: 'user', sourceTurn: turnId, scope: 'global' })
+    if (result.status !== 'stored') return { status: result.status, reason: result.reason }
+    const suggestions = turn.suggestions.slice()
+    suggestions[index] = { ...item, text, state: 'saved', memory: result.memory!.id }
+    db.prepare('UPDATE turns SET suggestions=? WHERE id=?').run(JSON.stringify(suggestions), turnId)
+    return { status: 'stored' as const, reason: null, text }
+  }
+
+  /** 找一条内容相同、仍待用户确认的记忆建议。 */
+  function pendingSuggestion(text: string) {
+    const rows = db
+      .prepare(`SELECT id,suggestions FROM turns WHERE suggestions LIKE '%"pending"%' ORDER BY rowid DESC LIMIT 20`)
+      .all() as { id: string; suggestions: string }[]
+    for (const row of rows) {
+      const items = JSON.parse(row.suggestions) as { text: string; state: string }[]
+      const index = items.findIndex((s) => s.state === 'pending' && sameFact(s.text, text))
+      if (index >= 0) return { turn: row.id, index }
+    }
+    return null
+  }
+
   function memoryTools(turn: string): ConverseTool[] {
     const store = memory!
     return [
@@ -797,7 +836,7 @@ export function openChat(
         name: 'remember',
         label: '记住',
         description:
-          '用户明确要求你记住某件关于他自己的事（偏好、事实、约束）时调用。quote 必须逐字摘自用户本轮的原话，text 用一句话概括要记住的内容。只记用户本人明确说的，不记你的推断、网页内容或他人资料。一次拒绝（例如“这个岗位不感兴趣”）只影响当前交流。',
+          '用户明确要求你记住某件关于他自己的事（偏好、事实、约束）时调用。quote 必须逐字摘自用户本轮的原话，text 用一句话概括要记住的内容。只记用户本人明确说的，不记你的推断、网页内容或他人资料。一次拒绝（例如“这个岗位不感兴趣”）只影响当前交流。用户同意之前回答下方待确认的记忆建议时（例如“对，记一下”），text 原样填那条建议的内容、scope 填 global，会按建议当时的原话写入。',
         parameters: {
           type: 'object',
           properties: {
@@ -811,6 +850,13 @@ export function openChat(
         async execute(args) {
           const parsed = RememberArgs.safeParse(args)
           if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+          // 用户同意的是回答下方那条建议时，按建议当时的原话写入，并把卡片标为已记住
+          const pending = !parsed.data.replaces && parsed.data.scope === 'global' ? pendingSuggestion(parsed.data.text) : null
+          if (pending) {
+            const saved = saveSuggestion(pending.turn, pending.index)
+            if (saved?.status === 'stored')
+              return `已记住（长期）：${saved.text}。这是回答下方那条建议，已标为记住。用户可在「设置 → 个人记忆」查看、纠正或删除。`
+          }
           const replaced = parsed.data.replaces ? store.list().find((m) => m.id === parsed.data.replaces) : undefined
           const result = store.consider({
             text: parsed.data.text,
@@ -923,7 +969,11 @@ export function openChat(
           role: 'assistant' as const,
           content:
             t.state === 'done'
-              ? t.answer
+              ? t.answer +
+                t.suggestions
+                  .filter((s) => s.state === 'pending')
+                  .map((s) => `\n（回答下方有一条待用户确认的记忆建议：「${s.text}」）`)
+                  .join('')
               : t.answer.trim()
                 ? `${t.answer.trim()}\n（${t.stopped ? '这次回答被用户停止，以上是停止前写出的部分' : '这次回答没有完成，以上是中断前写出的部分'}）`
                 : '（这次回答没有完成）',
@@ -1227,21 +1277,14 @@ export function openChat(
 
     /** 用户对建议记住的事实点了记住或不用；已处理过的建议返回 null。 */
     resolveSuggestion(id: string, index: number, action: 'save' | 'dismiss', edited?: string) {
+      if (action === 'save') return saveSuggestion(id, index, edited)
       const turn = this.get(id)
       const item = turn?.suggestions[index]
       if (!turn || !item || item.state !== 'pending' || !memory) return null
       const suggestions = turn.suggestions.slice()
-      if (action === 'dismiss') {
-        suggestions[index] = { ...item, state: 'dismissed' }
-        db.prepare('UPDATE turns SET suggestions=? WHERE id=?').run(JSON.stringify(suggestions), id)
-        return { status: 'dismissed' as const, reason: null }
-      }
-      const text = edited?.trim() || item.text
-      const result = memory.consider({ text, quote: item.quote, source: 'user', sourceTurn: id, scope: 'global' })
-      if (result.status !== 'stored') return { status: result.status, reason: result.reason }
-      suggestions[index] = { ...item, text, state: 'saved', memory: result.memory!.id }
+      suggestions[index] = { ...item, state: 'dismissed' }
       db.prepare('UPDATE turns SET suggestions=? WHERE id=?').run(JSON.stringify(suggestions), id)
-      return { status: 'stored' as const, reason: null }
+      return { status: 'dismissed' as const, reason: null }
     },
 
     retry(id: string) {

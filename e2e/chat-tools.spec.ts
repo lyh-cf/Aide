@@ -62,6 +62,12 @@ async function scriptedModel() {
     } else if (question.includes('我是做后端的') && tools.includes('suggest_memory')) {
       if (!results.length) call = { name: 'suggest_memory', args: { text: '用户是后端工程师，主要写 Go', quote: '我是做后端的，平时主要写 Go' } }
       else answer = '推荐《Go 语言设计与实现》。'
+    } else if (question.includes('我是左撇子') && tools.includes('suggest_memory')) {
+      if (!results.length) call = { name: 'suggest_memory', args: { text: '用户是左撇子', quote: '我是左撇子' } }
+      else answer = '推荐对称鼠标。'
+    } else if (question.includes('刚才那个帮我记一下') && tools.includes('remember')) {
+      if (!results.length) call = { name: 'remember', args: { text: '用户是左撇子', quote: '帮我记一下', scope: 'global' } }
+      else answer = results[0]!
     } else if (question.includes('我对花生过敏') && tools.includes('remember')) {
       if (!results.length) call = { name: 'remember', args: { text: '对花生过敏', quote: '我对花生过敏', scope: 'global' } }
       else answer = results[0]!
@@ -335,6 +341,23 @@ test('顺带提到的长期事实在回答下方建议记住：点「记住」�
     await expect(page.getByText('已记住：用户是 Go 后端工程师。')).toBeVisible()
     const after = (await (await page.request.get(app.server.address + '/api/private/memories/all')).json()) as { text: string; quote: string }[]
     expect(after.find((m) => m.text === '用户是 Go 后端工程师')?.quote).toBe('我是做后端的，平时主要写 Go')
+  } finally {
+    await app.close()
+  }
+})
+
+test('回答下方的建议还没处理时，在对话里说“记一下”：那张卡片不刷新页面就变成已记住，只写入一条记忆', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.ask('我是左撇子，买什么鼠标合适')
+    const box = page.getByRole('complementary', { name: '建议记住' })
+    await expect(box).toContainText('要把这条记为长期记忆吗')
+    await app.ask('对，刚才那个帮我记一下')
+    await expect(page.getByText('这是回答下方那条建议，已标为记住', { exact: false })).toBeVisible()
+    await expect(box).toContainText('已记住：用户是左撇子')
+    await expect(box.getByRole('button', { name: '记住' })).toHaveCount(0)
+    const memories = (await (await page.request.get(app.server.address + '/api/private/memories/all')).json()) as { text: string; quote: string }[]
+    expect(memories).toEqual([expect.objectContaining({ text: '用户是左撇子', quote: '我是左撇子' })])
   } finally {
     await app.close()
   }

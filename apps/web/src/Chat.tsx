@@ -250,6 +250,8 @@ export function Chat({
         if (turn.state !== 'writing') {
           events.close()
           void references.refetch()
+          // 这一轮的工具可能改了别的轮次（例如把之前的记忆建议标为已记住），写完后整体刷新一次
+          void refetch()
         }
         client.setQueryData<typeof Timeline._output>(['chat'], (prior) =>
           prior?.map((t) => (t.id === turn.id ? turn : t)),
