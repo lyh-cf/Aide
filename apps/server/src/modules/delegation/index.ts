@@ -96,11 +96,25 @@ export function openDelegations(db: Database.Database) {
               missed: row.scheduleMissed ?? 0,
             })
           : null
+        const usage = db
+          .prepare(
+            'SELECT COUNT(*) AS runs,SUM(calls) AS calls,SUM(inputTokens) AS inputTokens,SUM(outputTokens) AS outputTokens,SUM(cacheTokens) AS cacheTokens FROM task_runs WHERE delegation=?',
+          )
+          .get(row.id) as { runs: number; calls: number | null; inputTokens: number | null; outputTokens: number | null; cacheTokens: number | null }
         return Delegation.parse({
           ...row,
           terms: current,
           futureStopped: !!row.futureStopped,
           schedule,
+          usage: usage.runs
+            ? {
+                runs: usage.runs,
+                calls: usage.calls ?? 0,
+                inputTokens: usage.inputTokens ?? 0,
+                outputTokens: usage.outputTokens ?? 0,
+                cacheTokens: usage.cacheTokens ?? 0,
+              }
+            : null,
           revisions: revisions.map((item) => ({
             ...item,
             terms: JSON.parse(item.terms),

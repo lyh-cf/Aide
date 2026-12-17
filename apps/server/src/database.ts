@@ -491,7 +491,15 @@ export function openDatabase(home: string): Database.Database {
         BEGIN UPDATE progress SET version=version+1; END;
       PRAGMA user_version=30;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 30)
+    if (db.pragma('user_version', { simple: true }) === 30)
+      db.exec(`
+      ALTER TABLE task_runs ADD COLUMN calls INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_runs ADD COLUMN inputTokens INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_runs ADD COLUMN outputTokens INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_runs ADD COLUMN cacheTokens INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version=31;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 31)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

@@ -470,6 +470,16 @@ export const Delegation = z.object({
   schedule: ScheduleState.nullable(),
   revisions: z.array(AgreementVersion),
   pending: PendingRevision.nullable(),
+  usage: z
+    .object({
+      runs: z.number().int(),
+      calls: z.number().int(),
+      inputTokens: z.number().int(),
+      outputTokens: z.number().int(),
+      cacheTokens: z.number().int(),
+    })
+    .nullable()
+    .default(null),
 })
 export const ConfirmRevision = z.object({ confirm: z.literal(true) })
 export const DelegationControl = z.object({

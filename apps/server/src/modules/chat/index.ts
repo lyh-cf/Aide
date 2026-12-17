@@ -436,6 +436,7 @@ export function openChat(
     tools: ConverseTool[],
     limits: (typeof LIMITS)[keyof typeof LIMITS],
     signal?: AbortSignal,
+    onUsage?: (usage: { input: number; output: number; cache: number }) => void,
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
@@ -459,6 +460,7 @@ export function openChat(
       config,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(limits.hardMs)]) : AbortSignal.timeout(limits.hardMs),
       limits,
+      onUsage,
       onText: (delta) => {
         db.prepare("UPDATE turns SET answer=answer||? WHERE id=? AND state='writing'").run(delta, id)
       },
@@ -919,6 +921,13 @@ export function openChat(
           true,
           workTools(),
           LIMITS.task,
+          undefined,
+          (usage) =>
+            db
+              .prepare(
+                'UPDATE task_runs SET calls=calls+1,inputTokens=inputTokens+?,outputTokens=outputTokens+?,cacheTokens=cacheTokens+? WHERE id=?',
+              )
+              .run(usage.input, usage.output, usage.cache, runId),
         )
       } catch (cause) {
         error = cause instanceof Error ? cause.message : '执行失败'

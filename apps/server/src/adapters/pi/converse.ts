@@ -22,6 +22,8 @@ export type ConverseTask = {
   limits?: { maxTurns: number; softMs: number }
   onText: (delta: string) => void
   onTool: (event: { id: string; tool: string; args: unknown; status: 'running' | 'done' | 'error' }) => void
+  /** 每次模型响应结束时回报用量；请求本身失败（没有拿到响应）时不回报。 */
+  onUsage?: (usage: { input: number; output: number; cache: number }) => void
 }
 
 /** 推理模型的思考也计入输出上限，留足空间才不会只剩思考、没有正文。 */
@@ -169,6 +171,12 @@ export async function converse(task: ConverseTask) {
           })
         if (event.type === 'message_end' && event.message.role === 'assistant') {
           const message = event.message
+          if (message.stopReason !== 'error')
+            task.onUsage?.({
+              input: message.usage.input,
+              output: message.usage.output,
+              cache: message.usage.cacheRead + message.usage.cacheWrite,
+            })
           if (message.stopReason === 'error' || message.stopReason === 'aborted')
             failure = message.errorMessage || message.stopReason
           if (message.stopReason === 'stop' || message.stopReason === 'length')

@@ -54,7 +54,11 @@ async function scriptedModel(script: (prompt: string) => Step[]) {
         ? { role: 'assistant', ...(step.say ? { content: step.say } : {}), tool_calls: [{ index: 0, id: 'c' + results.length, type: 'function', function: { name: step.tool, arguments: JSON.stringify(step.args) } }] }
         : { role: 'assistant', content: step.answer(results) }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
-    res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'tool' in step ? 'tool_calls' : 'stop' }] }) + '\n\ndata: [DONE]\n\n')
+    res.end(
+      'data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'tool' in step ? 'tool_calls' : 'stop' }] }) + '\n\n' +
+        'data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 200, prompt_cache_hit_tokens: 300 } }) + '\n\n' +
+        'data: [DONE]\n\n',
+    )
   })
   return { ...model, requests, control }
 }
@@ -413,6 +417,38 @@ test('后台委托中断的那一轮不能用对话重试再跑一遍，避免�
     expect(app.chat.retry(turn)).toBe(409)
     expect(app.chat.get(turn)).toMatchObject({ state: 'interrupted', answer: '' })
     expect(app.model.requests).toHaveLength(0)
+  } finally {
+    app.close()
+  }
+})
+
+test('后台执行记录模型调用次数与 token 用量；重试累计，委托列表给出累计用量', async () => {
+  const app = await fixture(() => [
+    { tool: 'web_search', args: { query: '一次检索' } },
+    { answer: () => '整理完成' },
+  ])
+  try {
+    app.model.control.failures = 1
+    const created = oneShot(app, '带用量的整理')
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    app.db.exec('UPDATE task_runs SET retryAt=0')
+    await app.chat.recoverDelegations()
+    expect(app.db.prepare('SELECT state,attempts,calls,inputTokens,outputTokens,cacheTokens FROM task_runs').get()).toEqual({
+      state: 'succeeded',
+      attempts: 2,
+      calls: 2,
+      inputTokens: 1400,
+      outputTokens: 400,
+      cacheTokens: 600,
+    })
+    expect(app.delegations.list().find((d) => d.id === created.id)!.usage).toEqual({
+      runs: 1,
+      calls: 2,
+      inputTokens: 1400,
+      outputTokens: 400,
+      cacheTokens: 600,
+    })
   } finally {
     app.close()
   }

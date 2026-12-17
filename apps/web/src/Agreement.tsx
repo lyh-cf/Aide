@@ -268,6 +268,14 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
       </div>
 
       <h3>{item.terms.goal}</h3>
+      {item.usage && (
+        <small className="muted-hint" aria-label="执行用量">
+          已执行 {item.usage.runs} 次 · 模型调用 {item.usage.calls} 次 · 输入{' '}
+          {item.usage.inputTokens.toLocaleString()} tokens（缓存命中{' '}
+          {item.usage.cacheTokens.toLocaleString()}）· 输出{' '}
+          {item.usage.outputTokens.toLocaleString()} tokens
+        </small>
+      )}
 
       <div className="controls agreement-controls">
         {(item.state === 'Active' || item.state === 'Paused') &&

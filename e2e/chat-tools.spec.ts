@@ -300,6 +300,7 @@ test('「睡前交给你」立即在后台执行，结果自动出现在对话�
       .toBe('Completed:succeeded')
     await page.getByRole('button', { name: '我的委托', exact: true }).click()
     await expect(page.getByText('已完成').first()).toBeVisible()
+    await expect(page.getByLabel('执行用量').first()).toContainText('已执行 1 次 · 模型调用 1 次')
 
     const badge = page.locator('.notif-badge')
     await expect(badge).toHaveText('1', { timeout: 5000 })
