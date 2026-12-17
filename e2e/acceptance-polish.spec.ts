@@ -205,6 +205,7 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     await expect(page.getByRole('heading', { name: '验收完成' })).toBeVisible({
       timeout: 15000,
     })
+    await expect(page.getByText('已提交研究')).toHaveCount(0)
     const morningBrief = page.getByRole('region', { name: '委托进展简报' })
     await expect(morningBrief).toContainText('1 · 交付了什么')
     await expect(morningBrief).toContainText('2 · 我凭什么相信')

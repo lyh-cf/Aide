@@ -497,7 +497,7 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ ids }),
               })
-              setNotice(res.ok ? '已提交研究' : '请检查授权与模型配置')
+              setNotice(res.ok ? 'submitted' : 'failed')
               await refetch()
             }}
           >
@@ -506,7 +506,10 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
         )}
       </div>
 
-      {notice && <div className="inline-feedback ok">{notice}</div>}
+      {notice === 'submitted' && (data.state === 'queued' || data.state === 'running') && (
+        <div className="inline-feedback ok">已提交研究</div>
+      )}
+      {notice === 'failed' && <div className="inline-feedback error">请检查授权与模型配置</div>}
 
       {(data.versions.length > 0 || Boolean(data.acceptance)) && (
         <div className="trust-triad-grid" aria-label="交付三问摘要">
