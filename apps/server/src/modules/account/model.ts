@@ -7,6 +7,7 @@ import {
   ModelConfig,
   ModelListRequest,
   normalizeModelBase,
+  type ModelFailure,
 } from '@aide/contracts'
 
 const StoredSecret = z.object({
@@ -107,6 +108,8 @@ export function modelAccess(home: string, customFetch: FetchLike = fetch) {
       return signal.aborted ? (504 as const) : (502 as const)
     }
   }
+  // 最近一次模型调用的失败；只存在内存里，重启后未知，下一次调用重新判断
+  let failure: ModelFailure | null = null
   function callMaxUsd(): number | null {
     if (Object.prototype.hasOwnProperty.call(process.env, 'AIDE_CALL_MAX_USD')) {
       const raw = process.env.AIDE_CALL_MAX_USD
@@ -160,6 +163,13 @@ export function modelAccess(home: string, customFetch: FetchLike = fetch) {
     info: () => {
       const saved = current()
       return { base: saved?.base ?? defaultBase, model: saved?.model ?? null }
+    },
+    /** 最近一次模型调用失败的原因；没有配置模型或之后调用成功时为 null。 */
+    failure: () => (current() ? failure : null),
+    /** 记录一次模型调用的结果：成功传 null，失败传原因；超时与中止说明不了服务是否正常，不记录。 */
+    report(outcome: ModelFailure | null) {
+      if (outcome?.kind === 'timeout') return
+      failure = outcome
     },
     async verify(config: typeof ModelConfig._output, valid: () => boolean) {
       const target = resolve(config)
@@ -220,6 +230,7 @@ export function modelAccess(home: string, customFetch: FetchLike = fetch) {
         },
       )
       renameSync(tmp, file)
+      failure = null
       return 204
     },
   }

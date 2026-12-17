@@ -74,7 +74,7 @@ async function fixture(script: (question: string) => Step[]) {
     return chat.get(id)!
   }
   return {
-    db, chat, delegations, history, research, requests, say, memory,
+    db, chat, delegations, history, research, requests, say, memory, account,
     close() {
       db.close()
       rmSync(home, { recursive: true, force: true })
@@ -536,10 +536,12 @@ test('模型服务拒绝密钥时，中断的回答写明原因和去哪里改�
     expect(turn).toMatchObject({ state: 'interrupted', answer: '', failure: { kind: 'auth' } })
     expect(turn.failure!.message).toContain('「设置 → 模型服务」')
     expect(turn.failure!.message).not.toContain('request id')
+    expect(app.account.model.failure()).toMatchObject({ kind: 'auth' })
     reject = false
     expect(app.chat.retry(turn.id)).toBe(202)
     for (let i = 0; i < 200 && app.chat.get(turn.id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
     expect(app.chat.get(turn.id)).toMatchObject({ state: 'done', answer: '杭州今天多云。', failure: null })
+    expect(app.account.model.failure()).toBeNull()
   } finally {
     app.close()
   }

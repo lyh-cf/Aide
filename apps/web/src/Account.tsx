@@ -10,6 +10,7 @@ import {
   ModelInfo,
   SearchInfo,
   normalizeModelBase,
+  type ModelFailure,
 } from '@aide/contracts'
 import { Materials } from './Materials.js'
 import { Memories } from './Memories.js'
@@ -18,6 +19,18 @@ import { Diagnostics } from './Diagnostics.js'
 
 type ViewName = '助手' | '我的委托' | '设置'
 type ThemeMode = 'auto' | 'light' | 'dark'
+
+// 顶部模型标签在最近一次调用失败时显示的短说明
+const failureLabels: Record<ModelFailure['kind'], string> = {
+  auth: '密钥被拒绝',
+  model: '找不到模型',
+  rate: '限流或额度不足',
+  server: '服务出错',
+  network: '连不上服务',
+  timeout: '调用超时',
+  config: '未配置',
+  other: '调用出错',
+}
 
 function viewFromHash(hash: string): ViewName {
   return hash === '#settings'
@@ -342,15 +355,18 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
           <button
             type="button"
             className={
-              modelSummary.data?.model
+              modelSummary.data?.model && !modelSummary.data.failure
                 ? 'quiet topbar-chip model-ready'
                 : 'quiet topbar-chip model-missing'
             }
+            title={modelSummary.data?.failure?.message}
             onClick={() => switchView('设置', 'settings-model')}
           >
-            {modelSummary.data?.model
-              ? `模型：${modelSummary.data.model}`
-              : '去配置模型'}
+            {!modelSummary.data?.model
+              ? '去配置模型'
+              : modelSummary.data.failure
+                ? `模型：${failureLabels[modelSummary.data.failure.kind]}`
+                : `模型：${modelSummary.data.model}`}
           </button>
           <button
             type="button"
@@ -780,12 +796,25 @@ function ModelSettings() {
         <h2>模型服务</h2>
         <strong
           className={
-            data.model ? 'status-badge badge-ok' : 'status-badge badge-muted'
+            !data.model
+              ? 'status-badge badge-muted'
+              : data.failure
+                ? 'status-badge badge-warn'
+                : 'status-badge badge-ok'
           }
         >
-          {data.model ? '已验证 · ' + data.model : '尚未连接'}
+          {!data.model
+            ? '尚未连接'
+            : data.failure
+              ? '最近一次调用失败 · ' + data.model
+              : '已验证 · ' + data.model}
         </strong>
       </div>
+      {data.model && data.failure && (
+        <p className="muted-hint" role="status">
+          {data.failure.message}
+        </p>
+      )}
 
       <div className="preset-bar" aria-label="常用模型服务预设">
         <small>快捷填入：</small>

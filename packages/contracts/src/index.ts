@@ -70,10 +70,19 @@ export const ModelListRequest = ModelConfig.pick({
 }).required({ base: true })
 export const ModelList = z.object({ models: z.array(ModelConfig.shape.model) })
 
+// 模型调用失败的类别与给用户看的说明
+export const ModelFailure = z.object({
+  kind: z.enum(['auth', 'model', 'rate', 'server', 'network', 'timeout', 'config', 'other']),
+  message: z.string(),
+})
+export type ModelFailure = z.infer<typeof ModelFailure>
+
 export const ModelInfo = z.object({
   base: z.string(),
   model: z.string().nullable(),
   callMaxUsd: z.number().positive().max(100).nullable().optional(),
+  // 最近一次模型调用失败的原因；之后成功调用或重新保存配置后为 null
+  failure: ModelFailure.nullable().default(null),
 })
 
 export const HistoryReference = z.object({
@@ -192,12 +201,7 @@ export const Turn = Ask.extend({
   failure: z
     .preprocess(
       (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? null)),
-      z
-        .object({
-          kind: z.enum(['auth', 'model', 'rate', 'server', 'network', 'timeout', 'config', 'other']),
-          message: z.string(),
-        })
-        .nullable(),
+      ModelFailure.nullable(),
     )
     .default(null),
   // 模型建议记住、等待用户确认的长期事实

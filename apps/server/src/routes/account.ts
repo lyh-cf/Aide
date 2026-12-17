@@ -77,6 +77,7 @@ export function accountRoutes(account: Account) {
     return c.json({
       ...account.model.info(),
       ...(callMaxUsd !== null ? { callMaxUsd } : {}),
+      failure: account.model.failure(),
     })
   })
   routes.post('/private/model/list', async (c) => {

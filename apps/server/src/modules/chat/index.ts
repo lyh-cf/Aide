@@ -524,7 +524,16 @@ export function openChat(
           })
         setActivity(id, activity)
       },
-    })
+    }).then(
+      (result) => {
+        model.report(null)
+        return result
+      },
+      (cause) => {
+        model.report(describeModelFailure(cause, config.model))
+        throw cause
+      },
+    )
   }
 
   /** 对话与后台执行共用的工作工具：搜索、读网页、读已授权资料。 */

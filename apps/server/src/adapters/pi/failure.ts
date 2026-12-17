@@ -1,7 +1,4 @@
-export type ModelFailure = {
-  kind: 'auth' | 'model' | 'rate' | 'server' | 'network' | 'timeout' | 'config' | 'other'
-  message: string
-}
+import type { ModelFailure } from '@aide/contracts'
 
 const SETTINGS = '「设置 → 模型服务」'
 

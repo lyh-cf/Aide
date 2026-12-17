@@ -211,6 +211,14 @@ export function Chat({
     .filter((t) => t.state === 'writing')
     .map((t) => t.id)
     .join(',')
+  // 每次有一轮写完或中断，都重新读取模型状态，让顶部标签反映最近一次调用是否成功
+  const settled = (data ?? [])
+    .filter((t) => t.state !== 'writing')
+    .map((t) => t.id + t.state + (t.failure?.kind ?? ''))
+    .join(',')
+  useEffect(() => {
+    if (settled) void client.invalidateQueries({ queryKey: ['model'] })
+  }, [settled])
   const [stopping, setStopping] = useState(false)
 
   useEffect(() => {

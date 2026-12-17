@@ -324,12 +324,17 @@ test('模型服务拒绝密钥时，回答下方写明原因，可直接打开�
       page.getByText('回答未完成：模型服务拒绝了 API 密钥（401），请到「设置 → 模型服务」更新密钥后重试。'),
     ).toBeVisible({ timeout: 5000 })
     await expect(page.getByText(/request id/)).toHaveCount(0)
+    const chip = page.locator('.topbar-actions > button').first()
+    await expect(chip).toHaveText('模型：密钥被拒绝')
     await page.getByRole('button', { name: '打开设置' }).click()
     await expect(page.locator('#settings-model')).toBeInViewport()
+    await expect(page.locator('#settings-model').getByText('最近一次调用失败 · sample')).toBeVisible()
+    await expect(page.locator('#settings-model').getByText(/模型服务拒绝了 API 密钥（401）/)).toBeVisible()
     await page.getByRole('button', { name: '助手', exact: true }).click()
     await page.getByRole('button', { name: '重试' }).click()
     await expect(page.getByText('修好了', { exact: true })).toBeVisible()
     await expect(page.getByText(/回答未完成/)).toHaveCount(0)
+    await expect(chip).toHaveText('模型：sample')
   } finally {
     await app.close()
   }

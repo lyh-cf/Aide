@@ -233,7 +233,7 @@ describe('账户与普通对话边界', () => {
     const infoA1 = await (
       await app.request('http://127.0.0.1/private/model', { headers: { cookie } })
     ).json()
-    expect(infoA1).toEqual({ base: providerA.base, model: 'model-a1' })
+    expect(infoA1).toEqual({ base: providerA.base, model: 'model-a1', failure: null })
 
     // 同地址切换模型时允许留空密钥复用已保存凭证
     const switchedModel = await app.request('http://127.0.0.1/private/model', {
