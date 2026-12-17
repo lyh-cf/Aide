@@ -207,24 +207,33 @@ export function Chat({
   }, [historyMode])
 
   const client = useQueryClient()
-  const writing = data?.find((t) => t.state === 'writing')?.id
+  const writing = data?.find((t) => t.state === 'writing' && t.kind === 'chat')?.id
+  // 对话回答与后台执行可能同时在写，每一轮都单独订阅
+  const streaming = (data ?? [])
+    .filter((t) => t.state === 'writing')
+    .map((t) => t.id)
+    .join(',')
+  const [stopping, setStopping] = useState(false)
 
   useEffect(() => {
-    if (!writing) return
-    const events = new EventSource(api + '/' + writing + '/events')
-    events.onmessage = (event) => {
-      const turn = Turn.parse(JSON.parse(event.data))
-      if (turn.state !== 'writing') {
-        events.close()
-        void references.refetch()
+    if (!streaming) return
+    const sources = streaming.split(',').map((id) => {
+      const events = new EventSource(api + '/' + id + '/events')
+      events.onmessage = (event) => {
+        const turn = Turn.parse(JSON.parse(event.data))
+        if (turn.state !== 'writing') {
+          events.close()
+          void references.refetch()
+        }
+        client.setQueryData<typeof Timeline._output>(['chat'], (prior) =>
+          prior?.map((t) => (t.id === turn.id ? turn : t)),
+        )
       }
-      client.setQueryData<typeof Timeline._output>(['chat'], (prior) =>
-        prior?.map((t) => (t.id === turn.id ? turn : t)),
-      )
-    }
-    events.onerror = () => void refetch()
-    return () => events.close()
-  }, [writing, refetch, client])
+      events.onerror = () => void refetch()
+      return events
+    })
+    return () => sources.forEach((events) => events.close())
+  }, [streaming, refetch, client])
 
   async function sendHistory(
     text: string,
@@ -797,7 +806,7 @@ export function Chat({
                 )}
                 {t.state === 'interrupted' && t.kind !== 'task' && (
                   <div className="interrupted-bar">
-                    <small>回答未完成</small>
+                    <small>{t.stopped ? '已停止，以下为停止前写出的部分' : '回答未完成'}</small>
                     <button
                       type="button"
                       disabled={!!writing || retrying === t.id}
@@ -1191,6 +1200,30 @@ export function Chat({
                 <small className="char-count">
                   {trimmedQuestion.length} / {maxQuestionLength}
                 </small>
+              )}
+              {writing && (
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={stopping}
+                  onClick={async () => {
+                    setStopping(true)
+                    try {
+                      const response = await fetch(api + '/' + writing + '/stop', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: '{}',
+                      }).catch(() => null)
+                      if (response?.status === 401) return notifyExpiredSession()
+                      if (!response?.ok && response?.status !== 409) setNote('停止失败，请检查连接后重试')
+                      await refetch()
+                    } finally {
+                      setStopping(false)
+                    }
+                  }}
+                >
+                  {stopping ? '正在停止…' : '停止回答'}
+                </button>
               )}
               <button
                 type="submit"

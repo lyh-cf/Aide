@@ -479,7 +479,12 @@ export function openDatabase(home: string): Database.Database {
         BEGIN UPDATE progress SET version=version+1; END;
       PRAGMA user_version=28;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 28)
+    if (db.pragma('user_version', { simple: true }) === 28)
+      db.exec(`
+      ALTER TABLE turns ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version=29;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 29)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

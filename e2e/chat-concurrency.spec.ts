@@ -1,0 +1,113 @@
+import { test, expect, type Page } from '@playwright/test'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { once } from 'node:events'
+import { start, setup } from './fixture.js'
+
+type Message = { role: string; content: unknown }
+
+function chunk(delta: object, finish: string | null) {
+  return 'data: ' + JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'test', choices: [{ index: 0, delta, finish_reason: finish }] }) + '\n\n'
+}
+
+/** 可控模型：后台委托执行会一直挂起直到放行；“长问题”先输出一段再挂起，用来测试停止。 */
+async function controlledModel() {
+  let releaseTask!: () => void
+  const taskGate = new Promise<void>((resolve) => (releaseTask = resolve))
+  const aborted: string[] = []
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    const input = JSON.parse(raw)
+    if (!input.stream) {
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }))
+      return
+    }
+    const messages: Message[] = input.messages
+    const question = String([...messages].reverse().find((m) => m.role === 'user')?.content ?? '')
+    const results = messages.filter((m) => m.role === 'tool').map((m) => String(m.content))
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    if (question.includes('现在执行委托')) {
+      await taskGate
+      res.end(chunk({ role: 'assistant', content: '后台整理完成。' }, 'stop') + 'data: [DONE]\n\n')
+      return
+    }
+    if (question.includes('睡前') && !results.length) {
+      res.end(
+        chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'c0', type: 'function', function: { name: 'create_delegation', arguments: JSON.stringify({ title: '夜间整理', instruction: '整理三条要点', schedule: 'now' }) } }] }, 'tool_calls') +
+          'data: [DONE]\n\n',
+      )
+      return
+    }
+    if (question.includes('长问题')) {
+      res.write(chunk({ role: 'assistant', content: '第一段已经写出。' }, null))
+      res.on('close', () => aborted.push(question))
+      return
+    }
+    res.end(chunk({ role: 'assistant', content: results[0] ?? '在的，随时可以聊。' }, 'stop') + 'data: [DONE]\n\n')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  if (!address || typeof address === 'string') throw Error()
+  return {
+    base: `http://127.0.0.1:${address.port}/v1`,
+    releaseTask,
+    aborted,
+    close: () => (server.closeAllConnections(), server.close()),
+  }
+}
+
+async function boot(page: Page) {
+  const model = await controlledModel()
+  const server = await start('0', { AIDE_MODEL_BASE: model.base })
+  await setup(page, server.address)
+  await page.getByLabel('模型名称').fill('sample')
+  await page.getByLabel('API 密钥').fill('test-secret')
+  await page.getByText('验证并保存').click()
+  await expect(page.getByText('已验证 · sample')).toBeVisible()
+  await page.getByRole('button', { name: '助手', exact: true }).click()
+  return { model, server }
+}
+
+async function send(page: Page, text: string) {
+  await page.getByLabel('输入消息').fill(text)
+  await page.getByRole('button', { name: '发送', exact: true }).click()
+}
+
+test('后台委托执行期间主对话仍可用：可以继续发消息并得到回答，后台结果之后照常出现', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await send(page, '睡前把今天的要点交给你整理')
+    await expect(page.getByText('委托「夜间整理」 · 后台执行')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByText(/已建立并开始在后台执行：夜间整理/)).toBeVisible()
+    await send(page, '在吗')
+    await expect(page.getByText('在的，随时可以聊。')).toBeVisible()
+    app.model.releaseTask()
+    await expect(page.getByText('后台整理完成。')).toBeVisible({ timeout: 10000 })
+  } finally {
+    app.model.releaseTask()
+    await app.server.stop()
+    app.model.close()
+  }
+})
+
+test('回答过程中可以停止：保留已写出的部分并标为未完成，模型请求被中止，输入框恢复可用', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await send(page, '这是一个长问题')
+    await expect(page.getByText('第一段已经写出。')).toBeVisible()
+    await expect(page.getByRole('button', { name: '发送', exact: true })).toBeDisabled()
+    await page.getByRole('button', { name: '停止回答' }).click()
+    await expect(page.getByText('已停止，以下为停止前写出的部分')).toBeVisible()
+    await expect(page.getByText('第一段已经写出。')).toBeVisible()
+    await expect.poll(() => app.model.aborted.length).toBe(1)
+    const turns = (await (await page.request.get(app.server.address + '/api/private/chat')).json()) as { state: string; answer: string }[]
+    expect(turns.at(-1)).toMatchObject({ state: 'interrupted', answer: '第一段已经写出。' })
+    await send(page, '在吗')
+    await expect(page.getByText('在的，随时可以聊。')).toBeVisible()
+  } finally {
+    app.model.releaseTask()
+    await app.server.stop()
+    app.model.close()
+  }
+})

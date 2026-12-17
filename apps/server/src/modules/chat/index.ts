@@ -422,6 +422,7 @@ export function openChat(
     memoryDisabled: boolean,
     tools: ConverseTool[],
     limits: (typeof LIMITS)[keyof typeof LIMITS],
+    signal?: AbortSignal,
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
@@ -443,10 +444,10 @@ export function openChat(
       prompt,
       tools,
       config,
-      signal: AbortSignal.timeout(limits.hardMs),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(limits.hardMs)]) : AbortSignal.timeout(limits.hardMs),
       limits,
       onText: (delta) => {
-        db.prepare('UPDATE turns SET answer=answer||? WHERE id=?').run(delta, id)
+        db.prepare("UPDATE turns SET answer=answer||? WHERE id=? AND state='writing'").run(delta, id)
       },
       onTool: (event) => {
         const existing = activity.find((item) => item.id === event.id)
@@ -741,12 +742,22 @@ export function openChat(
     const index = history.findIndex((t) => t.id === input.id)
     const messages = history
       .slice(0, index)
-      .filter((t) => t.topic === history[index]?.topic && t.state === 'done')
+      .filter((t) => t.topic === history[index]?.topic && t.state !== 'writing')
       .slice(-20)
       .flatMap((t) => [
         { role: 'user' as const, content: t.question },
-        { role: 'assistant' as const, content: t.answer },
+        {
+          role: 'assistant' as const,
+          content:
+            t.state === 'done'
+              ? t.answer
+              : t.answer.trim()
+                ? `${t.answer.trim()}\n（${t.stopped ? '这次回答被用户停止，以上是停止前写出的部分' : '这次回答没有完成，以上是中断前写出的部分'}）`
+                : '（这次回答没有完成）',
+        },
       ])
+    const stop = new AbortController()
+    answering.set(input.id, stop)
     try {
       await respond(
         input.id,
@@ -755,15 +766,31 @@ export function openChat(
         Boolean(history[index]?.memoryDisabled),
         chatTools(input.id, Boolean(history[index]?.memoryDisabled)),
         LIMITS.chat,
+        stop.signal,
       )
       db.prepare(
-        "UPDATE turns SET state=CASE WHEN length(trim(answer))>0 THEN 'done' ELSE 'interrupted' END WHERE id=?",
+        "UPDATE turns SET state=CASE WHEN length(trim(answer))>0 THEN 'done' ELSE 'interrupted' END WHERE id=? AND state='writing'",
       ).run(input.id)
     } catch {
-      db.prepare("UPDATE turns SET state='interrupted' WHERE id=?").run(
+      db.prepare("UPDATE turns SET state='interrupted' WHERE id=? AND state='writing'").run(
         input.id,
       )
+    } finally {
+      answering.delete(input.id)
     }
+  }
+
+  /** 正在进行的对话回答，用于用户点击停止时中止模型请求。 */
+  const answering = new Map<string, AbortController>()
+
+  /** 停止一轮正在写的对话回答：立即标为已停止，保留已写出的部分，并中止模型请求。 */
+  function stop(id: string) {
+    const changed = db
+      .prepare("UPDATE turns SET state='interrupted',stopped=1 WHERE id=? AND state='writing' AND kind='chat'")
+      .run(id).changes
+    if (!changed) return 409
+    answering.get(id)?.abort()
+    return 202
   }
 
   const MAX_ATTEMPTS = 3
@@ -963,6 +990,7 @@ export function openChat(
     runDelegation,
     recoverDelegations,
     controlTask,
+    stop,
     timeline,
     get(id: string) {
       const row = db.prepare('SELECT * FROM turns WHERE id=?').get(id)
@@ -988,7 +1016,7 @@ export function openChat(
       if (
         !db
           .prepare(
-            "UPDATE turns SET state='writing',answer='' WHERE id=? AND state='interrupted'",
+            "UPDATE turns SET state='writing',answer='',stopped=0 WHERE id=? AND state='interrupted'",
           )
           .run(id).changes
       )

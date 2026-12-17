@@ -215,3 +215,28 @@ test('只是看看仓库内容的问题交给模型直接回答，不再被关�
     app.close()
   }
 })
+
+test('停止或中断的那一轮仍进入下一轮的对话上下文，并标明没有答完', async () => {
+  const app = await fixture(() => [{ answer: () => '好的，那个调研先不做了。' }])
+  try {
+    const stopped = randomUUID()
+    app.db
+      .prepare("INSERT INTO turns(id,question,answer,state,kind,topic,created,stopped) VALUES(?,?,?,'interrupted','chat',1,?,1)")
+      .run(stopped, '帮我调研一下开源 Agent 框架', '我来搜集一下最新的公开信息。', Date.now() - 2000)
+    const broken = randomUUID()
+    app.db
+      .prepare("INSERT INTO turns(id,question,answer,state,kind,topic,created) VALUES(?,?,?,'interrupted','chat',1,?)")
+      .run(broken, '再查一下 LangGraph', '', Date.now() - 1000)
+    await app.say('刚才那个先不用了')
+    const messages = app.requests.at(-1)!.messages.slice(1).map((m) => `${m.role}:${String(m.content)}`)
+    expect(messages).toEqual([
+      'user:帮我调研一下开源 Agent 框架',
+      'assistant:我来搜集一下最新的公开信息。\n（这次回答被用户停止，以上是停止前写出的部分）',
+      'user:再查一下 LangGraph',
+      'assistant:（这次回答没有完成）',
+      'user:刚才那个先不用了',
+    ])
+  } finally {
+    app.close()
+  }
+})

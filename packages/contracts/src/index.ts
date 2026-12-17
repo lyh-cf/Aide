@@ -185,6 +185,7 @@ export const Turn = Ask.extend({
   memoryDisabled: z.coerce.boolean().default(false),
   created: z.coerce.number().int().default(0),
   history: HistoryResult.nullable().default(null),
+  stopped: z.coerce.boolean().default(false),
 })
 export const Timeline = z.array(Turn)
 

@@ -17,6 +17,7 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     return c.body(null, 204)
   })
   routes.post('/:id/retry', (c) => c.body(null, chat.retry(c.req.param('id'))))
+  routes.post('/:id/stop', (c) => c.body(null, chat.stop(c.req.param('id'))))
   routes.get('/:id/events', (c) =>
     streamSSE(c, async (stream) => {
       let last = ''
