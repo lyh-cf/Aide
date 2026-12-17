@@ -256,6 +256,12 @@ export const SearchInfo = z.object({
   configured: z.boolean(),
 })
 
+// 可作为岗位方向的英文词；岗位草稿识别公司名时跳过这些词，岗位匹配只把这些词当作方向
+export const jobDirectionWords: ReadonlySet<string> = new Set([
+  'agent', 'agents', 'ai', 'llm', 'ml', 'nlp', 'typescript', 'javascript', 'node', 'python', 'go', 'golang',
+  'rust', 'java', 'kotlin', 'swift', 'backend', 'frontend', 'fullstack', 'infra', 'infrastructure', 'platform',
+  'data', 'security', 'devops', 'sre', 'mobile', 'ios', 'android', 'research', 'runtime', 'compiler', 'database',
+])
 export function normalizeObservationUrl(
   kind: 'jobs' | 'releases',
   raw: string,

@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { Ask, Delegation, DeletionImpact, SchedulePlan, ScheduleState, Terms } from '@aide/contracts'
+import { Ask, Delegation, DeletionImpact, SchedulePlan, ScheduleState, Terms, jobDirectionWords } from '@aide/contracts'
 import { nextRunFor } from '../scheduler/index.js'
 
 export type DraftKind = 'research' | 'jobs' | 'tracking'
@@ -179,10 +179,11 @@ export function openDelegations(db: Database.Database) {
       (/简历/.test(question) &&
         /(筛选|关注|追踪|推荐|匹配).{0,20}(岗位|职位|招聘)/s.test(question))
     if (isJobs) {
+      // 原话中第一个不是岗位方向的英文词视为公司标识，例如“关注 Flexport 的上海岗位”
       const knownCompany =
-        /\b(stripe|anthropic|cloudflare|vercel|figma|linear)\b/i.exec(
-          question,
-        )?.[1]?.toLowerCase() ?? ''
+        (question.match(/[A-Za-z][A-Za-z0-9.-]{2,40}/g) ?? [])
+          .find((word) => !jobDirectionWords.has(word.toLowerCase()))
+          ?.toLowerCase() ?? ''
       return {
         kind: 'jobs',
         reply:

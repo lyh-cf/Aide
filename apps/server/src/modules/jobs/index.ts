@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { JobMatches, JobMatch, JobProfileInput, JobFeedbackInput } from '@aide/contracts'
+import { JobMatches, JobMatch, JobProfileInput, JobFeedbackInput, jobDirectionWords } from '@aide/contracts'
 import type { MaterialService } from '../materials/index.js'
 import type { NotificationService } from '../notifications/index.js'
 import type { ObservationService } from '../observations/index.js'
@@ -66,13 +66,6 @@ const CITIES: [string, string][] = [
   ['远程', 'Remote'],
 ]
 
-// 可作为岗位方向的英文词；公司名等其他词不当作方向，以免滤掉全部岗位
-const DIRECTIONS = new Set([
-  'agent', 'agents', 'ai', 'llm', 'ml', 'nlp', 'typescript', 'javascript', 'node', 'python', 'go', 'golang',
-  'rust', 'java', 'kotlin', 'swift', 'backend', 'frontend', 'fullstack', 'infra', 'infrastructure', 'platform',
-  'data', 'security', 'devops', 'sre', 'mobile', 'ios', 'android', 'research', 'runtime', 'compiler', 'database',
-])
-
 export function openJobs(
   db: Database.Database,
   dependencies: {
@@ -132,7 +125,7 @@ export function openJobs(
     const lower = goal.toLowerCase()
     const cities = CITIES.filter(([zh, en]) => goal.includes(zh) || lower.includes(en.toLowerCase())).flat()
     const directions = [
-      ...new Set((goal.match(/[A-Za-z][A-Za-z0-9+#]{1,30}/g) ?? []).filter((word) => DIRECTIONS.has(word.toLowerCase()))),
+      ...new Set((goal.match(/[A-Za-z][A-Za-z0-9+#]{1,30}/g) ?? []).filter((word) => jobDirectionWords.has(word.toLowerCase()))),
     ].slice(0, 5)
     return configure({ delegation, source, material: resume.id, materialVersion: null, cities, directions })
   }

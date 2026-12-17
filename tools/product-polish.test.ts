@@ -210,6 +210,16 @@ describe('产品打磨与真实模型联通回归', () => {
       ).toBe(true)
       const jobDraft = delegations.list().find((d) => d.origin === jobTurn)!
       expect(jobDraft.terms.deliverable).toContain('岗位')
+      expect(jobDraft.terms.source).toBe('stripe')
+      for (const [question, source] of [
+        ['结合我的简历，帮我持续关注 Flexport 的上海软件工程岗位', 'flexport'],
+        ['帮我持续关注上海的 Agent 岗位，公司是 MongoDB', 'mongodb'],
+        ['结合我的简历，帮我持续关注上海的 AI Agent 岗位', ''],
+      ] as const) {
+        const turn = randomUUID()
+        expect(delegations.propose({ id: turn, question })).toBe(true)
+        expect(delegations.list().find((d) => d.origin === turn)!.terms.source).toBe(source)
+      }
 
       const trackTurn = randomUUID()
       expect(
