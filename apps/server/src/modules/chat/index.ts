@@ -35,6 +35,7 @@ type ChatOptions = {
     body: string
     dedupeKey: string
     action: string
+    onTime?: boolean
   }) => unknown
 }
 
@@ -57,7 +58,7 @@ function planFor(
 ) {
   const timezone = args.timezone ?? 'Asia/Shanghai'
   const base = { purpose: 'agent' as const, timezone, firstBehavior: 'notify' as const }
-  if (args.schedule === 'now') return { ...base, kind: 'at' as const, at: now + 1000 }
+  if (args.schedule === 'now') return { ...base, kind: 'at' as const, at: now + 1000, immediate: true }
   if (args.schedule === 'at') {
     const at = args.at ? Date.parse(args.at) : NaN
     if (!Number.isFinite(at) || at <= now) return 'at 必须是未来的 ISO 8601 时间，并带时区偏移'
@@ -1067,8 +1068,9 @@ export function openChat(
       if (error) return settleFailure(runId, run, error)
       db.transaction(() => {
         db.prepare("UPDATE task_runs SET state='succeeded',finished=?,lastError=NULL WHERE id=?").run(Date.now(), runId)
-        const plan = db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(run.delegation)
-        if (typeof plan === 'string' && SchedulePlan.parse(JSON.parse(plan)).kind === 'at')
+        const stored = db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(run.delegation)
+        const plan = typeof stored === 'string' ? SchedulePlan.parse(JSON.parse(stored)) : null
+        if (plan?.kind === 'at')
           db.prepare("UPDATE delegations SET state='Completed' WHERE id=? AND state='Active'").run(run.delegation)
         const chosen = decision as z.infer<typeof NotifyArgs> | null
         if (!(previous && chosen?.worth_notifying === false))
@@ -1079,6 +1081,8 @@ export function openChat(
             body: chosen?.headline ?? (delivered || answer).replace(/\s+/g, ' ').trim().slice(0, 160),
             dedupeKey: `task:${runId}`,
             action: turn,
+            // 用户指定了执行时刻，就按这个时刻通知
+            onTime: !!plan && !plan.immediate,
           })
       }).immediate()
       return true

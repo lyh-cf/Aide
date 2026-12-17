@@ -289,6 +289,9 @@ export function Notifications() {
                     />
                   </label>
                 </div>
+                <small className="muted-hint">
+                  免打扰期间的结果会等到结束后再送达；你指定了时刻的提醒（例如“今晚 11 点提醒我”）照常按时送达。
+                </small>
                 <button type="submit">保存通知设置</button>
                 {note && (
                   <span role="status" className="inline-feedback ok">

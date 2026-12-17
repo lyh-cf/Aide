@@ -236,6 +236,8 @@ export const SchedulePlan = z
     weekdays: z.array(z.number().int().min(0).max(6)).max(7).nullable().optional(),
     expiresAt: z.number().int().positive().nullable().optional(),
     firstBehavior: z.enum(['baseline', 'notify']).default('baseline'),
+    // 用户要求立即开始，而不是指定了执行时刻
+    immediate: z.boolean().optional(),
   })
   .superRefine((value, context) => {
     if (!validTimeZone(value.timezone))

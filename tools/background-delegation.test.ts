@@ -100,7 +100,7 @@ async function fixture(script: (prompt: string) => Step[]) {
     return id
   }
   return {
-    db, chat, delegations, materials, memory, profile, scheduler, clock, model, searches, origin, account, home,
+    db, chat, delegations, materials, memory, profile, scheduler, clock, model, searches, origin, account, home, notifications,
     close() {
       if (previous === undefined) delete process.env.AIDE_SEARCH_BASE
       else process.env.AIDE_SEARCH_BASE = previous
@@ -344,6 +344,35 @@ const taskRuns = (app: Awaited<ReturnType<typeof fixture>>) =>
   app.db.prepare('SELECT state,attempts,lastError FROM task_runs').all()
 const taskNotices = (app: Awaited<ReturnType<typeof fixture>>) =>
   app.db.prepare("SELECT title FROM notification_queue WHERE kind='task'").pluck().all()
+
+test('用户指定了时刻的提醒在免打扰时段按时送达；立即开始的后台执行仍按免打扰延后', async () => {
+  const app = await fixture(() => [{ answer: () => '该吃药了。' }])
+  try {
+    const local = new Date(Date.now() + 8 * 3600000)
+    const hhmm = (h: number) => String((h + 24) % 24).padStart(2, '0') + ':' + String(local.getUTCMinutes()).padStart(2, '0')
+    expect(app.notifications.configure({ timezone: 'Asia/Shanghai', dndStart: hhmm(local.getUTCHours() - 1), dndEnd: hhmm(local.getUTCHours() + 2), digestMinutes: 0 })).toBe(true)
+    app.delegations.createScheduled(
+      app.origin('3 分钟后提醒我吃药'),
+      terms('吃药提醒', '提醒用户吃药'),
+      { purpose: 'agent', kind: 'at', timezone: 'Asia/Shanghai', at: app.clock.now + 1000, firstBehavior: 'notify' },
+      app.clock.now,
+    )
+    app.delegations.createScheduled(
+      app.origin('睡前交给你整理，明早我看'),
+      terms('夜间整理', '整理今天的要点'),
+      { purpose: 'agent', kind: 'at', timezone: 'Asia/Shanghai', at: app.clock.now + 1000, firstBehavior: 'notify', immediate: true },
+      app.clock.now,
+    )
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    app.notifications.dispatch()
+    const overview = app.notifications.overview()
+    expect(overview.items.map((item) => item.title)).toEqual(['吃药提醒 已完成'])
+    expect(overview.pending).toBe(1)
+  } finally {
+    app.close()
+  }
+})
 
 test('模型暂时失败时有限重试；三次都失败才通知一次失败，不会无限重试', async () => {
   const app = await fixture(() => [{ answer: () => '完成了' }])

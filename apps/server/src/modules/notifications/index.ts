@@ -113,14 +113,17 @@ export function openNotifications(db: Database.Database) {
       important?: boolean
       digestGroup?: string | null
       action?: string | null
+      // 用户指定了时刻的提醒：不受免打扰与摘要合并延后
+      onTime?: boolean
     },
     at = Date.now(),
   ) {
     if (input.important === false) return null
     const prefs = preferences()
     const allowed = nextAllowed(at, prefs)
-    const visibleAt =
-      prefs.digestMinutes > 0
+    const visibleAt = input.onTime
+      ? at
+      : prefs.digestMinutes > 0
         ? Math.max(allowed, at + prefs.digestMinutes * 60000)
         : allowed
     const id = randomUUID()
