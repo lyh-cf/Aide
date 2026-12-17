@@ -165,6 +165,7 @@ export function Chat({
   const [matName, setMatName] = useState('')
   const [matText, setMatText] = useState('')
   const [matSource, setMatSource] = useState('')
+  const [matPurpose, setMatPurpose] = useState('')
   const [matAllowModel, setMatAllowModel] = useState(true)
   const [matBusy, setMatBusy] = useState(false)
   const textarea = useRef<HTMLTextAreaElement>(null)
@@ -923,10 +924,10 @@ export function Chat({
             {materialOpen && (
               <section
                 className="composer-tray"
-                aria-label="在对话中快捷上传简历或资料"
+                aria-label="在对话中快捷上传资料"
               >
                 <div className="composer-tray-head">
-                  <strong>上传简历或背景资料（生成只读版本）</strong>
+                  <strong>上传资料（生成只读版本）</strong>
                   <div className="controls">
                     <label className="quiet btn-sm file-import-btn">
                       选择文本/Markdown
@@ -967,7 +968,15 @@ export function Chat({
                     <input
                       value={matName}
                       onChange={(e) => setMatName(e.target.value)}
-                      placeholder="例如：个人简历"
+                      placeholder="例如：项目笔记"
+                    />
+                  </label>
+                  <label>
+                    用途
+                    <input
+                      value={matPurpose}
+                      onChange={(e) => setMatPurpose(e.target.value)}
+                      placeholder="例如：了解我的技术背景"
                     />
                   </label>
                   <label className="checkbox-inline" style={{ alignSelf: 'end' }}>
@@ -976,7 +985,7 @@ export function Chat({
                       checked={matAllowModel}
                       onChange={(e) => setMatAllowModel(e.target.checked)}
                     />
-                    <span>允许已验证模型读取（公开招聘源绝不接收简历）</span>
+                    <span>允许已验证模型读取</span>
                   </label>
                 </div>
                 <textarea
@@ -984,13 +993,13 @@ export function Chat({
                   rows={2}
                   value={matText}
                   onChange={(e) => setMatText(e.target.value)}
-                  placeholder="粘贴或选择本地简历与技术背景…"
+                  placeholder="粘贴或选择本地资料…"
                 />
                 <div className="controls">
                   <button
                     type="button"
                     className="btn-sm"
-                    disabled={matBusy || !matName.trim() || !matText.trim()}
+                    disabled={matBusy || !matName.trim() || !matPurpose.trim() || !matText.trim()}
                     onClick={async () => {
                       if (matBusy) return
                       setMatBusy(true)
@@ -1001,7 +1010,7 @@ export function Chat({
                           name: matName.trim(),
                           text: matText,
                           source: matSource.trim() || '对话快捷导入',
-                          purpose: '求职与个人背景',
+                          purpose: matPurpose.trim(),
                           allowModel: matAllowModel,
                         }),
                       }).catch(() => null)
@@ -1013,10 +1022,11 @@ export function Chat({
                       }
                       const savedName = matName.trim()
                       setMatName('')
+                      setMatPurpose('')
                       setMatText('')
                       setMatSource('')
                       setMaterialOpen(false)
-                      setNote(`已保存资料「${savedName}」，可直接让我结合简历筛选岗位`)
+                      setNote(`已保存资料「${savedName}」，对话和委托中可以让我参考它`)
                       await Promise.all([
                         client.invalidateQueries({ queryKey: ['materials'] }),
                         references.refetch(),
@@ -1060,7 +1070,7 @@ export function Chat({
                   ? '针对所引对象或历史决定提问…'
                   : temporary
                     ? '无痕交流：不会记入个人记忆…'
-                    : '发消息，或直接交代源码研究、岗位筛选与持续追踪…'
+                    : '发消息，或交代一件要在后台完成的事…'
               }
             />
 
@@ -1090,7 +1100,7 @@ export function Chat({
                   'quiet composer-pill' + (materialOpen ? ' active' : '')
                 }
                 onClick={() => setMaterialOpen((v) => !v)}
-                title="上传简历或个人背景资料"
+                title="上传资料"
               >
                 <svg
                   width="14"

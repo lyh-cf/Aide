@@ -184,6 +184,8 @@ test('工作台体验：未连接引导、快捷键发送与换行、Markdown �
       })
     await expect(page.getByLabel('资料名称')).toHaveValue('resume-sample')
     await expect(page.getByLabel('来源')).toHaveValue('resume-sample.md')
+    await expect(page.getByLabel('用途')).toHaveValue('')
+    await page.getByLabel('用途').fill('了解我的技术背景')
     await page.getByRole('button', { name: '保存个人资料' }).click()
     await expect(page.getByText('已保存个人资料新版本')).toBeVisible()
     await expect(page.getByLabel('资料名称')).toHaveValue('')

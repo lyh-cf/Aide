@@ -112,7 +112,7 @@ export function Materials() {
           <div>
             <h2>个人资料版本</h2>
             <span className="card-desc">
-              上传或粘贴简历与技术背景，每次更新生成只读不可变版本。勾选允许模型处理后仅可被当前已验证模型读取，绝不会发送给公开抓取源。
+              保存你希望助手了解的资料，例如简历、项目背景、笔记或偏好说明。每次更新生成只读版本；只有勾选允许模型处理的资料，助手才能读取，并且只按你填写的用途使用。
             </span>
           </div>
           <label className="quiet file-import-btn">
@@ -138,9 +138,6 @@ export function Materials() {
                 if (!name.trim()) {
                   setName(file.name.replace(/\.[^.]+$/, ''))
                 }
-                if (!purpose.trim()) {
-                  setPurpose('求职匹配')
-                }
                 setFeedback({
                   kind: 'ok',
                   text: `已载入文件 ${file.name}，核对后点击「保存个人资料」生效`,
@@ -160,7 +157,7 @@ export function Materials() {
               maxLength={120}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="如：个人简历"
+              placeholder="如：个人简历、项目笔记"
             />
           </label>
           <label>
@@ -182,7 +179,7 @@ export function Materials() {
               maxLength={200}
               value={purpose}
               onChange={(e) => setPurpose(e.target.value)}
-              placeholder="如：求职匹配"
+              placeholder="如：了解我的技术背景"
             />
           </label>
         </div>
@@ -196,7 +193,7 @@ export function Materials() {
             className="bordered-textarea"
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder="粘贴脱敏简历、项目经历或背景说明…"
+            placeholder="粘贴资料正文…"
           />
         </label>
 

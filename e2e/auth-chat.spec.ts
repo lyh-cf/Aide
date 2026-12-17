@@ -68,6 +68,20 @@ async function withMockChat(
   return { calls: () => calls, close, address: server.address }
 }
 
+/** 在用户发起提交之前固定会话轮询的返回，确保会话失效由这次提交发现，而不是被 2 秒轮询抢先切回登录页。 */
+async function freezeSession(page: import('@playwright/test').Page, address: string) {
+  const snapshot = await (await page.request.get(address + '/api/session')).text()
+  let frozen = true
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url().includes('/api/private/')) frozen = false
+  })
+  await page.route('**/api/session', (route) =>
+    frozen
+      ? route.fulfill({ status: 200, contentType: 'application/json', body: snapshot })
+      : route.continue(),
+  )
+}
+
 test('全空白密码在前端被拒绝且不初始化账户', async ({ page }) => {
   const server = await start()
   try {
@@ -118,6 +132,7 @@ test('聊天中会话失效后回到登录页并明确提示', async ({ page }) 
   const server = await start()
   try {
     await setup(page, server.address)
+    await freezeSession(page, server.address)
     await page.getByRole('button', { name: '助手', exact: true }).click()
     await page.getByLabel('输入消息').waitFor()
     const cookie = (await page.context().cookies(server.address)).find(
@@ -148,6 +163,7 @@ test('设置页会话失效后不再误报密码错误', async ({ page }) => {
   const server = await start()
   try {
     await setup(page, server.address)
+    await freezeSession(page, server.address)
     const cookie = (await page.context().cookies(server.address)).find(
       (item) => item.name === 'aide',
     )!
@@ -174,6 +190,7 @@ test('资料面板会话失效也回到登录页并提示过期', async ({ page 
   const server = await start()
   try {
     await setup(page, server.address)
+    await freezeSession(page, server.address)
     const cookie = (await page.context().cookies(server.address)).find(
       (item) => item.name === 'aide',
     )!

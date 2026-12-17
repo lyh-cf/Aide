@@ -225,9 +225,10 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     // 5. 场景 A：直接在对话输入框点击「+ 资料」导入简历，并用自然语言发起持续岗位筛选委托
     await page.getByRole('button', { name: '资料', exact: true }).click()
     const tray = page.getByRole('region', {
-      name: '在对话中快捷上传简历或资料',
+      name: '在对话中快捷上传资料',
     })
     await tray.getByLabel('资料名称').fill('个人脱敏简历')
+    await tray.getByLabel('用途').fill('求职匹配')
     await tray
       .locator('textarea')
       .fill('熟悉 TypeScript、SQLite 与自托管 AI Agent Runtime 架构（上海）')
