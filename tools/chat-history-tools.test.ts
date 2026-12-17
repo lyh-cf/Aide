@@ -295,6 +295,20 @@ test('明确要求记住时作用范围必填：模型没给范围就让它补�
   }
 })
 
+test('系统提示中的每条记忆带记下的日期，模型能据此换算记忆里的“上个月”这类相对时间', async () => {
+  const app = await fixture(() => [{ answer: () => '好的' }])
+  try {
+    const id = app.memory.consider({ text: '上个月刚搬到北京', quote: '我以后长期住在北京，上个月刚搬过来', source: 'user', scope: 'global' }).memory!.id
+    const recorded = Date.UTC(2026, 7, 19, 4)
+    app.db.prepare('UPDATE memories SET validFrom=?, created=? WHERE id=?').run(recorded, recorded, id)
+    await app.say('我搬到北京多久了')
+    const system = String(app.requests.at(-1)!.messages[0]!.content)
+    expect(system).toContain(`id=${id}｜长期｜记于 2026-08-19｜上个月刚搬到北京`)
+  } finally {
+    app.close()
+  }
+})
+
 test('对话中更正已有记忆：remember 带 replaces 时旧记忆标为已取代并保留历史，新记忆记下来源；目标无效或原话不符时不写入', async () => {
   let oldId = ''
   const app = await fixture((q) =>

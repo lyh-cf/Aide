@@ -313,7 +313,7 @@ function systemPrompt(input: {
         input.instructions
       : '',
     input.memories.length
-      ? '## 有效的个人记忆（仅作背景，不覆盖当前明确要求）\n' +
+      ? '## 有效的个人记忆（仅作背景，不覆盖当前明确要求；“记于”是记下这条的日期，记忆里的“上个月”“下周”等相对时间按那天换算）\n' +
         input.memories.map((item) => `- ${item}`).join('\n')
       : '',
   ]
@@ -475,7 +475,10 @@ export function openChat(
         name: profile?.name?.trim() || 'Aide',
         nickname: profile?.nickname?.trim() || '',
         instructions: profile?.instructions?.trim() || '',
-        memories: recalled.map((item) => `id=${item.id}｜${item.scope === 'global' ? '长期' : item.scope === 'delegation' ? '委托' : '当前交流'}｜${item.text}`),
+        memories: recalled.map(
+          (item) =>
+            `id=${item.id}｜${item.scope === 'global' ? '长期' : item.scope === 'delegation' ? '委托' : '当前交流'}｜记于 ${new Date(item.validFrom).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })}｜${item.text}`,
+        ),
         tools: tools.map((tool) => tool.name),
         now: Date.now(),
         // 只有后台执行使用 task 限额
