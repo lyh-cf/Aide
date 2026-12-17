@@ -361,6 +361,19 @@ test('已遗忘的事实不再被建议记住', async () => {
   }
 })
 
+test('建立后台委托需要用户要求或同意：用户只是说起自己的事时先提议，同意后只建立提议的那一项', async () => {
+  const app = await fixture(() => [{ answer: () => '好的' }])
+  try {
+    await app.say('我每周一都要整理上周的新闻，挺费时间的')
+    const system = String(app.requests.at(-1)!.messages[0]!.content)
+    expect(system).toContain('用户只是说起自己在做的事或遇到的麻烦、没有要你接手时，先在回答里提议')
+    expect(system).toContain('只建立用户同意的那一项')
+    expect(system).not.toContain('“每天/每周/每隔一段时间”“到某个时间提醒我”时直接创建')
+  } finally {
+    app.close()
+  }
+})
+
 test('系统提示中的每条记忆带记下的日期，模型能据此换算记忆里的“上个月”这类相对时间', async () => {
   const app = await fixture(() => [{ answer: () => '好的' }])
   try {
