@@ -131,14 +131,16 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
             ? '正在停止未来'
             : item.state === 'Paused'
               ? '已暂停'
-              : item.state === 'Cancelled'
+              : item.state === 'Completed'
+                ? '已完成'
+                : item.state === 'Cancelled'
                 ? '已取消'
                 : item.futureStopped
                   ? '约定已生效 · 仅未来已停止'
                   : '约定已生效'
 
   const statusTone =
-    item.state === 'Cancelled'
+    item.state === 'Cancelled' || item.state === 'Completed'
       ? 'badge-muted'
       : item.state === 'Paused' || item.control
         ? 'badge-warn'
@@ -783,6 +785,7 @@ function workLabel(item: typeof Delegation._output) {
   if (item.control) return '处理操作中'
   if (item.state === 'Draft') return '草稿'
   if (item.state === 'Cancelled') return '已取消'
+  if (item.state === 'Completed') return '已完成'
   if (item.pending) return '待确认修订'
   if (item.state === 'Paused') return '已暂停'
   switch (item.runState) {
@@ -823,7 +826,7 @@ export function DelegationList({
     if (filter === 'active') return item.state === 'Active'
     if (filter === 'draft') return item.state === 'Draft'
     if (filter === 'inactive')
-      return item.state === 'Paused' || item.state === 'Cancelled'
+      return item.state === 'Paused' || item.state === 'Cancelled' || item.state === 'Completed'
     return true
   })
 
@@ -864,7 +867,7 @@ export function DelegationList({
                   ],
                   [
                     'inactive',
-                    `已暂停或取消 (${items.filter((d) => d.state === 'Paused' || d.state === 'Cancelled').length})`,
+                    `已暂停、取消或完成 (${items.filter((d) => d.state === 'Paused' || d.state === 'Cancelled' || d.state === 'Completed').length})`,
                   ],
                 ] as const
               ).map(([key, label]) => (

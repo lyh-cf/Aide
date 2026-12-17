@@ -194,41 +194,46 @@ function changedFields(before: Item, after: Item) {
   )
 }
 
+/** 只访问公网主机，逐跳校验重定向目标；失败时抛出可读原因。 */
+async function guardedFetch(raw: string, accept: string, lookup: HostLookup) {
+  const allowLocal = allowLocalSources()
+  let current = publicSourceUrl(raw, allowLocal)
+  for (let redirects = 0; ; redirects++) {
+    await assertPublicHost(current, lookup, allowLocal)
+    const response = await fetch(current, {
+      headers: { accept, 'user-agent': 'Aide-Personal-Agent/1.0' },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10000),
+    })
+    if (response.status < 300 || response.status >= 400)
+      return { response, url: current.toString() }
+    const location = response.headers.get('location')
+    if (response.body) await response.body.cancel().catch(() => {})
+    if (!location) throw new Error('来源重定向缺少目标地址')
+    if (redirects >= MAX_REDIRECTS) throw new Error('来源重定向次数过多')
+    let next: URL
+    try {
+      next = new URL(location, current)
+    } catch {
+      throw new Error('来源重定向地址无效')
+    }
+    current = publicSourceUrl(next.toString(), allowLocal)
+  }
+}
+
+const defaultLookup: HostLookup = (hostname) =>
+  dnsLookup(hostname, { all: true, verbatim: true })
+
 export async function fetchPublicSource(
   source: Parameters<Fetcher>[0],
   dependencies: { lookup?: HostLookup } = {},
 ): Promise<FetchResult> {
-  const allowLocal = allowLocalSources()
-  const lookup: HostLookup =
-    dependencies.lookup ??
-    ((hostname) => dnsLookup(hostname, { all: true, verbatim: true }))
   try {
-    let current = publicSourceUrl(source.url, allowLocal)
-    let response: Awaited<ReturnType<typeof fetch>> | null = null
-    for (let redirects = 0; ; redirects++) {
-      await assertPublicHost(current, lookup, allowLocal)
-      response = await fetch(current, {
-        headers: {
-          accept: 'application/vnd.github+json, application/json',
-          'user-agent': 'Aide-Personal-Agent/1.0',
-        },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(10000),
-      })
-      if (response.status < 300 || response.status >= 400) break
-      const location = response.headers.get('location')
-      if (response.body) await response.body.cancel().catch(() => {})
-      if (!location) return { state: 'failed', error: '来源重定向缺少目标地址' }
-      if (redirects >= MAX_REDIRECTS)
-        return { state: 'failed', error: '来源重定向次数过多' }
-      let next: URL
-      try {
-        next = new URL(location, current)
-      } catch {
-        return { state: 'failed', error: '来源重定向地址无效' }
-      }
-      current = publicSourceUrl(next.toString(), allowLocal)
-    }
+    const { response } = await guardedFetch(
+      source.url,
+      'application/vnd.github+json, application/json',
+      dependencies.lookup ?? defaultLookup,
+    )
     if (!response.ok)
       return { state: 'failed', error: `来源返回 HTTP ${response.status}` }
     const data = (await response.json().catch(() => null)) as any
@@ -302,6 +307,42 @@ export async function fetchPublicSource(
       error: error instanceof Error ? error.message : '来源请求失败',
     }
   }
+}
+
+/** 读取一个公开网页的正文文本，响应体最多读取 2 MiB。 */
+export async function fetchPublicPage(
+  raw: string,
+  dependencies: { lookup?: HostLookup } = {},
+) {
+  const { response, url } = await guardedFetch(
+    raw,
+    'text/html, text/plain, application/json;q=0.9, */*;q=0.5',
+    dependencies.lookup ?? defaultLookup,
+  )
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`网页返回 HTTP ${response.status}`)
+  }
+  const type = response.headers.get('content-type') ?? ''
+  if (!/text\/|json|xml/.test(type)) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error('不是可读取的文本网页')
+  }
+  const reader = response.body?.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  while (reader) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    chunks.push(value)
+    if (size > 2 * 1024 * 1024) {
+      await reader.cancel().catch(() => {})
+      break
+    }
+  }
+  const body = new TextDecoder().decode(Buffer.concat(chunks))
+  return { url, html: /html/.test(type), body }
 }
 
 export function openObservations(

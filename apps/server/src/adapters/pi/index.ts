@@ -149,3 +149,4 @@ export async function investigate(task: ResearchTask) {
   )
   return answer.trim()
 }
+export { converse, type ConverseTool } from './converse.js'

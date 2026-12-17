@@ -24,6 +24,8 @@ function excluded(name: string) {
   return (
     name === 'model.secret' ||
     name.startsWith('model.secret.') ||
+    name === 'search.secret' ||
+    name.startsWith('search.secret.') ||
     name.endsWith('.sqlite-wal') ||
     name.endsWith('.sqlite-shm')
   )
@@ -123,7 +125,7 @@ export function createBackup(db: Database.Database, home: string, target: string
       digest: digest(database),
     },
     files,
-    excluded: ['model.secret', 'model.secret.*', 'aide.sqlite-wal', 'aide.sqlite-shm', 'cache'],
+    excluded: ['model.secret', 'model.secret.*', 'search.secret', 'aide.sqlite-wal', 'aide.sqlite-shm', 'cache'],
   }
   writeFileSync(join(target, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', {
     mode: 0o600,

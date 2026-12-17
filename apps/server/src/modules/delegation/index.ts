@@ -30,7 +30,8 @@ export function openDelegations(db: Database.Database) {
     db
       .prepare(
         `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,r.control AS control,
-          COALESCE(r.state,(SELECT r2.state FROM runs r2 WHERE r2.delegation=d.id AND r2.revision=d.revision ORDER BY r2.rowid DESC LIMIT 1)) AS runState,
+          COALESCE(r.state,(SELECT r2.state FROM runs r2 WHERE r2.delegation=d.id AND r2.revision=d.revision ORDER BY r2.rowid DESC LIMIT 1),
+            (SELECT CASE t.state WHEN 'retry' THEN 'retry_scheduled' ELSE t.state END FROM task_runs t WHERE t.delegation=d.id ORDER BY t.rowid DESC LIMIT 1)) AS runState,
           CASE WHEN s.status='future_stopped' THEN 1 ELSE 0 END AS futureStopped,
           s.status AS scheduleStatus,s.plan AS schedulePlan,s.nextRun AS scheduleNextRun,
           s.lastRun AS scheduleLastRun,s.missed AS scheduleMissed
@@ -216,7 +217,7 @@ export function openDelegations(db: Database.Database) {
   }
   const propose = db.transaction((input: typeof Ask._output) => {
     const change =
-      /(修改|改成|改为|暂停|取消|调整|停掉|删除)/.test(input.question) &&
+      /(修改|改成|改为|调整)/.test(input.question) &&
       /(研究|委托|预算|任务|它|那个)/.test(input.question)
     if (change && list().length) {
       db.prepare(
@@ -290,6 +291,26 @@ export function openDelegations(db: Database.Database) {
     ).run(randomUUID(), id, Date.now())
     return 204
   })
+  /** 对话中直接生效的定时委托：约定、计划一并提交，不创建研究 Run，用户可随时取消。 */
+  const createScheduled = db.transaction(
+    (origin: string, terms: typeof Terms._output, plan: typeof SchedulePlan._output, at: number) => {
+      const nextRun = nextRunFor(plan, at, false)
+      if (nextRun === null) return null
+      const id = randomUUID()
+      const body = JSON.stringify(terms)
+      const inserted = db
+        .prepare(
+          "INSERT OR IGNORE INTO delegations(id,origin,state,terms,revision) VALUES(?,?,'Active',?,1)",
+        )
+        .run(id, origin, body)
+      if (!inserted.changes) return null
+      db.prepare('INSERT INTO agreements VALUES(?,1,?,?)').run(id, body, at)
+      db.prepare(
+        "INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed) VALUES(?,1,'active',?,?,NULL,0)",
+      ).run(id, JSON.stringify(plan), nextRun)
+      return { id, nextRun }
+    },
+  )
   function proposeRevision(id: string, terms: typeof Terms._output) {
     return db.transaction(() => {
       const task = db
@@ -656,6 +677,12 @@ export function openDelegations(db: Database.Database) {
       plan?: typeof SchedulePlan._output,
     ) => confirm.immediate(id, terms, plan),
     propose: (input: typeof Ask._output) => propose.immediate(input),
+    createScheduled: (
+      origin: string,
+      terms: typeof Terms._output,
+      plan: typeof SchedulePlan._output,
+      at = Date.now(),
+    ) => createScheduled.immediate(origin, terms, plan, at),
   }
 }
 export type DelegationService = ReturnType<typeof openDelegations>

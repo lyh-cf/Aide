@@ -214,7 +214,9 @@ const server = createServer(async (req, res) => {
     )
     return
   }
-  const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+  const hasTools =
+    Array.isArray(body.tools) &&
+    body.tools.some((t) => t.function?.name === 'read_source')
   if (hasTools) {
     const toolResults = (body.messages || []).filter((m) => m.role === 'tool')
     const nextFile = ['package-lock.json', 'main.ts', 'sdk.ts'][toolResults.length]

@@ -8,6 +8,7 @@ import {
   Session,
   Profile,
   ModelInfo,
+  SearchInfo,
   normalizeModelBase,
 } from '@aide/contracts'
 import { Materials } from './Materials.js'
@@ -386,6 +387,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
                   {(
                     [
                       ['settings-model', '连接模型'],
+                      ['settings-search', '联网搜索'],
                       ['settings-profile', '助手身份'],
                       ['settings-materials', '个人资料'],
                       ['settings-memories', '记忆'],
@@ -425,6 +427,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
                   onLogout={() => void handleLogout()}
                 />
               </div>
+              <SearchSettings />
               <div id="settings-materials">
                 <Materials />
               </div>
@@ -880,6 +883,96 @@ function ModelSettings() {
       <div className="form-actions">
         <button type="submit" disabled={busy}>
           {busy ? '正在验证…' : '验证并保存'}
+        </button>
+      </div>
+    </form>
+  )
+}
+
+function SearchSettings() {
+  const { data, refetch } = useQuery({
+    queryKey: ['search'],
+    queryFn: async () =>
+      SearchInfo.parse(await (await fetch('/api/private/search')).json()),
+  })
+  const [key, setKey] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState<{
+    kind: 'ok' | 'error'
+    text: string
+  } | null>(null)
+  return (
+    <form
+      id="settings-search"
+      className="settings-card"
+      onSubmit={async (e) => {
+        e.preventDefault()
+        if (busy || !key.trim()) return
+        setBusy(true)
+        setFeedback(null)
+        const response = await fetch('/api/private/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key.trim() }),
+        }).catch(() => null)
+        setBusy(false)
+        if (response?.status === 204) {
+          setKey('')
+          setFeedback({ kind: 'ok', text: '已验证并保存，助手现在可以联网搜索' })
+          await refetch()
+        } else
+          setFeedback({
+            kind: 'error',
+            text:
+              response?.status === 403
+                ? '密钥无效，请检查后重试'
+                : response?.status === 400
+                  ? '密钥格式不正确'
+                  : '无法连接搜索服务，请稍后重试',
+          })
+      }}
+    >
+      <div className="card-header-row">
+        <h2>联网搜索</h2>
+        <strong
+          className={
+            data?.configured
+              ? 'status-badge badge-ok'
+              : 'status-badge badge-muted'
+          }
+        >
+          {data?.configured ? '已启用 · Tavily' : '尚未配置'}
+        </strong>
+      </div>
+      <label>
+        Tavily 搜索密钥
+        <input
+          type="password"
+          autoComplete="off"
+          value={key}
+          disabled={busy}
+          onChange={(e) => {
+            setKey(e.target.value)
+            setFeedback(null)
+          }}
+          placeholder={data?.configured ? '已保存，填写新密钥可替换' : 'tvly-…'}
+        />
+      </label>
+      <span className="card-desc">
+        对话和定时任务需要最新信息时，助手会把它生成的检索词发送给 Tavily。免费额度约每月
+        1000 次，可在 app.tavily.com 申请。
+      </span>
+      {feedback && (
+        <div
+          role={feedback.kind === 'error' ? 'alert' : 'status'}
+          className={'inline-feedback ' + feedback.kind}
+        >
+          {feedback.text}
+        </div>
+      )}
+      <div className="form-actions">
+        <button type="submit" disabled={busy || !key.trim()}>
+          {busy ? '正在验证…' : '保存搜索密钥'}
         </button>
       </div>
     </form>

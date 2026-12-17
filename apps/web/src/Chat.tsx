@@ -193,6 +193,14 @@ export function Chat({
     if (origin && data) focusElement(origin)
   }, [origin, !!data])
 
+  // 后台委托开始或结束时，把它写入的结果拉进时间线
+  const runSignature = (agreements.data ?? [])
+    .map((d) => `${d.id}:${d.state}:${d.runState ?? ''}`)
+    .join('|')
+  useEffect(() => {
+    if (runSignature) void refetch()
+  }, [runSignature])
+
   useEffect(() => {
     if (historyMode) void references.refetch()
   }, [historyMode])
@@ -661,15 +669,33 @@ export function Chat({
                       </small>
                     )}
                   </div>
-                  <div className="question">{t.question}</div>
+                  {t.kind === 'task' ? (
+                    <small className="turn-tag">{t.question} · 后台执行</small>
+                  ) : (
+                    <div className="question">{t.question}</div>
+                  )}
                 </div>
 
-                {(t.answer || t.state === 'writing' || t.history) && (
+                {(t.answer || t.state === 'writing' || t.history || t.activity.length > 0) && (
                   <div className="turn-assistant-row">
                     <span className="assistant-mini-avatar" aria-hidden="true">
                       {profile?.avatar ?? '🌿'}
                     </span>
                     <div className="assistant-bubble">
+                      {t.activity.length > 0 && (
+                        <ul className="tool-activity" aria-label="工具调用">
+                          {t.activity.map((item, index) => (
+                            <li key={index} className={'tool-chip ' + item.status}>
+                              {item.status === 'running'
+                                ? '⏳ '
+                                : item.status === 'error'
+                                  ? '⚠️ '
+                                  : '✓ '}
+                              {item.label}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                       {t.state === 'writing' ? (
                         <div className="streaming-text">{t.answer}</div>
                       ) : t.answer ? (

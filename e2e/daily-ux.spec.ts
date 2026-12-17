@@ -53,7 +53,11 @@ test('多轮检索显示命中内容，引用可见，新话题不会继续发�
     await input.press('Enter')
     await expect(articles.nth(4)).toBeVisible()
     await expect.poll(() => provider.requests.length).toBe(5)
-    expect(JSON.parse(provider.requests.at(-1)!).messages).toEqual([
+    expect(
+      JSON.parse(provider.requests.at(-1)!).messages.filter(
+        (m: { role: string }) => m.role !== 'system',
+      ),
+    ).toEqual([
       { role: 'user', content: '下周如何安排' },
     ])
   } finally {

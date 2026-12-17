@@ -6,10 +6,12 @@ import { openMemory } from './modules/memory/index.js'
 import { openHistory } from './modules/history/index.js'
 import { openScheduler } from './modules/scheduler/index.js'
 import { openNotifications } from './modules/notifications/index.js'
-import { openObservations } from './modules/observations/index.js'
+import { openObservations, fetchPublicPage } from './modules/observations/index.js'
 import { openJobs } from './modules/jobs/index.js'
 import { openTracking } from './modules/tracking/index.js'
 import { openDiagnostics } from './modules/diagnostics/index.js'
+import { openSearch } from './modules/search/index.js'
+import { searchRoutes } from './routes/search.js'
 import { resourceRoutes } from './routes/resources.js'
 import { materialRoutes } from './routes/materials.js'
 import { memoryRoutes } from './routes/memory.js'
@@ -129,7 +131,6 @@ scheduler.register('track', async (delegation, at) => {
   tracking.handlePending(delegation, at)
   return true
 })
-void scheduler.startup().catch(() => console.error('调度启动失败'))
 const notificationTimer = setInterval(() => {
   try {
     notifications.dispatch()
@@ -165,15 +166,33 @@ app.route('/api/private/jobs', jobRoutes(jobs))
 app.route('/api/private/tracking', trackingRoutes(tracking))
 app.route('/api/private/diagnostics', diagnosticsRoutes(diagnostics))
 app.route('/api/private/notifications', notificationRoutes(notifications))
-app.route(
-  '/api/private/chat',
-  chatRoutes(
-    openChat(db, account.model, delegations, memory, history, () =>
-      account.profile(),
-    ),
-    account.valid,
-  ),
+const search = openSearch(home)
+app.route('/api/private/search', searchRoutes(search))
+const chat = openChat(
+  db,
+  account.model,
+  delegations,
+  memory,
+  history,
+  () => account.profile(),
+  {
+    search,
+    fetchPage: (url) => fetchPublicPage(url),
+    control: (delegation, action) => research.control(delegation, action),
+    materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id) },
+    notify: (input) => notifications.enqueue(input),
+  },
 )
+scheduler.register('agent', (delegation, at) => chat.runDelegation(delegation, at))
+app.route('/api/private/chat', chatRoutes(chat, account.valid))
+// 所有处理器注册完成后再启动调度，避免首轮扫描时处理器尚未就绪
+void scheduler.startup().catch(() => console.error('调度启动失败'))
+void chat.recoverDelegations().catch(() => console.error('委托恢复失败'))
+const recoveryTimer = setInterval(
+  () => void chat.recoverDelegations().catch(() => console.error('委托恢复失败')),
+  5000,
+)
+recoveryTimer.unref()
 app.get('/api/private/delegations', (c) => c.json(delegations.list()))
 app.post('/api/private/delegations/:id/confirm', async (c) => {
   const raw = await c.req.json().catch(() => null)

@@ -1,0 +1,276 @@
+import { test, expect } from 'vitest'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { openDatabase } from '../apps/server/src/database.js'
+import { openAccount } from '../apps/server/src/modules/account/index.js'
+import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
+import { openChat } from '../apps/server/src/modules/chat/index.js'
+import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
+import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
+import { openSearch } from '../apps/server/src/modules/search/index.js'
+import { openMaterials } from '../apps/server/src/modules/materials/index.js'
+
+type Step = { tool: string; args: object } | { answer: (results: string[]) => string }
+
+async function listen(handler: Parameters<typeof createServer>[1]) {
+  const server = createServer(handler)
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') throw Error()
+  return { origin: 'http://127.0.0.1:' + addr.port, server }
+}
+
+/** 可控模型：按工具结果数量依次走脚本中的步骤。 */
+async function scriptedModel(script: (prompt: string) => Step[]) {
+  const requests: { tools: string[]; messages: { role: string; content: unknown }[] }[] = []
+  const control = { failures: 0, gate: Promise.resolve() as Promise<unknown> }
+  const model = await listen(async (req, res) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    const input = JSON.parse(raw)
+    await control.gate
+    if (control.failures > 0) {
+      control.failures--
+      res.writeHead(503)
+      res.end('unavailable')
+      return
+    }
+    requests.push({ tools: (input.tools ?? []).map((t: any) => t.function.name), messages: input.messages })
+    const results = input.messages.filter((m: { role: string }) => m.role === 'tool').map((m: { content: string }) => String(m.content))
+    const prompt = String([...input.messages].reverse().find((m: { role: string }) => m.role === 'user')?.content ?? '')
+    const step = script(prompt)[results.length]!
+    const delta =
+      'tool' in step
+        ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c' + results.length, type: 'function', function: { name: step.tool, arguments: JSON.stringify(step.args) } }] }
+        : { role: 'assistant', content: step.answer(results) }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'tool' in step ? 'tool_calls' : 'stop' }] }) + '\n\ndata: [DONE]\n\n')
+  })
+  return { ...model, requests, control }
+}
+
+async function fixture(script: (prompt: string) => Step[]) {
+  const model = await scriptedModel(script)
+  const searches: any[] = []
+  const tavily = await listen(async (req, res) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    searches.push(JSON.parse(raw))
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ results: [{ title: '公开结果', url: 'https://news.example/item', content: '摘要' }] }))
+  })
+  const home = mkdtempSync(join(tmpdir(), 'aide-background-'))
+  const previous = process.env.AIDE_SEARCH_BASE
+  process.env.AIDE_SEARCH_BASE = tavily.origin
+  const db = openDatabase(home)
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.origin + '/v1', model: 'sample', key: 'sk-test' }), { mode: 0o600 })
+  writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: 'tvly-test-key' }), { mode: 0o600 })
+  const account = openAccount(home, db)
+  const delegations = openDelegations(db)
+  const notifications = openNotifications(db)
+  const materials = openMaterials(db, home)
+  const chat = openChat(db, account.model, delegations, undefined, undefined, undefined, {
+    search: openSearch(home),
+    materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id) },
+    notify: (input) => notifications.enqueue(input),
+  })
+  const clock = { now: Date.parse('2026-12-17T00:30:00Z') }
+  const scheduler = openScheduler(db, { clock: () => clock.now })
+  scheduler.register('agent', (delegation, at) => chat.runDelegation(delegation, at))
+  function origin(question: string) {
+    const id = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(id, question, clock.now)
+    return id
+  }
+  return {
+    db, chat, delegations, materials, scheduler, clock, model, searches, origin,
+    close() {
+      if (previous === undefined) delete process.env.AIDE_SEARCH_BASE
+      else process.env.AIDE_SEARCH_BASE = previous
+      db.close()
+      rmSync(home, { recursive: true, force: true })
+      model.server.close()
+      tavily.server.close()
+    },
+  }
+}
+
+const terms = (goal: string, deliverable: string) => ({
+  goal,
+  source: '联网搜索与已授权资料',
+  budget: 0,
+  deliverable,
+  acceptance: '附原始链接',
+  stop: '取消时停止',
+})
+
+test('每天执行的委托：到点触发一次，结果写入时间线并只通知一次；取消后不再执行', async () => {
+  const app = await fixture(() => [
+    { tool: 'web_search', args: { query: 'AI news poteto', topic: 'news', time_range: 'day' } },
+    { answer: (r) => '今日要点：' + (r[0]!.match(/https:\/\/news\.example\/\S+/)?.[0] ?? '无') },
+  ])
+  try {
+    const created = app.delegations.createScheduled(
+      app.origin('每天早上推送 AI 圈新事'),
+      terms('AI 圈早报', '汇总 AI 圈新闻，重点关注 @poteto'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    expect(created.nextRun).toBe(Date.parse('2026-12-17T01:00:00Z'))
+    expect(app.db.prepare('SELECT count(*) FROM runs').pluck().get()).toBe(0)
+    expect((await app.scheduler.tick()).triggered).toEqual([])
+    app.clock.now = created.nextRun + 1000
+    expect((await app.scheduler.tick()).triggered).toEqual([{ delegation: created.id, kind: 'agent' }])
+    expect((await app.scheduler.tick()).triggered).toEqual([])
+
+    const turn = app.chat.timeline().find((t) => t.kind === 'task')!
+    expect(turn).toMatchObject({ state: 'done', question: '委托「AI 圈早报」', answer: '今日要点：https://news.example/item' })
+    expect(turn.activity).toEqual([{ tool: 'web_search', label: '联网搜索：AI news poteto', status: 'done' }])
+    expect(app.searches).toEqual([expect.objectContaining({ query: 'AI news poteto', topic: 'news', time_range: 'day' })])
+    expect(JSON.stringify(app.model.requests[0]!.messages)).toContain('用户不在场')
+    expect(app.db.prepare("SELECT title,action FROM notification_queue WHERE kind='task'").all()).toEqual([
+      { title: 'AI 圈早报 已完成', action: turn.id },
+    ])
+    expect(app.db.prepare('SELECT nextRun FROM schedules WHERE delegation=?').pluck().get(created.id)).toBe(Date.parse('2026-12-18T01:00:00Z'))
+
+    app.db.prepare("UPDATE delegations SET state='Cancelled' WHERE id=?").run(created.id)
+    app.db.prepare("UPDATE schedules SET status='cancelled' WHERE delegation=?").run(created.id)
+    app.clock.now = Date.parse('2026-12-18T01:00:01Z')
+    expect((await app.scheduler.tick()).triggered).toEqual([])
+    expect(app.chat.timeline().filter((t) => t.kind === 'task')).toHaveLength(1)
+  } finally {
+    app.close()
+  }
+})
+
+test('立即执行的一次性委托：只读取允许外部模型处理的资料，执行一次后不再触发', async () => {
+  let versionId = ''
+  const app = await fixture(() => [
+    { tool: 'list_materials', args: {} },
+    { tool: 'read_material', args: { id: versionId } },
+    { answer: (r) => '依据资料：' + r[1]!.split('\n')[1] },
+  ])
+  try {
+    app.materials.create({ name: '个人简历', text: '五年 TypeScript 与 Agent 经验', source: '本人上传', purpose: '求职与个人背景', allowModel: true })
+    app.materials.create({ name: '体检报告', text: '隐私内容', source: '本人上传', purpose: '健康', allowModel: false })
+    expect(app.materials.forModel().map((m) => m.name)).toEqual(['个人简历'])
+    versionId = app.materials.forModel()[0]!.id
+    const privateVersion = app.materials.list().find((m) => m.name === '体检报告')!.current!.id
+    expect(app.materials.readForModel(privateVersion)).toBeNull()
+
+    const created = app.delegations.createScheduled(
+      app.origin('睡前把这件事交给你，明早我来看'),
+      terms('整理我的技术背景', '根据我的资料整理一页技术背景摘要'),
+      { purpose: 'agent', kind: 'at', timezone: 'Asia/Shanghai', at: app.clock.now + 1000, firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    app.clock.now += 2000
+    expect((await app.scheduler.tick()).triggered).toEqual([{ delegation: created.id, kind: 'agent' }])
+    const turn = app.chat.timeline().find((t) => t.kind === 'task')!
+    expect(turn.answer).toBe('依据资料：五年 TypeScript 与 Agent 经验')
+    expect(app.delegations.list().find((d) => d.id === created.id)).toMatchObject({ state: 'Completed', runState: 'succeeded' })
+    expect(turn.activity.map((a) => `${a.label}:${a.status}`)).toEqual(['查看个人资料:done', '读取个人资料:done'])
+    const listed = String(app.model.requests[1]!.messages.find((m) => m.role === 'tool')!.content)
+    expect(listed).toContain('个人简历 v1')
+    expect(listed).not.toContain('体检报告')
+    app.clock.now += 86400000
+    expect((await app.scheduler.tick()).triggered).toEqual([])
+  } finally {
+    app.close()
+  }
+})
+
+const oneShot = (app: Awaited<ReturnType<typeof fixture>>, goal: string) =>
+  app.delegations.createScheduled(
+    app.origin('交给你：' + goal),
+    terms(goal, '完成：' + goal),
+    { purpose: 'agent', kind: 'at', timezone: 'Asia/Shanghai', at: app.clock.now + 1000, firstBehavior: 'notify' },
+    app.clock.now,
+  )!
+
+const taskRuns = (app: Awaited<ReturnType<typeof fixture>>) =>
+  app.db.prepare('SELECT state,attempts,lastError FROM task_runs').all()
+const taskNotices = (app: Awaited<ReturnType<typeof fixture>>) =>
+  app.db.prepare("SELECT title FROM notification_queue WHERE kind='task'").pluck().all()
+
+test('模型暂时失败时有限重试；三次都失败才通知一次失败，不会无限重试', async () => {
+  const app = await fixture(() => [{ answer: () => '完成了' }])
+  try {
+    app.model.control.failures = 1
+    const created = oneShot(app, '整理笔记')
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'retry', attempts: 1 })])
+    expect(taskNotices(app)).toEqual([])
+    app.db.exec('UPDATE task_runs SET retryAt=0')
+    await app.chat.recoverDelegations()
+    expect(taskRuns(app)).toEqual([{ state: 'succeeded', attempts: 2, lastError: null }])
+    expect(taskNotices(app)).toEqual(['整理笔记 已完成'])
+    expect(app.delegations.list().find((d) => d.id === created.id)!.state).toBe('Completed')
+
+    app.model.control.failures = 3
+    oneShot(app, '第二件事')
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    for (let i = 0; i < 4; i++) {
+      app.db.exec("UPDATE task_runs SET retryAt=0 WHERE state='retry'")
+      await app.chat.recoverDelegations()
+    }
+    const second = app.db.prepare("SELECT state,attempts FROM task_runs ORDER BY rowid DESC LIMIT 1").get()
+    expect(second).toEqual({ state: 'failed', attempts: 3 })
+    expect(taskNotices(app)).toEqual(['整理笔记 已完成', '第二件事 执行失败'])
+  } finally {
+    app.close()
+  }
+})
+
+test('服务在执行中途退出：重启后找回未完成的执行重新开始，只交付一次', async () => {
+  const app = await fixture(() => [{ answer: () => '重启后完成' }])
+  try {
+    const created = oneShot(app, '夜间整理')
+    const turn = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,state,kind,topic,created) VALUES(?,?,'interrupted','task',1,?)").run(turn, '委托「夜间整理」', app.clock.now)
+    app.db
+      .prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,attempts,turn,created) VALUES(?,?,?,'running',1,?,?)")
+      .run(randomUUID(), created.id, created.nextRun, turn, app.clock.now)
+    app.db.exec('UPDATE schedules SET nextRun=NULL')
+    await app.chat.recoverDelegations()
+    await app.chat.recoverDelegations()
+    expect(taskRuns(app)).toEqual([{ state: 'succeeded', attempts: 2, lastError: null }])
+    const turns = app.chat.timeline().filter((t) => t.kind === 'task')
+    expect(turns.map((t) => [t.question, t.state])).toEqual([
+      ['委托「夜间整理」', 'interrupted'],
+      ['委托「夜间整理」（第 2 次尝试）', 'done'],
+    ])
+    expect(taskNotices(app)).toEqual(['夜间整理 已完成'])
+    expect((await app.scheduler.tick()).triggered).toEqual([])
+  } finally {
+    app.close()
+  }
+})
+
+test('执行期间用户取消：迟到的结果不推进状态、不发送通知', async () => {
+  const app = await fixture(() => [{ answer: () => '迟到的结果' }])
+  try {
+    let release!: () => void
+    app.model.control.gate = new Promise<void>((resolve) => (release = resolve))
+    const created = oneShot(app, '长任务')
+    app.clock.now += 2000
+    const pending = app.scheduler.tick()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'running' })])
+    app.db.prepare("UPDATE delegations SET state='Cancelled' WHERE id=?").run(created.id)
+    release()
+    await pending
+    expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'cancelled' })])
+    expect(taskNotices(app)).toEqual([])
+    expect(app.delegations.list().find((d) => d.id === created.id)!.state).toBe('Cancelled')
+  } finally {
+    app.close()
+  }
+})

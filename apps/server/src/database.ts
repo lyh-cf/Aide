@@ -453,7 +453,33 @@ export function openDatabase(home: string): Database.Database {
       );
       PRAGMA user_version=26;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 26)
+    if (db.pragma('user_version', { simple: true }) === 26)
+      db.exec(`
+      ALTER TABLE turns ADD COLUMN activity TEXT;
+      PRAGMA user_version=27;
+    `)
+    if (db.pragma('user_version', { simple: true }) === 27)
+      db.exec(`
+      CREATE TABLE task_runs(
+        id TEXT PRIMARY KEY,
+        delegation TEXT NOT NULL REFERENCES delegations(id),
+        scheduledAt INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        turn TEXT,
+        retryAt INTEGER,
+        lastError TEXT,
+        created INTEGER NOT NULL,
+        finished INTEGER,
+        UNIQUE(delegation, scheduledAt)
+      );
+      CREATE TRIGGER progress_task_runs_INSERT AFTER INSERT ON task_runs
+        BEGIN UPDATE progress SET version=version+1; END;
+      CREATE TRIGGER progress_task_runs_UPDATE AFTER UPDATE ON task_runs
+        BEGIN UPDATE progress SET version=version+1; END;
+      PRAGMA user_version=28;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 28)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

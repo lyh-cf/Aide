@@ -1,0 +1,289 @@
+import { test, expect, type Page } from '@playwright/test'
+import { createServer, type Server } from 'node:http'
+import { once } from 'node:events'
+import { start, setup } from './fixture.js'
+
+type Message = { role: string; content: unknown; tool_calls?: unknown }
+
+async function listen(server: Server) {
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') throw Error()
+  return 'http://127.0.0.1:' + addr.port
+}
+
+function sse(chunk: object) {
+  return 'data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n'
+}
+
+/** 可控模型：先按题意调用工具，拿到工具结果后据此作答。 */
+async function scriptedModel() {
+  const requests: { tools: string[]; messages: Message[] }[] = []
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    const input = JSON.parse(raw)
+    if (!input.stream) {
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }))
+      return
+    }
+    const tools = (input.tools ?? []).map((t: { function: { name: string } }) => t.function.name)
+    const messages: Message[] = input.messages
+    requests.push({ tools, messages })
+    const question = String(
+      [...messages].reverse().find((m) => m.role === 'user')?.content ?? '',
+    )
+    const results = messages.filter((m) => m.role === 'tool').map((m) => String(m.content))
+    let call: { name: string; args: object } | null = null
+    let answer = '普通答复'
+    if (question.includes('Java') && tools.includes('web_search')) {
+      if (!results.length)
+        call = { name: 'web_search', args: { query: 'Java 开发工程师 服务端 招聘', max_results: 10 } }
+      else answer = '找到这些在招岗位：\n' + (results[0]!.match(/https:\/\/jobs\.example\/\S+/g) ?? []).join('\n')
+    } else if (question.includes('Java')) {
+      answer = '尚未配置联网搜索'
+    } else if (question.includes('每天早上') && tools.includes('create_delegation')) {
+      if (!results.length)
+        call = {
+          name: 'create_delegation',
+          args: {
+            title: 'AI 圈早报',
+            instruction: '搜索过去一天 AI 圈的重要新闻，重点关注 @poteto 的公开动态，附原始链接。',
+            schedule: 'daily',
+            time_of_day: '09:00',
+          },
+        }
+      else answer = '好的。' + results[0]
+    } else if (question.includes('现在执行委托「夜间整理」')) {
+      answer = '后台交付：已整理完三条要点。'
+    } else if (question.includes('睡前') && tools.includes('create_delegation')) {
+      if (!results.length)
+        call = {
+          name: 'create_delegation',
+          args: { title: '夜间整理', instruction: '整理今天讨论过的三条要点', schedule: 'now' },
+        }
+      else answer = results[0]!
+    } else if (question.includes('不要再推送')) {
+      if (!results.length) call = { name: 'list_delegations', args: {} }
+      else if (results.length === 1) {
+        const id = /id=([0-9a-f-]{36})｜AI 圈早报/.exec(results[0]!)?.[1]
+        call = { name: 'control_delegation', args: { id, action: 'cancel' } }
+      } else answer = results[1]!
+    } else if (question.includes('读一下') && tools.includes('fetch_page')) {
+      const url = /https?:\/\/\S+/.exec(question)![0]
+      if (!results.length) call = { name: 'fetch_page', args: { url } }
+      else answer = '网页结果：' + results[0]!.split('\n').slice(1, 7).join(' ')
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end(
+      sse({
+        id: 'x',
+        object: 'chat.completion.chunk',
+        created: 1,
+        model: 'test',
+        choices: [
+          call
+            ? {
+                index: 0,
+                delta: {
+                  role: 'assistant',
+                  tool_calls: [
+                    { index: 0, id: 'call_' + results.length, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              }
+            : { index: 0, delta: { role: 'assistant', content: answer }, finish_reason: 'stop' },
+        ],
+      }),
+    )
+  })
+  const origin = await listen(server)
+  return { origin, requests, close: () => (server.closeAllConnections(), server.close()) }
+}
+
+/** 搜索服务替身：校验密钥，返回固定岗位结果。 */
+async function fakeTavily() {
+  const queries: string[] = []
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    res.setHeader('content-type', 'application/json')
+    if (req.headers.authorization !== 'Bearer tvly-test-key') {
+      res.statusCode = 401
+      res.end('{}')
+      return
+    }
+    queries.push(JSON.parse(raw).query)
+    res.end(
+      JSON.stringify({
+        results: [
+          { title: 'Java 开发工程师 - 示例公司', url: 'https://jobs.example/java-1', content: '上海 · Spring Boot', published_date: '2026-12-16' },
+          { title: '服务端开发工程师 - 示例公司', url: 'https://jobs.example/backend-2', content: '杭州 · 高并发', published_date: null },
+        ],
+      }),
+    )
+  })
+  const origin = await listen(server)
+  return { origin, queries, close: () => (server.closeAllConnections(), server.close()) }
+}
+
+async function boot(page: Page, env: NodeJS.ProcessEnv = {}) {
+  const model = await scriptedModel()
+  const tavily = await fakeTavily()
+  const server = await start('0', {
+    AIDE_MODEL_BASE: model.origin + '/v1',
+    AIDE_SEARCH_BASE: tavily.origin,
+    ...env,
+  })
+  await setup(page, server.address)
+  await page.getByLabel('模型名称').fill('sample')
+  await page.getByLabel('API 密钥').fill('test-secret')
+  await page.getByText('验证并保存').click()
+  await expect(page.getByText('已验证 · sample')).toBeVisible()
+  return {
+    model,
+    tavily,
+    server,
+    async ask(question: string) {
+      await page.getByRole('button', { name: '助手', exact: true }).click()
+      await page.getByLabel('输入消息').fill(question)
+      await page.getByRole('button', { name: '发送', exact: true }).click()
+    },
+    async close() {
+      await server.stop()
+      model.close()
+      tavily.close()
+    },
+  }
+}
+
+test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用搜索并返回真实链接', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.ask('我要找Java开发工程师，或者是说服务端开发工程师，去给我搜索10条')
+    await expect(page.getByText('尚未配置联网搜索')).toBeVisible()
+    expect(app.tavily.queries).toEqual([])
+
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const card = page.locator('#settings-search')
+    await card.getByLabel('Tavily 搜索密钥').fill('tvly-wrong-key')
+    await card.getByRole('button', { name: '保存搜索密钥' }).click()
+    await expect(card.getByRole('alert')).toHaveText('密钥无效，请检查后重试')
+    await card.getByLabel('Tavily 搜索密钥').fill('tvly-test-key')
+    await card.getByRole('button', { name: '保存搜索密钥' }).click()
+    await expect(card.getByRole('status')).toBeInViewport()
+    await expect(card.getByText('已启用 · Tavily')).toBeVisible()
+
+    await app.ask('我要找Java开发工程师，或者是说服务端开发工程师，去给我搜索10条')
+    await expect(page.getByText('✓ 联网搜索：Java 开发工程师 服务端 招聘')).toBeVisible()
+    await expect(page.getByRole('link', { name: 'https://jobs.example/java-1' })).toBeVisible()
+    expect(app.tavily.queries).toContain('Java 开发工程师 服务端 招聘')
+    const last = app.model.requests.at(-1)!
+    expect(last.tools).toEqual([
+      'web_search',
+      'fetch_page',
+      'list_materials',
+      'read_material',
+      'list_delegations',
+      'control_delegation',
+      'create_delegation',
+    ])
+    expect(JSON.stringify(last.messages)).toContain('不要说自己无法联网')
+    expect(app.server.logs()).not.toContain('tvly-test-key')
+  } finally {
+    await app.close()
+  }
+})
+
+test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委托，可在对话中取消', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.ask('那你能每天早上向我推送ai圈的新事吗，重点关注@poteto')
+    await expect(page.getByText('✓ 建立委托：AI 圈早报')).toBeVisible()
+    await expect(page.getByText(/已建立并生效：AI 圈早报，下次执行时间/)).toBeVisible()
+    const system = JSON.stringify(app.model.requests[0]!.messages[0])
+    expect(system).toContain('不要说自己无法在后台工作或定时推送')
+
+    const list = (await (
+      await page.request.get(app.server.address + '/api/private/delegations')
+    ).json()) as { id: string; state: string; terms: { goal: string }; schedule: { purpose: string; timeOfDay: string; status: string } | null }[]
+    const task = list.find((d) => d.terms.goal === 'AI 圈早报')!
+    expect(task).toMatchObject({ state: 'Active', schedule: { purpose: 'agent', kind: 'calendar', timeOfDay: '09:00', status: 'active' } })
+
+    await app.ask('以后不要再推送 AI 圈早报了')
+    await expect(page.getByText('✓ 查看我的委托')).toBeVisible()
+    await expect(page.getByText('✓ 取消委托')).toBeVisible()
+    await expect(page.getByText('已取消「AI 圈早报」。')).toBeVisible()
+    const after = (await (
+      await page.request.get(app.server.address + '/api/private/delegations')
+    ).json()) as typeof list
+    expect(after.find((d) => d.id === task.id)).toMatchObject({ state: 'Cancelled', schedule: { status: 'cancelled' } })
+  } finally {
+    await app.close()
+  }
+})
+
+async function pageServer() {
+  const server = createServer((_req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8')
+    res.end(
+      '<html><head><title>Java 后端工程师 &amp; 示例</title><script>window.secret=1</script></head>' +
+        '<body><h1>岗位职责</h1><p>负责 Spring Boot 服务&nbsp;设计</p><ul><li>五年经验</li></ul></body></html>',
+    )
+  })
+  const origin = await listen(server)
+  return { origin, close: () => (server.closeAllConnections(), server.close()) }
+}
+
+test('对话中读取用户给的网页正文：去掉脚本只保留正文；指向本机的地址被拒绝', async ({ page }) => {
+  const site = await pageServer()
+  const allowed = await boot(page, { AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1' })
+  try {
+    await allowed.ask('帮我读一下 ' + site.origin + '/job/1')
+    await expect(page.getByText(/✓ 读取网页/)).toBeVisible()
+    const answer = page.getByText(/网页结果：/)
+    await expect(answer).toContainText('标题：Java 后端工程师 & 示例')
+    await expect(answer).toContainText('岗位职责 负责 Spring Boot 服务 设计')
+    await expect(answer).not.toContainText('window.secret')
+  } finally {
+    await allowed.close()
+  }
+  const guarded = await boot(page)
+  try {
+    await guarded.ask('帮我读一下 ' + site.origin + '/job/1')
+    await expect(page.getByText(/⚠️ 读取网页/)).toBeVisible()
+    const toolResult = guarded.model.requests.at(-1)!.messages.find((m) => m.role === 'tool')
+    expect(String(toolResult?.content)).toContain('来源不能指向本机、内网或保留地址')
+  } finally {
+    await guarded.close()
+    site.close()
+  }
+})
+
+test('「睡前交给你」立即在后台执行，结果自动出现在对话里，委托显示已完成', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.ask('睡前把今天讨论的要点交给你整理，明早我来看')
+    await expect(page.getByText('✓ 建立委托：夜间整理')).toBeVisible()
+    await expect(page.getByText(/已建立并开始在后台执行：夜间整理/)).toBeVisible()
+    await expect(page.getByText('委托「夜间整理」 · 后台执行')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible()
+    await expect
+      .poll(async () => {
+        const list = (await (await page.request.get(app.server.address + '/api/private/delegations')).json()) as {
+          terms: { goal: string }
+          state: string
+          runState: string | null
+        }[]
+        const item = list.find((d) => d.terms.goal === '夜间整理')
+        return item && `${item.state}:${item.runState}`
+      })
+      .toBe('Completed:succeeded')
+    await page.getByRole('button', { name: '我的委托', exact: true }).click()
+    await expect(page.getByText('已完成').first()).toBeVisible()
+  } finally {
+    await app.close()
+  }
+})

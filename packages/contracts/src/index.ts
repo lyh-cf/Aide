@@ -166,8 +166,19 @@ export const Ask = z.object({
   memoryDisabled: z.boolean().optional(),
   history: HistoryQuery.optional(),
 })
+export const ToolActivity = z.object({
+  tool: z.string(),
+  label: z.string(),
+  status: z.enum(['running', 'done', 'error']),
+})
 export const Turn = Ask.extend({
-  kind: z.enum(['chat', 'proposal', 'clarify']),
+  kind: z.enum(['chat', 'proposal', 'clarify', 'task']),
+  activity: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
+      ToolActivity.array(),
+    )
+    .default([]),
   topic: z.number().int(),
   answer: z.string(),
   state: z.enum(['writing', 'done', 'interrupted']),
@@ -188,7 +199,9 @@ function validTimeZone(value: string) {
 
 export const SchedulePlan = z
   .object({
-    purpose: z.enum(['research', 'observe', 'jobs', 'track']).default('research'),
+    purpose: z
+      .enum(['research', 'observe', 'jobs', 'track', 'agent'])
+      .default('research'),
     kind: z.enum(['once', 'at', 'calendar', 'fixed_interval', 'after_completion']),
     timezone: z.string().trim().min(1).max(80).default('Asia/Shanghai'),
     at: z.number().int().positive().nullable().optional(),
@@ -233,6 +246,14 @@ export const ScheduleState = SchedulePlan.extend({
   missed: z.number().int(),
 })
 export const ConfigureSchedule = z.object({ plan: SchedulePlan })
+
+export const SearchConfig = z.object({
+  key: z.string().trim().regex(/^[!-~]{8,256}$/),
+})
+export const SearchInfo = z.object({
+  provider: z.literal('tavily'),
+  configured: z.boolean(),
+})
 
 export function normalizeObservationUrl(
   kind: 'jobs' | 'releases',
@@ -438,7 +459,7 @@ export const Delegation = z.object({
   id: z.uuid(),
   origin: z.uuid(),
   revision: z.number().int(),
-  state: z.enum(['Draft', 'Active', 'Paused', 'Cancelled']),
+  state: z.enum(['Draft', 'Active', 'Paused', 'Completed', 'Cancelled']),
   terms: Terms,
   control: z.enum(['pause', 'resume', 'cancel', 'stop_future']).nullable(),
   runState: z.string().nullable(),

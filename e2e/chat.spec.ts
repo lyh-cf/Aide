@@ -24,6 +24,7 @@ async function chat(
   respond: (res: ServerResponse, n: number) => void,
 ) {
   const calls: { role: string; content: string }[][] = []
+  const rawCalls: { role: string; content: string }[][] = []
   const provider = createServer(async (req, res) => {
     let body = ''
     for await (const part of req) body += part
@@ -36,7 +37,8 @@ async function chat(
       )
       return
     }
-    calls.push(input.messages)
+    rawCalls.push(input.messages)
+    calls.push(input.messages.filter((m: { role: string }) => m.role !== 'system'))
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     respond(res, calls.length)
   })
@@ -67,6 +69,7 @@ async function chat(
   }
   return {
     calls,
+    rawCalls,
     close,
     address: server.address,
     async ask(question: string) {
@@ -92,7 +95,7 @@ test('临时交流禁止写入记忆，说明历史和附件保留且后续模�
     expect(remembered.ok()).toBeTruthy()
     await app.ask('普通问题')
     await expect(page.getByText('普通答复')).toHaveCount(1)
-    expect(JSON.stringify(app.calls[0])).toContain('长期偏好：只看上海岗位')
+    expect(JSON.stringify(app.rawCalls[0])).toContain('长期偏好：只看上海岗位')
 
     await page.getByLabel('临时交流（禁止写入记忆）').check()
     await expect(
@@ -100,7 +103,7 @@ test('临时交流禁止写入记忆，说明历史和附件保留且后续模�
     ).toBeVisible()
     await app.ask('临时问题')
     await expect(page.getByText('普通答复')).toHaveCount(2)
-    expect(JSON.stringify(app.calls[1])).not.toContain('长期偏好：只看上海岗位')
+    expect(JSON.stringify(app.rawCalls[1])).not.toContain('长期偏好：只看上海岗位')
 
     await page.reload()
     await expect(page.getByText('临时问题')).toBeVisible()

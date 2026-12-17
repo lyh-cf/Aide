@@ -24,7 +24,9 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
       return
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
-    const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+    const hasTools =
+      Array.isArray(body.tools) &&
+      body.tools.some((t: { function?: { name?: string } }) => t.function?.name === 'read_source')
     if (hasTools) {
       const toolResults = (body.messages || []).filter(
         (m: { role: string }) => m.role === 'tool',

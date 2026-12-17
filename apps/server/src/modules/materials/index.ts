@@ -200,6 +200,28 @@ export function openMaterials(db: Database.Database, home: string) {
       )
       .all(run)
   }
-  return { list, create, update, revoke, readVersion, isAvailable, addReference, references, resolve, history }
+  /** 每份资料的当前版本中，未撤销、文件完整且允许外部模型处理的那些。 */
+  function forModel() {
+    return list().flatMap((item) => {
+      const current = item.current
+      if (!current || current.revoked || !current.allowModel) return []
+      const read = readVersion(current.id)
+      if (!read) return []
+      return [{
+        id: current.id,
+        name: item.name,
+        version: current.version,
+        purpose: current.purpose,
+        source: current.source,
+        chars: read.text.length,
+      }]
+    })
+  }
+  function readForModel(versionId: string) {
+    const item = forModel().find((m) => m.id === versionId)
+    const read = item && readVersion(versionId)
+    return item && read ? { name: item.name, version: item.version, text: read.text } : null
+  }
+  return { list, create, update, revoke, readVersion, isAvailable, addReference, references, resolve, history, forModel, readForModel }
 }
 export type MaterialService = ReturnType<typeof openMaterials>
