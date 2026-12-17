@@ -217,11 +217,15 @@ export function openMaterials(db: Database.Database, home: string) {
       }]
     })
   }
+  /** 当前版本可用、但没有允许外部模型处理的资料份数；只给数量，不给名称和内容。 */
+  function withheld() {
+    return list().filter((item) => item.current && !item.current.revoked && !item.current.allowModel).length
+  }
   function readForModel(versionId: string) {
     const item = forModel().find((m) => m.id === versionId)
     const read = item && readVersion(versionId)
     return item && read ? { name: item.name, version: item.version, text: read.text } : null
   }
-  return { list, create, update, revoke, readVersion, isAvailable, addReference, references, resolve, history, forModel, readForModel }
+  return { list, create, update, revoke, readVersion, isAvailable, addReference, references, resolve, history, forModel, readForModel, withheld }
 }
 export type MaterialService = ReturnType<typeof openMaterials>

@@ -88,7 +88,7 @@ async function fixture(script: (prompt: string) => Step[]) {
   const profile = { current: null as null | { name: string; avatar: '🌿'; nickname: string; instructions?: string } }
   const chat = openChat(db, account.model, delegations, memory, undefined, () => profile.current, {
     search: openSearch(home),
-    materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id) },
+    materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id), withheld: () => materials.withheld() },
     notify: (input) => notifications.enqueue(input),
   })
   const clock = { now: Date.parse('2026-12-17T00:30:00Z') }
@@ -325,8 +325,31 @@ test('立即执行的一次性委托：只读取允许外部模型处理的资�
     const listed = String(app.model.requests[1]!.messages.find((m) => m.role === 'tool')!.content)
     expect(listed).toContain('个人简历 v1')
     expect(listed).not.toContain('体检报告')
+    expect(listed).toContain('另有 1 份资料没有允许外部模型处理')
+    expect(listed).not.toContain('隐私内容')
     app.clock.now += 86400000
     expect((await app.scheduler.tick()).triggered).toEqual([])
+  } finally {
+    app.close()
+  }
+})
+
+test('资料都没有允许外部模型处理时，工具结果说明已保存几份、去哪里勾选，不透露名称和内容', async () => {
+  const app = await fixture(() => [
+    { tool: 'list_materials', args: {} },
+    { answer: (r) => r[0]! },
+  ])
+  try {
+    app.materials.create({ name: '我的简历', text: '八年后端经验', source: '手动粘贴', purpose: '了解我的工作经历', allowModel: false })
+    oneShot(app, '根据我的简历写自我介绍')
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    const listed = app.chat.timeline().find((t) => t.kind === 'task')!.answer
+    expect(listed).toContain('保存了 1 份资料')
+    expect(listed).toContain('允许已授权模型处理')
+    expect(listed).toContain('更新为新版本')
+    expect(listed).not.toContain('我的简历')
+    expect(listed).not.toContain('八年后端经验')
   } finally {
     app.close()
   }

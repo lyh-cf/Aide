@@ -96,7 +96,12 @@ export function Materials() {
               setPurpose('')
               setText('')
               setAllowModel(false)
-              setFeedback({ kind: 'ok', text: '已保存个人资料新版本' })
+              setFeedback({
+                kind: 'ok',
+                text: allowModel
+                  ? '已保存个人资料新版本'
+                  : '已保存个人资料新版本。没有勾选“允许已授权模型处理”，助手在对话和委托里读不到这份资料；需要时在下方资料卡片的“更新为新版本”里勾选后再保存一版。',
+              })
               await refreshAll()
             } else {
               setFeedback({

@@ -20,6 +20,8 @@ type ActivityItem = {
 type MaterialAccess = {
   list: () => { id: string; name: string; version: number; purpose: string; source: string; chars: number }[]
   read: (version: string) => { name: string; version: number; text: string } | null
+  // 已保存但没有允许外部模型处理的资料份数
+  withheld?: () => number
 }
 
 type ChatOptions = {
@@ -181,9 +183,16 @@ function materialTools(materials: MaterialAccess): ConverseTool[] {
       parameters: { type: 'object', properties: {} },
       async execute() {
         const items = materials.list()
-        if (!items.length) return '用户没有允许外部模型处理的资料。如任务需要，请提示用户在「设置 → 个人资料」上传并勾选允许外部模型处理。'
-        return items
-          .map((m) => `- id=${m.id}｜${m.name} v${m.version}｜用途：${m.purpose}｜来源：${m.source}｜${m.chars} 字`)
+        const withheld = materials.withheld?.() ?? 0
+        if (!items.length)
+          return withheld
+            ? `用户在「设置 → 个人资料」保存了 ${withheld} 份资料，但都没有允许外部模型处理，你看不到名称和内容。如任务需要，请提示用户展开那份资料卡片的“更新为新版本”，勾选“允许已授权模型处理”并保存一版，再回来说一声；也可以请用户把要点直接发在对话里。`
+            : '用户没有允许外部模型处理的资料。如任务需要，请提示用户在「设置 → 个人资料」上传并勾选“允许已授权模型处理”。'
+        return [
+          ...items.map((m) => `- id=${m.id}｜${m.name} v${m.version}｜用途：${m.purpose}｜来源：${m.source}｜${m.chars} 字`),
+          withheld ? `另有 ${withheld} 份资料没有允许外部模型处理，名称和内容都不可见。` : '',
+        ]
+          .filter(Boolean)
           .join('\n')
       },
     },

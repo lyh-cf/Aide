@@ -183,7 +183,7 @@ const chat = openChat(
     fetchPage: (url) => fetchPublicPage(url),
     control: (delegation, action) => research.control(delegation, action),
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
-    materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id) },
+    materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id), withheld: () => materials.withheld() },
     notify: (input) => notifications.enqueue(input),
   },
 )
