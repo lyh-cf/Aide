@@ -343,6 +343,22 @@ test('顺带提到的长期事实：模型用 suggest_memory 在回答下方建�
   }
 })
 
+test('建议记住的内容可以先修改再记住：写入修改后的内容，原话依据不变', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('我女儿')
+      ? [{ tool: 'suggest_memory', args: { text: '用户的女儿上一年级，周末常带她出去玩', quote: '我女儿今年上小学一年级' } }, { answer: () => '好的' }]
+      : [{ answer: () => '好的' }],
+  )
+  try {
+    const turn = await app.say('我女儿今年上小学一年级，周末去哪')
+    expect(app.chat.resolveSuggestion(turn.id, 0, 'save', '  用户的女儿上小学一年级  ')).toMatchObject({ status: 'stored' })
+    expect(app.memory.list()[0]).toMatchObject({ text: '用户的女儿上小学一年级', quote: '我女儿今年上小学一年级' })
+    expect(app.chat.get(turn.id)!.suggestions[0]).toMatchObject({ state: 'saved', text: '用户的女儿上小学一年级' })
+  } finally {
+    app.close()
+  }
+})
+
 test('已遗忘的事实不再被建议记住', async () => {
   const app = await fixture((q) =>
     q.startsWith('我住在上海')

@@ -1197,7 +1197,7 @@ export function openChat(
     },
 
     /** 用户对建议记住的事实点了记住或不用；已处理过的建议返回 null。 */
-    resolveSuggestion(id: string, index: number, action: 'save' | 'dismiss') {
+    resolveSuggestion(id: string, index: number, action: 'save' | 'dismiss', edited?: string) {
       const turn = this.get(id)
       const item = turn?.suggestions[index]
       if (!turn || !item || item.state !== 'pending' || !memory) return null
@@ -1207,9 +1207,10 @@ export function openChat(
         db.prepare('UPDATE turns SET suggestions=? WHERE id=?').run(JSON.stringify(suggestions), id)
         return { status: 'dismissed' as const, reason: null }
       }
-      const result = memory.consider({ text: item.text, quote: item.quote, source: 'user', sourceTurn: id, scope: 'global' })
+      const text = edited?.trim() || item.text
+      const result = memory.consider({ text, quote: item.quote, source: 'user', sourceTurn: id, scope: 'global' })
       if (result.status !== 'stored') return { status: result.status, reason: result.reason }
-      suggestions[index] = { ...item, state: 'saved', memory: result.memory!.id }
+      suggestions[index] = { ...item, text, state: 'saved', memory: result.memory!.id }
       db.prepare('UPDATE turns SET suggestions=? WHERE id=?').run(JSON.stringify(suggestions), id)
       return { status: 'stored' as const, reason: null }
     },

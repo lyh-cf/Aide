@@ -204,7 +204,11 @@ export const Turn = Ask.extend({
     .default([]),
 })
 export const Timeline = z.array(Turn)
-export const SuggestionAction = z.object({ action: z.enum(['save', 'dismiss']) })
+export const SuggestionAction = z.object({
+  action: z.enum(['save', 'dismiss']),
+  // 用户在记住前改过的内容；不填则按建议原文记住
+  text: z.string().trim().min(1).max(2000).optional(),
+})
 
 function validTimeZone(value: string) {
   try {

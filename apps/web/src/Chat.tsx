@@ -1274,14 +1274,17 @@ function MemorySuggestion({
 }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(suggestion.text)
   async function act(action: 'save' | 'dismiss') {
     setBusy(true)
+    const edited = editing && draft.trim() && draft.trim() !== suggestion.text ? draft.trim() : undefined
     const response = await fetch(
       `/api/private/chat/${turnId}/suggestions/${index}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify(edited ? { action, text: edited } : { action }),
       },
     ).catch(() => null)
     setBusy(false)
@@ -1302,11 +1305,25 @@ function MemorySuggestion({
   return (
     <aside className="clarify-box" aria-label="建议记住">
       <small>要把这条记为长期记忆吗？以后的对话和委托都会参考它。</small>
-      <strong>{suggestion.text}</strong>
+      {editing ? (
+        <input
+          aria-label="要记住的内容"
+          value={draft}
+          maxLength={2000}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+      ) : (
+        <strong>{suggestion.text}</strong>
+      )}
       <div className="controls">
-        <button type="button" className="btn-sm" disabled={busy} onClick={() => void act('save')}>
+        <button type="button" className="btn-sm" disabled={busy || (editing && !draft.trim())} onClick={() => void act('save')}>
           记住
         </button>
+        {!editing && (
+          <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => setEditing(true)}>
+            改一下
+          </button>
+        )}
         <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void act('dismiss')}>
           不用
         </button>

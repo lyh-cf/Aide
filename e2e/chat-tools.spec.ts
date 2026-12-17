@@ -306,6 +306,15 @@ test('顺带提到的长期事实在回答下方建议记住：点「记住」�
     await expect(second).toHaveCount(0)
     const memories = (await (await page.request.get(app.server.address + '/api/private/memories/all')).json()) as unknown[]
     expect(memories).toHaveLength(1)
+
+    await app.ask('我是做后端的，平时主要写 Go。第三本呢')
+    const third = page.getByRole('complementary', { name: '建议记住' }).filter({ hasText: '要把这条记为长期记忆吗' })
+    await third.getByRole('button', { name: '改一下' }).click()
+    await third.getByLabel('要记住的内容').fill('用户是 Go 后端工程师')
+    await third.getByRole('button', { name: '记住' }).click()
+    await expect(page.getByText('已记住：用户是 Go 后端工程师。')).toBeVisible()
+    const after = (await (await page.request.get(app.server.address + '/api/private/memories/all')).json()) as { text: string; quote: string }[]
+    expect(after.find((m) => m.text === '用户是 Go 后端工程师')?.quote).toBe('我是做后端的，平时主要写 Go')
   } finally {
     await app.close()
   }

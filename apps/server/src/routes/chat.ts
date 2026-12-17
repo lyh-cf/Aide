@@ -22,7 +22,7 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     const input = SuggestionAction.safeParse(await c.req.json().catch(() => null))
     const index = Number(c.req.param('index'))
     if (!input.success || !Number.isInteger(index) || index < 0) return c.body(null, 400)
-    const result = chat.resolveSuggestion(c.req.param('id'), index, input.data.action)
+    const result = chat.resolveSuggestion(c.req.param('id'), index, input.data.action, input.data.text)
     if (!result) return c.body(null, 409)
     return c.json(result, result.status === 'stored' || result.status === 'dismissed' ? 200 : 422)
   })
