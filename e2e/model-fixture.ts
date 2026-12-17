@@ -34,7 +34,9 @@ export async function scriptedServer(
       results.length === 0
         ? 'package-lock.json'
         : last.match(/ENTRY=([a-z-]+\.ts)/)?.[1]
-    const tool = plan
+    const tool = input.tool_choice === 'none'
+      ? undefined
+      : plan
       ? plan(results.map((m: { content: string }) => m.content), raw)
       : path
         ? { name: 'read_source', args: { path, line: 1 } }

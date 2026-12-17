@@ -151,6 +151,8 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
   )
   writeFileSync(join(sampleDir, '.env'), 'SECRET_SHOULD_NOT_UPLOAD=1')
   writeFileSync(join(sampleDir, 'node_modules/pkg/index.js'), 'ignored()')
+  mkdirSync(join(sampleDir, 'dist'), { recursive: true })
+  writeFileSync(join(sampleDir, 'dist/app.js'), 'built()')
 
   // 故意不注入 AIDE_CALL_MAX_USD 与 AIDE_SOURCE_ROOT，模拟真实用户直接 npm start
   const server = await start('0', {})

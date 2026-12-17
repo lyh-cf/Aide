@@ -103,6 +103,35 @@ test('指定子目录只读快照排除越界链接、硬链接、隐藏文件�
   }
 })
 
+test('上传已发布的依赖包文件夹：只有 dist 里有代码时 dist 计入快照，依赖目录仍被跳过', async ({ page }) => {
+  const parent = mkdtempSync(join(tmpdir(), 'aide-published-'))
+  const pkg = join(parent, 'pi-agent-core')
+  mkdirSync(join(pkg, 'dist'), { recursive: true })
+  mkdirSync(join(pkg, 'node_modules/dep'), { recursive: true })
+  writeFileSync(join(pkg, 'package.json'), '{"name":"pi-agent-core","version":"1.10.0"}')
+  writeFileSync(join(pkg, 'dist/agent-loop.js'), 'export async function runAgentLoop() {}')
+  writeFileSync(join(pkg, 'dist/types.d.ts'), 'export interface AgentTool {}')
+  writeFileSync(join(pkg, 'node_modules/dep/index.js'), 'ignored()')
+  const server = await start()
+  try {
+    await research(page, server.address)
+    await page.getByLabel('资料来源').selectOption('folder')
+    await page.getByLabel('选择本地项目文件夹').setInputFiles(pkg)
+    await expect(page.getByText(/pi-agent-core（3 个源码文件）/)).toBeVisible()
+    await page.getByRole('button', { name: '授予只读访问' }).click()
+    await expect(page.getByText(/3 个文件/)).toBeVisible()
+    await page.getByLabel('查找资料').fill('runAgentLoop')
+    const result = page.waitForResponse((r) => r.url().endsWith('/search'))
+    await page.getByText('查找原文').click()
+    expect(await (await result).json()).toEqual([
+      { file: 'dist/agent-loop.js', line: 1, text: 'export async function runAgentLoop() {}' },
+    ])
+  } finally {
+    await server.stop()
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
+
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 test('授权前展示实际接收方，普通问答不会携带本地文件或检索片段', async ({

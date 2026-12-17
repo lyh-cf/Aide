@@ -161,6 +161,22 @@ export function Access({ delegation }: { delegation: string }) {
                   const collected: { name: string; text: string }[] = []
                   let bytes = 0
                   let rootDir = ''
+                  // 同级有 src 时 dist 是构建产物；已发布的包往往只有 dist，此时它就是要读的代码
+                  const relPaths = rawList.map((f) =>
+                    ((f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name)
+                      .replace(/\\/g, '/')
+                      .split('/')
+                      .filter(Boolean)
+                      .slice(1),
+                  )
+                  const sourceParents = new Set(
+                    relPaths.flatMap((parts) => {
+                      const at = parts.indexOf('src')
+                      return at >= 0 && at < parts.length - 1 ? [parts.slice(0, at).join('/')] : []
+                    }),
+                  )
+                  const buildOutput = (parts: string[]) =>
+                    parts.some((s, i) => s === 'dist' && i < parts.length - 1 && sourceParents.has(parts.slice(0, i).join('/')))
                   for (const f of rawList) {
                     const rel = (
                       (f as File & { webkitRelativePath?: string })
@@ -177,8 +193,9 @@ export function Access({ delegation }: { delegation: string }) {
                         .some(
                           (s) =>
                             s.startsWith('.') ||
-                            ['node_modules', 'dist', 'vendor'].includes(s),
+                            ['node_modules', 'vendor'].includes(s),
                         ) ||
+                      buildOutput(normalizedRel.split('/')) ||
                       !allowedFolderExt.test(normalizedRel) ||
                       /^(?:credentials|secrets?)[.]/i.test(
                         parts.at(-1) ?? f.name,
@@ -261,7 +278,7 @@ export function Access({ delegation }: { delegation: string }) {
           </div>
           {folderFiles.length > 0 && (
             <small className="inline-feedback ok">
-              已准备只读快照：{folderLabel}（自动过滤 node_modules、dist、隐藏文件与密钥文件名）
+              已准备只读快照：{folderLabel}（自动过滤 node_modules、隐藏文件、密钥文件名，以及同级有 src 时的 dist 构建产物）
             </small>
           )}
         </div>

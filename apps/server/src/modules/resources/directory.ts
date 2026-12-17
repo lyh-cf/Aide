@@ -30,11 +30,18 @@ export async function snapshot(directory: string, home: string) {
     entries = 0
   async function walk(folder: string) {
     if ((await realpath(folder)) !== folder) throw Error('目录已变化')
+    const items = []
     for await (const item of await opendir(folder)) {
       if (++entries > 10000) throw Error('目录过大')
+      items.push(item)
+    }
+    // 同级有 src 时 dist 是构建产物；已发布的包往往只有 dist，此时它就是要读的代码
+    const hasSource = items.some((item) => item.isDirectory() && item.name === 'src')
+    for (const item of items) {
       if (
         item.name.startsWith('.') ||
-        ['node_modules', 'dist', 'vendor'].includes(item.name)
+        ['node_modules', 'vendor'].includes(item.name) ||
+        (item.name === 'dist' && hasSource)
       )
         continue
       const file = join(folder, item.name)

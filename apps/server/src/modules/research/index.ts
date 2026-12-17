@@ -578,6 +578,13 @@ export function openResearch(
           if (!blocked) blocked = reason
         },
         check,
+        lastCall() {
+          if (!Number.isSafeInteger(price) || price <= 0) return false
+          const reserved = Number(db.prepare('SELECT reserved FROM runs WHERE id=?').pluck().get(run.id))
+          const max = terms.budget * 1000000
+          const roomForNext = calls < 16 && reserved + price <= max
+          return roomForNext && (calls + 1 >= 16 || reserved + 2 * price > max)
+        },
         authorize() {
           check()
           if (!Number.isSafeInteger(price) || price <= 0)

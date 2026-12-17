@@ -515,7 +515,7 @@ const RelativeSourcePath = z
             seg === '.' ||
             seg === '..' ||
             seg.startsWith('.') ||
-            ['node_modules', 'dist', 'vendor'].includes(seg),
+            ['node_modules', 'vendor'].includes(seg),
         ),
     '包含不允许的相对路径段',
   )

@@ -14,6 +14,8 @@ export interface ResearchTask {
   record: (kind: string, payload: unknown) => void
   fail: (reason: string) => void
   initialProgress?: string[]
+  /** 下一次请求是否为预算或次数允许的最后一次；是则禁用工具，让模型基于已读证据收尾。 */
+  lastCall?: () => boolean
 }
 export async function investigate(task: ResearchTask) {
   const progress: string[] = [...(task.initialProgress ?? [])]
@@ -86,7 +88,14 @@ export async function investigate(task: ResearchTask) {
   }
   let first = true,
     answer = ''
-  const tools = grep ? [read, search, grep] : [read, search]
+  let wrapUp: 'pending' | 'sent' | null = null
+  const tools = (grep ? [read, search, grep] : [read, search]).map((tool) => ({
+    ...tool,
+    execute: (id: string, params: any) =>
+      wrapUp === 'sent'
+        ? Promise.resolve({ content: [{ type: 'text' as const, text: '已到最后一次回答，未执行。' }], details: {} })
+        : tool.execute(id, params),
+  })) as AgentTool<any>[]
   await runAgentLoop(
     [{ role: 'user', timestamp: Date.now(), content: task.prompt }],
     { messages: [], tools },
@@ -94,6 +103,22 @@ export async function investigate(task: ResearchTask) {
       model,
       convertToLlm: (messages) => messages,
       toolExecution: 'sequential',
+      getSteeringMessages: async () => {
+        if (wrapUp !== 'pending') return []
+        wrapUp = 'sent'
+        return [
+          {
+            role: 'user',
+            timestamp: Date.now(),
+            content:
+              '（Aide 提示）剩余预算只够最后一次回答。不要再调用工具，直接根据已经读取的源码证据输出 Markdown 报告，引用格式不变；没有读到依据的部分明确列为缺口。',
+          },
+        ]
+      },
+      finishTurn: (turn) =>
+        wrapUp === 'sent' && turn.message.role === 'assistant' && turn.message.stopReason === 'toolUse'
+          ? { action: 'end' }
+          : undefined,
       transformContext: async (messages) => {
         try {
           const summary = [
@@ -118,11 +143,13 @@ export async function investigate(task: ResearchTask) {
         const message = event.message
         if (message.stopReason === 'error' || message.stopReason === 'aborted')
           task.fail(message.errorMessage || message.stopReason)
-        if (message.stopReason === 'toolUse')
+        if (message.stopReason === 'toolUse') {
           task.record(
             'decision',
             message.content.filter((c) => c.type === 'toolCall'),
           )
+          if (wrapUp === null && task.lastCall?.()) wrapUp = 'pending'
+        }
         if (message.stopReason === 'stop')
           answer = message.content
             .map((c) => (c.type === 'text' ? c.text : ''))
@@ -140,6 +167,7 @@ export async function investigate(task: ResearchTask) {
         apiKey: config.key,
         maxRetries: 0,
         maxTokens: 4096,
+        ...(wrapUp === 'sent' ? { toolChoice: 'none' as const } : {}),
         fetch: (url, init) => {
           task.check()
           return fetch(url, { ...init, redirect: 'error' })

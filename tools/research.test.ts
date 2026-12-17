@@ -150,18 +150,38 @@ test.each(['alpha', 'beta'])(
   },
 )
 
-test('预算只够两次请求时不发起第三次，不把残缺推理当作草稿', async () => {
+test('预算只够一次请求时不发起第二次，不把残缺推理当作草稿', async () => {
   const f = await prepared('alpha', 1)
-  vi.stubEnv('AIDE_CALL_MAX_USD', '0.50')
+  vi.stubEnv('AIDE_CALL_MAX_USD', '1.00')
   try {
     await f.worker.scan()
-    expect(f.mock.requests).toHaveLength(2)
+    expect(f.mock.requests).toHaveLength(1)
     expect(f.worker.status(f.id)).toMatchObject({
       state: 'waiting_for_input',
       gap: '预算不足，已停止模型调用',
       draft: null,
       reserved: 1000000,
     })
+  } finally {
+    f.close()
+  }
+})
+
+test('预算只够三次请求时，第三次禁用工具并基于已读证据收尾，交付部分报告并列出缺口，不发起第四次', async () => {
+  const f = await prepared('alpha', 1)
+  vi.stubEnv('AIDE_CALL_MAX_USD', '0.30')
+  try {
+    await f.worker.scan()
+    expect(f.mock.requests).toHaveLength(3)
+    const choices = f.mock.requests.map((raw) => JSON.parse(raw).tool_choice ?? null)
+    expect(choices).toEqual([null, null, 'none'])
+    expect(f.mock.requests[2]).toContain('只够最后一次回答')
+    const status = f.worker.status(f.id)!
+    expect(status.evidence.map((e) => e.path)).toEqual(['package-lock.json', 'alpha.ts'])
+    expect(status.draft).toContain('研究草稿')
+    expect(status.versions).toHaveLength(1)
+    expect(status.acceptance?.status).not.toBe('complete')
+    expect(status).toMatchObject({ state: 'waiting_for_input', reserved: 900000 })
   } finally {
     f.close()
   }
