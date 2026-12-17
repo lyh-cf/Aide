@@ -19,6 +19,8 @@ export interface ResearchTask {
   initialProgress?: string[]
   /** 下一次请求是否为预算或次数允许的最后一次；是则禁用工具，让模型基于已读证据收尾。 */
   lastCall?: () => boolean
+  /** 核对草稿引用；返回修正说明时，禁用工具请模型修正一次，返回 null 表示无需修正或预算不够。 */
+  review?: (draft: string) => string | null
 }
 export async function investigate(task: ResearchTask) {
   const progress: string[] = [...(task.initialProgress ?? [])]
@@ -92,6 +94,7 @@ export async function investigate(task: ResearchTask) {
   let first = true,
     answer = ''
   let wrapUp: 'pending' | 'sent' | null = null
+  let reviewing = false
   const tools = (grep ? [read, search, grep] : [read, search]).map((tool) => ({
     ...tool,
     execute: (id: string, params: any) =>
@@ -117,6 +120,15 @@ export async function investigate(task: ResearchTask) {
               '（Aide 提示）剩余预算只够最后一次回答。不要再调用工具，直接根据已经读取的源码证据输出 Markdown 报告，引用格式不变；没有读到依据的部分明确列为缺口。',
           },
         ]
+      },
+      getFollowUpMessages: async () => {
+        if (reviewing || !answer.trim() || !task.review) return []
+        const note = task.review(answer.trim())
+        if (!note) return []
+        task.record('review', { failed: note.split('\n').filter((line) => line.startsWith('- ')).length })
+        reviewing = true
+        wrapUp = 'sent'
+        return [{ role: 'user', timestamp: Date.now(), content: note }]
       },
       finishTurn: (turn) =>
         wrapUp === 'sent' && turn.message.role === 'assistant' && turn.message.stopReason === 'toolUse'
@@ -144,7 +156,8 @@ export async function investigate(task: ResearchTask) {
     (event) => {
       if (event.type === 'message_end' && event.message.role === 'assistant') {
         const message = event.message
-        if (message.stopReason === 'error' || message.stopReason === 'aborted')
+        // 引用修正是可选的一次请求：它出错或被截断时保留原草稿，只有中止仍让研究失败
+        if (message.stopReason === 'aborted' || (message.stopReason === 'error' && !reviewing))
           task.fail(message.errorMessage || message.stopReason)
         if (message.stopReason === 'toolUse') {
           task.record(
@@ -153,12 +166,14 @@ export async function investigate(task: ResearchTask) {
           )
           if (wrapUp === null && task.lastCall?.()) wrapUp = 'pending'
         }
-        if (message.stopReason === 'length')
+        if (message.stopReason === 'length' && !reviewing)
           task.fail('报告超出模型单次输出上限，未能完整输出')
-        if (message.stopReason === 'stop')
-          answer = message.content
+        if (message.stopReason === 'stop') {
+          const text = message.content
             .map((c) => (c.type === 'text' ? c.text : ''))
             .join('')
+          if (!reviewing || text.trim()) answer = text
+        }
       }
       if (event.type === 'tool_execution_end')
         task.record('receipt', { id: event.toolCallId, error: event.isError })

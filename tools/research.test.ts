@@ -244,6 +244,34 @@ test('研究请求的输出上限容得下思考内容与报告；报告仍被�
   }
 })
 
+test('交付前核对引用：符号不在所引行时，带上已读范围内的实际行号请模型修正一次，修正后完整通过', async () => {
+  const f = await prepared('alpha', 1)
+  try {
+    const wrong =
+      '研究草稿：应用调用 SDK，SDK 负责执行。\n' +
+      '[应用] alpha.ts:3 runAgentLoop 调用研究循环\n' +
+      '[SDK] sdk.ts:1 runAgentLoop 调用 executeTool'
+    const fixed = wrong.replace('alpha.ts:3', 'alpha.ts:2')
+    f.mock.answerFor = (raw) => (raw.includes('引用核对') ? fixed : wrong)
+    await f.worker.scan()
+    const last = JSON.parse(f.mock.requests.at(-1)!)
+    expect(last.tool_choice).toBe('none')
+    expect(f.mock.requests.at(-1)).toContain('alpha.ts:3 runAgentLoop')
+    expect(f.mock.requests.at(-1)).toContain('alpha.ts:1、alpha.ts:2')
+    expect(f.mock.requests.at(-1)).not.toContain('sdk.ts:1 runAgentLoop →')
+    expect(f.worker.status(f.id)).toMatchObject({
+      state: 'succeeded',
+      acceptance: { status: 'complete' },
+    })
+    expect(f.worker.report(f.id)!.citations[0]).toMatchObject({ path: 'alpha.ts', line: 2 })
+    expect(
+      f.db.prepare("SELECT payload FROM run_events WHERE kind='review'").pluck().all(),
+    ).toEqual(['{"failed":1}'])
+  } finally {
+    f.close()
+  }
+})
+
 test('等待用户决定的研究不会被扫描自动重跑，选择“补充资料后继续”后才重新执行', async () => {
   const f = await prepared('alpha', 1, false)
   try {

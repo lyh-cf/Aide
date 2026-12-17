@@ -614,6 +614,30 @@ export function openResearch(
           const roomForNext = calls < 16 && reserved + price <= max
           return roomForNext && (calls + 1 >= 16 || reserved + 2 * price > max)
         },
+        review(text) {
+          if (!Number.isSafeInteger(price) || price <= 0 || calls >= 16) return null
+          const reserved = Number(db.prepare('SELECT reserved FROM runs WHERE id=?').pluck().get(run.id))
+          if (reserved + price > terms.budget * 1000000) return null
+          const seen = status(run.delegation)?.evidence ?? []
+          const failed = citations(text).filter((ref) => !resolveCitation(ref, seen, run.delegation, run.id))
+          if (!failed.length) return null
+          const notes = failed.slice(0, 20).map((ref) => {
+            const source = files.get(ref.path)
+            const file = source && resources.readForModel(source.grant, use, source.name)
+            const lines = file ? file.text.split('\n') : []
+            const hits = seen
+              .filter((e) => e.path === ref.path)
+              .flatMap((e) => Array.from({ length: e.end - e.line + 1 }, (_, i) => e.line + i))
+              .filter((n, i, all) => all.indexOf(n) === i && lines[n - 1]?.includes(ref.symbol))
+              .sort((a, b) => a - b)
+              .slice(0, 5)
+            const where = hits.length
+              ? `已读范围内该符号所在行：${hits.map((n) => `${ref.path}:${n}`).join('、')}`
+              : '已读范围内没有出现该符号'
+            return `- ${ref.path}:${ref.line} ${ref.symbol} → ${where}`
+          })
+          return `（Aide 引用核对）以下引用的符号不在所引行，或所引行不在已读范围内：\n${notes.join('\n')}\n请只修正这些引用：改成符号实际所在的行；已读范围内没有该符号的，改引真正支持结论的已读行，或删去引用并把该结论列为缺口。其余内容保持不变，重新输出完整的 Markdown 报告。不要调用工具。`
+        },
         authorize() {
           check()
           if (!Number.isSafeInteger(price) || price <= 0)
