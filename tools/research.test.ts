@@ -224,6 +224,26 @@ test('只拿到锁文件不能作为完整研究，保留缺口', async () => {
   }
 })
 
+test('研究请求的输出上限容得下思考内容与报告；报告仍被截断时如实说明，不误报缺少源码证据', async () => {
+  const f = await prepared('alpha', 1)
+  try {
+    await f.worker.scan()
+    expect(f.mock.requests[0]).toMatch(/"max_(?:completion_)?tokens":16384/)
+    expect(f.worker.report(f.id)).not.toBeNull()
+  } finally {
+    f.close()
+  }
+  const g = await prepared('alpha', 1)
+  try {
+    g.mock.truncate = true
+    await g.worker.scan()
+    expect(g.worker.status(g.id)).toMatchObject({ state: 'waiting_for_input', draft: null })
+    expect(g.worker.status(g.id)!.gap).toMatch(/输出上限/)
+  } finally {
+    g.close()
+  }
+})
+
 test('等待用户决定的研究不会被扫描自动重跑，选择“补充资料后继续”后才重新执行', async () => {
   const f = await prepared('alpha', 1, false)
   try {

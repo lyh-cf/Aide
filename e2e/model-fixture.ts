@@ -66,7 +66,7 @@ export async function scriptedServer(
       created: 1,
       model: 'test',
       choices: [
-        { index: 0, delta, finish_reason: tool ? 'tool_calls' : 'stop' },
+        { index: 0, delta, finish_reason: tool ? 'tool_calls' : control.truncate ? 'length' : 'stop' },
       ],
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -82,6 +82,7 @@ export async function scriptedServer(
     beforeResponse: () => {},
     gateFor: null as null | ((raw: string) => Promise<void>),
     answerFor: null as null | ((raw: string) => string),
+    truncate: false,
     retryErrors: 0,
     base: 'http://127.0.0.1:' + address.port + '/v1',
     requests,

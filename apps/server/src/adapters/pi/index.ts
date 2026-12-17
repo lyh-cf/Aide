@@ -4,6 +4,9 @@ import type { Model } from '@earendil-works/pi-ai'
 import { obj, str, num } from '@earendil-works/pi-schema'
 import { compactContext } from './context.js'
 
+// 推理模型的思考内容也计入输出，上限要同时容下思考与整份报告
+const MAX_OUTPUT_TOKENS = 16384
+
 export interface ResearchTask {
   prompt: string
   check: () => void
@@ -83,7 +86,7 @@ export async function investigate(task: ResearchTask) {
     reasoning: false,
     input: ['text'],
     contextWindow: 65536,
-    maxTokens: 4096,
+    maxTokens: MAX_OUTPUT_TOKENS,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }
   let first = true,
@@ -150,6 +153,8 @@ export async function investigate(task: ResearchTask) {
           )
           if (wrapUp === null && task.lastCall?.()) wrapUp = 'pending'
         }
+        if (message.stopReason === 'length')
+          task.fail('报告超出模型单次输出上限，未能完整输出')
         if (message.stopReason === 'stop')
           answer = message.content
             .map((c) => (c.type === 'text' ? c.text : ''))
@@ -166,7 +171,7 @@ export async function investigate(task: ResearchTask) {
         ...options,
         apiKey: config.key,
         maxRetries: 0,
-        maxTokens: 4096,
+        maxTokens: MAX_OUTPUT_TOKENS,
         ...(wrapUp === 'sent' ? { toolChoice: 'none' as const } : {}),
         fetch: (url, init) => {
           task.check()
