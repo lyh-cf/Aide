@@ -1134,6 +1134,8 @@ async function driveContinuousAndResponsive(page, meta) {
     .locator('.agreement')
     .filter({ hasText: '持续观察来源' })
     .first()
+  const firstId = (await firstAgreement.getAttribute('id'))?.replace(/^delegation-/, '')
+  if (!firstId) throw new Error('Research delegation card has no id')
   await firstAgreement.getByText('持续观察来源').click()
   await firstAgreement.getByLabel('来源类型').selectOption('jobs')
   await firstAgreement.getByLabel('来源名称').fill('模拟招聘源')
@@ -1161,12 +1163,24 @@ async function driveContinuousAndResponsive(page, meta) {
   await firstAgreement.getByLabel('岗位城市').fill('上海')
   await firstAgreement.getByLabel('岗位方向').fill('Agent')
   await firstAgreement.getByRole('button', { name: '保存匹配条件' }).click()
+  await firstAgreement.getByText('匹配条件已保存').waitFor()
   await firstAgreement.getByRole('button', { name: '重新匹配' }).click()
   const matchedJob = firstAgreement
     .getByRole('region', { name: '岗位匹配 AI Agent Runtime Engineer' })
     .filter({ hasText: '上海' })
   await matchedJob.getByRole('button', { name: '不感兴趣' }).click()
   await matchedJob.getByText(/不匹配/).waitFor()
+  // 第二视角：两个同名岗位里只有被点了「不感兴趣」的那个带上这条反馈
+  const jobMatches = await (
+    await page.request.get(meta.url + '/api/private/jobs/' + firstId)
+  ).json()
+  const rejectedNote = '用户已标记这个岗位不感兴趣'
+  const flagged = jobMatches
+    .filter((m) => m.job.title === 'AI Agent Runtime Engineer')
+    .map((m) => [JSON.stringify(m.job).includes('上海') ? '上海' : '其他', m.gaps.includes(rejectedNote)])
+  if (!(flagged.length >= 2 && flagged.every(([city, mark]) => mark === (city === '上海')))) {
+    throw new Error('Job feedback not isolated to the rejected job: ' + JSON.stringify(flagged))
+  }
 
   await firstAgreement.getByText(/报告影响追踪/).click()
   await firstAgreement
@@ -1232,6 +1246,7 @@ async function driveContinuousAndResponsive(page, meta) {
   return {
     feature: 'continuous-and-responsive',
     jobFeedbackIsolated: true,
+    jobFeedbackFlags: flagged,
     trackingNotificationContinuedToDraft: true,
     themeCycle: themes,
     diagnosticsOpenedWithoutSecrets: true,
