@@ -902,3 +902,23 @@ test('只改结束时间时保留原来的执行规律，卡片上的执行规�
     app.close()
   }
 })
+
+test('隔了很久的后台交付开启新话题：用户紧接着回复时模型看到这次交付，看不到之前的旧对话', async () => {
+  const app = await fixture(() => [{ answer: () => '要点：一、二。' }])
+  try {
+    const created = daily(app, '开源模型简报', '列出过去一天开源大模型的重要动态')
+    app.db.prepare('UPDATE turns SET created=?').run(Date.now() - 8 * 3600_000)
+    await runAt(app, '2026-12-17T01:00:01Z')
+    const [delivered] = deliveries(app)
+    const origin = app.chat.timeline().find((t) => t.id === app.db.prepare('SELECT origin FROM delegations WHERE id=?').pluck().get(created.id))!
+    expect(delivered!.topic).toBeGreaterThan(origin.topic)
+    const id = randomUUID()
+    expect(app.chat.ask({ id, question: '第二条展开说说' })).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(app.chat.get(id)!.topic).toBe(delivered!.topic)
+    const users = app.model.requests.at(-1)!.messages.filter((m) => m.role === 'user').map((m) => String(m.content))
+    expect(users).toEqual([expect.stringContaining('委托「开源模型简报」'), '第二条展开说说'])
+  } finally {
+    app.close()
+  }
+})

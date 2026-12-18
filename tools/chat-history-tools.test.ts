@@ -86,22 +86,67 @@ async function fixture(script: (question: string) => Step[]) {
 test('发给模型的历史标出每轮时间与后台交付，系统提示要求先按字面理解、改数据前意思要明确', async () => {
   const app = await fixture(() => [{ answer: () => '3' }])
   try {
-    const at = Date.parse('2026-12-17T04:49:00Z')
+    const at = Date.now() - 5 * 3600_000
     app.db
       .prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'chat',?)")
       .run(randomUUID(), '能每天推送新闻吗', '我可以先做两件事：① 清单；② 方案。', at)
     app.db
       .prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'task',?)")
-      .run(randomUUID(), '委托「早报」', '今天的早报', at + 19 * 3600_000)
+      .run(randomUUID(), '委托「早报」', '今天的早报', at + 4 * 3600_000)
     expect(await app.say('1+2')).toMatchObject({ state: 'done', answer: '3' })
     const [system, ...history] = app.requests.at(-1)!.messages
     expect(String(system!.content)).toContain('先按字面理解用户本轮的话')
     expect(String(system!.content)).toContain('只在用户本轮明确要求、或明确同意你提出的具体操作时才做')
     expect(history.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
-      '（2026/12/17 12:49）能每天推送新闻吗',
-      '（2026/12/18 07:49，后台委托到点执行，这不是用户发来的消息）委托「早报」',
+      expect.stringMatching(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）能每天推送新闻吗$/),
+      expect.stringMatching(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}，后台委托到点执行，这不是用户发来的消息）委托「早报」$/),
       '1+2',
     ])
+  } finally {
+    app.close()
+  }
+})
+
+test('距上一轮超过 6 小时再开口时自动开始新话题：之前的对话不再发给模型，新话题里接着聊仍带上下文', async () => {
+  const app = await fixture(() => [{ answer: () => '好' }])
+  try {
+    app.db
+      .prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'chat',?)")
+      .run(randomUUID(), '昨晚的问题', '昨晚的回答', Date.now() - 7 * 3600_000)
+    const first = await app.say('今天的新问题')
+    expect(first.topic).toBeGreaterThan(1)
+    expect(app.requests.at(-1)!.messages.filter((m) => m.role !== 'system')).toEqual([{ role: 'user', content: '今天的新问题' }])
+    const second = await app.say('接着问')
+    expect(second.topic).toBe(first.topic)
+    expect(app.requests.at(-1)!.messages.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
+      expect.stringMatching(/今天的新问题$/),
+      '接着问',
+    ])
+  } finally {
+    app.close()
+  }
+})
+
+test('用户用时间指代以前的事（“昨天那件事”）：search_history 按日期查当天的记录，关键词对不上也能找到', async () => {
+  const day = (ms: number) => new Date(ms).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
+  const yesterday = Date.now() - 26 * 3600_000
+  const app = await fixture((q) =>
+    q === '继续昨天那件事'
+      ? [{ tool: 'search_history', args: { query: '昨天那件事', date: day(yesterday) } }, { answer: (r) => r[0]! }]
+      : [{ answer: () => '好' }],
+  )
+  try {
+    app.db
+      .prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'chat',?)")
+      .run(randomUUID(), '下周六搬家，帮我列个打包清单', '客厅、厨房、卧室各三条。', yesterday)
+    app.db
+      .prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'chat',?)")
+      .run(randomUUID(), '前天聊的别的事', '无关', yesterday - 24 * 3600_000)
+    expect(app.history.ask({ question: '昨天那件事', auto: true }).status).toBe('insufficient')
+    const answer = (await app.say('继续昨天那件事')).answer
+    expect(answer).toContain('下周六搬家')
+    expect(answer).not.toContain('前天聊的别的事')
+    expect(app.requests[0]!.tools).toContain('search_history')
   } finally {
     app.close()
   }

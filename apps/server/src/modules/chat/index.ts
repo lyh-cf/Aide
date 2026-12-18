@@ -159,6 +159,9 @@ const LIMITS = {
   task: { maxTurns: 16, softMs: 360000, hardMs: 480000 },
 }
 
+/** 隔夜或隔了半天再开口时，之前的对话不再跟着发给模型。 */
+const IDLE_TOPIC_MS = 6 * 3600_000
+
 function fetchPageTool(fetchPage: NonNullable<ChatOptions['fetchPage']>): ConverseTool {
   return {
     name: 'fetch_page',
@@ -369,6 +372,7 @@ function systemPrompt(input: {
 const HistoryArgs = z.object({
   query: z.string().trim().min(1).max(400),
   temporal: z.enum(['then', 'now', 'compare']).nullish(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullish(),
 })
 
 const UpdateArgs = DelegationArgs.partial().extend({ id: z.string().uuid() })
@@ -441,6 +445,7 @@ type HistoryResolver = {
     }
     temporal?: 'then' | 'now' | 'compare'
     auto?: boolean
+    day?: string
   }): typeof import('@aide/contracts').HistoryResult._output
 }
 
@@ -719,6 +724,7 @@ export function openChat(
         properties: {
           query: { type: 'string', description: '要找的主题关键词' },
           temporal: { type: 'string', enum: ['now', 'then', 'compare'], description: '问现在是否有效用 now，问当时的情况用 then，对比当时与现在用 compare' },
+          date: { type: 'string', description: '只查某一天的记录，格式 YYYY-MM-DD（北京时间）。用户用“昨天”“上周三”这类时间指代以前的事时填，按当前时间换算' },
         },
         required: ['query'],
       },
@@ -726,11 +732,12 @@ export function openChat(
         const parsed = HistoryArgs.safeParse(args)
         if (!parsed.success) throw Error('检索参数无效')
         const temporal = parsed.data.temporal ?? 'now'
-        const result = historyResolver!.ask({ question: parsed.data.query, temporal, auto: true })
+        const day = parsed.data.date ?? undefined
+        const result = historyResolver!.ask({ question: parsed.data.query, temporal, auto: true, day })
         if (result.status === 'ambiguous')
           return `有多项同样相关的委托，不能确定指哪一项，请让用户选择：${result.choices.map((c) => c.label).join('；')}`
         const evidence = result.evidence.filter((item) => item.objectId !== turn)
-        if (!evidence.length) return `没有找到与「${parsed.data.query}」相关的历史记录。`
+        if (!evidence.length) return day ? `${day} 没有对话或其他记录。` : `没有找到与「${parsed.data.query}」相关的历史记录。`
         for (const item of evidence) if (!collected.some((c) => c.id === item.id)) collected.push(item)
         db.prepare('UPDATE turns SET history=? WHERE id=?').run(
           JSON.stringify({ status: 'resolved', answer: '', gap: null, temporal, evidence: collected.slice(0, 8), choices: [] }),
@@ -1152,6 +1159,15 @@ export function openChat(
     }
   }
 
+  /** 距当前话题最后一轮超过 6 小时，新的一轮开启新话题；模型只带同一话题里的对话。 */
+  function rollTopic(now: number) {
+    const last = db
+      .prepare('SELECT MAX(created) FROM turns WHERE topic=(SELECT topic FROM current_topic)')
+      .pluck()
+      .get() as number | null
+    if (last !== null && now - last >= IDLE_TOPIC_MS) db.exec('UPDATE current_topic SET topic=topic+1')
+  }
+
   /** 正在进行的对话回答，用于用户点击停止时中止模型请求。 */
   const answering = new Map<string, AbortController>()
 
@@ -1257,6 +1273,7 @@ export function openChat(
         },
       }
       const turn = randomUUID()
+      rollTopic(now)
       db.prepare(
         "INSERT INTO turns(id,question,state,kind,topic,created) SELECT ?,?,'writing','task',topic,? FROM current_topic",
       ).run(turn, `委托「${terms.goal}」${run.attempts > 1 ? `（第 ${run.attempts} 次尝试）` : ''}`, now)
@@ -1481,10 +1498,6 @@ export function openChat(
         .run(feedback?.rating ?? null, feedback?.note ?? '', id).changes
       return changed ? 204 : 409
     },
-    newTopic() {
-      db.exec('UPDATE current_topic SET topic=topic+1')
-    },
-
     /** 用户对建议记住的事实点了记住或不用；已处理过的建议返回 null。 */
     resolveSuggestion(id: string, index: number, action: 'save' | 'dismiss', edited?: string) {
       if (action === 'save') return saveSuggestion(id, index, edited)
@@ -1539,6 +1552,7 @@ export function openChat(
         } else if (storedHistoryRequest(prior.history)) return 409
         return 204
       }
+      rollTopic(Date.now())
       if (input.history && historyResolver) {
         const result = historyResolver.ask({
           question: input.question,

@@ -26,6 +26,13 @@ export function formatClock(ms: number, timeZone?: string): string {
   }).format(ms)
 }
 
+/** 话题分隔线上的日期与时刻，例如 12月18日 08:12；不是今年时带上年份。 */
+export function formatDayTime(ms: number): string {
+  const date = new Date(ms)
+  const year = date.getFullYear() === new Date().getFullYear() ? '' : `${date.getFullYear()}年`
+  return `${year}${date.getMonth() + 1}月${date.getDate()}日 ${formatClock(ms)}`
+}
+
 /** 只显示日期，例如 2026/12/18。 */
 export function formatDate(ms: number): string {
   return new Date(ms).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })

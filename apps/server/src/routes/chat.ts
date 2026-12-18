@@ -12,10 +12,6 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     if (!input.success) return c.body(null, 400)
     return c.body(null, chat.ask(input.data))
   })
-  routes.post('/topic', (c) => {
-    chat.newTopic()
-    return c.body(null, 204)
-  })
   routes.post('/:id/retry', (c) => c.body(null, chat.retry(c.req.param('id'))))
   routes.post('/:id/stop', (c) => c.body(null, chat.stop(c.req.param('id'))))
   routes.post('/:id/suggestions/:index', async (c) => {

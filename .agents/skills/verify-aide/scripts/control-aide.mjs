@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
 
 const repoRoot = resolve(
@@ -252,6 +253,11 @@ const server = createServer(async (req, res) => {
   const lastUser = String(
     [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content ?? '',
   )
+  if (lastUser.includes('上文还剩几轮')) {
+    const earlier = (body.messages || []).filter((m) => m.role === 'user').length - 1
+    sseReply(res, '上文 ' + earlier + ' 轮')
+    return
+  }
   const canCreate =
     Array.isArray(body.tools) &&
     body.tools.some((t) => t.function?.name === 'create_delegation')
@@ -691,8 +697,29 @@ async function driveChatAndHistory(page, meta) {
     throw new Error('History compare answer wording or time format is off: ' + compareText.slice(0, 120))
   }
 
-  // New topic + temporary exchange + search jump
-  await page.getByRole('button', { name: '新话题' }).click()
+  // 没有「新话题」按钮；隔了 6 小时以上再开口自动开始新话题，分隔线写日期与时刻，之前的对话不再发给模型
+  if (await page.getByRole('button', { name: '新话题' }).count()) throw new Error('New-topic button is still shown')
+  const dividers = page.locator('.topic-divider')
+  const before = await dividers.count()
+  const db = new (createRequire(join(repoRoot, 'apps/server/package.json'))('better-sqlite3'))(join(meta.home, 'aide.sqlite'))
+  try {
+    db.pragma('busy_timeout = 5000')
+    db.prepare('UPDATE turns SET created=created-?').run(7 * 3600_000)
+  } finally {
+    db.close()
+  }
+  await page.reload()
+  await input.fill('上文还剩几轮')
+  await input.press('Enter')
+  await page.getByText('上文 0 轮', { exact: true }).waitFor()
+  await input.fill('上文还剩几轮')
+  await input.press('Enter')
+  await page.getByText('上文 1 轮', { exact: true }).waitFor()
+  if ((await dividers.count()) !== before + 1) throw new Error('Expected one new topic divider after the idle gap')
+  const label = (await dividers.last().innerText()).trim()
+  if (!/^\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/.test(label)) throw new Error('Topic divider is not a date and time: ' + label)
+
+  // Temporary exchange + search jump
   await page.getByLabel('临时交流（禁止写入记忆）').check()
   await input.fill('临时帮朋友看一段配置')
   await input.press('Enter')

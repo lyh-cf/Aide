@@ -340,7 +340,7 @@ test('模型服务拒绝密钥时，回答下方写明原因，可直接打开�
   }
 })
 
-test('断网时新话题和重试给出明确提示且不产生未处理异常', async ({
+test('断网时重试给出明确提示且不产生未处理异常', async ({
   page,
 }) => {
   const pageErrors: string[] = []
@@ -353,12 +353,6 @@ test('断网时新话题和重试给出明确提示且不产生未处理异常',
     await page.getByLabel('输入消息').fill('中断问题')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText('回答未完成')).toBeVisible({ timeout: 5000 })
-    await page.route('**/api/private/chat/topic', (route) => route.abort())
-    await page.getByRole('button', { name: '新话题' }).click()
-    await expect(page.locator('form [role="status"]')).toHaveText(
-      '切换失败，请检查连接后重试',
-    )
-    await page.unroute('**/api/private/chat/topic')
     await page.route('**/api/private/chat/*/retry', (route) => route.abort())
     await page.getByRole('button', { name: '重试' }).click()
     await expect(page.locator('form [role="status"]')).toHaveText(

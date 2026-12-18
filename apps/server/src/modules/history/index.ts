@@ -712,10 +712,13 @@ export function openHistory(
     return list
   }
 
-  function search(question: string, context: { delegation?: string; exchange?: string; at: number }) {
-    const list = candidates(context)
+  /** 关键词检索；给了日期（北京时间 YYYY-MM-DD）时只看那一天的记录，关键词只用来排序。 */
+  function search(question: string, context: { delegation?: string; exchange?: string; at: number; day?: string }) {
+    const list = candidates(context).filter(
+      (item) => !context.day || new Date(item.at).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }) === context.day,
+    )
     const features = keywordFeatures(question)
-    if (!features.size) return []
+    if (!features.size && !context.day) return []
     const phrase = normalizeText(question)
     const documentFrequency = new Map<string, number>()
     for (const feature of features)
@@ -735,7 +738,7 @@ export function openHistory(
         if (phrase.length >= 2 && normalizeText(item.text).includes(phrase)) score += 4
         return { item, score }
       })
-      .filter((entry) => entry.score >= minimumEvidenceScore)
+      .filter((entry) => context.day || entry.score >= minimumEvidenceScore)
       .sort(
         (left, right) =>
           right.score - left.score ||
@@ -837,6 +840,7 @@ export function openHistory(
     reference?: Reference
     temporal?: Temporal
     auto?: boolean
+    day?: string
   }): typeof HistoryResult._output {
     const temporal = input.temporal ?? 'now'
     if (input.reference) {
@@ -858,7 +862,7 @@ export function openHistory(
         evidence: [],
         choices,
       })
-    const hits = search(input.question, { at: Date.now() })
+    const hits = search(input.question, { at: Date.now(), day: input.day })
     if (!hits.length) return insufficient(input.question, temporal)
     const hasDecision = hits.some((item) => item.decision !== null)
     if (finality.test(input.question) && !hasDecision) {

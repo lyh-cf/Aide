@@ -15,7 +15,7 @@ import {
   Timeline,
   Turn,
 } from '@aide/contracts'
-import { formatClock, formatTime } from './time.js'
+import { formatClock, formatDayTime, formatTime } from './time.js'
 import { GetToKnow } from './GetToKnow.js'
 import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
@@ -337,7 +337,6 @@ export function Chat({
     setReferenceKey('')
     setTemporal('now')
   }
-  const [changingTopic, setChangingTopic] = useState(false)
   const trimmedQuestion = question.trim()
   const maxQuestionLength = historyMode ? 8000 : 16000
   const overLimit = trimmedQuestion.length > maxQuestionLength
@@ -450,34 +449,6 @@ export function Chat({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
-              <button
-                type="button"
-                className="quiet"
-                disabled={!!writing || sending || changingTopic}
-                onClick={async () => {
-                  setChangingTopic(true)
-                  try {
-                    const result = await fetch(api + '/topic', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: '{}',
-                    })
-                    if (result.status === 401) return notifyExpiredSession()
-                    if (!result.ok) return setNote('切换失败，请检查连接后重试')
-                    exitHistory()
-                    setSearch('')
-                    setId(crypto.randomUUID())
-                    setNote('已开始新话题')
-                    textarea.current?.focus()
-                  } catch {
-                    setNote('切换失败，请检查连接后重试')
-                  } finally {
-                    setChangingTopic(false)
-                  }
-                }}
-              >
-                新话题
-              </button>
             </div>
           </div>
 
@@ -662,8 +633,8 @@ export function Chat({
 
             {data?.map((t, i) => (
               <article key={t.id} id={t.id} tabIndex={-1} className="chat-turn">
-                {i > 0 && data[i - 1]?.topic !== t.topic && (
-                  <h3 className="topic-divider">新话题</h3>
+                {(i === 0 || data[i - 1]?.topic !== t.topic) && (
+                  <h3 className="topic-divider">{formatDayTime(t.created)}</h3>
                 )}
                 <div className="turn-user-row">
                   <div className="turn-meta-row">
@@ -894,7 +865,7 @@ export function Chat({
           }
           onSubmit={async (e) => {
             e.preventDefault()
-            if (sending || changingTopic) return
+            if (sending) return
             if (overLimit)
               return setNote(`消息不能超过 ${maxQuestionLength} 个字符`)
             setNote('')
@@ -1265,7 +1236,6 @@ export function Chat({
                 type="submit"
                 disabled={
                   sending ||
-                  changingTopic ||
                   !!writing ||
                   !trimmedQuestion ||
                   overLimit

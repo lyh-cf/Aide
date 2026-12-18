@@ -199,7 +199,7 @@ test('模型断流后刷新保留未完成片段，手动重试不重复用户�
   }
 })
 
-test('新话题不带旧上下文，搜索可回到原消息', async ({ page }) => {
+test('对话页没有「新话题」按钮，第一轮上方写日期与时刻，同一段对话带上文，搜索可回到原消息', async ({ page }) => {
   const app = await chat(page, (res, n) => chunk(res, '回答' + n, true))
   try {
     await app.ask('老话题的松鼠')
@@ -211,11 +211,9 @@ test('新话题不带旧上下文，搜索可回到原消息', async ({ page }) 
       '回答1',
       '请继续',
     ])
-    await page.getByRole('button', { name: '新话题' }).click({ timeout: 1500 })
-    await page.reload()
-    await app.ask('独立问题')
-    await expect(page.getByText('回答3')).toBeVisible()
-    expect(app.calls[2]).toEqual([{ role: 'user', content: '独立问题' }])
+    await expect(page.getByRole('button', { name: '新话题' })).toHaveCount(0)
+    await expect(page.locator('.topic-divider')).toHaveCount(1)
+    await expect(page.locator('.topic-divider')).toHaveText(/^\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/)
     await page.getByLabel('搜索记录').fill('松鼠')
     await page.getByRole('button', { name: '定位消息' }).click()
     await expect(page.locator('article:focus')).toContainText('老话题的松鼠')
