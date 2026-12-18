@@ -329,6 +329,11 @@ export function openHistory(
     })
   }
 
+  /** 把原消息放进单独的 Markdown 引用块，原文里的代码块与列表不会吞掉前后的结论。 */
+  function quoted(text: string) {
+    return '\n\n' + text.split('\n').map((line) => (line ? '> ' + line : '>')).join('\n') + '\n\n'
+  }
+
   function resolveMessage(reference: Reference, question: string, temporal: Temporal) {
     const turn = turns().find((item) => item.id === reference.id)
     if (!turn)
@@ -345,16 +350,16 @@ export function openHistory(
       evidence.push(messageEvidence(turn, question, atThen))
       if (atThen) evidence.push(decisionEvidence(turn.id, atThen))
       answer = atThen
-        ? `当时（${formatTime(turn.created)}）这条消息的状态是${atThen.decision === 'rejected' ? '已否决' : '已采纳'}：${turn.answer || turn.question}`
-        : `当时（${formatTime(turn.created)}）的记录是：用户“${turn.question}”，助手“${turn.answer}”。当时没有记录接受或否决，不能据此认定为最终决定。`
+        ? `当时（${formatTime(turn.created)}）这条消息的状态是${atThen.decision === 'rejected' ? '已否决' : '已采纳'}。原文：${quoted(turn.answer || turn.question)}`
+        : `当时（${formatTime(turn.created)}）的记录是：${quoted(`用户：${turn.question}\n\n助手：${turn.answer}`)}当时没有记录接受或否决，不能据此认定为最终决定。`
       if (!atThen) gap = '当时仅有原消息，没有接受或否决记录。'
     } else if (temporal === 'now') {
       evidence.push(messageEvidence(turn, question, now))
       if (now) evidence.push(decisionEvidence(turn.id, now))
       if (now)
-        answer = `现在（${formatTime(now.created)}）该消息已被${now.decision === 'rejected' ? '否决' : '采纳'}：${turn.answer || turn.question}${now.note ? `（说明：${now.note}）` : ''}`
+        answer = `现在（${formatTime(now.created)}）该消息已被${now.decision === 'rejected' ? '否决' : '采纳'}${now.note ? `（说明：${now.note}）` : ''}。原文：${quoted(turn.answer || turn.question)}`
       else {
-        answer = `现在没有记录为接受或否决，不能把这条消息当作最终决定：${turn.answer || turn.question}`
+        answer = `现在没有记录为接受或否决，不能把这条消息当作最终决定。原文：${quoted(turn.answer || turn.question)}`
         gap = '仅有原消息，没有可核验的接受或否决记录。'
         if (finality.test(question)) status = 'insufficient'
       }
@@ -362,14 +367,14 @@ export function openHistory(
       evidence.push(messageEvidence(turn, question, now))
       if (now) evidence.push(decisionEvidence(turn.id, now))
       if (now)
-        answer = `当时（${formatTime(turn.created)}）这是一条建议或回答：“${turn.answer || turn.question}”。现在（${formatTime(now.created)}）该建议已被${now.decision === 'rejected' ? '否决' : '采纳'}${now.note ? `，说明：${now.note}` : ''}。`
+        answer = `当时（${formatTime(turn.created)}）这是一条建议或回答：${quoted(turn.answer || turn.question)}现在（${formatTime(now.created)}）该建议已被${now.decision === 'rejected' ? '否决' : '采纳'}${now.note ? `，说明：${now.note}` : ''}。`
       else {
-        answer = `当时（${formatTime(turn.created)}）的记录是：“${turn.answer || turn.question}”。现在仍没有接受或否决记录，不能把它当作最终决定。`
+        answer = `当时（${formatTime(turn.created)}）的记录是：${quoted(turn.answer || turn.question)}现在仍没有接受或否决记录，不能把它当作最终决定。`
         gap = '仅有原消息，没有可核验的接受或否决记录。'
         if (finality.test(question)) status = 'insufficient'
       }
     }
-    return HistoryResult.parse({ status, answer, gap, temporal, evidence, choices: [] })
+    return HistoryResult.parse({ status, answer: answer.trim(), gap, temporal, evidence, choices: [] })
   }
 
   function delegationSide(

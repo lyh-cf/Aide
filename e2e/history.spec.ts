@@ -158,3 +158,46 @@ test('历史问答处理同名委托、否决建议、撤权资料与遗忘后�
     mock.close()
   }
 })
+
+test('原回答以代码块结尾时，历史回答里的结论仍显示在代码块外', async ({ page }) => {
+  const mock = await scriptedServer(() => undefined)
+  mock.answer = '### 建议\n\n先用薄适配层。\n\n```ts\nconst isolated = true\n```'
+  const server = await start('0', { AIDE_MODEL_BASE: mock.base })
+  try {
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('test')
+    await page.getByLabel('API 密钥').fill('test-secret')
+    await page.getByText('验证并保存').click()
+    await expect(page.getByText('已验证 · test')).toBeVisible()
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+
+    await askHistory(page, '要不要加适配层？')
+    // 后面的历史回答会引用这段原文，原回答固定取第一轮
+    const advice = page.getByRole('article').first()
+    await expect(advice).toContainText('先用薄适配层')
+    await expect(advice.locator('pre code')).toHaveText('const isolated = true')
+    await advice.getByText('记录这条建议的决定').click()
+    await advice.getByLabel('决定', { exact: true }).selectOption('rejected')
+    await advice.getByLabel('决定说明').fill('改用独立服务')
+    await advice.getByRole('button', { name: '保存决定' }).click()
+    await expect(page.getByRole('status').filter({ hasText: '已记录决定' })).toBeVisible()
+
+    const conclusions = {
+      compare: '该建议已被否决，说明：改用独立服务',
+      now: '该消息已被否决（说明：改用独立服务）',
+      then: '不能据此认定为最终决定',
+    } as const
+    for (const [temporal, conclusion] of Object.entries(conclusions)) {
+      await advice.getByRole('button', { name: '引用此消息' }).click()
+      await page.getByLabel('时间范围').selectOption(temporal)
+      await askHistory(page, '这条建议现在怎样了？' + temporal)
+      const reply = page.getByRole('article').filter({ hasText: '这条建议现在怎样了？' + temporal })
+      await expect(reply.locator('blockquote pre code')).toHaveText('const isolated = true')
+      await expect(reply.locator('pre code').filter({ hasText: conclusion })).toHaveCount(0)
+      await expect(reply.locator('p').filter({ hasText: conclusion }).first()).toBeVisible()
+    }
+  } finally {
+    await server.stop()
+    mock.close()
+  }
+})
