@@ -182,6 +182,12 @@ test('到了结束时间的后台委托在「我的委托」列表里写「已�
   const app = await boot(page)
   try {
     await app.deliver(1)
+    // 「已结束」通知遵守免打扰（默认 22:00～07:00），先关掉，断言与本机时刻无关
+    const quiet = await page.request.put(app.server.address + '/api/private/notifications/preferences', {
+      headers: { origin: app.server.address },
+      data: { timezone: 'Asia/Shanghai', dndStart: '00:00', dndEnd: '00:00', digestMinutes: 0 },
+    })
+    expect(quiet.status()).toBe(204)
     const list = (await (await page.request.get(app.server.address + '/api/private/delegations')).json()) as { id: string; terms: { goal: string } }[]
     const id = list.find((d) => d.terms.goal === '开源模型简报')!.id
     const res = await page.request.put(app.server.address + '/api/private/schedules/' + id, {

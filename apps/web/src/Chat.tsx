@@ -92,6 +92,17 @@ function searchSnippet(text: string, term: string) {
   )
 }
 
+/** 一轮回答的 Markdown；只在正文变化时重新解析，输入框每打一个字整页重绘时不再逐轮解析。 */
+const AnswerMarkdown = React.memo(function AnswerMarkdown({ text }: { text: string }) {
+  return (
+    <div className="answer-markdown">
+      <Markdown skipHtml remarkPlugins={[gfm]}>
+        {text}
+      </Markdown>
+    </div>
+  )
+})
+
 const STARTER_PROMPTS = [
   {
     title: '示例：每天定时推送',
@@ -696,11 +707,7 @@ export function Chat({
                       {t.state === 'writing' ? (
                         <div className="streaming-text">{t.answer}</div>
                       ) : t.answer ? (
-                        <div className="answer-markdown">
-                          <Markdown skipHtml remarkPlugins={[gfm]}>
-                            {t.answer}
-                          </Markdown>
-                        </div>
+                        <AnswerMarkdown text={t.answer} />
                       ) : null}
                       {t.state === 'writing' && (
                         <small className="writing-pill">正在思考与撰写…</small>
