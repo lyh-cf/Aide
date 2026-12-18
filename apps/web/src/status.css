@@ -838,6 +838,31 @@ textarea {
   min-width: 0;
 }
 
+.question-quote {
+  margin: 0 0 0.45rem;
+  padding-inline-start: 0.65rem;
+  border-inline-start: 3px solid currentColor;
+  opacity: 0.78;
+  font-size: 0.9em;
+}
+
+/* 选中回答文字后浮在选区上方的「引用」 */
+.selection-quote {
+  position: fixed;
+  z-index: 30;
+  transform: translate(-50%, calc(-100% - 8px));
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.32rem 0.7rem;
+  font-size: 0.82rem;
+  border-radius: 999px;
+  box-shadow: var(--shadow-md);
+}
+.selection-quote.below {
+  transform: translate(-50%, 8px);
+}
+
 .assistant-mini-avatar {
   width: 1.9rem;
   height: 1.9rem;

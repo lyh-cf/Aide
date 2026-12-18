@@ -710,6 +710,15 @@ async function driveChatAndHistory(page, meta) {
   await page.waitForTimeout(300)
   if ((await actionsOpacity()) !== 1) throw new Error('Older turn actions do not appear on hover')
 
+  // 选中回答里的一段文字，浮出的「引用」把这段作为引文放进输入框
+  await firstTurn.locator('.answer-markdown h3').first().selectText()
+  await page.getByRole('button', { name: '引用所选内容' }).waitFor()
+  await page.screenshot({ path: join(meta.evidenceDir, 'selection-quote.png') })
+  await page.getByRole('button', { name: '引用所选内容' }).click()
+  const quotedDraft = await input.inputValue()
+  if (!quotedDraft.startsWith('> 架构建议')) throw new Error('Selection quote did not reach the composer: ' + quotedDraft.slice(0, 60))
+  await input.fill('')
+
   // 没有「新话题」按钮；隔了 6 小时以上再开口自动开始新话题，分隔线写日期与时刻，之前的对话不再发给模型
   if (await page.getByRole('button', { name: '新话题' }).count()) throw new Error('New-topic button is still shown')
   const dividers = page.locator('.topic-divider')

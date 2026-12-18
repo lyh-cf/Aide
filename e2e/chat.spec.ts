@@ -309,6 +309,43 @@ test('回答下方的操作是浅色小按钮：最新一轮一直显示，更�
   }
 })
 
+test('选中回答里的一段文字可以只引用这一段：浮出「引用」，点了放进输入框，发出的问题带着引文', async ({ page }) => {
+  const app = await chat(page, (res, n) => chunk(res, n === 1 ? '第一段说明。\n\n关键结论：选用方案乙。' : '因为乙更省事。', true))
+  try {
+    await app.ask('给我个结论')
+    const para = page.getByRole('article').first().locator('.answer-markdown p').nth(1)
+    await expect(para).toHaveText('关键结论：选用方案乙。')
+    const box = (await para.boundingBox())!
+    await page.mouse.move(box.x + 1, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width + 4, box.y + box.height / 2, { steps: 8 })
+    await page.mouse.up()
+    const quote = page.getByRole('button', { name: '引用所选内容' })
+    await expect(quote).toBeVisible()
+    const at = (await quote.boundingBox())!
+    expect(at.y + at.height).toBeLessThanOrEqual(box.y + 2)
+    await quote.click()
+    const input = page.getByLabel('输入消息')
+    await expect(input).toBeFocused()
+    await expect(input).toHaveValue('> 关键结论：选用方案乙。\n\n')
+    await expect(quote).toHaveCount(0)
+    await input.press('End')
+    await input.pressSequentially('为什么选乙？')
+    await input.press('Enter')
+    await expect(page.getByText('因为乙更省事。')).toBeVisible()
+    expect(app.calls[1]!.at(-1)!.content).toBe('> 关键结论：选用方案乙。\n\n为什么选乙？')
+    const bubble = page.getByRole('article').nth(1).locator('.question')
+    await expect(bubble.locator('blockquote')).toHaveText('关键结论：选用方案乙。')
+    await expect(bubble).not.toContainText('>')
+    // 选中自己发出的问题不浮出「引用」
+    await bubble.locator('blockquote').selectText()
+    await page.mouse.up()
+    await expect(quote).toHaveCount(0)
+  } finally {
+    await app.close()
+  }
+})
+
 test('搜索对话：最新的排在前面并显示时间，点开后滚到匹配的那句并高亮', async ({ page }) => {
   const filler = '这是一段与关键词无关的说明文字。'.repeat(120)
   const answers = ['第一轮提到松鼠。', filler + '这里藏着松鼠的线索。' + filler, '第三轮没有。', '第四轮也说到松鼠。']

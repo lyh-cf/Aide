@@ -661,7 +661,9 @@ export function Chat({
                   {t.kind === 'task' ? (
                     <small className="turn-tag">{t.question} · 后台执行</small>
                   ) : (
-                    <div className="question">{t.question}</div>
+                    <div className="question">
+                      <QuestionText text={t.question} />
+                    </div>
                   )}
                 </div>
 
@@ -871,6 +873,14 @@ export function Chat({
           </div>
         </div>
 
+        <SelectionQuote
+          onQuote={(text) => {
+            const quoted = text.split('\n').map((line) => '> ' + line).join('\n')
+            setQuestion((prev) => quoted + '\n\n' + prev)
+            document.getSelection()?.removeAllRanges()
+            textarea.current?.focus()
+          }}
+        />
         <form
           className={
             'chat-composer' + (temporary ? ' composer-incognito' : '')
@@ -1266,6 +1276,87 @@ export function Chat({
 type Activity = { label: string; status: 'running' | 'done' | 'error' }[]
 
 /** 复制一轮回答的原文（Markdown），复制后按钮短暂显示结果。 */
+/** 选中回答里的文字后，在选区上方浮出「引用这段」；点了把这段作为引文放进输入框。 */
+function SelectionQuote({ onQuote }: { onQuote: (text: string) => void }) {
+  const [at, setAt] = useState<{ x: number; y: number; below: boolean; text: string } | null>(null)
+  useEffect(() => {
+    let down = false
+    let timer = 0
+    const check = () => {
+      const selection = document.getSelection()
+      const text = selection && !selection.isCollapsed ? selection.toString().trim() : ''
+      const range = text ? selection!.getRangeAt(0) : null
+      const node = range?.commonAncestorContainer
+      const el = node && (node instanceof Element ? node : node.parentElement)
+      if (!range || !el?.closest('.chat-turn .answer-markdown')) return setAt(null)
+      const rect = range.getBoundingClientRect()
+      // 触屏上系统的复制菜单在选区上方，「引用」放到下方
+      const below = rect.top < 56 || window.matchMedia('(pointer: coarse)').matches
+      setAt({ x: rect.left + rect.width / 2, y: below ? rect.bottom : rect.top, below, text: text.slice(0, 1500) })
+    }
+    const later = () => {
+      clearTimeout(timer)
+      if (!down) timer = window.setTimeout(check, 120)
+    }
+    const onDown = (e: PointerEvent) => {
+      if ((e.target as Element | null)?.closest?.('.selection-quote')) return
+      down = true
+      setAt(null)
+    }
+    const onUp = () => {
+      down = false
+      later()
+    }
+    document.addEventListener('selectionchange', later)
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('pointerup', onUp)
+    document.addEventListener('scroll', later, true)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('selectionchange', later)
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('pointerup', onUp)
+      document.removeEventListener('scroll', later, true)
+    }
+  }, [])
+  if (!at) return null
+  return (
+    <button
+      type="button"
+      className={'selection-quote' + (at.below ? ' below' : '')}
+      style={{ left: at.x, top: at.y }}
+      aria-label="引用所选内容"
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => {
+        onQuote(at.text)
+        setAt(null)
+      }}
+    >
+      <ActionIcon d={ICONS.quote} />
+      引用这段
+    </button>
+  )
+}
+
+/** 用户的问题：开头以「> 」起头的几行是引用的原文，单独显示成引文块。 */
+function QuestionText({ text }: { text: string }) {
+  const lines = text.split('\n')
+  let quoted = 0
+  while (quoted < lines.length && (lines[quoted]!.startsWith('> ') || lines[quoted] === '>')) quoted++
+  if (!quoted) return <>{text}</>
+  return (
+    <>
+      <blockquote className="question-quote">
+        {lines
+          .slice(0, quoted)
+          .map((line) => line.slice(2))
+          .join('\n')}
+      </blockquote>
+      {lines.slice(quoted).join('\n').trim()}
+    </>
+  )
+}
+
 const ICONS = {
   copy: 'M9 9h10v11H9zM5 15V4h10',
   done: 'M5 12.5l4.5 4.5L19 7.5',
