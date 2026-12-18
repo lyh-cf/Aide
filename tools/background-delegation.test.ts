@@ -96,6 +96,7 @@ async function fixture(script: (prompt: string) => Step[]) {
   const clock = { now: Date.parse('2026-12-17T00:30:00Z') }
   const scheduler = openScheduler(db, { clock: () => clock.now })
   scheduler.register('agent', (delegation, at) => chat.runDelegation(delegation, at))
+  scheduler.onExpire((delegation) => chat.notifyExpired(delegation))
   function origin(question: string) {
     const id = randomUUID()
     db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(id, question, clock.now)
@@ -839,6 +840,11 @@ test('周期委托可以带结束时间：到点后计划变为已到期、不�
     await app.scheduler.tick()
     expect(runs()).toBe(1)
     expect(app.delegations.list().find((d) => d.id === task.id)!.schedule).toMatchObject({ status: 'expired', nextRun: null })
+    // 到期时告诉用户一次，「查看」跳到最后一次交付
+    const lastTurn = app.db.prepare('SELECT turn FROM task_runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1').pluck().get(task.id)
+    expect(app.db.prepare("SELECT title,body,action FROM notification_queue WHERE kind='task' AND title LIKE '%已结束'").all()).toEqual([
+      { title: '搬家倒计时 已结束', body: '已到结束时间 12月26日 23:59，之后不再执行。还需要的话，在对话里说一声，或在「我的委托」里改计划。', action: lastTurn },
+    ])
   } finally {
     app.close()
   }

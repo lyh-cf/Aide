@@ -1434,9 +1434,32 @@ export function openChat(
     await Promise.all(due.map((id) => execute(id)))
   }
 
+  /** 后台委托到了结束时间：通知用户一次，「查看」跳到最后一次交付，没有交付时跳到建立它的那一轮。 */
+  function notifyExpired(delegation: string) {
+    const row = db
+      .prepare(
+        `SELECT d.terms,d.origin,s.plan,
+                (SELECT t.turn FROM task_runs t WHERE t.delegation=d.id AND t.turn IS NOT NULL ORDER BY t.rowid DESC LIMIT 1) AS lastTurn
+         FROM delegations d JOIN schedules s ON s.delegation=d.id WHERE d.id=?`,
+      )
+      .get(delegation) as { terms: string; origin: string; plan: string; lastTurn: string | null } | undefined
+    if (!row) return
+    const plan = SchedulePlan.parse(JSON.parse(row.plan))
+    if (plan.purpose !== 'agent' || !plan.expiresAt) return
+    options.notify?.({
+      delegation,
+      kind: 'task',
+      title: `${Terms.parse(JSON.parse(row.terms)).goal} 已结束`,
+      body: `已到结束时间 ${shortDateTime(plan.expiresAt, plan.timezone)}，之后不再执行。还需要的话，在对话里说一声，或在「我的委托」里改计划。`,
+      dedupeKey: `expired:${delegation}:${plan.expiresAt}`,
+      action: row.lastTurn ?? row.origin,
+    })
+  }
+
   return {
     runDelegation,
     recoverDelegations,
+    notifyExpired,
     controlTask,
     reviseTask,
     stop,

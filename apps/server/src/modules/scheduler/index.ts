@@ -132,9 +132,15 @@ export function openScheduler(
 ) {
   const clock = options.clock ?? Date.now
   const handlers = new Map<Purpose, Handler>()
+  // 计划到了结束时间、刚变为已到期时调用一次
+  let expired: (delegation: string) => void = () => {}
 
   function register(purpose: Purpose, handler: Handler) {
     handlers.set(purpose, handler)
+  }
+
+  function onExpire(handler: (delegation: string) => void) {
+    expired = handler
   }
 
   function scheduleRow(delegation: string) {
@@ -216,10 +222,21 @@ export function openScheduler(
       )
       .all() as { delegation: string; plan: string }[]) {
       const plan = SchedulePlan.parse(JSON.parse(row.plan))
-      if (plan.expiresAt && plan.expiresAt <= at)
-        db.prepare(
-          "UPDATE schedules SET status='expired',nextRun=NULL WHERE delegation=? AND status IN ('active','awaiting_access')",
-        ).run(row.delegation)
+      if (
+        plan.expiresAt &&
+        plan.expiresAt <= at &&
+        db
+          .prepare(
+            "UPDATE schedules SET status='expired',nextRun=NULL WHERE delegation=? AND status IN ('active','awaiting_access')",
+          )
+          .run(row.delegation).changes
+      ) {
+        try {
+          expired(row.delegation)
+        } catch {
+          console.error('到期通知失败')
+        }
+      }
     }
   }
 
@@ -319,6 +336,6 @@ export function openScheduler(
     })
   }
 
-  return { configure, register, tick, startup, state }
+  return { configure, register, onExpire, tick, startup, state }
 }
 export type SchedulerService = ReturnType<typeof openScheduler>

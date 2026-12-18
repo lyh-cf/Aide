@@ -200,6 +200,7 @@ const chat = openChat(
   },
 )
 scheduler.register('agent', (delegation, at) => chat.runDelegation(delegation, at))
+scheduler.onExpire((delegation) => chat.notifyExpired(delegation))
 app.route('/api/private/chat', chatRoutes(chat, account.valid))
 // 所有处理器注册完成后再启动调度，避免首轮扫描时处理器尚未就绪
 void scheduler.startup().catch(() => console.error('调度启动失败'))

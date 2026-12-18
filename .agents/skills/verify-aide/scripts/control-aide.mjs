@@ -909,6 +909,27 @@ async function driveDelegationAndResearch(page, meta) {
   if (unreadAfter !== 0) throw new Error(`Notifications still unread after 都看过了: ${unreadAfter}`)
   if ((await pulse.innerText()).includes('条新结果')) throw new Error('Status pill still counts new results after 都看过了')
 
+  // 到了结束时间：计划经接口改为 2 秒后结束，变为已到期后通知一次「模拟简报 已结束」，「查看」跳到最后一次交付
+  const expiring = await page.request.put(meta.url + '/api/private/schedules/' + brief.id, {
+    headers: { origin: meta.url },
+    data: {
+      plan: { purpose: 'agent', kind: 'fixed_interval', timezone: 'Asia/Shanghai', everyMs: 86400000, at: Date.now() + 86400000, expiresAt: Date.now() + 2000, firstBehavior: 'notify' },
+    },
+  })
+  if (expiring.status() !== 204) throw new Error(`Setting the end time failed: ${expiring.status()}`)
+  const endedItem = briefItems.filter({ hasText: '模拟简报 已结束' })
+  await endedItem.waitFor({ timeout: 15000 })
+  if (!(await endedItem.innerText()).includes('之后不再执行')) throw new Error('Ended notice does not say it stops')
+  const endedStatus = (
+    await (await page.request.get(meta.url + '/api/private/delegations')).json()
+  ).find((d) => d.id === brief.id)?.schedule?.status
+  if (endedStatus !== 'expired') throw new Error(`Ended delegation schedule is ${endedStatus}, expected expired`)
+  await assertInViewport(endedItem, viewport, 'ended notice in away brief')
+  await page.screenshot({ path: join(meta.evidenceDir, 'away-brief-ended.png') })
+  await endedItem.getByRole('button', { name: '查看' }).click()
+  await page.waitForFunction((id) => document.activeElement?.id === id, deliveryTurn)
+  await awayBrief.waitFor({ state: 'detached' })
+
   const overflow = await assertNoHorizontalOverflow(
     page,
     'delegation-and-research',
@@ -928,6 +949,7 @@ async function driveDelegationAndResearch(page, meta) {
     awayBriefBoxAt390: narrowBriefBox,
     awayBriefOpenedTurn: { turn: deliveryTurn, ...focused },
     awayBriefUnreadAfterSeen: unreadAfter,
+    endedNoticeScheduleStatus: endedStatus,
     horizontalOverflowPx: overflow,
   }
 }
