@@ -33,3 +33,28 @@ test('委托草稿里并排的两个输入框上沿对齐、高度相同；资�
     await server.stop()
   }
 })
+
+test('深色模式下设置页的输入框和多行输入框都是深色底，文字看得清', async ({ page }) => {
+  const server = await start()
+  try {
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const instructions = page.getByLabel('回答要求')
+    await instructions.fill('先给结论')
+    const luminance = (rgb: string) => {
+      const [r, g, b] = rgb.match(/\d+/g)!.slice(0, 3).map(Number)
+      return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!
+    }
+    const style = await instructions.evaluate((el) => {
+      const s = getComputedStyle(el)
+      return { bg: s.backgroundColor, color: s.color }
+    })
+    expect(luminance(style.bg)).toBeLessThan(80)
+    expect(luminance(style.color) - luminance(style.bg)).toBeGreaterThan(100)
+    const input = await page.getByLabel('助手名称').evaluate((el) => getComputedStyle(el).backgroundColor)
+    expect(style.bg).toBe(input)
+  } finally {
+    await server.stop()
+  }
+})

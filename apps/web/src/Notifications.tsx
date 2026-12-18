@@ -119,11 +119,11 @@ export function Notifications() {
       <div className="notifications-drawer">
         <div className="drawer-header">
           <div>
-            <strong>站内消息中心</strong>{' '}
+            <strong>最近通知</strong>{' '}
             {data?.pending ? (
               <small>{heldNote(data)}</small>
             ) : (
-              <small>低打扰异步反馈</small>
+              <small>打开即算已读</small>
             )}
           </div>
           <button

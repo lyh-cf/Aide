@@ -241,6 +241,7 @@ label {
 
 input:not([type='checkbox']):not([type='file']),
 select,
+textarea,
 .bordered-textarea {
   font: inherit;
   font-weight: 400;
@@ -256,6 +257,7 @@ select,
 
 input:not([type='checkbox']):not([type='file']):focus,
 select:focus,
+textarea:focus,
 .bordered-textarea:focus {
   outline: none;
   border-color: var(--accent);
@@ -273,8 +275,6 @@ input[type='file'] {
 textarea {
   resize: vertical;
   min-height: 4.5rem;
-  font: inherit;
-  color: var(--text);
 }
 
 .checkbox-inline,
@@ -943,6 +943,7 @@ textarea {
 
 .chat-composer textarea {
   border: 0;
+  border-radius: 0;
   background: transparent;
   width: 100%;
   min-height: 4rem;
@@ -952,6 +953,7 @@ textarea {
 
 .chat-composer textarea:focus {
   outline: none;
+  box-shadow: none;
 }
 
 .composer-bar {

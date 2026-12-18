@@ -206,6 +206,17 @@ test('到了结束时间的后台委托在「我的委托」列表里写「已�
     await expect(entries).toHaveCount(1)
     await expect(entries).toContainText('已结束')
     await expect(page.locator('.agreement').filter({ hasText: '已结束' }).first()).toBeVisible()
+
+    // 通知抽屉的标题写「最近通知」，副标题写明打开即算已读；打开后简报随之收起
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await expect(page.getByRole('region', { name: '委托进展简报' })).toBeVisible()
+    await page.getByText('站内通知', { exact: true }).first().click()
+    const drawer = page.locator('.drawer-header')
+    await expect(drawer).toContainText('最近通知')
+    await expect(drawer).toContainText('打开即算已读')
+    for (const jargon of ['站内消息中心', '低打扰异步反馈']) await expect(drawer).not.toContainText(jargon)
+    await drawer.getByRole('button', { name: '收起' }).click()
+    await expect(page.getByRole('region', { name: '委托进展简报' })).toHaveCount(0)
   } finally {
     await app.close()
   }

@@ -1371,6 +1371,55 @@ async function cmdDrive(flags) {
   console.log(JSON.stringify({ status: 'verified', results }, null, 2))
 }
 
+// 驱动之后逐页截图供人工检查界面：四个视图 × 两种宽度 × 浅色与深色；每张都断言无横向溢出、无页面错误
+async function cmdTour(flags) {
+  const meta = await cmdDoctor(flags)
+  if (process.exitCode) return
+  const views = [
+    ['chat', async (page) => page.getByRole('button', { name: '助手', exact: true }).click()],
+    ['delegations', async (page) => page.getByRole('button', { name: /^我的委托/ }).click()],
+    ['settings', async (page) => page.getByRole('button', { name: '设置', exact: true }).click()],
+    ['inbox', async (page) => {
+      await page.getByRole('button', { name: '助手', exact: true }).click()
+      await page.getByText('站内通知').first().click()
+    }],
+  ]
+  const sizes = [['1280', { width: 1280, height: 900 }], ['390', { width: 390, height: 844 }]]
+  const dir = join(meta.evidenceDir, 'tour')
+  mkdirSync(dir, { recursive: true })
+  const shots = []
+  const browser = await chromium.launch()
+  try {
+    for (const scheme of ['light', 'dark']) {
+      for (const [width, viewport] of sizes) {
+        const context = await browser.newContext({ viewport, colorScheme: scheme })
+        const page = await context.newPage()
+        const pageErrors = []
+        page.on('pageerror', (err) => pageErrors.push(err.message))
+        await ensureAuthenticatedAndConfigured(page, meta)
+        await page.getByRole('button', { name: '设置', exact: true }).waitFor()
+        for (const [name, open] of views) {
+          await open(page)
+          await page.waitForTimeout(500)
+          await assertNoHorizontalOverflow(page, `tour ${name} ${width} ${scheme}`)
+          const file = `${name}-${width}-${scheme}.png`
+          await page.screenshot({ path: join(dir, file) })
+          shots.push(file)
+          await page.keyboard.press('Escape')
+        }
+        if (pageErrors.length) throw new Error(`Uncaught pageerror during tour: ${pageErrors.join('; ')}`)
+        await context.close()
+      }
+    }
+  } finally {
+    await browser.close()
+  }
+  const logs = readFileSync(join(meta.home, 'server.log'), 'utf8')
+  if (leaksSecret(logs)) throw new Error('Secret leaked to server.log during tour')
+  writeFileSync(join(meta.evidenceDir, 'tour.proof.json'), JSON.stringify({ shots, pageErrors: 0, secretsInLogs: false, verifiedAt: new Date().toISOString() }, null, 2))
+  console.log(JSON.stringify({ status: 'toured', dir, shots }, null, 2))
+}
+
 async function cmdCleanup(flags) {
   const p = pathsFor(flags['run-id'], flags['evidence-dir'])
   let evidenceDir = p.evidenceDir
@@ -1418,10 +1467,11 @@ try {
   if (subcommand === 'launch') await cmdLaunch(flags)
   else if (subcommand === 'doctor') await cmdDoctor(flags)
   else if (subcommand === 'drive') await cmdDrive(flags)
+  else if (subcommand === 'tour') await cmdTour(flags)
   else if (subcommand === 'cleanup') await cmdCleanup(flags)
   else {
     console.error(
-      'Usage: control-aide.mjs <launch|doctor|drive|cleanup> --run-id <id> [--evidence-dir <dir>] [--feature <name|all>]',
+      'Usage: control-aide.mjs <launch|doctor|drive|tour|cleanup> --run-id <id> [--evidence-dir <dir>] [--feature <name|all>]',
     )
     process.exitCode = 2
   }

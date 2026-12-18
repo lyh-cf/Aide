@@ -52,10 +52,15 @@ npm run build
 
 # 驱动全部五大用户旅程特性映射
 ./.agents/skills/verify-aide/scripts/control-aide.mjs drive --run-id verify-01 --feature all
+
+# 驱动之后逐页截图，供人看界面：助手、我的委托、设置、展开的站内通知 × 1280 与 390 宽 × 浅色与深色
+./.agents/skills/verify-aide/scripts/control-aide.mjs tour --run-id verify-01 --evidence-dir /tmp/aide-proof-verify-01
 ```
 
+`tour` 不做功能断言，只断言每张图无横向溢出、无 `pageerror`、日志里没有密钥，图片写到 `<evidence-dir>/tour/<视图>-<宽度>-<light|dark>.png`。它会登录并打开站内通知抽屉，所以放在 `drive` 之后跑：抽屉打开会把未读全部标为已读。截图要逐张看，深色模式与窄屏的问题只在图里看得出来。
+
 关键句柄约定：
-- 主导航 `navigation "主导航"`：`button` `"助手"`、`"我的委托"`、`"设置"`（用 `exact: true`）；外观切换：`button` `/^外观：/`；消息中心：`summary` `"站内通知"`。
+- 主导航 `navigation "主导航"`：`button` `"助手"`、`"我的委托"`、`"设置"`（用 `exact: true`）；外观切换：`button` `/^外观：/`；消息中心：`summary` `"站内通知"`（抽屉标题是「最近通知」，没有待送达时副标题「打开即算已读」）。
 - 设置页左侧 `complementary "设置目录"`：连接模型、联网搜索、助手身份、个人资料、记忆、诊断。
 - 助手资料：`"助手名称"`、`"头像"`、`"如何称呼我"`、`"回答要求"`、`button "保存资料"`、`button "退出登录"`。
 - 模型服务：预设按钮（`"OpenAI"`、`"DeepSeek"`、`"OpenRouter"`、`"SiliconFlow"`、`"Ollama 本地"`）、`"服务地址"`、`"模型名称"`、`button "获取模型"`、`"筛选模型"`、`"API 密钥"`、`"单次调用费用上界（美元）"`、`button "验证并保存"`。
