@@ -342,9 +342,8 @@ export function ReportReader({
                   <button
                     key={ver.id}
                     type="button"
-                    className={
-                      ver.id === file.id ? 'btn-sm' : 'quiet btn-sm'
-                    }
+                    className="quiet btn-sm"
+                    aria-pressed={ver.id === file.id}
                     onClick={() => {
                       onVersionChange?.(ver.id)
                       void open(ver.id)

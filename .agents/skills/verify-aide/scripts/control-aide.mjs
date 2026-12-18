@@ -762,6 +762,15 @@ async function driveDelegationAndResearch(page, meta) {
   await follow.getByRole('button', { name: '要求返工' }).click()
   await reader.getByText('关闭报告').click()
   await page.getByRole('button', { name: '报告 v2' }).waitFor({ timeout: 15000 })
+  // 版本选择：最新一版写「· 最新」并默认选中，没有单独的「最新」按钮
+  const versionGroup = page.getByRole('group', { name: '报告版本' })
+  const versionNames = await versionGroup.getByRole('button').allInnerTexts()
+  if (JSON.stringify(versionNames.map((t) => t.trim())) !== JSON.stringify(['报告 v1', '报告 v2 · 最新'])) {
+    throw new Error('Report version selector reads ' + JSON.stringify(versionNames))
+  }
+  if ((await versionGroup.getByRole('button', { name: '报告 v2' }).getAttribute('aria-pressed')) !== 'true') {
+    throw new Error('Newest report version is not selected by default')
+  }
 
   // 后台委托：对话里建立，卡片上修改当场生效，未执行前删除
   await input.fill('每天早上 9 点帮我整理模拟早报')
@@ -1402,9 +1411,37 @@ async function cmdTour(flags) {
           await open(page)
           await page.waitForTimeout(500)
           await assertNoHorizontalOverflow(page, `tour ${name} ${width} ${scheme}`)
-          const file = `${name}-${width}-${scheme}.png`
-          await page.screenshot({ path: join(dir, file) })
-          shots.push(file)
+          // 设置页由整个页面滚动，对话页等由内部区域滚动：页面本身比视口高时滚页面，
+          // 否则取最高的、看得见的内部滚动区域（收起的 details 里的不算）；从顶部起每次滚约一屏，最多拍 4 屏
+          const screens = await page.evaluate(() => {
+            const doc = document.scrollingElement
+            const shown = (el) => {
+              const r = el.getBoundingClientRect()
+              return r.width > 0 && r.height > 0 && !el.closest('details:not([open])')
+            }
+            const inner = [...document.querySelectorAll('*')].filter((el) => {
+              const style = getComputedStyle(el)
+              return /(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 40 && el.clientHeight > 200 && shown(el)
+            })
+            const area = doc.scrollHeight > doc.clientHeight + 40 ? doc : inner.sort((a, b) => b.clientHeight - a.clientHeight)[0]
+            if (!area) return 1
+            area.setAttribute('data-tour-scroll', '')
+            area.scrollTop = 0
+            return Math.min(4, Math.ceil(area.scrollHeight / (area.clientHeight * 0.9)))
+          })
+          for (let screen = 0; screen < screens; screen++) {
+            if (screen > 0) {
+              await page.evaluate((n) => {
+                const area = document.querySelector('[data-tour-scroll]')
+                area.scrollTop = n * area.clientHeight * 0.9
+              }, screen)
+              await page.waitForTimeout(200)
+            }
+            const file = `${name}-${width}-${scheme}${screens > 1 ? `-${screen + 1}` : ''}.png`
+            await page.screenshot({ path: join(dir, file) })
+            shots.push(file)
+          }
+          await page.evaluate(() => document.querySelector('[data-tour-scroll]')?.removeAttribute('data-tour-scroll'))
           await page.keyboard.press('Escape')
         }
         if (pageErrors.length) throw new Error(`Uncaught pageerror during tour: ${pageErrors.join('; ')}`)

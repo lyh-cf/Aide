@@ -9,12 +9,24 @@
 }
 .reader-version-pills {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.25rem;
   padding: 0.15rem;
   border-radius: 0.55rem;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
+}
+/* 版本是选择而不是操作：未选中的透明，选中的用浅底加强调色边框，不用主按钮的深色填充 */
+.reader-version-pills button {
+  background: transparent;
+  border-color: transparent;
+}
+.reader-version-pills button[aria-pressed='true'] {
+  background: var(--surface);
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
 }
 .reader .reader-body {
   max-width: 54rem;

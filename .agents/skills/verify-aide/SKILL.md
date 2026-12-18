@@ -57,7 +57,7 @@ npm run build
 ./.agents/skills/verify-aide/scripts/control-aide.mjs tour --run-id verify-01 --evidence-dir /tmp/aide-proof-verify-01
 ```
 
-`tour` 不做功能断言，只断言每张图无横向溢出、无 `pageerror`、日志里没有密钥，图片写到 `<evidence-dir>/tour/<视图>-<宽度>-<light|dark>.png`。它会登录并打开站内通知抽屉，所以放在 `drive` 之后跑：抽屉打开会把未读全部标为已读。截图要逐张看，深色模式与窄屏的问题只在图里看得出来。
+`tour` 不做功能断言，只断言每张图无横向溢出、无 `pageerror`、日志里没有密钥，每个视图从顶部起往下滚动截图，最多 4 屏（设置页滚整个页面，其余滚视图内最高的滚动区域），图片写到 `<evidence-dir>/tour/<视图>-<宽度>-<light|dark>-<第几屏>.png`，只有一屏时不带屏号。它会登录并打开站内通知抽屉，所以放在 `drive` 之后跑：抽屉打开会把未读全部标为已读。截图要逐张看，深色模式与窄屏的问题只在图里看得出来。
 
 关键句柄约定：
 - 主导航 `navigation "主导航"`：`button` `"助手"`、`"我的委托"`、`"设置"`（用 `exact: true`）；外观切换：`button` `/^外观：/`；消息中心：`summary` `"站内通知"`（抽屉标题是「最近通知」，没有待送达时副标题「打开即算已读」）。

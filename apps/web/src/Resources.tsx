@@ -642,24 +642,24 @@ function Research({ delegation, ids }: { delegation: string; ids: string[] }) {
           />
         )}
         {data.versions.length > 1 && (
-          <div className="controls" aria-label="报告版本">
-            {[...data.versions].reverse().map((item, index) => (
-              <button
-                key={item.id}
-                type="button"
-                className={reportVersion === item.id ? 'btn-sm' : 'quiet btn-sm'}
-                onClick={() => setReportVersion(item.id)}
-              >
-                报告 v{index + 1}
-              </button>
-            ))}
-            <button
-              type="button"
-              className={!reportVersion ? 'btn-sm' : 'quiet btn-sm'}
-              onClick={() => setReportVersion(undefined)}
-            >
-              最新
-            </button>
+          // 没选过版本时读最新一版，最新一版按选中显示
+          <div className="reader-version-pills" role="group" aria-label="报告版本">
+            {[...data.versions].reverse().map((item, index, all) => {
+              const latest = index === all.length - 1
+              const selected = reportVersion ? reportVersion === item.id : latest
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="quiet btn-sm"
+                  aria-pressed={selected}
+                  onClick={() => setReportVersion(latest ? undefined : item.id)}
+                >
+                  报告 v{index + 1}
+                  {latest && ' · 最新'}
+                </button>
+              )
+            })}
           </div>
         )}
         {data.draft && (
