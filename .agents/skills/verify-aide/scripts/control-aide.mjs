@@ -531,6 +531,10 @@ async function driveAccountAndModel(page, meta) {
     viewport,
     'profile-saved-feedback',
   )
+  // 顶栏标题与浏览器标签页用用户起的名字
+  await page.locator('.app-topbar h1', { hasText: '知微' }).waitFor()
+  if ((await page.locator('.app-topbar').innerText()).includes('Aide')) throw new Error('Top bar still shows the product name Aide')
+  if ((await page.title()) !== '知微 · 设置') throw new Error('Tab title is ' + (await page.title()))
 
   await page.getByRole('button', { name: 'DeepSeek', exact: true }).click()
   const presetVal = await page.getByLabel('服务地址').inputValue()

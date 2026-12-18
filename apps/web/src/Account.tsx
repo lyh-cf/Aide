@@ -91,10 +91,6 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   }, [theme])
 
   useEffect(() => {
-    document.title = `Aide · ${view}`
-  }, [view])
-
-  useEffect(() => {
     const onView = (event: Event) => {
       const detail = (
         event as CustomEvent<string | { view: ViewName; target?: string; origin?: string }>
@@ -130,6 +126,12 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
     queryFn: async () =>
       Session.parse(await (await fetch('/api/session')).json()),
   })
+
+  // 标签页标题用用户给助手起的名字，没登录时用产品名
+  const assistantName = session.data?.profile?.name?.trim() || 'Aide'
+  useEffect(() => {
+    document.title = `${assistantName} · ${view}`
+  }, [assistantName, view])
 
   const modelSummary = useQuery({
     queryKey: ['model'],
@@ -301,11 +303,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
           </span>
           <div className="brand-meta">
             <div className="brand-title-row">
-              <h1>Aide</h1>
-              <span className="assistant-pill">
-                {profile.name}
-                {profile.nickname ? ` · ${profile.nickname}` : ''}
-              </span>
+              <h1>{assistantName}</h1>
             </div>
             {statusBadge}
           </div>

@@ -380,18 +380,6 @@ textarea {
   letter-spacing: -0.03em;
 }
 
-.assistant-pill {
-  font-size: 0.8rem;
-  padding: 0.1rem 0.5rem;
-  border-radius: 999px;
-  background: var(--surface-tint);
-  color: var(--text-muted);
-  max-width: 14rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .primary-nav {
   display: inline-flex;
   align-items: center;
@@ -1951,8 +1939,7 @@ table {
     height: 17px;
   }
   .topbar-actions > .model-ready,
-  .topbar-actions > .model-missing,
-  .assistant-pill {
+  .topbar-actions > .model-missing {
     display: none;
   }
   .topbar-brand h1 {

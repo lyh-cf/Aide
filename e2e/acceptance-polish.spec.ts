@@ -185,6 +185,10 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     // 2. 进入助手工作台：检查胶囊工具栏（无裸露原生复选框）与欢迎场景卡
     await page.getByRole('button', { name: '助手', exact: true }).click()
     await expect(page.getByText('你好，老罗，我是 知微')).toBeVisible()
+    // 顶栏和浏览器标签页用用户起的名字，不再写产品名 Aide
+    await expect(page.locator('.app-topbar h1')).toHaveText('知微')
+    await expect(page.locator('.app-topbar')).not.toContainText('Aide')
+    await expect(page).toHaveTitle('知微 · 助手')
     const checkboxOpacities = await page
       .locator('.composer-pills input[type="checkbox"]')
       .evaluateAll((nodes) =>
