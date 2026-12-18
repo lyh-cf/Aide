@@ -571,6 +571,41 @@ test('暂停每天执行的后台委托：暂停期间到点不执行；恢复�
   }
 })
 
+test('执行中暂停又在旧请求返回前恢复：旧的那次结束时不影响新的一次，新的一次照常交付并只通知一次', async () => {
+  let releaseFirst!: () => void
+  let releaseSecond!: () => void
+  const app = await fixture(() => [{ answer: () => '恢复后的结果' }])
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50))
+  try {
+    app.model.control.gate = new Promise<void>((resolve) => (releaseFirst = resolve))
+    const created = oneShot(app, '夜间整理')
+    app.clock.now += 2000
+    const first = app.scheduler.tick()
+    await settle()
+    expect(app.chat.controlTask(created.id, 'pause')).toBe(202)
+    expect(app.chat.controlTask(created.id, 'resume')).toBe(202)
+    app.model.control.gate = new Promise<void>((resolve) => (releaseSecond = resolve))
+    const second = app.chat.recoverDelegations()
+    await settle()
+    expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'running', attempts: 2 })])
+
+    releaseFirst()
+    await first
+    expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'running', attempts: 2 })])
+    // 旧的那次结束后，定时巡检不能把仍在进行的新一次当成进程中断而再开一次
+    const sweep = app.chat.recoverDelegations()
+    await settle()
+    expect(taskRuns(app)).toEqual([expect.objectContaining({ state: 'running', attempts: 2 })])
+
+    releaseSecond()
+    await Promise.all([second, sweep])
+    expect(taskRuns(app)).toEqual([{ state: 'succeeded', attempts: 2, lastError: null }])
+    expect(taskNotices(app)).toEqual(['夜间整理 已完成'])
+  } finally {
+    app.close()
+  }
+})
+
 test('执行中暂停：本次结果不交付、不通知；恢复后重新执行这一次，只交付一次', async () => {
   let release!: () => void
   const app = await fixture(() => [{ answer: () => '恢复后的结果' }])

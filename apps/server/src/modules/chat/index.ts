@@ -1088,7 +1088,8 @@ export function openChat(
   }
 
   const MAX_ATTEMPTS = 3
-  const running = new Set<string>()
+  /** 本进程正在执行的记录与它的尝试序号；巡检据此区分进程中断和仍在进行的执行。 */
+  const running = new Map<string, number>()
 
   /** 调度器触发一次后台委托：同一委托同一计划时刻只登记一条执行记录。 */
   async function runDelegation(delegation: string, at: number) {
@@ -1111,12 +1112,12 @@ export function openChat(
       )
       .run(runId, now)
     if (!claimed.changes) return false
-    running.add(runId)
+    const run = db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId) as {
+      delegation: string
+      attempts: number
+    }
+    running.set(runId, run.attempts)
     try {
-      const run = db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId) as {
-        delegation: string
-        attempts: number
-      }
       const row = db
         .prepare("SELECT terms FROM delegations WHERE id=? AND state='Active'")
         .get(run.delegation) as { terms: string } | undefined
@@ -1213,7 +1214,12 @@ export function openChat(
         ...(error ? { error } : !stillOwned ? { warning: '执行期间委托被暂停、取消或重新开始，结果没有交付' } : {}),
       })
       if (!stillOwned) {
-        db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE id=? AND state='running'").run(Date.now(), runId)
+        // 只结束自己这一次：暂停后又恢复时，同一条记录可能已经开始了新的一次
+        db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE id=? AND state='running' AND attempts=?").run(
+          Date.now(),
+          runId,
+          run.attempts,
+        )
         return false
       }
       if (error) return settleFailure(runId, run, error)
@@ -1238,7 +1244,7 @@ export function openChat(
       }).immediate()
       return true
     } finally {
-      running.delete(runId)
+      if (running.get(runId) === run.attempts) running.delete(runId)
     }
   }
 
