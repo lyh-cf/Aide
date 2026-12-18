@@ -217,9 +217,9 @@ export function Chat({
     if (origin && data) focusElement(origin)
   }, [origin, !!data])
 
-  // 后台委托开始或结束时，把它写入的结果拉进时间线
+  // 后台委托开始、结束或又到点执行一次时，把它写入的结果拉进时间线；周期委托两次都成功时只有上次执行时间会变
   const runSignature = (agreements.data ?? [])
-    .map((d) => `${d.id}:${d.state}:${d.runState ?? ''}`)
+    .map((d) => `${d.id}:${d.state}:${d.runState ?? ''}:${d.schedule?.lastRun ?? ''}`)
     .join('|')
   useEffect(() => {
     if (runSignature) void refetch()

@@ -111,12 +111,8 @@ test('后台交付下方可以说有用或没用并补一句说明，下一次�
 
     await app.runSoon('开源模型简报')
     const second = page.getByRole('article').filter({ hasText: '简报第 2 期' })
-    // 替身模型瞬间答完，时间线只在委托状态变化时自动刷新，这里等交付写入后重载
-    await expect
-      .poll(async () => JSON.stringify(await (await page.request.get(app.server.address + '/api/private/chat')).json()).includes('简报第 2 期'), { timeout: 10000 })
-      .toBe(true)
-    await page.reload()
-    await expect(second).toBeVisible()
+    // 页面一直开着：第二次交付瞬间写完也要自己出现在时间线里，不用刷新
+    await expect(second).toBeVisible({ timeout: 10000 })
     expect(app.model.prompts).toHaveLength(2)
     expect(app.model.prompts[0]).not.toContain('那次交付的评价')
     expect(app.model.prompts[1]).toContain('那次交付的评价：没用。说明：太长了，只要三条。')

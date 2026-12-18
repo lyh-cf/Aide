@@ -809,15 +809,14 @@ async function driveDelegationAndResearch(page, meta) {
   })
   if (rescheduled.status() !== 204) throw new Error(`Reschedule failed: ${rescheduled.status()}`)
   const deliveryText = '模拟简报：今天有三条开源模型动态。'
-  const deliveredTurn = async () =>
-    (await (await page.request.get(meta.url + '/api/private/chat')).json()).find((t) => t.answer === deliveryText)
-  for (let i = 0; i < 50 && !(await deliveredTurn())?.delivery; i++) await page.waitForTimeout(200)
-  if (!(await deliveredTurn())?.delivery) throw new Error('Background delivery did not arrive within 10s')
-  await page.reload()
+  // 页面一直开着，交付写完后要自己出现在时间线里，不刷新
   const rating = page
     .getByRole('article')
     .filter({ hasText: deliveryText })
     .getByRole('group', { name: '评价这次交付' })
+  await rating.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {
+    throw new Error('Background delivery did not appear in the open timeline within 10s')
+  })
   await rating.getByRole('button', { name: '没用', exact: true }).click()
   await rating.getByLabel('补一句说明').fill('太长了，只要三条')
   await rating.getByRole('button', { name: '保存说明' }).click()
@@ -836,7 +835,10 @@ async function driveDelegationAndResearch(page, meta) {
   await page.reload()
   await feedbackLine.waitFor()
   await page.screenshot({ path: join(meta.evidenceDir, 'delivery-feedback-1280.png') })
-  const savedFeedback = (await deliveredTurn()).delivery.feedback
+  // 第二视角：接口里这一轮交付的评价与说明
+  const savedFeedback = (
+    await (await page.request.get(meta.url + '/api/private/chat')).json()
+  ).find((t) => t.answer === deliveryText)?.delivery?.feedback
   if (savedFeedback?.rating !== 'not_useful' || savedFeedback.note !== '太长了，只要三条') {
     throw new Error('Delivery feedback not persisted: ' + JSON.stringify(savedFeedback))
   }
