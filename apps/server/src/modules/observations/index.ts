@@ -659,6 +659,8 @@ export function openObservations(
     at = Date.now(),
     fetcherOverride?: Fetcher,
   ) {
+    if (!db.prepare("SELECT 1 FROM delegations WHERE id=? AND state IN ('Active','Paused')").get(delegation))
+      return false
     const list = sources().filter(
       (source) =>
         source.delegation === delegation &&

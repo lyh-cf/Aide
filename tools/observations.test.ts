@@ -493,3 +493,31 @@ test('显式测试开关仅用于受控本机 fixture 并保持观察检查可�
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('委托取消后不再检查它的来源，暂停时仍可手动检查', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-observations-'))
+  const db = openDatabase(home)
+  const delegationId = delegation(db)
+  const observations = openObservations(db, { notifications: openNotifications(db) })
+  const fetcher = vi.fn(async (): Promise<FetchResult> => ({ state: 'complete', items: [item('1', 'Agent Engineer')] }))
+  try {
+    observations.configure({
+      delegation: delegationId,
+      kind: 'jobs',
+      url: 'https://example.test/jobs',
+      label: 'Example 招聘',
+      firstBehavior: 'baseline',
+      notifyPolicy: 'generic',
+    })
+    db.prepare("UPDATE delegations SET state='Paused' WHERE id=?").run(delegationId)
+    await observations.checkDelegation(delegationId, 1000, fetcher)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    db.prepare("UPDATE delegations SET state='Cancelled' WHERE id=?").run(delegationId)
+    await observations.checkDelegation(delegationId, 9_000_000_000, fetcher)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(observations.overview(delegationId).sources[0]?.lastChecked).toBe(1000)
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

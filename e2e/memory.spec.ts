@@ -14,7 +14,7 @@ test('在设置里只填一句话就能记住，默认长期；可纠正、遗�
     const card = page.getByRole('region', { name: '记忆 偏好上海的 Agent 岗位' })
     await expect(card).toBeVisible()
     await expect(card).toContainText('长期 · 生效中')
-    await expect(card).toContainText('在设置中添加')
+    await expect(card).toContainText('你手动添加')
     await expect(card).not.toContainText('原话')
     await card.getByRole('button', { name: '纠正' }).click()
     await expect(page.getByLabel('纠正依据的用户原话')).toHaveCount(0)
@@ -30,6 +30,7 @@ test('在设置里只填一句话就能记住，默认长期；可纠正、遗�
     const corrected = page.getByRole('region', { name: '记忆 偏好上海和杭州的 Agent 岗位' })
     await expect(corrected).toBeVisible()
     await expect(corrected).toContainText('更正自「偏好上海的 Agent 岗位」')
+    await expect(corrected).toContainText('你手动更正')
     for (const text of [await card.innerText(), await corrected.innerText()]) {
       expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|global|superseded|active|来源 user/)
     }

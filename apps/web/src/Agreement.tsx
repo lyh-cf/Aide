@@ -671,7 +671,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
       {item.schedule && (
         <SchedulePanel delegation={item.id} schedule={item.schedule} />
       )}
-      {!background && (
+      {!background && item.state !== 'Cancelled' && item.state !== 'Completed' && (
         <>
           <ObservationPanel delegation={item.id} />
           <JobPanel delegation={item.id} />

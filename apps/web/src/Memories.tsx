@@ -162,9 +162,9 @@ export function Memories() {
             '来自一段已不在时间线中的对话'
           )
         ) : item.supersedes ? (
-          '在设置中更正'
+          '你手动更正'
         ) : (
-          '在设置中添加'
+          '你手动添加'
         )}
         {item.materialVersion ? ` · 资料版本 ${item.materialVersion}` : ''}
       </small>

@@ -1006,6 +1006,9 @@ async function driveMaterialsAndMemory(page, meta) {
   await focusCard.scrollIntoViewIfNeeded()
   const focusReview = focusCard.getByText('复查：' + reviewOn)
   await assertInViewport(focusReview, viewport, 'focus memory review date')
+  if (!(await workCard.innerText()).includes('你手动添加')) {
+    throw new Error('Get-to-know memory source label is not 你手动添加')
+  }
   if ((await workCard.innerText()).includes('复查')) {
     throw new Error('Stable get-to-know memory got a review date')
   }

@@ -60,6 +60,9 @@ test('还没有长期记忆时，对话里的卡片一次问一个问题，前�
         name: '记忆 我平时主要做：独立开发一个私人助手',
       }),
     ).toContainText('长期 · 生效中')
+    await expect(
+      page.getByRole('region', { name: '记忆 我平时主要做：独立开发一个私人助手' }),
+    ).toContainText('你手动添加')
     await expect(page.getByLabel('回答要求')).toHaveValue('先给结论')
 
     await page.getByRole('button', { name: '助手', exact: true }).click()
