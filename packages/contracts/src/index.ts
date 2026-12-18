@@ -470,6 +470,8 @@ export const NotificationOverview = z.object({
   // 最早一条待送达通知按免打扰或合并设置送达的时间
   nextAt: z.number().int().nullable().default(null),
 })
+// 标为已读：带编号时只标这几条，不带时标全部
+export const MarkNotificationsRead = z.object({ ids: z.array(z.uuid()).min(1).max(100).optional() })
 export const JobProfileInput = z.object({
   delegation: z.uuid(),
   source: z.uuid(),

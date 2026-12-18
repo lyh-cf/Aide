@@ -306,9 +306,12 @@ export function openNotifications(db: Database.Database) {
     return NotificationOverview.parse({ preferences: preferences(), items, pending, unread, nextAt })
   }
 
-  /** 把已送达的通知全部标为已读，返回本次标记的条数。 */
-  function markRead(now = Date.now()) {
-    return db.prepare('UPDATE inbox_notifications SET readAt=? WHERE readAt IS NULL').run(now).changes
+  /** 把已送达的通知标为已读（给了编号就只标这几条），返回本次标记的条数。 */
+  function markRead(now = Date.now(), ids?: readonly string[]) {
+    if (!ids) return db.prepare('UPDATE inbox_notifications SET readAt=? WHERE readAt IS NULL').run(now).changes
+    return db
+      .prepare('UPDATE inbox_notifications SET readAt=? WHERE readAt IS NULL AND id IN (SELECT value FROM json_each(?))')
+      .run(now, JSON.stringify(ids)).changes
   }
 
   return { preferences, configure, enqueue, dispatch, summary, overview, markRead }

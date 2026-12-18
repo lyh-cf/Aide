@@ -74,6 +74,8 @@ export function openResearch(
   model: Account['model'],
   delegations: DelegationService,
   observer?: Observer,
+  // 报告验收完成时写一条站内通知，点开回到委托所在的那一轮
+  notify?: (input: { delegation: string; kind: string; title: string; body: string; dedupeKey: string; action: string }) => unknown,
 ) {
   const root=join(dirname(db.name),'reports')
   const active=new Set<string>()
@@ -817,6 +819,14 @@ export function openResearch(
         ).run(run.delegation,run.id,acceptance.status,noticeText,acceptance.checkedAt)
         if(acceptance.status==='complete'){
           db.prepare("UPDATE decisions SET status='resolved',resolution='supply',resolvedAt=? WHERE run=? AND status='pending'").run(acceptance.checkedAt,run.id)
+          notify?.({
+            delegation:run.delegation,
+            kind:'research',
+            title:`${terms.source||terms.goal.slice(0,28)} 研究报告已完成`,
+            body:noticeText,
+            dedupeKey:`research:${run.id}:${file.id}`,
+            action:String(db.prepare('SELECT origin FROM delegations WHERE id=?').pluck().get(run.delegation)),
+          })
         }else{
           db.prepare("UPDATE decisions SET status='superseded',resolvedAt=? WHERE run=? AND status='pending'").run(acceptance.checkedAt,run.id)
           db.prepare(

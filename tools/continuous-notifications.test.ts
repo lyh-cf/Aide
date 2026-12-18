@@ -181,3 +181,38 @@ test('未读计数：送达后计为未读，标记已读后清零，之后的�
     fixture.close()
   }
 })
+
+test('按编号标记已读：只标记列出的通知，重复标记不再计数；不带编号时全部标记；编号无效时拒绝', async () => {
+  const fixture = setup()
+  const notifications = openNotifications(fixture.db)
+  const api = new Hono()
+  api.route('/notifications', notificationRoutes(notifications))
+  const read = (body: unknown) =>
+    api.request('http://localhost/notifications/read', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  try {
+    const at = Date.parse('2026-12-18T04:00:00Z')
+    for (const key of ['a', 'b', 'c'])
+      notifications.enqueue({ delegation: fixture.delegation, kind: 'task', title: '结果 ' + key, body: '内容', dedupeKey: 'ids:' + key, onTime: true }, at)
+    notifications.dispatch(at)
+    const byTitle = new Map(notifications.overview().items.map((item) => [item.title, item.id]))
+    const a = byTitle.get('结果 a')!
+    const b = byTitle.get('结果 b')!
+
+    expect(await (await read({ ids: [a, b] })).json()).toEqual({ marked: 2 })
+    expect(await (await read({ ids: [a] })).json()).toEqual({ marked: 0 })
+    const after = notifications.overview()
+    expect(after.unread).toBe(1)
+    expect(after.items.filter((item) => !item.read).map((item) => item.title)).toEqual(['结果 c'])
+
+    expect((await read({ ids: ['not-an-id'] })).status).toBe(400)
+    expect(notifications.overview().unread).toBe(1)
+    expect(await (await read({})).json()).toEqual({ marked: 1 })
+    expect(notifications.overview().unread).toBe(0)
+  } finally {
+    fixture.close()
+  }
+})

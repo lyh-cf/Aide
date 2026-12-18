@@ -16,6 +16,7 @@ import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openResources } from '../apps/server/src/modules/resources/index.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openResearch } from '../apps/server/src/modules/research/index.js'
+import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 
 function fixture(budget = 1, question = '请研究源码，区分 SDK 与应用') {
   const home = mkdtempSync(join(tmpdir(), 'aide-research-'))
@@ -654,6 +655,37 @@ test('合格报告记录逐项验收、终态和站内消息', async () => {
     ])
   } finally {
     f.close()
+  }
+})
+
+test('研究报告验收完成后写一条站内通知，可以跳到委托所在的那一轮；只有部分结果时不写', async () => {
+  for (const answer of [null, '# 标题']) {
+    const f = await prepared('alpha')
+    const inbox = openNotifications(f.db)
+    inbox.configure({ timezone: 'Asia/Shanghai', dndStart: '00:00', dndEnd: '00:00', digestMinutes: 0 })
+    const worker = openResearch(f.db, f.resources, f.account.model, f.tasks, undefined, (input) => inbox.enqueue(input))
+    try {
+      if (answer) f.mock.answer = answer
+      await worker.scan()
+      inbox.dispatch()
+      const origin = f.tasks.list().find((d) => d.id === f.id)!.origin
+      expect(inbox.overview().items).toEqual(
+        answer
+          ? []
+          : [
+              expect.objectContaining({
+                delegation: f.id,
+                kind: 'research',
+                title: 'fixture@1 研究报告已完成',
+                body: expect.stringContaining('验收完成'),
+                action: origin,
+                read: false,
+              }),
+            ],
+      )
+    } finally {
+      f.close()
+    }
   }
 })
 

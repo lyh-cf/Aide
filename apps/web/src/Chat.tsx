@@ -17,6 +17,7 @@ import {
 } from '@aide/contracts'
 import { formatTime } from './time.js'
 import { GetToKnow } from './GetToKnow.js'
+import { AwayBrief } from './AwayBrief.js'
 import { scopeLabel, useAllMemories } from './Memories.js'
 
 type HistoryRef = typeof HistoryReference._output
@@ -43,10 +44,13 @@ function notifyExpiredSession() {
   )
 }
 
+/** 定位到一轮对话或一张卡片：放在对话区中间，比对话区高时从开头显示。 */
 function focusElement(id: string) {
   const el = document.getElementById(id)
   if (!el) return
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  const area = el.closest('.conversation-scroll')
+  const tall = !!area && el.offsetHeight > area.clientHeight
+  el.scrollIntoView({ behavior: 'smooth', block: tall ? 'start' : 'center' })
   el.focus({ preventScroll: true })
 }
 
@@ -183,7 +187,6 @@ export function Chat({
   const [search, setSearch] = useState('')
   const [note, setNote] = useState('')
   const [retrying, setRetrying] = useState<string | null>(null)
-  const [briefCollapsed, setBriefCollapsed] = useState(false)
   const [materialOpen, setMaterialOpen] = useState(false)
   const [matName, setMatName] = useState('')
   const [matText, setMatText] = useState('')
@@ -366,26 +369,7 @@ export function Chat({
           d.schedule.purpose !== 'research' &&
           d.schedule.purpose !== 'agent')),
   )
-  // 简报第二栏按最新一项交付的类型说明依据，只有源码研究才有快照与逐条源码定位
-  const briefSubject = deliveredDelegations[0]
-  const briefEvidence =
-    !briefSubject || briefSubject.schedule?.purpose === 'research' || !briefSubject.schedule
-      ? {
-          title: '快照摘要 + 逐条源码定位',
-          detail: '所有引用绑定只读 SHA-256 快照，来源异常与未核实区间独立标注，语义支撑留给你抽查',
-          action: ' 可直接阅读或核查引用',
-        }
-      : briefSubject.schedule.purpose === 'jobs'
-        ? {
-            title: '岗位原文 + 匹配理由',
-            detail: '每个岗位附招聘页链接与对照简历的匹配说明，未核实的条件单独标注',
-            action: ' 可直接查看或核对匹配结果',
-          }
-        : {
-            title: '交付里的来源链接',
-            detail: '外部信息附原始链接，找不到可靠依据时在交付里写明缺口',
-            action: ' 可在对话里查看',
-          }
+  const waiting = decisionDelegations.filter((d) => d.state !== 'Draft')
 
   const pulseTone =
     runningDelegations.length > 0
@@ -506,6 +490,16 @@ export function Chat({
           )}
         </div>
 
+        <AwayBrief
+          delegations={liveDelegations}
+          decisions={waiting.length}
+          onDecide={() => {
+            const target = 'delegation-' + waiting[0]!.id
+            if (document.getElementById(target)) focusElement(target)
+            else onOpenDelegations?.()
+          }}
+        />
+
         <div className="conversation-scroll" ref={thread}>
           {historyMode && (
             <section
@@ -600,81 +594,6 @@ export function Chat({
                 </button>
               )}
             </div>
-          )}
-
-          {(deliveredDelegations.length > 0 ||
-            decisionDelegations.filter((d) => d.state !== 'Draft').length > 0 ||
-            runningDelegations.length > 0) && (
-            <section className="morning-brief-card" aria-label="委托进展简报">
-              <div className="morning-brief-header">
-                <div>
-                  <strong>回来简报 · 委托进展总览</strong>
-                  <small>在同一个对话里快速核对交付成果、可信依据与待决定事项</small>
-                </div>
-                <button
-                  type="button"
-                  className="quiet btn-sm"
-                  onClick={() => setBriefCollapsed((v) => !v)}
-                >
-                  {briefCollapsed ? '展开简报' : '收起简报'}
-                </button>
-              </div>
-              {!briefCollapsed && (
-                <div className="morning-brief-grid">
-                  <div className="brief-pillar">
-                    <small className="pillar-kicker">1 · 交付了什么</small>
-                    <strong>
-                      {deliveredDelegations.length > 0
-                        ? `${deliveredDelegations.length} 项成果已就绪`
-                        : runningDelegations.length > 0
-                          ? `${runningDelegations.length} 项正在后台推进`
-                          : '等待资料或指示后交付'}
-                    </strong>
-                    <span>
-                      {briefSubject
-                        ? (briefSubject.schedule?.purpose === 'agent'
-                            ? briefSubject.terms.goal.slice(0, 28)
-                            : briefSubject.terms.source || briefSubject.terms.goal.slice(0, 28)) + briefEvidence.action
-                        : '关闭网页期间服务端持续推进并保留独立版本'}
-                    </span>
-                  </div>
-                  <div className="brief-pillar">
-                    <small className="pillar-kicker">2 · 我凭什么相信</small>
-                    <strong>{briefEvidence.title}</strong>
-                    <span>{briefEvidence.detail}</span>
-                  </div>
-                  <div className="brief-pillar">
-                    <small className="pillar-kicker">3 · 还有什么需要我决定</small>
-                    <strong>
-                      {decisionDelegations.filter((d) => d.state !== 'Draft')
-                        .length > 0
-                        ? `${decisionDelegations.filter((d) => d.state !== 'Draft').length} 项等待你的决定`
-                        : '当前无需人工介入'}
-                    </strong>
-                    {decisionDelegations.find((d) => d.state !== 'Draft') ? (
-                      <button
-                        type="button"
-                        className="quiet btn-sm"
-                        onClick={() => {
-                          const first = decisionDelegations.find(
-                            (d) => d.state !== 'Draft',
-                          )!
-                          const el = document.getElementById(
-                            'delegation-' + first.id,
-                          )
-                          if (el) focusElement('delegation-' + first.id)
-                          else onOpenDelegations?.()
-                        }}
-                      >
-                        前往处理待办 →
-                      </button>
-                    ) : (
-                      <span>仅在你的介入能改变结果或承诺受阻时提醒</span>
-                    )}
-                  </div>
-                </div>
-              )}
-            </section>
           )}
 
           <div className="chat-timeline">
@@ -1493,7 +1412,15 @@ function DeliveryRating({
   const [draft, setDraft] = useState(feedback?.note ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const status = useRef<HTMLElement>(null)
+  const reveal = useRef(false)
   useEffect(() => setDraft(feedback?.note ?? ''), [feedback?.note])
+  // 对话区较矮时，点了评价或保存说明后把“下次执行会参考”这一行滚进可见范围
+  useEffect(() => {
+    if (!reveal.current) return
+    reveal.current = false
+    status.current?.scrollIntoView({ block: 'nearest' })
+  }, [feedback?.rating, feedback?.note])
   async function save(next: typeof DeliveryFeedback._output | null) {
     setBusy(true)
     const response = await fetch(`${api}/${turnId}/feedback`, {
@@ -1505,6 +1432,7 @@ function DeliveryRating({
     if (response?.status === 401) return notifyExpiredSession()
     if (!response?.ok) return setError('没有保存，请重试')
     setError('')
+    reveal.current = true
     await onChanged()
   }
   return (
@@ -1543,7 +1471,7 @@ function DeliveryRating({
               保存说明
             </button>
           </div>
-          <small role="status">
+          <small role="status" ref={status}>
             下次执行会参考：{ratingLabels[feedback.rating]}
             {feedback.note && ' · ' + feedback.note}
           </small>

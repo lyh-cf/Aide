@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { NotificationOverview, NotificationPreferences } from '@aide/contracts'
+import { MarkNotificationsRead, NotificationOverview, NotificationPreferences } from '@aide/contracts'
 import type { NotificationService } from '../modules/notifications/index.js'
 
 export function notificationRoutes(notifications: NotificationService) {
@@ -12,6 +12,10 @@ export function notificationRoutes(notifications: NotificationService) {
   })
   api.post('/dispatch', (c) => c.json({ delivered: notifications.dispatch() }))
   api.post('/summary', (c) => c.json({ delivered: notifications.summary() }))
-  api.post('/read', (c) => c.json({ marked: notifications.markRead() }))
+  api.post('/read', async (c) => {
+    const body = MarkNotificationsRead.safeParse(await c.req.json().catch(() => ({})))
+    if (!body.success) return c.body(null, 400)
+    return c.json({ marked: notifications.markRead(Date.now(), body.data.ids) })
+  })
   return api
 }

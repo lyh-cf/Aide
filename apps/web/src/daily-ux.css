@@ -156,43 +156,102 @@
   padding: 0 2px;
 }
 
-/* Morning Brief 3-Question Summary Card */
+/* 回来简报：固定在对话上方，高度有上限，不挤掉输入框与最新一轮 */
 .morning-brief-card {
-  margin-top: 1rem;
-  padding: 1rem 1.15rem;
+  flex: none;
+  width: min(48rem, calc(100% - 28px));
+  margin: 0.75rem auto 0;
+  padding: 0.75rem 0.9rem;
   border-radius: 1rem;
   background: var(--surface-subtle);
   border: 1px solid var(--border-strong);
   display: grid;
-  gap: 0.85rem;
+  gap: 0.6rem;
+  min-width: 0;
 }
 
-.morning-brief-header {
+.morning-brief-header,
+.brief-decision {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
   flex-wrap: wrap;
 }
 
-.morning-brief-header div {
+.brief-decision strong {
+  font-size: 0.88rem;
+}
+
+.brief-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   display: grid;
-  gap: 0.15rem;
+  gap: 0.45rem;
+  max-height: min(19rem, 32dvh);
+  overflow-y: auto;
 }
 
-.morning-brief-header small {
-  color: var(--text-muted);
+.brief-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.brief-list li > div {
+  display: grid;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.brief-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.5rem;
+  margin: 0;
+}
+
+.brief-list strong {
+  font-size: 0.86rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.brief-list span {
   font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 
-.morning-brief-grid,
+.brief-list small,
+.brief-closing {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.brief-list button {
+  flex: none;
+}
+
 .trust-triad-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.7rem;
 }
 
-.brief-pillar,
 .triad-cell {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -204,7 +263,6 @@
   min-width: 0;
 }
 
-.pillar-kicker,
 .triad-cell small {
   font-size: 0.74rem;
   font-weight: 600;
@@ -212,16 +270,9 @@
   letter-spacing: 0.02em;
 }
 
-.brief-pillar strong,
 .triad-cell strong {
   font-size: 0.88rem;
   line-height: 1.4;
-}
-
-.brief-pillar span {
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  line-height: 1.5;
 }
 
 /* Editorial Welcome & 2x2 Scenario Cards */
@@ -445,7 +496,6 @@
 }
 
 @media (max-width: 780px) {
-  .morning-brief-grid,
   .trust-triad-grid,
   .starter-cards-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -453,6 +503,12 @@
 }
 
 @media (max-width: 480px) {
+  .brief-list {
+    max-height: 24dvh;
+  }
+  .brief-list span {
+    -webkit-line-clamp: 1;
+  }
   .chat-utility-bar {
     padding: 0.4rem 0.6rem;
   }
@@ -598,4 +654,34 @@
 .delivery-rating-note input {
   flex: 1;
   min-width: 0;
+}
+
+/* 矮屏上简报只露出约一条，其余在卡片内滚动，给对话区留出位置 */
+@media (max-height: 640px) {
+  .morning-brief-card {
+    padding: 0.5rem 0.7rem;
+    gap: 0.4rem;
+  }
+  .brief-list {
+    max-height: 4.25rem;
+  }
+  .morning-brief-header {
+    flex-wrap: nowrap;
+  }
+  .morning-brief-header strong {
+    min-width: 0;
+    font-size: 0.82rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .morning-brief-header .controls {
+    flex: none;
+    gap: 0.35rem;
+  }
+  .morning-brief-header .btn-sm {
+    min-height: 1.9rem;
+    padding: 0.2rem 0.55rem;
+    font-size: 0.76rem;
+  }
 }

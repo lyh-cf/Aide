@@ -175,6 +175,12 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     await expect(page.getByLabel('单次调用费用上界（美元）')).toHaveValue('0.05')
     await page.getByRole('button', { name: '验证并保存' }).click()
     await expect(page.getByText('已验证 · real-compat-model')).toBeVisible()
+    // 关掉免打扰，研究完成的通知立即送达，与本机时刻无关
+    const quiet = await page.request.put(server.address + '/api/private/notifications/preferences', {
+      headers: { origin: server.address },
+      data: { timezone: 'Asia/Shanghai', dndStart: '00:00', dndEnd: '00:00', digestMinutes: 0 },
+    })
+    expect(quiet.status()).toBe(204)
 
     // 2. 进入助手工作台：检查胶囊工具栏（无裸露原生复选框）与欢迎场景卡
     await page.getByRole('button', { name: '助手', exact: true }).click()
@@ -197,6 +203,9 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     await expect(page.getByLabel('费用上限')).toHaveValue('2')
     await page.getByRole('button', { name: '确认委托' }).click()
     await expect(page.getByText('约定已生效')).toBeVisible()
+    const morningBrief = page.getByRole('region', { name: '委托进展简报' })
+    await expect(morningBrief).toContainText('1 项等待你的决定')
+    await expect(morningBrief.getByRole('button', { name: '前往处理待办 →' })).toBeVisible()
 
     await page.getByLabel('资料来源').selectOption('folder')
     await page.getByLabel('选择本地项目文件夹').setInputFiles(sampleDir)
@@ -206,16 +215,16 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     await expect(page.getByText(/3 个文件/)).toBeVisible()
     await page.getByRole('button', { name: '资料已备齐，开始研究' }).click()
 
-    // 4. 明早回来三问简报 + 沉浸式报告阅读器（真实 Markdown 渲染 + 多行高亮源码 + 报告内一键建立场景 C 追踪）
+    // 4. 明早回来的简报列出这份研究报告 + 沉浸式报告阅读器（真实 Markdown 渲染 + 多行高亮源码 + 报告内一键建立场景 C 追踪）
     await expect(page.getByRole('heading', { name: '验收完成' })).toBeVisible({
       timeout: 15000,
     })
     await expect(page.getByText('已提交研究')).toHaveCount(0)
-    const morningBrief = page.getByRole('region', { name: '委托进展简报' })
-    await expect(morningBrief).toContainText('1 · 交付了什么')
-    await expect(morningBrief).toContainText('2 · 我凭什么相信')
-    await expect(morningBrief).toContainText('逐条源码定位')
-    await expect(morningBrief).toContainText('3 · 还有什么需要我决定')
+    const delivered = morningBrief.getByRole('listitem').filter({ hasText: 'aide-sample@1.0 研究报告已完成' })
+    await expect(delivered).toContainText('研究报告验收完成：已通过自动检查，可阅读、核对和下载。')
+    await expect(morningBrief).not.toContainText('等待你的决定')
+    await delivered.getByRole('button', { name: '查看' }).click()
+    await expect(morningBrief).toHaveCount(0)
 
     await page.getByRole('button', { name: '阅读报告' }).click()
     const reader = page.getByRole('dialog', { name: '研究报告' })

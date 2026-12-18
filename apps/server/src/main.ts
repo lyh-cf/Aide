@@ -80,7 +80,8 @@ app.route(
   progressRoutes(() => Number(cursor.get()), account.valid),
 )
 const resources = openResources(db, home, account.model.info)
-const research = openResearch(db, resources, account.model, delegations, observer)
+const notifications = openNotifications(db)
+const research = openResearch(db, resources, account.model, delegations, observer, (input) => notifications.enqueue(input))
 app.get('/api/private/research/:id', (c) => {
   const state = research.status(c.req.param('id'))
   return state ? c.json(ResearchStatus.parse(state)) : c.body(null, 404)
@@ -154,7 +155,6 @@ app.route('/api/private/resources', resourceRoutes(resources))
 const materials = openMaterials(db, home)
 const memory = openMemory(db, (version) => materials.isAvailable(version))
 const history = openHistory(db, { delegations, materials, research, memory })
-const notifications = openNotifications(db)
 const observations = openObservations(db, { notifications })
 const jobs = openJobs(db, { materials, observations, notifications })
 const diagnostics = openDiagnostics(db)

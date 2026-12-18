@@ -64,6 +64,7 @@ npm run build
 - 对话页「了解你」卡片：`region "了解你"`，内含 `button "开始"`、`"以后再说"`、`"保存并继续"`、`"跳过"`、`"好的"`。
 - 回答下方用到的记忆：每轮 `article` 里的 `group "用到的记忆"`（摘要「参考了 N 条记忆」），每条记忆是 `listitem`，内含 `button "更正"`（用 `exact: true`）、`"忘掉"`，更正时 `textbox "更正后的内容"`、`button "保存更正"`、`"取消更正"`。
 - 后台交付的评价：周期委托交付那一轮 `article` 里的 `group "评价这次交付"`，内含 `button "有用"`、`"没用"`（用 `exact: true`，选中时 `aria-pressed=true`），选了之后有 `textbox "补一句说明"`、`button "保存说明"` 和文字「下次执行会参考：…」。
+- 回来简报：对话页顶部 `region "委托进展简报"`，标题「你不在时」；每条未读通知是一个 `listitem`，内含 `button "查看"`（在条目内定位）；`button "都看过了"`；等你决定时有 `button "前往处理待办 →"`。
 - 委托卡片带 `.agreement` 类（设置页的资料卡片也带这个类）；后台委托卡片含「后台委托」字样，研究委托卡片含「持续观察来源」。
 
 特性映射目录见 [`features/README.md`](features/README.md)。

@@ -708,6 +708,12 @@ async function driveDelegationAndResearch(page, meta) {
   const viewport = { width: 1280, height: 900 }
   await page.setViewportSize(viewport)
   await ensureAuthenticatedAndConfigured(page, meta)
+  // 关掉免打扰（与设置页保存通知设置用同一个接口），研究完成的通知立即送达，回来简报的断言与本机时刻无关
+  const quiet = await page.request.put(meta.url + '/api/private/notifications/preferences', {
+    headers: { origin: meta.url },
+    data: { timezone: 'Asia/Shanghai', dndStart: '00:00', dndEnd: '00:00', digestMinutes: 0 },
+  })
+  if (quiet.status() !== 204) throw new Error(`Turning off quiet hours failed: ${quiet.status()}`)
   await page.getByRole('button', { name: '助手', exact: true }).click()
 
   const input = page.getByLabel('输入消息')
@@ -843,6 +849,56 @@ async function driveDelegationAndResearch(page, meta) {
     throw new Error('Delivery feedback not persisted: ' + JSON.stringify(savedFeedback))
   }
 
+  // 回来简报：刚才的交付和两版研究报告都列在「你不在时」里，带一句话概括；「查看」定位到那一轮，「都看过了」后刷新不再出现
+  const awayBrief = page.getByRole('region', { name: '委托进展简报' })
+  const briefItems = awayBrief.getByRole('listitem')
+  const deliveryItem = briefItems.filter({ hasText: '模拟简报 已完成' })
+  await deliveryItem.waitFor({ timeout: 8000 })
+  if (!(await deliveryItem.innerText()).includes(deliveryText)) {
+    throw new Error('Away brief item does not carry the delivery headline')
+  }
+  const researchItems = await briefItems.filter({ hasText: 'sample@1.0 研究报告已完成' }).count()
+  if (researchItems !== 2) throw new Error(`Away brief lists ${researchItems} research reports, expected 2`)
+  const briefText = await awayBrief.innerText()
+  if (!/就这些。\s*下一次：模拟简报 \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}/.test(briefText)) {
+    throw new Error('Away brief closing line missing: ' + briefText)
+  }
+  const briefBox = await assertInViewport(awayBrief, viewport, 'away-brief at 1280')
+  await page.screenshot({ path: join(meta.evidenceDir, 'away-brief-1280.png') })
+  await page.setViewportSize(narrowView)
+  await assertInViewport(awayBrief.getByRole('button', { name: '都看过了' }), narrowView, 'away-brief seen button at 390')
+  await assertInViewport(input, narrowView, 'composer with away brief at 390')
+  await assertNoHorizontalOverflow(page, 'away brief at 390')
+  const narrowBriefBox = await awayBrief.boundingBox()
+  await page.screenshot({ path: join(meta.evidenceDir, 'away-brief-390.png') })
+  const deliveryTurn = (
+    await (await page.request.get(meta.url + '/api/private/chat')).json()
+  ).find((t) => t.answer === deliveryText).id
+  await deliveryItem.getByRole('button', { name: '查看' }).click()
+  await page.waitForFunction((id) => document.activeElement?.id === id, deliveryTurn)
+  await page.waitForTimeout(600)
+  // 定位后这一轮的开头要在对话区可见的范围里，而不只是在窗口里
+  const focused = await page.evaluate((id) => {
+    const turn = document.getElementById(id).getBoundingClientRect()
+    const area = document.querySelector('.conversation-scroll').getBoundingClientRect()
+    return { turnTop: turn.top, areaTop: area.top, areaBottom: area.bottom }
+  }, deliveryTurn)
+  if (focused.turnTop < focused.areaTop - 1 || focused.turnTop > focused.areaBottom - 24) {
+    throw new Error('Opened delivery turn is not visible in the conversation: ' + JSON.stringify(focused))
+  }
+  if ((await deliveryItem.count()) !== 0) throw new Error('Opened delivery still listed in the away brief')
+  await page.setViewportSize(viewport)
+  await awayBrief.getByRole('button', { name: '都看过了' }).click()
+  await awayBrief.waitFor({ state: 'detached' })
+  await page.reload()
+  await page.getByRole('article').filter({ hasText: deliveryText }).waitFor()
+  await page.waitForTimeout(2500)
+  if ((await awayBrief.count()) !== 0) throw new Error('Away brief came back after everything was seen and the page reloaded')
+  const unreadAfter = (
+    await (await page.request.get(meta.url + '/api/private/notifications')).json()
+  ).unread
+  if (unreadAfter !== 0) throw new Error(`Notifications still unread after 都看过了: ${unreadAfter}`)
+
   const overflow = await assertNoHorizontalOverflow(
     page,
     'delegation-and-research',
@@ -858,6 +914,10 @@ async function driveDelegationAndResearch(page, meta) {
     backgroundTaskDeletedBeforeFirstRun: true,
     deliveryFeedbackBox: feedbackBox,
     deliveryFeedbackPersisted: savedFeedback,
+    awayBriefBox: briefBox,
+    awayBriefBoxAt390: narrowBriefBox,
+    awayBriefOpenedTurn: { turn: deliveryTurn, ...focused },
+    awayBriefUnreadAfterSeen: unreadAfter,
     horizontalOverflowPx: overflow,
   }
 }

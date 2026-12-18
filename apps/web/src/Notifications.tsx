@@ -18,6 +18,18 @@ function heldNote(data: typeof NotificationOverview._output) {
     : `${data.pending} 条通知等待送达`
 }
 
+/** 站内通知列表，顶栏抽屉与对话页简报共用，每 2 秒刷新。 */
+export function useNotifications() {
+  return useQuery({
+    queryKey: ['notifications'],
+    queryFn: async () =>
+      NotificationOverview.parse(
+        await (await fetch('/api/private/notifications')).json(),
+      ),
+    refetchInterval: 2000,
+  })
+}
+
 export function Notifications() {
   const client = useQueryClient()
   const detailsRef = useRef<HTMLDetailsElement>(null)
@@ -53,15 +65,7 @@ export function Notifications() {
       window.removeEventListener('aide:view', closeOnNav)
     }
   }, [])
-  const query = useQuery({
-    queryKey: ['notifications'],
-    queryFn: async () =>
-      NotificationOverview.parse(
-        await (await fetch('/api/private/notifications')).json(),
-      ),
-    refetchInterval: 2000,
-  })
-  const data = query.data
+  const data = useNotifications().data
   async function refresh() {
     await client.invalidateQueries({ queryKey: ['notifications'] })
   }
