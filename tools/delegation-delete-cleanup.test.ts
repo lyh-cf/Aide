@@ -182,3 +182,43 @@ test('删除委托会清理观察、岗位、追踪、通知与其他外键关�
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('执行过的后台委托可以删除，执行记录一并清理；正在执行时不能删除', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-delegation-cleanup-'))
+  const db = openDatabase(home)
+  try {
+    const tasks = openDelegations(db)
+    const at = Date.now()
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '每天整理新闻', at)
+    const created = tasks.createScheduled(
+      origin,
+      { goal: '每日整理', source: '联网搜索与已授权资料', budget: 0, deliverable: '整理新闻', acceptance: '附链接', stop: '取消时停止' },
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      at,
+    )!
+    const run = (state: string, scheduledAt: number) =>
+      db
+        .prepare('INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES(?,?,?,?,?)')
+        .run(randomUUID(), created.id, scheduledAt, state, at)
+    run('succeeded', at)
+    run('running', at + 1)
+
+    const busy = tasks.impact(created.id)!
+    expect(busy.canDelete).toBe(false)
+    expect(busy.reason).toContain('尚未停止')
+    expect(tasks.remove(created.id, true)).toBe(409)
+
+    db.prepare("UPDATE task_runs SET state='cancelled' WHERE state='running'").run()
+    const idle = tasks.impact(created.id)!
+    expect(idle.canDelete).toBe(true)
+    expect(idle.effects.join('\n')).toContain('删除 2 条后台执行记录')
+    expect(tasks.remove(created.id, true)).toBe(204)
+    expect(db.prepare('SELECT COUNT(*) FROM task_runs').pluck().get()).toBe(0)
+    expect(db.prepare('SELECT COUNT(*) FROM delegations').pluck().get()).toBe(0)
+    expect(db.prepare('SELECT COUNT(*) FROM turns').pluck().get()).toBe(1)
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

@@ -500,3 +500,28 @@ test('「睡前交给你」立即在后台执行，结果自动出现在对话�
     await app.close()
   }
 })
+
+test('执行过的后台委托可以在「我的委托」里删除，对话里的执行结果保留', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.ask('睡前把今天讨论的要点交给你整理，明早我来看')
+    await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible({ timeout: 10000 })
+    await page.getByRole('button', { name: '我的委托', exact: true }).click()
+    const card = page.locator('.agreement').filter({ hasText: '夜间整理' })
+    await expect(card.getByLabel('执行用量')).toContainText('已执行 1 次')
+    await card.getByRole('button', { name: '删除委托' }).click()
+    const dialog = page.getByRole('dialog', { name: '删除委托确认' })
+    await expect(dialog).toContainText('删除 1 条后台执行记录')
+    await dialog.getByRole('button', { name: '确认删除' }).click()
+    await expect(card).toHaveCount(0)
+    await expect(page.getByText('删除失败')).toHaveCount(0)
+    const list = (await (await page.request.get(app.server.address + '/api/private/delegations')).json()) as {
+      terms: { goal: string }
+    }[]
+    expect(list.some((d) => d.terms.goal === '夜间整理')).toBe(false)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible()
+  } finally {
+    await app.close()
+  }
+})

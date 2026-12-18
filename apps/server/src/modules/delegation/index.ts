@@ -485,10 +485,14 @@ export function openDelegations(db: Database.Database) {
     if (!db.prepare('SELECT 1 FROM delegations WHERE id=?').get(id)) return null
     const live = db
       .prepare(
-        "SELECT state FROM runs WHERE delegation=? AND state IN ('running','queued','waiting_for_input','retry_scheduled') LIMIT 1",
+        `SELECT state FROM runs WHERE delegation=? AND state IN ('running','queued','waiting_for_input','retry_scheduled')
+         UNION ALL SELECT state FROM task_runs WHERE delegation=? AND state='running' LIMIT 1`,
       )
       .pluck()
-      .get(id) as string | undefined
+      .get(id, id) as string | undefined
+    const taskRuns = Number(
+      db.prepare('SELECT COUNT(*) FROM task_runs WHERE delegation=?').pluck().get(id),
+    )
     const resources = Number(
       db.prepare('SELECT COUNT(*) FROM grants WHERE delegation=?').pluck().get(id),
     )
@@ -598,6 +602,7 @@ export function openDelegations(db: Database.Database) {
         `索引：当前无独立检索索引；删除 ${resources} 项授权及 ${files} 个资料快照。`,
         `资料引用：删除 ${materialReferences} 条委托引用与 ${materialSnapshots} 条运行快照；上传原件和版本保留。`,
         `持续工作：删除 ${observationSources} 个观察来源及其检查、对象和变化记录，${jobProfiles} 条岗位配置、${jobMatches} 条岗位评估、${tracks} 条报告追踪和 ${continues} 条续研记录。`,
+        ...(taskRuns ? [`后台执行：删除 ${taskRuns} 条后台执行记录；已写进对话的执行结果保留。`] : []),
         '备份：不修改已导出的外部备份，其中副本按原备份保留策略处理。',
         '对话：保留原消息，仅删除委托及其资料和成果。',
       ],
@@ -649,6 +654,7 @@ export function openDelegations(db: Database.Database) {
         'DELETE FROM run_events WHERE run IN (SELECT id FROM runs WHERE delegation=?)',
       ).run(id)
       db.prepare('DELETE FROM runs WHERE delegation=?').run(id)
+      db.prepare('DELETE FROM task_runs WHERE delegation=?').run(id)
       db.prepare('DELETE FROM schedules WHERE delegation=?').run(id)
       db.prepare(
         'DELETE FROM sources WHERE grantId IN (SELECT id FROM grants WHERE delegation=?)',
