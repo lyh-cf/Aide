@@ -8,7 +8,7 @@ import {
 } from '@aide/contracts'
 import { formatTime } from './time.js'
 
-const scopeLabel = (scope: 'exchange' | 'delegation' | 'global') =>
+export const scopeLabel = (scope: 'exchange' | 'delegation' | 'global') =>
   scope === 'global' ? '长期' : scope === 'delegation' ? '委托' : '交流'
 
 const statusLabel: Record<'active' | 'superseded' | 'forgotten', string> = {

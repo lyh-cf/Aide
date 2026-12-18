@@ -1,0 +1,109 @@
+import { test, expect, type Page } from '@playwright/test'
+import { start, setup } from './fixture.js'
+import { scriptedServer } from './model-fixture.js'
+
+const ANSWER = '团子可以吃猫粮，你写代码时它会陪着你。'
+
+async function noOverflow(page: Page) {
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+  expect(overflow).toBeLessThanOrEqual(1)
+}
+
+test('回答下方列出模型标注用到的记忆，可以当场更正或忘掉，设置页同步；标注不进正文和复制内容', async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const provider = await scriptedServer(() => undefined)
+  // 问到团子时，标注系统提示里讲团子或工程师的那几条记忆
+  provider.answerFor = (raw) => {
+    const messages = JSON.parse(raw).messages
+    const system = String(messages[0]?.content ?? '')
+    const question = JSON.stringify(messages.at(-1)?.content ?? '')
+    const cited = [...system.matchAll(/id=([0-9a-f-]{36})｜[^｜\n]+｜[^｜\n]+｜([^\n]+)/g)]
+      .filter((match) => /团子|工程师/.test(match[2]!))
+      .map((match) => match[1])
+    return question.includes('团子') && cited.length ? `${ANSWER}\n⟦记忆：${cited.join(', ')}⟧` : '好的。'
+  }
+  const server = await start('0', { AIDE_MODEL_BASE: provider.base })
+  try {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('cite')
+    await page.getByLabel('API 密钥').fill('fixture')
+    await page.getByText('验证并保存').click()
+    await expect(page.getByText('已验证 · cite')).toBeVisible()
+    for (const text of ['我养了一只叫团子的猫', '我是后端 Java 工程师', '我喜欢喝美式']) {
+      await page.getByLabel('记忆内容').fill(text)
+      await page.getByRole('button', { name: '记住', exact: true }).click()
+      await expect(page.getByRole('region', { name: '记忆 ' + text })).toBeVisible()
+    }
+
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    const input = page.getByLabel('输入消息')
+    await input.fill('团子能吃什么？')
+    await input.press('Enter')
+    const turn = page.getByRole('article').last()
+    await expect(turn.getByRole('button', { name: '复制回答' })).toBeVisible()
+    await expect(turn).toContainText(ANSWER)
+    await expect(turn).not.toContainText('⟦')
+    await expect(turn).not.toContainText(/[0-9a-f]{8}-[0-9a-f]{4}-/)
+    await turn.getByRole('button', { name: '复制回答' }).click()
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(ANSWER)
+
+    const cited = turn.getByRole('group', { name: '用到的记忆' })
+    await expect(cited.locator('summary')).toHaveText('参考了 2 条记忆')
+    await expect(cited.getByText('我养了一只叫团子的猫')).toBeHidden()
+    await cited.locator('summary').click()
+    const cat = cited.getByRole('listitem').filter({ hasText: '我养了一只叫团子的猫' })
+    const job = cited.getByRole('listitem').filter({ hasText: '我是后端 Java 工程师' })
+    await expect(cat).toBeInViewport()
+    await expect(cat).toContainText('长期')
+    await expect(cat).toContainText(/记于 \d{4}\/\d{2}\/\d{2}/)
+    await expect(cited).not.toContainText('我喜欢喝美式')
+
+    await cat.getByRole('button', { name: '更正', exact: true }).click()
+    const draft = cat.getByLabel('更正后的内容')
+    await expect(draft).toHaveValue('我养了一只叫团子的猫')
+    await draft.fill('我养了两只猫：团子和年糕')
+    await cat.getByRole('button', { name: '保存更正' }).click()
+    await expect(cat).toContainText('已更正为「我养了两只猫：团子和年糕」')
+    await expect(cat.getByRole('button', { name: '更正', exact: true })).toHaveCount(0)
+    await job.getByRole('button', { name: '忘掉' }).click()
+    await expect(job).toContainText('已忘掉')
+    await expect(job.getByRole('button', { name: '忘掉' })).toHaveCount(0)
+    await noOverflow(page)
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(cat).toBeVisible()
+    await noOverflow(page)
+    await page.setViewportSize({ width: 1280, height: 900 })
+
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(page.getByRole('region', { name: '记忆 我养了两只猫：团子和年糕' })).toContainText('长期 · 生效中')
+    const history = page.getByRole('group', { name: '记忆历史' })
+    await expect(history.locator('summary')).toHaveText('历史：2 条已取代或已遗忘')
+    await history.locator('summary').click()
+    await expect(page.getByRole('region', { name: '记忆 我是后端 Java 工程师' })).toContainText('已遗忘')
+
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await expect(cited.locator('summary')).toHaveText('参考了 2 条记忆')
+    await input.fill('解释一下 HTTP 304')
+    await input.press('Enter')
+    const plain = page.getByRole('article').last()
+    await expect(plain.getByRole('button', { name: '复制回答' })).toBeVisible()
+    await expect(plain.getByRole('group', { name: '用到的记忆' })).toHaveCount(0)
+
+    // 删掉全部长期记忆后，那条回答下方没有可列的记忆，整块不再显示
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('region', { name: '记忆 我喜欢喝美式' }).getByRole('button', { name: '彻底删除此范围' }).click()
+    await page.getByRole('dialog', { name: '删除记忆范围确认' }).getByRole('button', { name: '确认删除范围' }).click()
+    await expect(page.getByRole('status').filter({ hasText: '已永久删除 4 条长期记忆' })).toBeVisible()
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await expect(page.getByRole('article').first()).toContainText(ANSWER)
+    await expect(page.getByRole('group', { name: '用到的记忆' })).toHaveCount(0)
+  } finally {
+    await server.stop()
+    provider.close()
+  }
+})

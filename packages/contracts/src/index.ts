@@ -218,6 +218,13 @@ export const Turn = Ask.extend({
         .array(),
     )
     .default([]),
+  // 模型标注这一轮回答依据了的个人记忆 id，界面按当前记忆状态展示
+  memories: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
+      z.uuid().array(),
+    )
+    .default([]),
 })
 export const Timeline = z.array(Turn)
 export const SuggestionAction = z.object({

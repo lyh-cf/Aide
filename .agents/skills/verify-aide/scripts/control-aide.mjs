@@ -276,6 +276,14 @@ const server = createServer(async (req, res) => {
     sseReply(res, '选区追问核实：SDK 仅负责循环调度，权限校验由应用完成。')
     return
   }
+  // 提问带「我的背景」时，像真实模型一样在末尾标注系统提示里列出的全部记忆
+  const memoryIds = [
+    ...String(body.messages?.[0]?.content ?? '').matchAll(/^- id=([0-9a-f-]{36})｜/gm),
+  ].map((match) => match[1])
+  if (lastUser.includes('我的背景') && memoryIds.length) {
+    sseReply(res, '可以做一个本地运行的 Agent 小工具，正好用上你的 TypeScript 经验。\\n⟦记忆：' + memoryIds.join(',') + '⟧')
+    return
+  }
   sseReply(
     res,
     '### 架构建议：采用薄适配层隔离 SDK\\n\\n1. **短事务边界**：模型流式调用不占用 SQLite 写锁。\\n2. **不可变快照**：按 \`SHA-256\` 锁定授权文件。\\n\\n\`\`\`ts\\nconst isolated = true\\n\`\`\`',
@@ -861,6 +869,36 @@ async function driveMaterialsAndMemory(page, meta) {
     throw new Error('Get-to-know answer was not appended to 回答要求')
   }
 
+  // 回答下方列出用到的记忆：展开后在视口内，标注不进正文；当场「忘掉」后显示已忘掉，设置里也是已遗忘
+  const learned = '我平时主要做：做 TypeScript 后端，业余写 Agent'
+  const backgroundQuestion = '结合我的背景，推荐一个周末项目'
+  await page.getByRole('button', { name: '助手', exact: true }).click()
+  await page.getByLabel('输入消息').fill(backgroundQuestion)
+  await page.getByLabel('输入消息').press('Enter')
+  const citedTurn = page.getByRole('article').filter({ hasText: backgroundQuestion }).last()
+  const cited = citedTurn.getByRole('group', { name: '用到的记忆' })
+  await cited.locator('summary').click()
+  const usedMemory = cited.getByRole('listitem').filter({ hasText: learned })
+  await usedMemory.scrollIntoViewIfNeeded()
+  await assertInViewport(usedMemory, viewport, 'used memory item')
+  if (/⟦|[0-9a-f]{8}-[0-9a-f]{4}-/.test(await citedTurn.innerText())) {
+    throw new Error('Memory citation marker leaked into the answer')
+  }
+  await page.screenshot({ path: join(meta.evidenceDir, 'used-memories-1280.png') })
+  const narrow = { width: 390, height: 844 }
+  await page.setViewportSize(narrow)
+  await usedMemory.scrollIntoViewIfNeeded()
+  await assertInViewport(usedMemory, narrow, 'used memory item at 390')
+  await assertNoHorizontalOverflow(page, 'used memories at 390')
+  await page.screenshot({ path: join(meta.evidenceDir, 'used-memories-390.png') })
+  await page.setViewportSize(viewport)
+  await usedMemory.getByRole('button', { name: '忘掉' }).click()
+  await assertInViewport(usedMemory.getByText(/已忘掉/), viewport, 'used memory forgotten')
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  const forgottenHistory = page.getByRole('group', { name: '记忆历史' })
+  if (!(await forgottenHistory.evaluate((el) => el.open))) await forgottenHistory.locator('summary').click()
+  await page.getByRole('region', { name: '记忆 ' + learned }).getByText(/已遗忘/).waitFor()
+
   // Scoped memory lifecycle
   await page.getByLabel('记忆内容').fill('只关注上海自托管 Agent 岗位')
   await page.getByRole('button', { name: '记住', exact: true }).click()
@@ -903,6 +941,7 @@ async function driveMaterialsAndMemory(page, meta) {
     materialVersionsCreated: 4,
     materialV1Revoked: true,
     getToKnowSavedMemoryAndInstructions: true,
+    usedMemoryShownAndForgottenUnderAnswer: true,
     memoryCorrectedForgottenAndScopeDeleted: true,
     horizontalOverflowPx: overflow,
   }

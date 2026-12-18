@@ -539,3 +539,34 @@
   display: grid;
   gap: 0.6rem;
 }
+
+/* 回答下方用到的记忆：默认折叠，展开后每条可以更正或忘掉 */
+.used-memories {
+  margin-top: 8px;
+}
+.used-memories > summary {
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+.used-memories > ul {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.used-memories li {
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.65rem;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  display: grid;
+  gap: 0.35rem;
+  overflow-wrap: anywhere;
+}
+.used-memories textarea {
+  width: 100%;
+  box-sizing: border-box;
+}

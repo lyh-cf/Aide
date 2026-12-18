@@ -257,6 +257,10 @@ test('后台执行使用用户的长期记忆与本委托的记忆，不带某�
     expect(system).toContain('输出用中文，先给结论')
     expect(system).toContain('早报只看开源模型')
     expect(system).not.toContain('这次不限格式')
+    // 后台交付不标注、也不列出用到的记忆
+    expect(system).not.toContain('⟦记忆')
+    const turn = app.chat.timeline().find((t) => t.kind === 'task')!
+    expect(turn.memories).toEqual([])
     expect(app.model.requests[0]!.tools).not.toContain('remember')
     expect(app.model.requests[0]!.tools).not.toContain('forget_memory')
     expect(app.model.requests[0]!.tools).not.toContain('suggest_memory')

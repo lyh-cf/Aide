@@ -8,12 +8,14 @@ import {
   HistoryReference,
   HistoryReferences,
   HistoryResult,
+  MemoryRecord,
   Profile,
   Timeline,
   Turn,
 } from '@aide/contracts'
 import { formatTime } from './time.js'
 import { GetToKnow } from './GetToKnow.js'
+import { scopeLabel, useAllMemories } from './Memories.js'
 
 type HistoryRef = typeof HistoryReference._output
 
@@ -792,6 +794,7 @@ export function Chat({
                             />
                           ),
                         )}
+                      {t.state === 'done' && t.memories.length > 0 && <UsedMemories ids={t.memories} />}
                     </div>
                   </div>
                 )}
@@ -1463,6 +1466,111 @@ function MemorySuggestion({
       </div>
       {error && <small role="alert">{error}</small>}
     </aside>
+  )
+}
+
+type MemoryItem = typeof MemoryRecord._output
+
+/** 这一轮回答依据了的个人记忆，按记忆现在的状态显示；已删除的不列出。 */
+function UsedMemories({ ids }: { ids: string[] }) {
+  const client = useQueryClient()
+  const all = useAllMemories().data ?? []
+  const items = ids.flatMap((id) => all.find((m) => m.id === id) ?? [])
+  if (!items.length) return null
+  return (
+    <details className="used-memories" aria-label="用到的记忆">
+      <summary>参考了 {items.length} 条记忆</summary>
+      <ul>
+        {items.map((item) => (
+          <UsedMemory
+            key={item.id}
+            item={item}
+            next={all.find((m) => m.supersedes === item.id)}
+            onChanged={() => client.invalidateQueries({ queryKey: ['memories-all'] })}
+          />
+        ))}
+      </ul>
+    </details>
+  )
+}
+
+function UsedMemory({
+  item,
+  next,
+  onChanged,
+}: {
+  item: MemoryItem
+  next: MemoryItem | undefined
+  onChanged: () => Promise<unknown>
+}) {
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(item.text)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function act(action: 'supersede' | 'forget') {
+    setBusy(true)
+    const response = await fetch(`/api/private/memories/${item.id}/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(action === 'supersede' ? { text: draft.trim(), quote: draft.trim() } : {}),
+    }).catch(() => null)
+    setBusy(false)
+    if (response?.status === 401) return notifyExpiredSession()
+    if (!response?.ok) return setError('没有改成，请刷新后重试')
+    setError('')
+    setEditing(false)
+    await onChanged()
+  }
+  const state =
+    item.status === 'forgotten'
+      ? ' · 已忘掉'
+      : item.status === 'superseded'
+        ? next
+          ? ` · 已更正为「${next.text}」`
+          : ' · 已更正'
+        : ''
+  return (
+    <li>
+      <span>{item.text}</span>
+      <small className="meta-line">
+        {scopeLabel(item.scope)} · 记于{' '}
+        {new Date(item.validFrom).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })}
+        {state}
+      </small>
+      {item.status === 'active' &&
+        (editing ? (
+          <form
+            className="compact-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void act('supersede')
+            }}
+          >
+            <label>
+              更正后的内容
+              <textarea value={draft} maxLength={2000} rows={2} onChange={(e) => setDraft(e.target.value)} />
+            </label>
+            <div className="controls">
+              <button type="submit" className="btn-sm" disabled={busy || !draft.trim() || draft.trim() === item.text}>
+                保存更正
+              </button>
+              <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => setEditing(false)}>
+                取消更正
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="controls">
+            <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => setEditing(true)}>
+              更正
+            </button>
+            <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void act('forget')}>
+              忘掉
+            </button>
+          </div>
+        ))}
+      {error && <small role="alert">{error}</small>}
+    </li>
   )
 }
 

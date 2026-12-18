@@ -350,7 +350,10 @@ function systemPrompt(input: {
       : '',
     input.memories.length
       ? '## 有效的个人记忆（仅作背景，不覆盖当前明确要求；“记于”是记下这条的日期，记忆里的“上个月”“下周”等相对时间按那天换算）\n' +
-        input.memories.map((item) => `- ${item}`).join('\n')
+        input.memories.map((item) => `- ${item}`).join('\n') +
+        (input.background
+          ? ''
+          : '\n回答的内容确实依据了上面某条记忆（没有这条记忆就会答得不一样）时，在全文最后另起一行写 ⟦记忆：id⟧，id 照抄上面列出的，多条用英文逗号隔开。没有依据任何记忆时不写这一行。这一行会被 Aide 去掉，改为在回答下方列出这些记忆，正文里不要提到它。')
       : '',
   ]
     .filter(Boolean)
@@ -432,6 +435,19 @@ type HistoryResolver = {
     temporal?: 'then' | 'now' | 'compare'
     auto?: boolean
   }): typeof import('@aide/contracts').HistoryResult._output
+}
+
+// 完整的标注，或写在全文末尾、漏了结尾括号的标注
+const CITATION = /\s*⟦记忆[:：][^⟦⟧]*(⟧|$)/g
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+
+/** 拆出回答里的记忆标注：返回去掉标注的正文与标注里的 id；还在写时，末尾没写完的标注也先藏起来。 */
+function splitCitation(raw: string, writing: boolean) {
+  const ids = [...raw.matchAll(CITATION)].flatMap((match) => match[0].match(UUID) ?? [])
+  let text = raw.replace(CITATION, '')
+  const open = text.lastIndexOf('⟦')
+  if (writing && open > text.lastIndexOf('⟧')) text = text.slice(0, open)
+  return { text, ids: ids.map((id) => id.toLowerCase()) }
 }
 
 /** 两句记忆内容是否说的是同一件事：忽略首尾空白、大小写和句末标点。 */
@@ -526,6 +542,11 @@ export function openChat(
     const profile = getProfile?.() ?? null
     const recalled = memory && memoryScope ? memory.contextForModel(memoryScope).memories : []
     const activity: ActivityItem[] = []
+    // 只有后台执行使用 task 限额
+    const background = limits === LIMITS.task
+    // 对话回答末尾可能有用到哪些记忆的标注，正文按去掉标注后的样子写入
+    const cite = !background
+    let raw = ''
     return converse({
       system: systemPrompt({
         name: profile?.name?.trim() || 'Aide',
@@ -537,8 +558,7 @@ export function openChat(
         ),
         tools: tools.map((tool) => tool.name),
         now: Date.now(),
-        // 只有后台执行使用 task 限额
-        background: limits === LIMITS.task,
+        background,
       }),
       history,
       prompt,
@@ -549,7 +569,10 @@ export function openChat(
       onUsage,
       trace,
       onText: (delta) => {
-        db.prepare("UPDATE turns SET answer=answer||? WHERE id=? AND state='writing'").run(delta, id)
+        if (!cite)
+          return void db.prepare("UPDATE turns SET answer=answer||? WHERE id=? AND state='writing'").run(delta, id)
+        raw += delta
+        db.prepare("UPDATE turns SET answer=? WHERE id=? AND state='writing'").run(splitCitation(raw, true).text, id)
       },
       onTool: (event) => {
         const existing = activity.find((item) => item.id === event.id)
@@ -566,6 +589,15 @@ export function openChat(
     }).then(
       (result) => {
         model.report(null)
+        if (cite) {
+          const { text, ids } = splitCitation(raw, false)
+          const used = recalled.filter((item) => ids.includes(item.id)).map((item) => item.id)
+          db.prepare("UPDATE turns SET answer=?,memories=? WHERE id=? AND state='writing'").run(
+            text,
+            JSON.stringify(used),
+            id,
+          )
+        }
         return result
       },
       (cause) => {
@@ -1391,7 +1423,7 @@ export function openChat(
       if (
         !db
           .prepare(
-            "UPDATE turns SET state='writing',answer='',stopped=0,failure=NULL WHERE id=? AND state='interrupted'",
+            "UPDATE turns SET state='writing',answer='',stopped=0,failure=NULL,memories=NULL WHERE id=? AND state='interrupted'",
           )
           .run(id).changes
       )
