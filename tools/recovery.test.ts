@@ -47,6 +47,9 @@ async function seed(base: string) {
   return { home, id: draft.id }
 }
 
+// 每个子进程最多运行这么久；每个测试起两个子进程，测试超时按两倍给
+const CHILD_MS = 15000
+
 function child(home: string, base: string, extra: NodeJS.ProcessEnv) {
   return new Promise<{ status: number | null; signal: NodeJS.Signals | null; stderr: string }>((resolve) => {
     const proc = spawn(
@@ -70,7 +73,7 @@ function child(home: string, base: string, extra: NodeJS.ProcessEnv) {
     proc.stderr.on('data', (chunk) => {
       stderr += String(chunk)
     })
-    const timeout = setTimeout(() => proc.kill('SIGKILL'), 15000)
+    const timeout = setTimeout(() => proc.kill('SIGKILL'), CHILD_MS)
     proc.on('close', (status, signal) => {
       clearTimeout(timeout)
       resolve({ status, signal, stderr })
@@ -147,7 +150,7 @@ test('真实研究工作进程在登记前被杀，重启清理孤立文件、�
     rmSync(home, { recursive: true, force: true })
     vi.unstubAllEnvs()
   }
-})
+}, 2 * CHILD_MS)
 
 test('真实研究工作进程在登记后断流被杀，重启不重复成果、通知或模型调用', async () => {
   const mock = await scriptedServer()
@@ -209,4 +212,4 @@ test('真实研究工作进程在登记后断流被杀，重启不重复成果�
     rmSync(home, { recursive: true, force: true })
     vi.unstubAllEnvs()
   }
-})
+}, 2 * CHILD_MS)

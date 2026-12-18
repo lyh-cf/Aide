@@ -1,11 +1,11 @@
 import { test, expect } from 'vitest'
-import { run } from './run.js'
+import { RUN_MS, run } from './run.js'
 for (const mode of ['hooks', 'durable']) {
   test(mode + ' 丢失只读回执时重新执行，记录额外读取', () => {
     const trace = run(mode, 'read')
     expect(trace.finished).toEqual(['B', 'B', 'A'])
     expect(trace.requests).toEqual([[], ['id-A:A', 'id-B:B']])
-  })
+  }, RUN_MS)
 }
 
 for (const mode of ['hooks', 'durable']) {
@@ -14,7 +14,7 @@ for (const mode of ['hooks', 'durable']) {
     expect(trace.finished).toEqual(['B', 'B', 'A'])
     expect(trace.events.filter((e) => e.type === 'effect')).toHaveLength(1)
     expect(trace.requests).toEqual([[], ['id-A:A', 'id-B:B']])
-  })
+  }, RUN_MS)
 }
 
 for (const mode of ['hooks', 'durable']) {
@@ -23,5 +23,5 @@ for (const mode of ['hooks', 'durable']) {
     expect(trace.finished).toEqual(['B'])
     expect(trace.events.at(-1)).toEqual({ type: 'verify', value: 'id-B' })
     expect(trace.requests).toEqual([[]])
-  })
+  }, RUN_MS)
 }

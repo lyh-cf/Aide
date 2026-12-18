@@ -4,6 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// 每个阶段的子进程最多运行这么久；一次运行最多两个阶段（崩溃、恢复），测试超时用 RUN_MS
+const PHASE_MS = 10000
+export const RUN_MS = 2 * PHASE_MS
+
 export function run(mode: string, fault: string) {
   const dir = mkdtempSync(join(tmpdir(), 'aide-pi-'))
   try {
@@ -19,7 +23,7 @@ export function run(mode: string, fault: string) {
           fault,
           phase,
         ],
-        { timeout: 10000, encoding: 'utf8' },
+        { timeout: PHASE_MS, encoding: 'utf8' },
       )
       if (phase === 'crash' ? result.signal !== 'SIGKILL' : result.status !== 0)
         throw Error(result.stderr + result.signal + result.error)
