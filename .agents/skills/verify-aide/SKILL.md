@@ -42,6 +42,8 @@ npm run build
 
 退出码 `0` 表示实例健康可驱动；非 `0` 时先清理并重新 `launch`。
 
+每次巡检用新的 `--run-id` 重新 `launch`：`drive` 会留下委托、资料和来源，在同一实例上重复驱动时，只有 account-and-model 与 chat-and-history 能通过，其余三项会遇到上一次留下的同名卡片而失败。
+
 ## Drive
 
 使用稳定 ARIA 角色、表单标签（`getByLabel` / `getByRole`）驱动真实页面，而非内部测试钩子：

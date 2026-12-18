@@ -602,10 +602,13 @@ async function driveAccountAndModel(page, meta) {
 
   // 联网搜索：错误密钥被拒，正确密钥保存后清空输入框并启用
   const searchCard = page.locator('#settings-search')
-  // 没启用时徽标写「未启用」，并用白话说明查不了最新信息
-  await searchCard.getByText('未启用', { exact: true }).waitFor()
-  if (!(await searchCard.innerText()).includes('查不了今天的新闻、价格这类最新信息'))
-    throw new Error('Search card does not explain what is missing without a key')
+  // 没启用时徽标写「未启用」，并用白话说明查不了最新信息；同一实例重复驱动时搜索已启用，跳过这一步
+  const searchAlready = (await (await page.request.get(meta.url + '/api/private/search')).json()).configured
+  if (!searchAlready) {
+    await searchCard.getByText('未启用', { exact: true }).waitFor()
+    if (!(await searchCard.innerText()).includes('查不了今天的新闻、价格这类最新信息'))
+      throw new Error('Search card does not explain what is missing without a key')
+  }
   await searchCard.getByLabel('Tavily 搜索密钥').fill('verify-tavily-wrong')
   await searchCard.getByRole('button', { name: '保存搜索密钥' }).click()
   await assertInViewport(
@@ -790,13 +793,15 @@ async function driveDelegationAndResearch(page, meta) {
   )
   await input.press('Enter')
   await page.getByText('委托草稿').first().waitFor()
+  // 命中服务端规则：直接回复这句、不调用模型
+  await page.getByText('请指定要研究的项目与版本。确认前不会执行。').first().waitFor()
   await page.getByLabel('项目与版本').fill('sample@1.0')
   await page.getByLabel('费用上限').fill('3')
   await page.getByRole('button', { name: '确认委托' }).click()
   await page.getByText('约定已生效').first().waitFor()
 
-  // Wait > 1.1s deliberately to verify start-research button remains available after scan tick!
-  await page.waitForTimeout(1150)
+  // 后台扫描先把研究置为待决定（需要资料及模型处理授权），之后再授权
+  await page.getByText('需要你的决定').first().waitFor({ timeout: 10000 })
   await page.getByLabel('资料来源').selectOption('directory')
   await page.getByLabel('主机子目录').fill('sample')
   await page.getByLabel('允许外部模型处理').check()
