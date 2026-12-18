@@ -15,7 +15,7 @@ import {
   Timeline,
   Turn,
 } from '@aide/contracts'
-import { formatTime } from './time.js'
+import { formatClock, formatTime } from './time.js'
 import { GetToKnow } from './GetToKnow.js'
 import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
@@ -675,10 +675,7 @@ export function Chat({
                     )}
                     {t.created > 0 && (
                       <small className="turn-time">
-                        {new Date(t.created).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
+                        {formatClock(t.created)}
                       </small>
                     )}
                   </div>

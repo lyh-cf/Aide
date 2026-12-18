@@ -58,3 +58,22 @@ test('深色模式下设置页的输入框和多行输入框都是深色底，�
     await server.stop()
   }
 })
+
+test('英文浏览器里，每轮旁边的时间也是 24 小时制', async ({ browser }) => {
+  const context = await browser.newContext({ locale: 'en-US', timezoneId: 'Asia/Shanghai' })
+  const page = await context.newPage()
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    // 没有连接模型时，研究请求也会生成草稿，这一轮会出现在时间线里
+    await page.getByLabel('输入消息').fill(request)
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(page.getByText('委托草稿')).toBeVisible({ timeout: 2000 })
+    const time = page.locator('.turn-time').last()
+    await expect(time).toHaveText(/^\d{2}:\d{2}$/)
+  } finally {
+    await server.stop()
+    await context.close()
+  }
+})

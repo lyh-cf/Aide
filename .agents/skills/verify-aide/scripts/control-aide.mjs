@@ -688,6 +688,9 @@ async function driveChatAndHistory(page, meta) {
   await input.fill('临时帮朋友看一段配置')
   await input.press('Enter')
   await page.getByRole('article').last().getByText('临时交流', { exact: true }).waitFor()
+  // 每轮旁边的时间是 24 小时制，不随浏览器语言写成 PM（驱动的浏览器是英文环境）
+  const turnTime = (await page.getByRole('article').last().locator('.turn-time').innerText()).trim()
+  if (!/^\d{2}:\d{2}$/.test(turnTime)) throw new Error('Turn time is not HH:MM: ' + turnTime)
 
   await page.getByLabel('搜索记录').fill('架构选型建议第一行')
   await page.getByRole('button', { name: '定位消息' }).first().click()
