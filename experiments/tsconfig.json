@@ -10,6 +10,7 @@
   "exclude": [
     "concurrency",
     "context",
+    "conversation",
     "jobs",
     "memory-capture",
     "tracking"
