@@ -40,9 +40,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.delegation-origin-row {
-  justify-content: start;
-}
 .delegations-page .agreement {
   scroll-margin-top: 11rem;
 }

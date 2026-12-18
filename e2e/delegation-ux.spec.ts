@@ -45,3 +45,29 @@ test('多项委托可按目标或项目定位，切换时保留未提交的编�
     await server.stop()
   }
 })
+
+test('「我的委托」里每个「查看原消息」都在它所属的卡片里，不夹在卡片之间', async ({ page }) => {
+  const server = await start()
+  try {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    const message = page.getByLabel('输入消息')
+    for (const project of ['青松', '红杉']) {
+      await message.fill(`请研究${project}项目的源码，给我一份能逐条核对的报告`)
+      await message.press('Enter')
+      await expect(page.getByText('委托草稿').last()).toBeVisible()
+    }
+    await page.getByRole('button', { name: /^我的委托/ }).click()
+    const origins = page.getByRole('button', { name: '查看原消息' })
+    await expect(origins).toHaveCount(2)
+    for (const button of await origins.all()) {
+      expect(await button.evaluate((el) => !!el.closest('.agreement, form'))).toBe(true)
+    }
+    // 对话页里的卡片就在原消息下方，不显示这个按钮
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await expect(page.getByRole('button', { name: '查看原消息' })).toHaveCount(0)
+  } finally {
+    await server.stop()
+  }
+})

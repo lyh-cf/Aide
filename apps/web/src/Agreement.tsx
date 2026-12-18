@@ -94,15 +94,24 @@ export function useDelegations(enabled = true) {
   })
 }
 
-export function Agreement({ item }: { item: typeof Delegation._output }) {
+// onLocate：在「我的委托」里传入，卡片头部显示「查看原消息」；对话页里卡片就在原消息下方，不传
+export function Agreement({ item, onLocate }: { item: typeof Delegation._output; onLocate?: () => void }) {
   return item.state === 'Draft' ? (
-    <DraftAgreement item={item} />
+    <DraftAgreement item={item} onLocate={onLocate} />
   ) : (
-    <WorkAgreement item={item} />
+    <WorkAgreement item={item} onLocate={onLocate} />
   )
 }
 
-function WorkAgreement({ item }: { item: typeof Delegation._output }) {
+function OriginButton({ onLocate }: { onLocate: () => void }) {
+  return (
+    <button type="button" className="quiet btn-sm origin-button" onClick={onLocate}>
+      查看原消息
+    </button>
+  )
+}
+
+function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; onLocate?: () => void }) {
   const client = useQueryClient()
   const [error, setError] = useState('')
   const [impact, setImpact] = useState<typeof DeletionImpact._output>()
@@ -294,6 +303,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
         <div className="agreement-status-line">
           <small>当前状态</small>
           <strong className={'status-badge ' + statusTone}>{status}</strong>
+          {onLocate && <OriginButton onLocate={onLocate} />}
         </div>
         <div className="agreement-meta-chips">
           {background ? (
@@ -719,7 +729,7 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
   )
 }
 
-function DraftAgreement({ item }: { item: typeof Delegation._output }) {
+function DraftAgreement({ item, onLocate }: { item: typeof Delegation._output; onLocate?: () => void }) {
   const [terms, setTerms] = useState(item.terms)
   const [plan, setPlan] = useState(() => defaultSchedule())
   const client = useQueryClient()
@@ -774,6 +784,7 @@ function DraftAgreement({ item }: { item: typeof Delegation._output }) {
     >
       <div className="card-header-row">
         <h2>委托草稿</h2>
+        {onLocate && <OriginButton onLocate={onLocate} />}
         {error ? (
           <span
             role="alert"
@@ -1123,16 +1134,7 @@ export function DelegationList({
             hidden={!matchingIds.has(item.id)}
             className="delegation-item-wrap"
           >
-            <div className="delegation-origin-row">
-              <button
-                type="button"
-                className="quiet btn-sm"
-                onClick={() => locate(item.origin)}
-              >
-                查看原消息
-              </button>
-            </div>
-            <Agreement item={item} />
+            <Agreement item={item} onLocate={() => locate(item.origin)} />
           </div>
         ))}
       </div>

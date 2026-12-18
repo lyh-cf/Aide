@@ -1084,10 +1084,6 @@ textarea {
   gap: 0.4rem;
 }
 
-.delegation-origin-row {
-  display: flex;
-  justify-content: flex-end;
-}
 
 .agreement {
   padding: 1.25rem;
@@ -1118,6 +1114,12 @@ textarea {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  flex: 1 1 100%;
+}
+
+/* 「查看原消息」靠卡片头部右侧，不挤在状态或约定文字里 */
+.origin-button {
+  margin-inline-start: auto;
 }
 
 .agreement-meta-chips,
