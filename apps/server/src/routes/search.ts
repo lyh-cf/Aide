@@ -10,5 +10,9 @@ export function searchRoutes(search: SearchService) {
     if (!input.success) return c.body(null, 400)
     return c.body(null, await search.configure(input.data))
   })
+  routes.delete('/', (c) => {
+    search.remove()
+    return c.body(null, 204)
+  })
   return routes
 }

@@ -3,6 +3,7 @@ import './settings.css'
 import { DelegationList, useDelegations } from './Agreement.js'
 import { Chat, useDraft } from './Chat.js'
 import React, { useEffect, useState } from 'react'
+import { formatDayTime } from './time.js'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Session,
@@ -953,6 +954,13 @@ function SearchSettings() {
     kind: 'ok' | 'error'
     text: string
   } | null>(null)
+  const [confirmStop, setConfirmStop] = useState(false)
+  useEffect(() => {
+    if (!confirmStop) return
+    const timer = setTimeout(() => setConfirmStop(false), 4000)
+    return () => clearTimeout(timer)
+  }, [confirmStop])
+  const failed = !!data?.configured && data.last?.ok === false
   return (
     <form
       id="settings-search"
@@ -988,13 +996,26 @@ function SearchSettings() {
         <h2>联网搜索</h2>
         <strong
           className={
-            data?.configured
-              ? 'status-badge badge-ok'
-              : 'status-badge badge-muted'
+            'status-badge ' +
+            (failed ? 'badge-warn' : data?.configured ? 'badge-ok' : 'badge-muted')
           }
         >
-          {data?.configured ? '已启用 · Tavily' : '尚未配置'}
+          {failed ? '最近一次搜索失败' : data?.configured ? '已启用 · Tavily' : '未启用'}
         </strong>
+      </div>
+      <div className="search-summary">
+        <p className="card-desc">
+          {data?.configured
+            ? '助手需要最新信息（新闻、价格、版本发布）时会先搜索网页再回答，并附上来源链接。'
+            : '没有启用时，助手只能凭模型自己的知识回答，查不了今天的新闻、价格这类最新信息。填一个 Tavily 密钥就能开启。'}
+        </p>
+        {data?.configured && data.last && (
+          <p className={'card-desc' + (data.last.ok ? '' : ' search-last-failed')}>
+            {data.last.ok
+              ? `最近一次搜索：${formatDayTime(data.last.at)} 成功`
+              : `最近一次搜索失败：${data.last.message ?? '原因未知'}（${formatDayTime(data.last.at)}）`}
+          </p>
+        )}
       </div>
       <label>
         Tavily 搜索密钥
@@ -1011,8 +1032,11 @@ function SearchSettings() {
         />
       </label>
       <span className="card-desc">
-        对话和定时任务需要最新信息时，助手会把它生成的检索词发送给 Tavily。免费额度约每月
-        1000 次，可在 app.tavily.com 申请。
+        只把助手生成的检索词发给 Tavily，不发你的对话原文。在{' '}
+        <a href="https://app.tavily.com" target="_blank" rel="noreferrer">
+          app.tavily.com
+        </a>{' '}
+        免费申请，每月约 1000 次。
       </span>
       {feedback && (
         <div
@@ -1026,6 +1050,26 @@ function SearchSettings() {
         <button type="submit" disabled={busy || !key.trim()}>
           {busy ? '正在验证…' : '保存搜索密钥'}
         </button>
+        {data?.configured && (
+          <button
+            type="button"
+            className="quiet danger-quiet"
+            disabled={busy}
+            onClick={async () => {
+              if (!confirmStop) return setConfirmStop(true)
+              setConfirmStop(false)
+              const response = await fetch('/api/private/search', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+              }).catch(() => null)
+              if (!response?.ok) return setFeedback({ kind: 'error', text: '停用失败，请稍后重试' })
+              setFeedback({ kind: 'ok', text: '已停用，保存的密钥已删除' })
+              await refetch()
+            }}
+          >
+            {confirmStop ? '再点一次确认停用' : '停用联网搜索'}
+          </button>
+        )}
       </div>
     </form>
   )

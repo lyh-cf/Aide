@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { SearchConfig } from '@aide/contracts'
@@ -81,8 +81,15 @@ export function openSearch(home: string, customFetch: typeof fetch = fetch) {
       )
   }
 
+  // 最近一次搜索的结果只记在进程内存里，设置页据此提示额度用尽、密钥失效
+  let last: { at: number; ok: boolean; message: string | null } | null = null
+
   return {
-    info: () => ({ provider: 'tavily' as const, configured: key() !== null }),
+    info: () => ({ provider: 'tavily' as const, configured: key() !== null, last }),
+    remove() {
+      rmSync(file, { force: true })
+      last = null
+    },
     async configure(input: typeof SearchConfig._output) {
       try {
         await request(input.key, 'Aide connectivity check', { maxResults: 1 })
@@ -98,12 +105,20 @@ export function openSearch(home: string, customFetch: typeof fetch = fetch) {
         flush: true,
       })
       renameSync(tmp, file)
+      last = { at: Date.now(), ok: true, message: null }
       return 204 as const
     },
     async search(query: string, options: SearchOptions = {}) {
       const apiKey = key()
       if (!apiKey) throw new SearchError('尚未配置联网搜索')
-      return request(apiKey, query.slice(0, 400), options)
+      try {
+        const hits = await request(apiKey, query.slice(0, 400), options)
+        last = { at: Date.now(), ok: true, message: null }
+        return hits
+      } catch (error) {
+        last = { at: Date.now(), ok: false, message: error instanceof Error ? error.message : '搜索失败' }
+        throw error
+      }
     },
   }
 }

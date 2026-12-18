@@ -355,6 +355,8 @@ export const SearchConfig = z.object({
 export const SearchInfo = z.object({
   provider: z.literal('tavily'),
   configured: z.boolean(),
+  /** 本次服务启动以来最近一次搜索；失败时带原因 */
+  last: z.object({ at: z.number(), ok: z.boolean(), message: z.string().nullable() }).nullable(),
 })
 
 export function normalizeObservationUrl(

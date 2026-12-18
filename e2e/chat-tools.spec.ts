@@ -2,6 +2,8 @@ import { test, expect, type Page } from '@playwright/test'
 import { createServer, type Server } from 'node:http'
 import { once } from 'node:events'
 import { start, setup } from './fixture.js'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 
 type Message = { role: string; content: unknown; tool_calls?: unknown }
 
@@ -122,10 +124,16 @@ async function scriptedModel() {
 /** 搜索服务替身：校验密钥，返回固定岗位结果。 */
 async function fakeTavily() {
   const queries: string[] = []
+  const control = { status: 200 }
   const server = createServer(async (req, res) => {
     let raw = ''
     for await (const part of req) raw += part
     res.setHeader('content-type', 'application/json')
+    if (control.status !== 200) {
+      res.statusCode = control.status
+      res.end('{}')
+      return
+    }
     if (req.headers.authorization !== 'Bearer tvly-test-key') {
       res.statusCode = 401
       res.end('{}')
@@ -142,7 +150,7 @@ async function fakeTavily() {
     )
   })
   const origin = await listen(server)
-  return { origin, queries, close: () => (server.closeAllConnections(), server.close()) }
+  return { origin, queries, control, close: () => (server.closeAllConnections(), server.close()) }
 }
 
 async function boot(page: Page, env: NodeJS.ProcessEnv = {}) {
@@ -190,6 +198,10 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
 
     await page.getByRole('button', { name: '设置', exact: true }).click()
     const card = page.locator('#settings-search')
+    // 没启用时用白话说明影响
+    await expect(card.getByText('未启用', { exact: true })).toBeVisible()
+    await expect(card).toContainText('查不了今天的新闻、价格这类最新信息')
+    await expect(card.getByRole('link', { name: /app\.tavily\.com/ })).toHaveAttribute('href', 'https://app.tavily.com')
     await card.getByLabel('Tavily 搜索密钥').fill('tvly-wrong-key')
     await card.getByRole('button', { name: '保存搜索密钥' }).click()
     await expect(card.getByRole('alert')).toHaveText('密钥无效，请检查后重试')
@@ -220,6 +232,23 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
     ])
     expect(JSON.stringify(last.messages)).toContain('不要说自己无法联网')
     expect(app.server.logs()).not.toContain('tvly-test-key')
+
+    // 设置里能看到最近一次搜索的结果；额度用尽时写明原因
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(card).toContainText(/最近一次搜索：\d{1,2}月\d{1,2}日 \d{2}:\d{2} 成功/)
+    app.tavily.control.status = 432
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await app.ask('我要找Java开发工程师，或者是说服务端开发工程师，去给我搜索10条')
+    await expect(page.getByText(/联网搜索：Java 开发工程师/).nth(1)).toBeVisible()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(card.getByText('最近一次搜索失败', { exact: true })).toBeVisible()
+    await expect(card).toContainText('搜索额度已用尽')
+
+    // 停用：点两次确认，删除保存的密钥
+    await card.getByRole('button', { name: '停用联网搜索' }).click()
+    await card.getByRole('button', { name: '再点一次确认停用' }).click()
+    await expect(card.getByText('未启用', { exact: true })).toBeVisible()
+    expect(existsSync(join(app.server.dir, 'search.secret'))).toBe(false)
   } finally {
     await app.close()
   }

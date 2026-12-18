@@ -602,6 +602,10 @@ async function driveAccountAndModel(page, meta) {
 
   // 联网搜索：错误密钥被拒，正确密钥保存后清空输入框并启用
   const searchCard = page.locator('#settings-search')
+  // 没启用时徽标写「未启用」，并用白话说明查不了最新信息
+  await searchCard.getByText('未启用', { exact: true }).waitFor()
+  if (!(await searchCard.innerText()).includes('查不了今天的新闻、价格这类最新信息'))
+    throw new Error('Search card does not explain what is missing without a key')
   await searchCard.getByLabel('Tavily 搜索密钥').fill('verify-tavily-wrong')
   await searchCard.getByRole('button', { name: '保存搜索密钥' }).click()
   await assertInViewport(
@@ -617,6 +621,8 @@ async function driveAccountAndModel(page, meta) {
     'search-saved-feedback',
   )
   await searchCard.getByText('已启用 · Tavily').waitFor()
+  await searchCard.getByText(/^最近一次搜索：\d{1,2}月\d{1,2}日 \d{2}:\d{2} 成功$/).waitFor()
+  await searchCard.getByRole('button', { name: '停用联网搜索' }).waitFor()
   if ((await searchCard.getByLabel('Tavily 搜索密钥').inputValue()) !== '') {
     throw new Error('Search key field was not cleared after save')
   }
