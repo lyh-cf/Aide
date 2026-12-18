@@ -327,6 +327,11 @@ test('报告选区追问不创建版本，返工成功后两版可分别打开�
     // 版本选择：最新一版写「· 最新」且默认选中，没有单独的「最新」按钮；选中状态用 aria-pressed，不用主按钮的样式
     const versions=page.getByRole('group',{name:'报告版本'})
     await expect(versions.getByRole('button')).toHaveText(['报告 v1','报告 v2 · 最新'])
+    // 报告影响追踪默认追踪最新一版，下拉写法与版本按钮一致
+    await page.getByText(/报告影响追踪/).first().click()
+    const trackVersion=page.getByLabel('追踪报告版本').first()
+    await expect(trackVersion.locator('option')).toHaveText(['报告 v2 · 最新','报告 v1'])
+    expect(await trackVersion.evaluate((el)=>(el as HTMLSelectElement).selectedOptions[0]!.textContent)).toBe('报告 v2 · 最新')
     await expect(versions.getByRole('button',{name:'报告 v2'})).toHaveAttribute('aria-pressed','true')
     await expect(versions.getByRole('button',{name:'报告 v1'})).toHaveAttribute('aria-pressed','false')
     const primary=await page.getByRole('button',{name:'阅读报告'}).evaluate((el)=>getComputedStyle(el).backgroundColor)

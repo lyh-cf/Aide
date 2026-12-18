@@ -707,6 +707,10 @@ async function driveChatAndHistory(page, meta) {
   if (!/当时（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）的原话：/.test(compareText) || /\d{2}:\d{2}:\d{2}/.test(compareText)) {
     throw new Error('History compare answer wording or time format is off: ' + compareText.slice(0, 120))
   }
+  // 证据卡片的类别是中文：对比回答里有一张「决定 · …」卡片，不出现 decision、memory
+  const evidenceHeaders = await page.getByRole('article').filter({ hasText: '该建议已被否决' }).last().locator('.evidence-header small').allInnerTexts()
+  if (!evidenceHeaders.some((text) => text.startsWith('决定 · ')) || /decision|memory/.test(evidenceHeaders.join(' ')))
+    throw new Error('Evidence card kinds are not in Chinese: ' + evidenceHeaders.join(' | '))
 
   // 回答下方的操作是无底色的小按钮；更早的一轮鼠标移开时隐藏、移上去出现
   const copyBg = await firstTurn.getByRole('button', { name: '复制回答' }).evaluate((el) => getComputedStyle(el).backgroundColor)

@@ -33,6 +33,8 @@ const kindLabels: Record<string, string> = {
   material: '资料',
   report: '报告',
 }
+/** 历史证据卡片的类别：除了可引用的四类，还有决定与个人记忆。 */
+const evidenceLabels: Record<string, string> = { ...kindLabels, decision: '决定', memory: '记忆' }
 const temporalLabels: Record<'then' | 'now' | 'compare', string> = {
   then: '当时',
   now: '现在',
@@ -1805,7 +1807,7 @@ function HistoryAnswer({
         >
           <div className="evidence-header">
             <small>
-              {kindLabels[item.kind] ?? item.kind} ·{' '}
+              {evidenceLabels[item.kind] ?? item.kind} ·{' '}
               {item.at ? formatTime(item.at) : '时间未知'}
               {item.version ? ` · 版本 ${item.version}` : ''}
             </small>

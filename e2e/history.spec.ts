@@ -79,6 +79,15 @@ test('历史问答处理同名委托、否决建议、撤权资料与遗忘后�
       .getByRole('article')
       .filter({ hasText: '该建议已被否决' })
     await expect(historyAnswer.getByRole('button', { name: '定位原消息' }).first()).toBeVisible()
+    // 证据卡片与引用对象都用中文类别，不出现 decision、memory、chat 这类原始写法
+    const headers = await historyAnswer.locator('.evidence-header small').allInnerTexts()
+    expect(headers.some((text) => text.startsWith('决定 · '))).toBe(true)
+    expect(headers.join('\n')).not.toMatch(/decision|memory/)
+    await page.getByLabel('启用历史提问').check()
+    const options = await page.getByRole('combobox', { name: '引用对象' }).locator('option').allInnerTexts()
+    expect(options.join('\n')).not.toMatch(/· (chat|task|proposal|clarify)\b/)
+    expect(options.some((text) => /· 对话$/.test(text))).toBe(true)
+    await page.getByRole('button', { name: '退出历史提问' }).click()
 
     await page.getByLabel('启用历史提问').check()
     await page.getByRole('combobox', { name: '引用对象' }).selectOption('')

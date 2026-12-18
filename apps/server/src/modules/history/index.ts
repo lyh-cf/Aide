@@ -86,6 +86,9 @@ function keywordFeatures(text: string) {
   return features
 }
 
+const scopeNames = { global: '长期', delegation: '委托', exchange: '当前交流' } as const
+const turnKindNames: Record<string, string> = { chat: '对话', task: '后台交付', proposal: '委托草稿', clarify: '澄清' }
+
 function normalizeText(text: string) {
   return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
 }
@@ -702,7 +705,7 @@ export function openHistory(
         objectId: item.id,
         version: null,
         delegation: item.scope === 'delegation' ? item.scopeRef : null,
-        label: `个人记忆 · ${item.scope} · ${formatTime(item.validFrom)}`,
+        label: `个人记忆 · ${scopeNames[item.scope]} · ${formatTime(item.validFrom)}`,
         text: `${item.text}\n${item.quote}`,
         at: item.validFrom,
         available: true,
@@ -775,7 +778,7 @@ export function openHistory(
         key: `message:${turn.id}:`,
         reference: { kind: 'message', id: turn.id, version: null },
         label: '消息 · ' + turn.question.slice(0, 36),
-        detail: `${formatTime(turn.created)} · ${turn.kind}`,
+        detail: `${formatTime(turn.created)} · ${turnKindNames[turn.kind] ?? '对话'}`,
         at: turn.created,
         available: true,
       })

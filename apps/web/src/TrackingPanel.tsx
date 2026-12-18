@@ -27,8 +27,13 @@ export function TrackingPanel({ delegation }: { delegation: string }) {
       return response.ok ? ReportTrack.parse(await response.json()) : null
     },
   })
+  // 接口按新到旧返回；第 N 份报告叫「报告 vN」，与研究卡片上的版本按钮一致
   const versions = status.data?.versions ?? []
   if (!versions.length) return null
+  const versionName = (id: string) => {
+    const at = versions.findIndex((version) => version.id === id)
+    return at < 0 ? '已不存在的版本' : `报告 v${versions.length - at}`
+  }
   return (
     <details className="tracking-panel">
       <summary>
@@ -36,7 +41,7 @@ export function TrackingPanel({ delegation }: { delegation: string }) {
       </summary>
       {track.data && (
         <div>
-          跟踪报告版本 {track.data.reportVersion} · 关注词：{track.data.keywords.join('、')}
+          跟踪{versionName(track.data.reportVersion)} · 关注词：{track.data.keywords.join('、')}
         </div>
       )}
       <form
@@ -71,10 +76,12 @@ export function TrackingPanel({ delegation }: { delegation: string }) {
       >
         <label>
           追踪报告版本
-          <select name="version">
-            {[...versions].reverse().map((version, index) => (
+          {/* 页面开着时返工出了新版本，下拉重新挂载并选中最新一版 */}
+          <select name="version" key={versions[0]!.id} defaultValue={versions[0]!.id}>
+            {versions.map((version, index) => (
               <option key={version.id} value={version.id}>
-                报告 v{index + 1}
+                {versionName(version.id)}
+                {index === 0 && versions.length > 1 ? ' · 最新' : ''}
               </option>
             ))}
           </select>
