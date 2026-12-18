@@ -809,8 +809,12 @@ test('只有还会再执行的委托的成功交付能评价：正在写、中�
 
 test('周期委托可以带结束时间：到点后计划变为已到期、不再执行，回复写明到什么时候', async () => {
   const until = '2026-12-26T23:59:00+08:00'
+  // 模型脚本按第一条用户消息匹配，查看委托列表那一轮用开关区分
+  const phase = { listing: false }
   const app = await fixture((prompt) =>
-    prompt.includes('搬家')
+    phase.listing
+      ? [{ tool: 'list_delegations', args: {} }, { answer: (r) => r.join('；') }]
+      : prompt.includes('搬家')
       ? [
           { tool: 'create_delegation', args: { title: '搬家倒计时', instruction: '列出今天要做的搬家准备', schedule: 'daily', time_of_day: '08:00', until } },
           { answer: (r) => r.join('；') },
@@ -840,6 +844,11 @@ test('周期委托可以带结束时间：到点后计划变为已到期、不�
     await app.scheduler.tick()
     expect(runs()).toBe(1)
     expect(app.delegations.list().find((d) => d.id === task.id)!.schedule).toMatchObject({ status: 'expired', nextRun: null })
+    // 模型查看委托列表时，这项写的是已结束，不是生效中
+    phase.listing = true
+    const listed = await ask('我有哪些委托')
+    phase.listing = false
+    expect(listed.answer).toContain('搬家倒计时｜后台委托｜已结束（到了结束时间，不再执行）')
     // 到期时告诉用户一次，「查看」跳到最后一次交付
     const lastTurn = app.db.prepare('SELECT turn FROM task_runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1').pluck().get(task.id)
     expect(app.db.prepare("SELECT title,body,action FROM notification_queue WHERE kind='task' AND title LIKE '%已结束'").all()).toEqual([

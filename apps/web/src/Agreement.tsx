@@ -142,12 +142,14 @@ function WorkAgreement({ item }: { item: typeof Delegation._output }) {
                 ? '已完成'
                 : item.state === 'Cancelled'
                 ? '已取消'
+                : ended(item)
+                ? '已结束'
                 : item.futureStopped
                   ? '约定已生效 · 仅未来已停止'
                   : '约定已生效'
 
   const statusTone =
-    item.state === 'Cancelled' || item.state === 'Completed'
+    item.state === 'Cancelled' || item.state === 'Completed' || ended(item)
       ? 'badge-muted'
       : item.state === 'Paused' || item.control
         ? 'badge-warn'
@@ -934,6 +936,17 @@ function DraftAgreement({ item }: { item: typeof Delegation._output }) {
   )
 }
 
+/** 后台委托到了结束时间，计划已到期、不再执行。 */
+function ended(item: typeof Delegation._output) {
+  return item.state === 'Active' && item.schedule?.purpose === 'agent' && item.schedule.status === 'expired'
+}
+
+/** 目录里委托名称下的一行：状态，研究委托接项目与版本；后台委托的来源是固定文字，不显示。 */
+function indexLine(item: typeof Delegation._output) {
+  const source = item.schedule?.purpose === 'agent' ? '' : item.terms.source
+  return workLabel(item) + (source ? ' · ' + source : '')
+}
+
 function workLabel(item: typeof Delegation._output) {
   if (item.control) return '处理操作中'
   if (item.state === 'Draft') return '草稿'
@@ -941,6 +954,7 @@ function workLabel(item: typeof Delegation._output) {
   if (item.state === 'Completed') return '已完成'
   if (item.pending) return '待确认修订'
   if (item.state === 'Paused') return '已暂停'
+  if (ended(item)) return '已结束'
   switch (item.runState) {
     case 'waiting_for_input':
       return '等你补充'
@@ -961,6 +975,10 @@ function workLabel(item: typeof Delegation._output) {
   }
 }
 
+const live = (item: typeof Delegation._output) => item.state === 'Active' && !ended(item)
+const inactive = (item: typeof Delegation._output) =>
+  item.state === 'Paused' || item.state === 'Cancelled' || item.state === 'Completed' || ended(item)
+
 export function DelegationList({
   locate,
   onStartInChat,
@@ -976,10 +994,9 @@ export function DelegationList({
 
   const items = data ?? []
   const filtered = items.filter((item) => {
-    if (filter === 'active') return item.state === 'Active'
+    if (filter === 'active') return live(item)
     if (filter === 'draft') return item.state === 'Draft'
-    if (filter === 'inactive')
-      return item.state === 'Paused' || item.state === 'Cancelled' || item.state === 'Completed'
+    if (filter === 'inactive') return inactive(item)
     return true
   })
 
@@ -1012,7 +1029,7 @@ export function DelegationList({
                   ['all', `全部 (${items.length})`],
                   [
                     'active',
-                    `执行与待处理 (${items.filter((d) => d.state === 'Active').length})`,
+                    `执行与待处理 (${items.filter(live).length})`,
                   ],
                   [
                     'draft',
@@ -1020,7 +1037,7 @@ export function DelegationList({
                   ],
                   [
                     'inactive',
-                    `已暂停、取消或完成 (${items.filter((d) => d.state === 'Paused' || d.state === 'Cancelled' || d.state === 'Completed').length})`,
+                    `已暂停、取消或完成 (${items.filter(inactive).length})`,
                   ],
                 ] as const
               ).map(([key, label]) => (
@@ -1059,12 +1076,7 @@ export function DelegationList({
                   type="button"
                   className="quiet"
                   aria-label={
-                    '打开委托 ' +
-                    item.terms.goal +
-                    ' ' +
-                    item.terms.source +
-                    ' ' +
-                    workLabel(item)
+                    '打开委托 ' + item.terms.goal + ' ' + indexLine(item)
                   }
                   onClick={() => {
                     const el = document.getElementById('delegation-' + item.id)
@@ -1073,10 +1085,7 @@ export function DelegationList({
                   }}
                 >
                   <span>{item.terms.goal}</span>
-                  <small>
-                    {workLabel(item)}
-                    {item.terms.source && ' · ' + item.terms.source}
-                  </small>
+                  <small>{indexLine(item)}</small>
                 </button>
               ))}
             </div>

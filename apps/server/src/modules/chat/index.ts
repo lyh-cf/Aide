@@ -663,7 +663,12 @@ export function openChat(
                   : ''
                 const type = purposeLabels[s?.purpose ?? 'research'] ?? '源码研究'
                 const target = d.terms.source && s?.purpose !== 'agent' ? `｜对象 ${d.terms.source.slice(0, 60)}` : ''
-                const state = d.state === 'Active' && s?.status === 'paused' ? '已暂停' : stateLabels[d.state]
+                const state =
+                  d.state === 'Active' && s?.status === 'paused'
+                    ? '已暂停'
+                    : d.state === 'Active' && s?.purpose === 'agent' && s.status === 'expired'
+                      ? '已结束（到了结束时间，不再执行）'
+                      : stateLabels[d.state]
                 return `- ${d.terms.goal.slice(0, 80)}｜${type}${target}｜${state}${plan}｜id=${d.id}`
               })
               .join('\n')

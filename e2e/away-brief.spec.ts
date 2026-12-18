@@ -177,3 +177,36 @@ test('回来简报最多列出最新 5 条，其余写明条数；390 宽不横�
     await app.close()
   }
 })
+
+test('到了结束时间的后台委托在「我的委托」列表里写「已结束」，归到已暂停、取消或完成，不显示固定的来源文字', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.deliver(1)
+    const list = (await (await page.request.get(app.server.address + '/api/private/delegations')).json()) as { id: string; terms: { goal: string } }[]
+    const id = list.find((d) => d.terms.goal === '开源模型简报')!.id
+    const res = await page.request.put(app.server.address + '/api/private/schedules/' + id, {
+      headers: { origin: app.server.address },
+      data: { plan: { purpose: 'agent', kind: 'fixed_interval', timezone: 'Asia/Shanghai', everyMs: 86400000, at: Date.now() + 86400000, expiresAt: Date.now() + 1500, firstBehavior: 'notify' } },
+    })
+    expect(res.status()).toBe(204)
+    await expect(page.getByRole('region', { name: '委托进展简报' }).getByText('开源模型简报 已结束')).toBeVisible({ timeout: 10000 })
+
+    // 目录在有两项及以上委托时出现：再建一项每天的简报
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByLabel('输入消息').fill('再给我一份每天的开源模型简报')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(page.getByRole('article').filter({ hasText: '再给我一份' }).filter({ hasText: '已建立并生效' })).toBeVisible()
+    await page.getByRole('button', { name: /^我的委托/ }).click()
+    const entries = page.getByRole('button', { name: /^打开委托 开源模型简报/ })
+    await expect(entries).toHaveCount(2)
+    await expect(entries.filter({ hasText: '已结束' })).toHaveCount(1)
+    await expect(entries.filter({ hasText: '联网搜索与已授权资料' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '执行与待处理 (1)' })).toBeVisible()
+    await page.getByRole('button', { name: '已暂停、取消或完成 (1)' }).click()
+    await expect(entries).toHaveCount(1)
+    await expect(entries).toContainText('已结束')
+    await expect(page.locator('.agreement').filter({ hasText: '已结束' }).first()).toBeVisible()
+  } finally {
+    await app.close()
+  }
+})

@@ -929,6 +929,18 @@ async function driveDelegationAndResearch(page, meta) {
   await endedItem.getByRole('button', { name: '查看' }).click()
   await page.waitForFunction((id) => document.activeElement?.id === id, deliveryTurn)
   await awayBrief.waitFor({ state: 'detached' })
+  // 「我的委托」目录里这项写「已结束」，不显示后台委托固定的来源文字，归到已暂停、取消或完成
+  await page.getByRole('button', { name: /^我的委托/ }).click()
+  const endedEntry = page.getByRole('button', { name: /^打开委托 模拟简报/ })
+  await endedEntry.waitFor()
+  const endedLine = await endedEntry.innerText()
+  if (!endedLine.includes('已结束') || endedLine.includes('联网搜索与已授权资料')) {
+    throw new Error('Ended delegation index line is wrong: ' + endedLine)
+  }
+  await page.getByRole('button', { name: /^已暂停、取消或完成 \(\d+\)$/ }).click()
+  await endedEntry.waitFor()
+  await page.getByRole('button', { name: /^全部 \(\d+\)$/ }).click()
+  await page.getByRole('button', { name: '助手', exact: true }).click()
 
   const overflow = await assertNoHorizontalOverflow(
     page,
