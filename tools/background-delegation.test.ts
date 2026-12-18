@@ -16,6 +16,7 @@ import { openMaterials } from '../apps/server/src/modules/materials/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openResources } from '../apps/server/src/modules/resources/index.js'
 import { openResearch } from '../apps/server/src/modules/research/index.js'
+import { describeCadence } from '@aide/contracts'
 
 type Step = { tool: string; args: object; say?: string } | { answer: (results: string[]) => string }
 
@@ -90,6 +91,7 @@ async function fixture(script: (prompt: string) => Step[]) {
     search: openSearch(home),
     materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id), withheld: () => materials.withheld() },
     notify: (input) => notifications.enqueue(input),
+    configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
   })
   const clock = { now: Date.parse('2026-12-17T00:30:00Z') }
   const scheduler = openScheduler(db, { clock: () => clock.now })
@@ -799,6 +801,88 @@ test('只有还会再执行的委托的成功交付能评价：正在写、中�
     expect(app.chat.controlTask(created.id, 'cancel')).toBe(202)
     expect(app.chat.get(retried.id)!.delivery).toBeNull()
     expect(app.chat.rateDelivery(retried.id, { rating: 'useful', note: '' })).toBe(409)
+  } finally {
+    app.close()
+  }
+})
+
+test('周期委托可以带结束时间：到点后计划变为已到期、不再执行，回复写明到什么时候', async () => {
+  const until = '2026-12-26T23:59:00+08:00'
+  const app = await fixture((prompt) =>
+    prompt.includes('搬家')
+      ? [
+          { tool: 'create_delegation', args: { title: '搬家倒计时', instruction: '列出今天要做的搬家准备', schedule: 'daily', time_of_day: '08:00', until } },
+          { answer: (r) => r.join('；') },
+        ]
+      : [{ answer: () => '本期清单。' }],
+  )
+  try {
+    const ask = async (question: string) => {
+      const id = randomUUID()
+      expect(app.chat.ask({ id, question })).toBe(202)
+      for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+      return app.chat.get(id)!
+    }
+    const created = await ask('好，搬家前每天早上给我清单')
+    expect(created.answer).toContain('到 12月26日 23:59 为止')
+    const task = app.delegations.list().find((d) => d.terms.goal === '搬家倒计时')!
+    expect(task.schedule).toMatchObject({ kind: 'calendar', timeOfDay: '08:00', expiresAt: Date.parse(until), status: 'active' })
+
+    app.clock.now = task.schedule!.nextRun! + 1000
+    await app.scheduler.tick()
+    for (let i = 0; i < 200 && app.chat.timeline().filter((t) => t.kind === 'task').length < 1; i++) await new Promise((r) => setTimeout(r, 10))
+    const runs = () => Number(app.db.prepare('SELECT COUNT(*) FROM task_runs WHERE delegation=?').pluck().get(task.id))
+    expect(runs()).toBe(1)
+    app.clock.now = Date.parse(until) + 60_000
+    await app.scheduler.tick()
+    app.clock.now = Date.parse('2026-12-28T08:00:30+08:00')
+    await app.scheduler.tick()
+    expect(runs()).toBe(1)
+    expect(app.delegations.list().find((d) => d.id === task.id)!.schedule).toMatchObject({ status: 'expired', nextRun: null })
+  } finally {
+    app.close()
+  }
+})
+
+test('结束时间已经过去时不建立委托，并告诉模型原因', async () => {
+  const app = await fixture(() => [
+    { tool: 'create_delegation', args: { title: '过期', instruction: '无', schedule: 'daily', time_of_day: '08:00', until: '2026-12-01T00:00:00+08:00' } },
+    { answer: (r) => r.join('；') },
+  ])
+  try {
+    const id = randomUUID()
+    expect(app.chat.ask({ id, question: '每天提醒我' })).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(app.chat.get(id)!.answer).toContain('计划无效：until 必须是未来的')
+    expect(app.delegations.list()).toEqual([])
+  } finally {
+    app.close()
+  }
+})
+
+test('只改结束时间时保留原来的执行规律，卡片上的执行规律写明到什么时候', async () => {
+  const until = '2026-12-26T23:59:00+08:00'
+  const holder: { id?: string } = {}
+  const app = await fixture(() => [
+    { tool: 'update_delegation', args: { id: holder.id, until } },
+    { answer: (r) => r.join('；') },
+  ])
+  try {
+    const created = app.delegations.createScheduled(
+      app.origin('每天早上给我搬家清单'),
+      terms('搬家清单', '列出今天要做的搬家准备'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '08:00', firstBehavior: 'notify' },
+      Date.now(),
+    )!
+    holder.id = created.id
+    const id = randomUUID()
+    expect(app.chat.ask({ id, question: '搬完家就停掉这个清单' })).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(app.chat.get(id)!.answer).toContain('，到 12月26日 23:59 为止。')
+    const schedule = app.delegations.list().find((d) => d.id === created.id)!.schedule!
+    expect(schedule).toMatchObject({ kind: 'calendar', timeOfDay: '08:00', expiresAt: Date.parse(until), status: 'active' })
+    expect(describeCadence(schedule)).toBe('每天 08:00，到 12月26日 23:59 为止')
+    expect(describeCadence({ kind: 'at', at: 1, expiresAt: Date.parse(until), timezone: 'Asia/Shanghai' })).toBe('执行一次')
   } finally {
     app.close()
   }

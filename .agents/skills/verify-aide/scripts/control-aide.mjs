@@ -265,6 +265,7 @@ const server = createServer(async (req, res) => {
           instruction: '整理当天的公开新闻。\\n- 不选融资类新闻',
           schedule: 'daily',
           time_of_day: '09:00',
+          until: '2099-12-31T23:59:00+08:00',
         },
       })
       return
@@ -765,13 +766,14 @@ async function driveDelegationAndResearch(page, meta) {
   // 后台委托：对话里建立，卡片上修改当场生效，未执行前删除
   await input.fill('每天早上 9 点帮我整理模拟早报')
   await input.press('Enter')
-  await page.getByText(/已建立并生效：模拟早报/).first().waitFor()
+  // 带结束时间的周期委托：回复与卡片的执行规律都写明到什么时候为止
+  await page.getByText(/已建立并生效：模拟早报.*到 12月31日 23:59 为止/).first().waitFor()
   await page.getByRole('button', { name: '我的委托', exact: true }).click()
   const task = page
     .locator('.agreement')
     .filter({ hasText: '后台委托' })
     .filter({ hasText: '模拟早报' })
-  await task.getByLabel('执行规律').filter({ hasText: '每天 09:00' }).waitFor()
+  await task.getByLabel('执行规律').filter({ hasText: '每天 09:00，到 12月31日 23:59 为止' }).waitFor()
   await task.getByRole('button', { name: '修改', exact: true }).click()
   const taskForm = task.locator('.revision-form')
   await taskForm.getByLabel('每次要做的事').fill('整理当天的公开新闻。\n- 只看开源模型')

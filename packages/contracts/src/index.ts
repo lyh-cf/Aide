@@ -308,13 +308,32 @@ export const ConfigureSchedule = z.object({ plan: SchedulePlan })
 
 const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
 
-/** 执行计划的中文描述，例如“每天 08:00”“每周一、三 09:30”“每隔 6 小时”。 */
+/** 某个时刻在给定时区里的“12月26日 23:59”。 */
+export function shortDateTime(ms: number, timeZone: string) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('zh-CN', { timeZone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+      .formatToParts(ms)
+      .map((part) => [part.type, part.value]),
+  )
+  return `${parts.month}月${parts.day}日 ${parts.hour}:${parts.minute}`
+}
+
+/** 执行计划的中文描述，例如“每天 08:00”“每周一、三 09:30”“每隔 6 小时”；有结束时间时接“，到 12月26日 23:59 为止”。 */
 export function describeCadence(plan: {
   kind: 'once' | 'at' | 'calendar' | 'fixed_interval' | 'after_completion'
   timeOfDay?: string | null
   weekdays?: number[] | null
   everyMs?: number | null
+  expiresAt?: number | null
+  timezone?: string
 }) {
+  const rhythm = cadence(plan)
+  return plan.expiresAt && plan.kind !== 'at' && plan.kind !== 'once'
+    ? `${rhythm}，到 ${shortDateTime(plan.expiresAt, plan.timezone ?? 'Asia/Shanghai')} 为止`
+    : rhythm
+}
+
+function cadence(plan: Parameters<typeof describeCadence>[0]) {
   if (plan.kind === 'calendar') {
     const days = plan.weekdays?.length
       ? '每周' + [...plan.weekdays].sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7)).map((d) => weekdayNames[d]).join('、')

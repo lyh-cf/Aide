@@ -2,7 +2,7 @@ import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { Ask, DeliveryFeedback, Profile, SchedulePlan, Terms, Timeline, Turn, describeCadence } from '@aide/contracts'
+import { Ask, DeliveryFeedback, Profile, SchedulePlan, Terms, Timeline, Turn, describeCadence, shortDateTime } from '@aide/contracts'
 import type { Account } from '../account/index.js'
 import type { MemoryService } from '../memory/index.js'
 import type { SearchService } from '../search/index.js'
@@ -53,20 +53,26 @@ const DelegationArgs = z.object({
   at: z.string().trim().max(40).nullish(),
   every_minutes: z.number().int().min(15).max(43200).nullish(),
   timezone: z.string().trim().min(1).max(80).nullish(),
+  // 周期计划的结束时间，过后不再执行
+  until: z.string().trim().max(40).nullish(),
 })
 
 /** 把模型给出的计划参数转换成调度计划；参数不全时返回原因。 */
 function planFor(
-  args: Pick<z.infer<typeof DelegationArgs>, 'schedule' | 'time_of_day' | 'weekdays' | 'at' | 'every_minutes' | 'timezone'>,
+  args: Pick<z.infer<typeof DelegationArgs>, 'schedule' | 'time_of_day' | 'weekdays' | 'at' | 'every_minutes' | 'timezone' | 'until'>,
   now: number,
 ) {
   const timezone = args.timezone ?? 'Asia/Shanghai'
-  const base = { purpose: 'agent' as const, timezone, firstBehavior: 'notify' as const }
-  if (args.schedule === 'now') return { ...base, kind: 'at' as const, at: now + 1000, immediate: true }
+  const expiresAt = args.until ? Date.parse(args.until) : null
+  if (expiresAt !== null && !(Number.isFinite(expiresAt) && expiresAt > now))
+    return 'until 必须是未来的 ISO 8601 时间，并带时区偏移'
+  const base = { purpose: 'agent' as const, timezone, firstBehavior: 'notify' as const, ...(expiresAt ? { expiresAt } : {}) }
+  const once = { purpose: 'agent' as const, timezone, firstBehavior: 'notify' as const }
+  if (args.schedule === 'now') return { ...once, kind: 'at' as const, at: now + 1000, immediate: true }
   if (args.schedule === 'at') {
     const at = args.at ? Date.parse(args.at) : NaN
     if (!Number.isFinite(at) || at <= now) return 'at 必须是未来的 ISO 8601 时间，并带时区偏移'
-    return { ...base, kind: 'at' as const, at }
+    return { ...once, kind: 'at' as const, at }
   }
   if (args.schedule === 'interval') {
     if (!args.every_minutes) return 'interval 需要 every_minutes（至少 15）'
@@ -782,6 +788,7 @@ export function openChat(
           at: { type: 'string', description: 'ISO 8601 并带时区偏移' },
           every_minutes: { type: 'integer', minimum: 15 },
           timezone: { type: 'string' },
+          until: { type: 'string', description: '周期委托（daily/weekly/interval）的结束时间，ISO 8601 并带时区偏移；过后不再执行。为有日期的事（例如搬家、某天截止的事）建立周期委托时设到那件事结束' },
         },
         required: ['id'],
       },
@@ -802,6 +809,12 @@ export function openChat(
           const checked = SchedulePlan.safeParse(raw)
           if (!checked.success) return '计划无效：' + checked.error.issues.map((i) => i.message).join('；')
           plan = checked.data
+        } else if (input.until && target.schedule) {
+          const expiresAt = Date.parse(input.until)
+          if (!(Number.isFinite(expiresAt) && expiresAt > Date.now())) return '计划无效：until 必须是未来的 ISO 8601 时间，并带时区偏移'
+          const checked = SchedulePlan.safeParse({ ...target.schedule, expiresAt })
+          if (!checked.success) return '计划无效：' + checked.error.issues.map((i) => i.message).join('；')
+          plan = checked.data
         }
         const next = Terms.parse({
           ...target.terms,
@@ -818,7 +831,8 @@ export function openChat(
         const when = after.schedule?.nextRun
           ? new Date(after.schedule.nextRun).toLocaleString('zh-CN', { timeZone: after.schedule.timezone })
           : '无'
-        return `已修改「${after.terms.goal}」，立即生效。下次执行时间 ${when}。`
+        const end = after.schedule?.expiresAt ? `，到 ${shortDateTime(after.schedule.expiresAt, after.schedule.timezone)} 为止` : ''
+        return `已修改「${after.terms.goal}」，立即生效。下次执行时间 ${when}${end}。`
       },
     }
   }
@@ -1005,7 +1019,7 @@ export function openChat(
       name: 'create_delegation',
       label: '建立委托',
       description:
-        '把一件事交给 Aide 在后台执行：可以立即开始（now）、在指定时间执行一次（at）、每天（daily）、每周（weekly）或每隔一段时间（interval）。只在用户要求你接手、或同意了你提议的委托时调用。委托立即生效，每次执行都能使用联网搜索、读取网页和用户授权的资料，结果写入对话时间线和站内通知，用户可随时取消。用户要求在某个时间之前交付（例如“明早给我”）时用 now 立即开始，不要等到截止时间才开始；只有用户要求在某个时刻才做的事才用 at。instruction 写清每次要完成的工作、关注对象和输出格式，不要写时间描述。',
+        '把一件事交给 Aide 在后台执行：可以立即开始（now）、在指定时间执行一次（at）、每天（daily）、每周（weekly）或每隔一段时间（interval）。只在用户要求你接手、或同意了你提议的委托时调用。委托立即生效，每次执行都能使用联网搜索、读取网页和用户授权的资料，结果写入对话时间线和站内通知，用户可随时取消。用户要求在某个时间之前交付（例如“明早给我”）时用 now 立即开始，不要等到截止时间才开始；只有用户要求在某个时刻才做的事才用 at。为有日期的事建立周期委托时用 until 设结束时间，不要让它在那件事过后继续执行。instruction 写清每次要完成的工作、关注对象和输出格式，不要写时间描述。',
       parameters: {
         type: 'object',
         properties: {
@@ -1018,6 +1032,7 @@ export function openChat(
           at: { type: 'string', description: 'at 的执行时间，ISO 8601 并带时区偏移' },
           every_minutes: { type: 'integer', minimum: 15, description: 'interval 的间隔分钟数' },
           timezone: { type: 'string', description: 'IANA 时区，默认 Asia/Shanghai' },
+          until: { type: 'string', description: '周期委托（daily/weekly/interval）的结束时间，ISO 8601 并带时区偏移；过后不再执行。为有日期的事（例如搬家、某天截止的事）建立周期委托时设到那件事结束' },
         },
         required: ['title', 'instruction', 'schedule'],
       },
@@ -1046,7 +1061,7 @@ export function openChat(
         const when = new Date(created.nextRun).toLocaleString('zh-CN', { timeZone: plan.data.timezone })
         return parsed.data.schedule === 'now'
           ? `已建立并开始在后台执行：${parsed.data.title}。完成后结果会出现在对话里并发送站内通知。`
-          : `已建立并生效：${parsed.data.title}，下次执行时间 ${when}（${plan.data.timezone}）。`
+          : `已建立并生效：${parsed.data.title}，下次执行时间 ${when}（${plan.data.timezone}）${plan.data.expiresAt && plan.data.kind !== 'at' ? `，到 ${shortDateTime(plan.data.expiresAt, plan.data.timezone)} 为止` : ''}。`
       },
     })
     return tools
