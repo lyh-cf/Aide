@@ -302,7 +302,7 @@ test('开箱即用三场景闭环：网页费用上界、浏览器文件夹快�
     expect(JSON.stringify(seenChatMessages[0])).toContain('老罗')
     expect(JSON.stringify(seenChatMessages[0])).toContain('先给结论再展开，不用表情符号')
 
-    await adviceTurn.getByText('记录这条建议的决定').click()
+    await adviceTurn.getByText('记录决定', { exact: true }).click()
     await adviceTurn.getByLabel('决定', { exact: true }).selectOption('accepted')
     await adviceTurn
       .getByLabel('决定说明')

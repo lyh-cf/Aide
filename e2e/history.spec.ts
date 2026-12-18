@@ -60,11 +60,13 @@ test('历史问答处理同名委托、否决建议、撤权资料与遗忘后�
       .getByRole('article')
       .filter({ hasText: '建议先采用 Pi Core' })
     await expect(advice).toBeVisible()
-    await advice.getByText('记录这条建议的决定').click()
+    await advice.getByText('记录决定', { exact: true }).click()
     await advice.getByLabel('决定', { exact: true }).selectOption('rejected')
     await advice.getByLabel('决定说明').fill('实验后改用 Pi Durable')
     await advice.getByRole('button', { name: '保存决定' }).click()
     await expect(page.getByRole('status').filter({ hasText: '已记录决定' })).toBeVisible()
+    // 保存后「记录决定」收起
+    await expect(advice.getByRole('button', { name: '保存决定' })).toBeHidden()
 
     await page.getByLabel('启用历史提问').check()
     await page
@@ -176,7 +178,7 @@ test('原回答以代码块结尾时，历史回答里的结论仍显示在代�
     const advice = page.getByRole('article').first()
     await expect(advice).toContainText('先用薄适配层')
     await expect(advice.locator('pre code')).toHaveText('const isolated = true')
-    await advice.getByText('记录这条建议的决定').click()
+    await advice.getByText('记录决定', { exact: true }).click()
     await advice.getByLabel('决定', { exact: true }).selectOption('rejected')
     await advice.getByLabel('决定说明').fill('改用独立服务')
     await advice.getByRole('button', { name: '保存决定' }).click()

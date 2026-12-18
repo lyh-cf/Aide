@@ -635,7 +635,12 @@ export function Chat({
             )}
 
             {data?.map((t, i) => (
-              <article key={t.id} id={t.id} tabIndex={-1} className="chat-turn">
+              <article
+                key={t.id}
+                id={t.id}
+                tabIndex={-1}
+                className={'chat-turn' + (i === data.length - 1 ? ' latest' : '')}
+              >
                 {(i === 0 || data[i - 1]?.topic !== t.topic) && (
                   <h3 className="topic-divider">{formatDayTime(t.created)}</h3>
                 )}
@@ -718,12 +723,14 @@ export function Chat({
                 )}
 
                 <div className="turn-footer-actions">
-                  <div className="controls">
+                  <div className="controls answer-actions">
                     {t.answer.trim() && t.state !== 'writing' && <CopyAnswer text={t.answer} />}
                     {t.state === 'done' && (
                       <button
                         type="button"
-                        className="quiet btn-sm"
+                        className="ghost btn-sm"
+                        aria-label="引用此消息"
+                        title="引用这条消息来提问"
                         onClick={() => {
                           setHistoryMode(true)
                           setReferenceKey('message:' + t.id + ':')
@@ -731,7 +738,8 @@ export function Chat({
                           textarea.current?.focus()
                         }}
                       >
-                        引用此消息
+                        <ActionIcon d={ICONS.quote} />
+                        引用
                       </button>
                     )}
                     {t.kind !== 'clarify' &&
@@ -741,13 +749,14 @@ export function Chat({
                       !t.history && (
                         <button
                           type="button"
-                          className="quiet btn-sm"
+                          className="ghost btn-sm"
                           onClick={async () => {
                             const res = await command(t.id, 'reference')
                             if (!res?.ok) setNote('引用失败')
                             await agreements.refetch()
                           }}
                         >
+                          <ActionIcon d={ICONS.delegate} />
                           引用为委托
                         </button>
                       )}
@@ -1257,6 +1266,23 @@ export function Chat({
 type Activity = { label: string; status: 'running' | 'done' | 'error' }[]
 
 /** 复制一轮回答的原文（Markdown），复制后按钮短暂显示结果。 */
+const ICONS = {
+  copy: 'M9 9h10v11H9zM5 15V4h10',
+  done: 'M5 12.5l4.5 4.5L19 7.5',
+  quote: 'M4 19.5V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8l-4 3.5ZM8.5 9h7M8.5 12h4',
+  delegate: 'M8 5H5v15h14V5h-3M8 3h8v4H8zM8.5 13.5l2.5 2.5 4.5-5',
+  decision: 'M12 3v18M7 7h10M5 7l-2.5 6a3 3 0 0 0 5 0L5 7Zm14 0-2.5 6a3 3 0 0 0 5 0L19 7Z',
+}
+
+/** 回答下方操作按钮前的小图标。 */
+function ActionIcon({ d }: { d: string }) {
+  return (
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={d} />
+    </svg>
+  )
+}
+
 function CopyAnswer({ text }: { text: string }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
   useEffect(() => {
@@ -1267,7 +1293,7 @@ function CopyAnswer({ text }: { text: string }) {
   return (
     <button
       type="button"
-      className="quiet btn-sm"
+      className="ghost btn-sm"
       aria-label="复制回答"
       onClick={() =>
         navigator.clipboard
@@ -1275,6 +1301,7 @@ function CopyAnswer({ text }: { text: string }) {
           .then(() => setState('copied'), () => setState('failed')) ?? setState('failed')
       }
     >
+      <ActionIcon d={state === 'copied' ? ICONS.done : ICONS.copy} />
       {state === 'copied' ? '已复制' : state === 'failed' ? '复制失败' : '复制'}
     </button>
   )
@@ -1586,9 +1613,13 @@ function DecisionForm({
   const [decision, setDecision] = useState<'accepted' | 'rejected'>('accepted')
   const [note, setNote] = useState('')
   const [error, setError] = useState('')
+  const disclosure = useRef<HTMLDetailsElement>(null)
   return (
-    <details className="decision-disclosure">
-      <summary>记录这条建议的决定</summary>
+    <details className="decision-disclosure" ref={disclosure}>
+      <summary className="ghost btn-sm" title="记录你采纳还是否决了这条建议，以后回查历史时会用到">
+        <ActionIcon d={ICONS.decision} />
+        记录决定
+      </summary>
       <div className="decision-popover">
         <label>
           决定
@@ -1628,6 +1659,7 @@ function DecisionForm({
             if (!response?.ok) return setError('保存决定失败')
             setError('')
             setNote('')
+            if (disclosure.current) disclosure.current.open = false
             onSaved()
           }}
         >

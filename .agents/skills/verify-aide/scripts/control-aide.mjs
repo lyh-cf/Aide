@@ -681,7 +681,7 @@ async function driveChatAndHistory(page, meta) {
   await firstTurn.locator('pre code').waitFor()
 
   // Record decision as rejected
-  await firstTurn.getByText('记录这条建议的决定').click()
+  await firstTurn.getByText('记录决定', { exact: true }).click()
   await firstTurn.getByLabel('决定', { exact: true }).selectOption('rejected')
   await firstTurn.getByLabel('决定说明').fill('压测后改用独立适配方案')
   await firstTurn.getByRole('button', { name: '保存决定' }).click()
@@ -698,6 +698,17 @@ async function driveChatAndHistory(page, meta) {
   if (!/当时（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）的原话：/.test(compareText) || /\d{2}:\d{2}:\d{2}/.test(compareText)) {
     throw new Error('History compare answer wording or time format is off: ' + compareText.slice(0, 120))
   }
+
+  // 回答下方的操作是无底色的小按钮；更早的一轮鼠标移开时隐藏、移上去出现
+  const copyBg = await firstTurn.getByRole('button', { name: '复制回答' }).evaluate((el) => getComputedStyle(el).backgroundColor)
+  if (copyBg !== 'rgba(0, 0, 0, 0)') throw new Error('Answer action has a filled background: ' + copyBg)
+  const actionsOpacity = () => firstTurn.locator('.answer-actions').evaluate((el) => Number(getComputedStyle(el).opacity))
+  await page.mouse.move(2, 2)
+  await page.waitForTimeout(300)
+  if ((await actionsOpacity()) !== 0) throw new Error('Older turn actions are visible without hover')
+  await firstTurn.hover()
+  await page.waitForTimeout(300)
+  if ((await actionsOpacity()) !== 1) throw new Error('Older turn actions do not appear on hover')
 
   // 没有「新话题」按钮；隔了 6 小时以上再开口自动开始新话题，分隔线写日期与时刻，之前的对话不再发给模型
   if (await page.getByRole('button', { name: '新话题' }).count()) throw new Error('New-topic button is still shown')

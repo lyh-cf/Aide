@@ -224,6 +224,38 @@ button:disabled {
   border-radius: 0.45rem;
 }
 
+/* 不抢正文的操作：没有底色和边框，鼠标移上去才有浅底 */
+.ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.ghost:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--quiet-hover);
+}
+.ghost.btn-sm {
+  padding: 0.28rem 0.5rem;
+  font-size: 0.8rem;
+}
+
+/* 更早几轮的操作在鼠标移上去、键盘进入或展开记录决定时才出现；触屏设备一直显示 */
+@media (hover: hover) {
+  .chat-turn:not(.latest) .answer-actions {
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+  .chat-turn:not(.latest):hover .answer-actions,
+  .chat-turn:not(.latest):focus-within .answer-actions,
+  .chat-turn .answer-actions:has(details[open]) {
+    opacity: 1;
+  }
+}
+
 .full-width-btn {
   width: 100%;
   text-align: center;
@@ -903,14 +935,10 @@ textarea {
 }
 
 .decision-disclosure summary {
-  cursor: pointer;
-  font-size: 0.83rem;
-  color: var(--text-muted);
-  padding: 0.32rem 0.65rem;
-  border-radius: 0.45rem;
-  background: var(--quiet-bg);
-  border: 1px solid var(--border);
   list-style: none;
+}
+.decision-disclosure summary::-webkit-details-marker {
+  display: none;
 }
 
 .decision-popover {
@@ -1999,6 +2027,10 @@ table {
 }
 .turn-footer-actions .controls {
   align-items: flex-start;
+}
+.turn-footer-actions .answer-actions {
+  gap: 0.15rem;
+  margin-inline-start: -0.5rem;
 }
 
 @media (max-width: 900px) {

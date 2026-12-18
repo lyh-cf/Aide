@@ -228,7 +228,7 @@ test('工作台体验：未连接引导、快捷键发送与换行、Markdown �
     await expect(turn.locator('pre code')).toContainText('const ok = true')
 
     // 流式回复刚完成时直接点击「引用此消息」可立即绑定该消息进行跨时间提问
-    await turn.getByText('记录这条建议的决定').click()
+    await turn.getByText('记录决定', { exact: true }).click()
     await turn.getByLabel('决定', { exact: true }).selectOption('rejected')
     await turn.getByRole('button', { name: '保存决定' }).click()
     await expect(

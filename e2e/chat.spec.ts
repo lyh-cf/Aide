@@ -283,6 +283,32 @@ test('回答写完后可以一键复制原文，按钮短暂显示“已复制�
   }
 })
 
+test('回答下方的操作是浅色小按钮：最新一轮一直显示，更早的几轮鼠标移上去才出现', async ({ page }) => {
+  const app = await chat(page, (res, n) => chunk(res, '第' + n + '轮的回答', true))
+  try {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await app.ask('第一个问题')
+    await expect(page.getByText('第1轮的回答')).toBeVisible()
+    await app.ask('第二个问题')
+    await expect(page.getByText('第2轮的回答')).toBeVisible()
+    const [older, latest] = [page.getByRole('article').nth(0), page.getByRole('article').nth(1)]
+    const copy = latest.getByRole('button', { name: '复制回答' })
+    // 没有底色和边框，不比正文抢眼
+    expect(await copy.evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgba(0, 0, 0, 0)')
+    expect(await copy.evaluate((el) => getComputedStyle(el).borderTopColor)).toBe('rgba(0, 0, 0, 0)')
+    const opacity = (turn: typeof older) => turn.locator('.answer-actions').evaluate((el) => Number(getComputedStyle(el).opacity))
+    expect(await opacity(latest)).toBe(1)
+    await page.mouse.move(5, 5)
+    await expect.poll(() => opacity(older)).toBe(0)
+    await older.hover()
+    await expect.poll(() => opacity(older)).toBe(1)
+    await older.getByRole('button', { name: '引用此消息' }).click()
+    await expect(page.getByRole('combobox', { name: '引用对象' })).toBeVisible()
+  } finally {
+    await app.close()
+  }
+})
+
 test('搜索对话：最新的排在前面并显示时间，点开后滚到匹配的那句并高亮', async ({ page }) => {
   const filler = '这是一段与关键词无关的说明文字。'.repeat(120)
   const answers = ['第一轮提到松鼠。', filler + '这里藏着松鼠的线索。' + filler, '第三轮没有。', '第四轮也说到松鼠。']
