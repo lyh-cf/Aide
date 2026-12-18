@@ -54,7 +54,7 @@ export function AwayBrief({
   }
 
   return (
-    <section className="morning-brief-card" aria-label="委托进展简报">
+    <section id="away-brief" tabIndex={-1} className="morning-brief-card" aria-label="委托进展简报">
       {shown.length > 0 && (
         <>
           <div className="morning-brief-header">

@@ -170,6 +170,11 @@
   min-width: 0;
 }
 
+.morning-brief-card:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
 .morning-brief-header,
 .brief-decision {
   display: flex;

@@ -859,6 +859,13 @@ async function driveDelegationAndResearch(page, meta) {
   }
   const researchItems = await briefItems.filter({ hasText: 'sample@1.0 研究报告已完成' }).count()
   if (researchItems !== 2) throw new Error(`Away brief lists ${researchItems} research reports, expected 2`)
+  // 顶部状态胶囊数的是同一批未读通知；执行中或待决定的委托优先显示
+  const pulse = page.locator('.activity-pulse-pill')
+  const unreadBefore = (await (await page.request.get(meta.url + '/api/private/notifications')).json()).unread
+  const pulseText = (await pulse.innerText()).trim()
+  if (!(pulseText === `${unreadBefore} 条新结果` || /项委托后台执行中|项待你决定/.test(pulseText))) {
+    throw new Error(`Status pill "${pulseText}" does not match ${unreadBefore} unread results`)
+  }
   const briefText = await awayBrief.innerText()
   if (!/就这些。\s*下一次：模拟简报 \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}/.test(briefText)) {
     throw new Error('Away brief closing line missing: ' + briefText)
@@ -898,6 +905,7 @@ async function driveDelegationAndResearch(page, meta) {
     await (await page.request.get(meta.url + '/api/private/notifications')).json()
   ).unread
   if (unreadAfter !== 0) throw new Error(`Notifications still unread after 都看过了: ${unreadAfter}`)
+  if ((await pulse.innerText()).includes('条新结果')) throw new Error('Status pill still counts new results after 都看过了')
 
   const overflow = await assertNoHorizontalOverflow(
     page,

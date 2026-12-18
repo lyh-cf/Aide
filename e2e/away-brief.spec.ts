@@ -94,6 +94,10 @@ test('回来简报列出离开期间的每一项交付：一句话概括、时�
     await expect(brief).toContainText(/就这些。\s*下一次：开源模型简报 \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}/)
     await expect(brief).toBeInViewport()
     for (const kicker of ['交付了什么', '我凭什么相信', '收起简报']) await expect(brief).not.toContainText(kicker)
+    // 顶部状态与简报数的是同一批未读结果
+    await page.getByRole('button', { name: '2 条新结果' }).click()
+    await expect(brief).toBeFocused()
+    await expect(page.getByText('已就绪可验收')).toHaveCount(0)
 
     await items.nth(1).getByRole('button', { name: '查看' }).click()
     const first = page.getByRole('article').filter({ hasText: '简报第 1 期' })
@@ -101,9 +105,11 @@ test('回来简报列出离开期间的每一项交付：一句话概括、时�
     await expect(first).toBeInViewport()
     await expect(items).toHaveCount(1)
     await expect(items.nth(0)).toContainText('简报第 2 期')
+    await expect(page.getByRole('button', { name: '1 条新结果' })).toBeVisible()
 
     await brief.getByRole('button', { name: '都看过了' }).click()
     await expect(brief).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '持续在线 · 随时可交代' })).toBeVisible()
     await page.reload()
     await expect(page.getByRole('article').filter({ hasText: '简报第 2 期' })).toBeVisible()
     await expect(brief).toHaveCount(0)

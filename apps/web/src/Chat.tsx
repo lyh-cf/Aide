@@ -19,6 +19,7 @@ import { formatTime } from './time.js'
 import { GetToKnow } from './GetToKnow.js'
 import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
+import { useNotifications } from './Notifications.js'
 import { scopeLabel, useAllMemories } from './Memories.js'
 
 type HistoryRef = typeof HistoryReference._output
@@ -347,6 +348,7 @@ export function Chat({
     if (el && thread.current) thread.current.scrollTop = el.offsetTop
   }, [latest, origin])
 
+  const notifications = useNotifications()
   const allDelegations = agreements.data ?? []
   const liveDelegations = allDelegations.filter((d) => d.state !== 'Cancelled')
   const runningDelegations = liveDelegations.filter(
@@ -361,15 +363,8 @@ export function Chat({
       d.pending !== null ||
       d.runState === 'waiting_for_input',
   )
-  const deliveredDelegations = liveDelegations.filter(
-    (d) =>
-      d.state === 'Active' &&
-      (d.runState === 'succeeded' ||
-        (d.schedule !== null &&
-          d.schedule.status === 'active' &&
-          d.schedule.purpose !== 'research' &&
-          d.schedule.purpose !== 'agent')),
-  )
+  // 与回来简报数的是同一批：还没看过的站内通知
+  const unread = notifications.data?.unread ?? 0
   const waiting = decisionDelegations.filter((d) => d.state !== 'Draft')
 
   const pulseTone =
@@ -377,7 +372,7 @@ export function Chat({
       ? 'running'
       : decisionDelegations.length > 0
         ? 'decision'
-        : deliveredDelegations.length > 0
+        : unread > 0
           ? 'delivered'
           : 'idle'
   const pulseLabel =
@@ -385,8 +380,8 @@ export function Chat({
       ? `${runningDelegations.length} 项委托后台执行中`
       : decisionDelegations.length > 0
         ? `${decisionDelegations.length} 项待你决定`
-        : deliveredDelegations.length > 0
-          ? `${deliveredDelegations.length} 项已就绪可验收`
+        : unread > 0
+          ? `${unread} 条新结果`
           : '持续在线 · 随时可交代'
   // 时间线为空时放在欢迎区示例上方，否则放在最后一轮之后；了解你只在没有长期记忆时出现，复查只针对长期记忆，两张卡片不会同时出现
   const getToKnow = profile && (
@@ -406,9 +401,7 @@ export function Chat({
               className={'quiet activity-pulse-pill tone-' + pulseTone}
               onClick={() => {
                 const target =
-                  decisionDelegations[0] ??
-                  runningDelegations[0] ??
-                  deliveredDelegations[0]
+                  decisionDelegations[0] ?? runningDelegations[0]
                 if (target) {
                   const node = document.getElementById(
                     'delegation-' + target.id,
@@ -417,6 +410,10 @@ export function Chat({
                     focusElement('delegation-' + target.id)
                     return
                   }
+                }
+                if (!target && unread > 0) {
+                  focusElement('away-brief')
+                  return
                 }
                 onOpenDelegations?.()
               }}
