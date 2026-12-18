@@ -18,6 +18,8 @@ npm run build
 ./.agents/skills/verify-aide/scripts/control-aide.mjs launch --run-id verify-01 --evidence-dir /tmp/aide-proof-verify-01
 ```
 
+`launch` 先启动一个本地替身进程（模型服务 `/provider-a/v1`、`/provider-b/v1`，Tavily 检索 `/tavily/search`，观察来源 `/fixtures/*`），再以 `AIDE_SEARCH_BASE` 指向替身、`AIDE_CALL_MAX_USD=0.20`、`AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES=1` 启动服务。测试密钥为 `verify-key-a`、`verify-key-b`、`verify-tavily-key`。
+
 就绪判定（由 `launch` 自动完成）：
 - 子进程在 stdout 输出监听地址 `http://127.0.0.1:<port>`；
 - `GET /api/status` 返回 `200 {"status":"online"}`；
@@ -36,7 +38,7 @@ npm run build
 1. 记录在 `instance.json` 中的 Aide 服务进程与替身进程均存活；
 2. `apps/web/dist/index.html` 与 `apps/server/dist/main.js` 均存在；
 3. `/api/status` 与 `/api/session` 在 3 秒内正常响应 JSON；
-4. 独立数据目录内 `aide.sqlite` 存在，且服务日志不包含任何密钥明文。
+4. 独立数据目录内 `aide.sqlite` 存在，且服务日志不包含上面三个测试密钥。
 
 退出码 `0` 表示实例健康可驱动；非 `0` 时先清理并重新 `launch`。
 
@@ -53,9 +55,13 @@ npm run build
 ```
 
 关键句柄约定：
-- 顶栏主导航：`button` `"助手"`、`"我的委托"`、`"设置"`；外观切换：`button` `/^外观：/`；消息中心：`summary` `"站内通知"`。
-- 设置中心：`"助手名称"`、`"头像"`、`"如何称呼我"`、`button "保存资料"`；模型服务：`"服务地址"`、`"模型名称"`、`"API 密钥"`、`button "验证并保存"` 及快捷预设按钮（`"OpenAI"`、`"DeepSeek"`、`"OpenRouter"`、`"SiliconFlow"`、`"Ollama 本地"`）。
-- 助手工作台：`searchbox "搜索记录"`、`checkbox "启用历史提问"`、`textbox "输入消息"`（支持 `Enter` 发送、`Shift+Enter` 换行）、`checkbox "临时交流（禁止写入记忆）"`、`button "发送"`。
+- 主导航 `navigation "主导航"`：`button` `"助手"`、`"我的委托"`、`"设置"`（用 `exact: true`）；外观切换：`button` `/^外观：/`；消息中心：`summary` `"站内通知"`。
+- 设置页左侧 `complementary "设置目录"`：连接模型、联网搜索、助手身份、个人资料、记忆、诊断。
+- 助手资料：`"助手名称"`、`"头像"`、`"如何称呼我"`、`"回答要求"`、`button "保存资料"`、`button "退出登录"`。
+- 模型服务：预设按钮（`"OpenAI"`、`"DeepSeek"`、`"OpenRouter"`、`"SiliconFlow"`、`"Ollama 本地"`）、`"服务地址"`、`"模型名称"`、`button "获取模型"`、`"筛选模型"`、`"API 密钥"`、`"单次调用费用上界（美元）"`、`button "验证并保存"`。
+- 联网搜索 `#settings-search`：`"Tavily 搜索密钥"`、`button "保存搜索密钥"`。
+- 助手页：`searchbox "搜索记录"`、`textbox "输入消息"`（`Enter` 发送、`Shift+Enter` 换行）、隐藏的 `checkbox "启用历史提问"`（页面文字「引用」）与 `checkbox "临时交流（禁止写入记忆）"`（页面文字「无痕」）、`button "发送"`。
+- 委托卡片带 `.agreement` 类（设置页的资料卡片也带这个类）；后台委托卡片含「后台委托」字样，研究委托卡片含「持续观察来源」。
 
 特性映射目录见 [`features/README.md`](features/README.md)。
 
@@ -83,4 +89,5 @@ npm run build
 
 ## Helpers
 
-- `./.agents/skills/verify-aide/scripts/control-aide.mjs`：可执行（`0755`）的实例生命周期与浏览器驱动工具，支持 `launch`、`doctor`、`drive`、`cleanup` 四个子命令。
+- `./.agents/skills/verify-aide/scripts/control-aide.mjs`：可执行（`0755`）的实例生命周期与浏览器驱动工具，支持 `launch`、`doctor`、`drive`、`cleanup` 四个子命令。替身进程的源码内嵌在这个文件的 `MOCK_SERVER_SOURCE` 里。
+- `./.agents/skills/verify-aide/scripts/layout-audit.mjs`：被 `continuous-and-responsive` 导入的多视口溢出巡检模块，不单独运行。

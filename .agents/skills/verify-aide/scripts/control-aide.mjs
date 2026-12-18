@@ -55,6 +55,9 @@ function pathsFor(runId, customEvidence) {
   }
 }
 
+const SECRETS = ['verify-key-a', 'verify-key-b', 'verify-tavily-key']
+const leaksSecret = (text) => SECRETS.some((secret) => text.includes(secret))
+
 function isAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
@@ -181,6 +184,22 @@ const server = createServer(async (req, res) => {
     res.end()
     return
   }
+  if (url === '/tavily/search' && req.method === 'POST') {
+    if (req.headers.authorization !== 'Bearer verify-tavily-key') {
+      res.writeHead(401)
+      res.end('invalid key')
+      return
+    }
+    res.setHeader('content-type', 'application/json')
+    res.end(
+      JSON.stringify({
+        results: [
+          { title: '模拟搜索结果', url: 'https://example.test/search/1', content: '摘要' },
+        ],
+      }),
+    )
+    return
+  }
 
   const expectedKey = url.startsWith('/provider-a/')
     ? 'Bearer verify-key-a'
@@ -228,6 +247,29 @@ const server = createServer(async (req, res) => {
       res,
       '研究结论：应用层持有授权与状态，SDK 负责驱动工具循环。\\n[应用] main.ts:2 runAgentLoop 应用入口调用研究循环\\n[SDK] sdk.ts:1 runAgentLoop SDK 执行工具批次',
     )
+    return
+  }
+  const lastUser = String(
+    [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content ?? '',
+  )
+  const canCreate =
+    Array.isArray(body.tools) &&
+    body.tools.some((t) => t.function?.name === 'create_delegation')
+  if (canCreate && lastUser.includes('模拟早报')) {
+    const results = (body.messages || []).filter((m) => m.role === 'tool')
+    if (!results.length) {
+      sseReply(res, '', {
+        name: 'create_delegation',
+        args: {
+          title: '模拟早报',
+          instruction: '整理当天的公开新闻。\\n- 不选融资类新闻',
+          schedule: 'daily',
+          time_of_day: '09:00',
+        },
+      })
+      return
+    }
+    sseReply(res, '好的。' + String(results[results.length - 1].content))
     return
   }
   if (raw.includes('只回答用户问题')) {
@@ -302,6 +344,7 @@ async function cmdLaunch(flags) {
         AIDE_SOURCE_ROOT: p.sourceRoot,
         AIDE_CALL_MAX_USD: '0.20',
         AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1',
+        AIDE_SEARCH_BASE: mockOrigin + '/tavily',
       },
       stdio: ['ignore', srvOut, srvOut],
     },
@@ -360,8 +403,7 @@ async function cmdDoctor(flags) {
   checks.statusOk = Boolean(statusRes?.ok)
   checks.sessionOk = Boolean(sessionRes?.ok)
   const logs = existsSync(p.serverLog) ? readFileSync(p.serverLog, 'utf8') : ''
-  checks.secretsLeakedInLogs =
-    logs.includes('verify-key-a') || logs.includes('verify-key-b')
+  checks.secretsLeakedInLogs = leaksSecret(logs)
 
   const healthy =
     checks.serverPidAlive &&
@@ -520,6 +562,31 @@ async function driveAccountAndModel(page, meta) {
     'model-saved-feedback',
   )
 
+  // 联网搜索：错误密钥被拒，正确密钥保存后清空输入框并启用
+  const searchCard = page.locator('#settings-search')
+  await searchCard.getByLabel('Tavily 搜索密钥').fill('verify-tavily-wrong')
+  await searchCard.getByRole('button', { name: '保存搜索密钥' }).click()
+  await assertInViewport(
+    searchCard.getByText('密钥无效，请检查后重试'),
+    viewport,
+    'search-invalid-key-alert',
+  )
+  await searchCard.getByLabel('Tavily 搜索密钥').fill('verify-tavily-key')
+  await searchCard.getByRole('button', { name: '保存搜索密钥' }).click()
+  const searchSavedBox = await assertInViewport(
+    searchCard.getByText('已验证并保存，助手现在可以联网搜索'),
+    viewport,
+    'search-saved-feedback',
+  )
+  await searchCard.getByText('已启用 · Tavily').waitFor()
+  if ((await searchCard.getByLabel('Tavily 搜索密钥').inputValue()) !== '') {
+    throw new Error('Search key field was not cleared after save')
+  }
+  const searchMode = statSync(join(meta.home, 'search.secret')).mode & 0o777
+  if (searchMode !== 0o600) {
+    throw new Error(`Expected search.secret mode 0600, got ${searchMode.toString(8)}`)
+  }
+
   // Logout & relogin second-view persistence check
   await page.getByRole('button', { name: '退出登录' }).click()
   await page.getByLabel('密码').fill('wrong-passphrase-0000')
@@ -550,6 +617,8 @@ async function driveAccountAndModel(page, meta) {
     persistedBase: await page.getByLabel('服务地址').inputValue(),
     persistedAssistantName: await page.getByLabel('助手名称').inputValue(),
     secretFileModeOctal: secretMode.toString(8),
+    searchSavedFeedbackBox: searchSavedBox,
+    searchSecretFileModeOctal: searchMode.toString(8),
     horizontalOverflowPx: overflow,
   }
 }
@@ -662,7 +731,43 @@ async function driveDelegationAndResearch(page, meta) {
   await reader.getByText('关闭报告').click()
   await page.getByRole('button', { name: '报告 v2' }).waitFor({ timeout: 15000 })
 
+  // 后台委托：对话里建立，卡片上修改当场生效，未执行前删除
+  await input.fill('每天早上 9 点帮我整理模拟早报')
+  await input.press('Enter')
+  await page.getByText(/已建立并生效：模拟早报/).first().waitFor()
   await page.getByRole('button', { name: '我的委托', exact: true }).click()
+  const task = page
+    .locator('.agreement')
+    .filter({ hasText: '后台委托' })
+    .filter({ hasText: '模拟早报' })
+  await task.getByLabel('执行规律').filter({ hasText: '每天 09:00' }).waitFor()
+  await task.getByRole('button', { name: '修改', exact: true }).click()
+  const taskForm = task.locator('.revision-form')
+  await taskForm.getByLabel('每次要做的事').fill('整理当天的公开新闻。\n- 只看开源模型')
+  await taskForm.getByRole('button', { name: '保存', exact: true }).click()
+  const taskSavedBox = await assertInViewport(
+    task.getByText('已保存，下次执行按新的要求'),
+    viewport,
+    'task-terms-saved-feedback',
+  )
+  if (
+    (await task.getByLabel('每次要做的事').innerText()) !==
+    '整理当天的公开新闻。\n- 只看开源模型'
+  ) {
+    throw new Error('Background delegation instruction did not update on the card')
+  }
+  await task.getByText('约定 v2').waitFor()
+  await task.getByRole('button', { name: '删除委托' }).click()
+  const deleteDialog = page.getByRole('dialog', { name: '删除委托确认' })
+  await deleteDialog.getByRole('button', { name: '确认删除' }).click()
+  await task.waitFor({ state: 'detached' })
+  const remaining = await (
+    await page.request.get(meta.url + '/api/private/delegations')
+  ).json()
+  if (remaining.some((d) => d.terms.goal === '模拟早报')) {
+    throw new Error('Background delegation still listed after delete')
+  }
+
   const overflow = await assertNoHorizontalOverflow(
     page,
     'delegation-and-research',
@@ -674,6 +779,8 @@ async function driveDelegationAndResearch(page, meta) {
     feature: 'delegation-and-research',
     reportV1DigestVerified: dlSha,
     reworkVersionV2Created: true,
+    backgroundTaskSavedFeedbackBox: taskSavedBox,
+    backgroundTaskDeletedBeforeFirstRun: true,
     horizontalOverflowPx: overflow,
   }
 }
@@ -713,6 +820,19 @@ async function driveMaterialsAndMemory(page, meta) {
   await updateForm.getByRole('button', { name: '创建新版本' }).click()
   await card.getByText(/当前版本 v2/).waitFor()
 
+  // 卡片上一键切换模型处理（各生成一个新版本），再撤权最早的 v1
+  await card.getByRole('button', { name: '改为仅本地' }).click()
+  await card.getByText('已生成 v3，助手不再读取这份资料').waitFor()
+  await card.getByText(/当前版本 v3 · 仅本地 · 可用/).waitFor()
+  await card.getByRole('button', { name: '允许模型处理' }).click()
+  await card.getByText('已生成 v4，助手可以按用途读取这份资料').waitFor()
+  await card.getByText(/当前版本 v4 · 允许模型处理 · 可用/).waitFor()
+  const v1 = card.locator('.version-item').filter({ hasText: /^v1 ·/ })
+  await v1.getByRole('button', { name: '撤权此版本' }).click()
+  await card.getByText('已撤权该版本').waitFor()
+  await v1.getByText(/已撤权/).waitFor()
+  await card.getByText(/当前版本 v4 · 允许模型处理 · 可用/).waitFor()
+
   // Scoped memory lifecycle
   await page.getByLabel('记忆内容').fill('只关注上海自托管 Agent 岗位')
   await page.getByRole('button', { name: '记住', exact: true }).click()
@@ -737,6 +857,11 @@ async function driveMaterialsAndMemory(page, meta) {
   const history = page.getByRole('group', { name: '记忆历史' })
   if (!(await history.evaluate((el) => el.open))) await history.locator('summary').click()
   await corrected.getByText(/已遗忘/).waitFor()
+  await corrected.getByRole('button', { name: '彻底删除此范围' }).click()
+  const scopeDialog = page.getByRole('dialog', { name: '删除记忆范围确认' })
+  await scopeDialog.getByRole('button', { name: '确认删除范围' }).click()
+  await page.getByText(/已永久删除 \d+ 条长期记忆/).waitFor()
+  await corrected.waitFor({ state: 'detached' })
 
   const overflow = await assertNoHorizontalOverflow(
     page,
@@ -747,8 +872,9 @@ async function driveMaterialsAndMemory(page, meta) {
   })
   return {
     feature: 'materials-and-memory',
-    materialVersionsCreated: 2,
-    memoryCorrectedAndForgotten: true,
+    materialVersionsCreated: 4,
+    materialV1Revoked: true,
+    memoryCorrectedForgottenAndScopeDeleted: true,
     horizontalOverflowPx: overflow,
   }
 }
@@ -790,7 +916,11 @@ async function driveContinuousAndResponsive(page, meta) {
   }
 
   await page.getByRole('button', { name: '我的委托', exact: true }).click()
-  const firstAgreement = page.locator('.agreement').first()
+  // 后台委托卡片没有观察、岗位与追踪面板，只取带「持续观察来源」的研究委托
+  const firstAgreement = page
+    .locator('.agreement')
+    .filter({ hasText: '持续观察来源' })
+    .first()
   await firstAgreement.getByText('持续观察来源').click()
   await firstAgreement.getByLabel('来源类型').selectOption('jobs')
   await firstAgreement.getByLabel('来源名称').fill('模拟招聘源')
@@ -804,8 +934,15 @@ async function driveContinuousAndResponsive(page, meta) {
   await firstAgreement.getByLabel('来源地址').fill(meta.releasesUrl)
   await firstAgreement.getByLabel('通知策略').selectOption('manual')
   await firstAgreement.getByRole('button', { name: '添加来源' }).click()
+  // 版本源必须在发布更新前完成首次检查，否则新版本会被并入基准，不会产生追踪提醒
+  await firstAgreement
+    .getByRole('region', { name: '观察来源 模拟版本源' })
+    .waitFor()
   await firstAgreement.getByRole('button', { name: '立即检查来源' }).click()
-  await firstAgreement.getByText(/覆盖：完整/).first().waitFor()
+  await firstAgreement
+    .getByRole('region', { name: '观察来源 模拟版本源' })
+    .getByText(/覆盖：完整/)
+    .waitFor()
 
   await firstAgreement.getByText(/岗位匹配结果/).click()
   await firstAgreement.getByLabel('岗位城市').fill('上海')
@@ -841,8 +978,32 @@ async function driveContinuousAndResponsive(page, meta) {
   await page.getByLabel('研究目标').first().waitFor()
 
   // Theme toggle & mobile 390px zero-overflow audit across all 3 views
-  await page.getByRole('button', { name: /^外观：/ }).click()
-  await page.getByRole('button', { name: /^外观：/ }).click()
+  const themeButton = page.getByRole('button', { name: /^外观：/ })
+  const themes = [await page.evaluate(() => document.documentElement.dataset.theme)]
+  for (const expected of ['外观：浅色', '外观：深色']) {
+    await themeButton.click()
+    await page.getByRole('button', { name: expected }).waitFor()
+    themes.push(await page.evaluate(() => document.documentElement.dataset.theme))
+  }
+  if (themes.join(',') !== 'auto,light,dark') {
+    throw new Error(`Theme cycle mismatch: ${themes.join(',')}`)
+  }
+
+  // 开发诊断：从设置目录直达后自动展开，页面上不出现任何测试密钥
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page
+    .getByRole('complementary', { name: '设置目录' })
+    .getByRole('button', { name: '诊断', exact: true })
+    .click()
+  const diagnostics = page.locator('#settings-diagnostics details')
+  await diagnostics.getByText('运行记录').waitFor()
+  if (!(await diagnostics.evaluate((el) => el.open))) {
+    throw new Error('Diagnostics did not open from the settings sidebar')
+  }
+  if (leaksSecret(await page.locator('body').innerText())) {
+    throw new Error('Secret rendered on the settings page')
+  }
+
   await page.setViewportSize({ width: 390, height: 844 })
   const mobileOverflows = {}
   for (const tab of ['助手', '我的委托', '设置']) {
@@ -859,6 +1020,8 @@ async function driveContinuousAndResponsive(page, meta) {
     feature: 'continuous-and-responsive',
     jobFeedbackIsolated: true,
     trackingNotificationContinuedToDraft: true,
+    themeCycle: themes,
+    diagnosticsOpenedWithoutSecrets: true,
     mobile390OverflowsPx: mobileOverflows,
     layouts: await auditLayout(page, meta.evidenceDir),
   }
@@ -893,10 +1056,7 @@ async function cmdDrive(flags) {
     for (const name of selected) {
       const outcome = await drivers[name](page, meta)
       const logs = readFileSync(join(meta.home, 'server.log'), 'utf8')
-      if (
-        logs.includes('verify-key-a') ||
-        logs.includes('verify-key-b')
-      ) {
+      if (leaksSecret(logs)) {
         throw new Error(`Secret leaked to server.log during ${name}`)
       }
       if (pageErrors.length > 0) {
