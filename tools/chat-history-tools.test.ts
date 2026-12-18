@@ -394,6 +394,27 @@ test('回答下方有待确认的建议时，用户在对话里说“记一下�
   }
 })
 
+test('用户同意的是别的事时，模型拿之前的原话去记那条待确认建议：不写入，卡片仍待确认；历史标注提醒不要在回答里催', async () => {
+  const app = await fixture((q) =>
+    q.startsWith('我每周五')
+      ? [{ tool: 'suggest_memory', args: { text: '用户每周五下午写周报', quote: '我每周五下午都要写周报' } }, { answer: () => '要不要每周五推送提纲？' }]
+      : q.startsWith('好啊')
+        ? [{ tool: 'remember', args: { text: '用户每周五下午写周报', quote: '我每周五下午都要写周报', scope: 'global' } }, { answer: (r) => r[0]! }]
+        : [{ answer: () => '好的' }],
+  )
+  try {
+    const first = await app.say('我每周五下午都要写周报，好烦')
+    const second = await app.say('好啊，就这么办')
+    expect(second.answer).toContain('没有记住')
+    expect(app.memory.list()).toHaveLength(0)
+    expect(app.chat.get(first.id)!.suggestions[0]!.state).toBe('pending')
+    const history = JSON.stringify(app.requests.at(-2)!.messages)
+    expect(history).toContain('回答里不要再提这条建议')
+  } finally {
+    app.close()
+  }
+})
+
 test('同样的内容已经在别处记住后，再点建议卡片上的记住：卡片标为已记住，不写入重复的记忆', async () => {
   const app = await fixture((q) =>
     q.startsWith('我是左撇子')

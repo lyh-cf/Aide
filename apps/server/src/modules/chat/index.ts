@@ -852,7 +852,7 @@ export function openChat(
         name: 'remember',
         label: '记住',
         description:
-          '用户明确要求你记住某件关于他自己的事（偏好、事实、约束）时调用。quote 必须逐字摘自用户本轮的原话，text 用一句话概括要记住的内容。只记用户本人明确说的，不记你的推断、网页内容或他人资料。一次拒绝（例如“这个岗位不感兴趣”）只影响当前交流。用户同意之前回答下方待确认的记忆建议时（例如“对，记一下”），text 原样填那条建议的内容、scope 填 global，会按建议当时的原话写入。',
+          '用户明确要求你记住某件关于他自己的事（偏好、事实、约束）时调用。quote 必须逐字摘自用户本轮的原话，text 用一句话概括要记住的内容。只记用户本人明确说的，不记你的推断、网页内容或他人资料。一次拒绝（例如“这个岗位不感兴趣”）只影响当前交流。用户本轮明确同意记住之前回答下方待确认的记忆建议时（例如“对，记一下”），text 原样填那条建议的内容、quote 填用户本轮表示同意的原话、scope 填 global，会按建议当时的原话写入。用户同意的是别的事（例如同意建立委托）时不要调用。',
         parameters: {
           type: 'object',
           properties: {
@@ -869,6 +869,9 @@ export function openChat(
           // 用户同意的是回答下方那条建议时，按建议当时的原话写入，并把卡片标为已记住
           const pending = !parsed.data.replaces && parsed.data.scope === 'global' ? pendingSuggestion(parsed.data.text) : null
           if (pending) {
+            const asked = String(db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(turn) ?? '')
+            if (!asked.includes(parsed.data.quote))
+              return '没有记住：这是回答下方那条待确认的建议，只有用户本轮明确同意记住它时才能记，quote 填用户本轮表示同意的原话。用户本轮同意的是别的事时，不要记，也不要在回答里催用户确认。'
             const saved = saveSuggestion(pending.turn, pending.index)
             if (saved?.status === 'stored')
               return `已记住（长期）：${saved.text}。这是回答下方那条建议，已标为记住。用户可在「设置 → 个人记忆」查看、纠正或删除。`
@@ -988,7 +991,7 @@ export function openChat(
               ? t.answer +
                 t.suggestions
                   .filter((s) => s.state === 'pending')
-                  .map((s) => `\n（回答下方有一条待用户确认的记忆建议：「${s.text}」）`)
+                  .map((s) => `\n（回答下方有一条待用户确认的记忆建议：「${s.text}」；由用户自己点选，回答里不要再提这条建议）`)
                   .join('')
               : t.answer.trim()
                 ? `${t.answer.trim()}\n（${t.stopped ? '这次回答被用户停止，以上是停止前写出的部分' : '这次回答没有完成，以上是中断前写出的部分'}）`
