@@ -90,8 +90,11 @@ function normalizeText(text: string) {
   return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
 }
 
+// 与界面其他时间一样写到分钟，例如 2026/12/18 22:40
 function formatTime(at: number) {
-  return at > 0 ? new Date(at).toLocaleString('zh-CN', { hour12: false }) : '时间未知'
+  return at > 0
+    ? new Date(at).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    : '时间未知'
 }
 
 function truncate(text: string, query = '', max = 700) {
@@ -367,7 +370,7 @@ export function openHistory(
       evidence.push(messageEvidence(turn, question, now))
       if (now) evidence.push(decisionEvidence(turn.id, now))
       if (now)
-        answer = `当时（${formatTime(turn.created)}）这是一条建议或回答：${quoted(turn.answer || turn.question)}现在（${formatTime(now.created)}）该建议已被${now.decision === 'rejected' ? '否决' : '采纳'}${now.note ? `，说明：${now.note}` : ''}。`
+        answer = `当时（${formatTime(turn.created)}）的原话：${quoted(turn.answer || turn.question)}现在（${formatTime(now.created)}）该建议已被${now.decision === 'rejected' ? '否决' : '采纳'}${now.note ? `，说明：${now.note}` : ''}。`
       else {
         answer = `当时（${formatTime(turn.created)}）的记录是：${quoted(turn.answer || turn.question)}现在仍没有接受或否决记录，不能把它当作最终决定。`
         gap = '仅有原消息，没有可核验的接受或否决记录。'

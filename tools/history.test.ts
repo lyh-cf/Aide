@@ -66,6 +66,11 @@ test('历史问答按当时与现在区分旧建议和已否决决定，并持�
     expect(now.status).toBe('resolved')
     expect(now.answer).toContain('已被否决')
     expect(now.answer).toContain('Pi Core')
+    // 时间与界面其他地方一样写到分钟，不带秒；当时的内容写作“原话”
+    expect(now.answer).toMatch(/^当时（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）的原话：/)
+    expect(now.answer).toMatch(/现在（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）该建议已被否决，说明：实验后改用 Pi Durable。$/)
+    expect(now.answer).not.toMatch(/\d{2}:\d{2}:\d{2}|这是一条建议或回答/)
+    expect(then.answer).toMatch(/^当时（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）/)
     expect(now.evidence).toEqual(
       expect.arrayContaining([
         expect.objectContaining({

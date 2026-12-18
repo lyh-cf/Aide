@@ -685,6 +685,11 @@ async function driveChatAndHistory(page, meta) {
   await input.fill('这条建议现在还被采纳吗？')
   await input.press('Enter')
   await page.getByText(/该建议已被否决/).first().waitFor()
+  // 对比回答写“当时（…）的原话：”，时间写到分钟，与界面其他时间一致
+  const compareText = await page.getByRole('article').filter({ hasText: '该建议已被否决' }).last().innerText()
+  if (!/当时（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）的原话：/.test(compareText) || /\d{2}:\d{2}:\d{2}/.test(compareText)) {
+    throw new Error('History compare answer wording or time format is off: ' + compareText.slice(0, 120))
+  }
 
   // New topic + temporary exchange + search jump
   await page.getByRole('button', { name: '新话题' }).click()
