@@ -147,7 +147,7 @@ test('每天执行的委托：到点触发一次，结果写入时间线并只�
     expect(JSON.stringify(app.model.requests[0]!.messages)).toContain('用户不在场')
     // 后台执行只介绍实际给出的工具，不提对话里才有的委托管理、起草与记忆
     const system = JSON.stringify(app.model.requests[0]!.messages[0])
-    for (const absent of ['list_delegations', 'control_delegation', 'draft_delegation', '临时交流'])
+    for (const absent of ['list_delegations', 'control_delegation', 'draft_delegation', '临时交流', '理解用户的话'])
       expect(system).not.toContain(absent)
     expect(system).toContain('后台执行')
     expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_materials', 'read_material', 'notify_user'])

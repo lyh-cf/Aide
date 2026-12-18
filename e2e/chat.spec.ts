@@ -207,7 +207,7 @@ test('新话题不带旧上下文，搜索可回到原消息', async ({ page }) 
     await app.ask('请继续')
     await expect(page.getByText('回答2')).toBeVisible()
     expect(app.calls[1]?.map((m) => m.content)).toEqual([
-      '老话题的松鼠',
+      expect.stringMatching(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）老话题的松鼠$/),
       '回答1',
       '请继续',
     ])

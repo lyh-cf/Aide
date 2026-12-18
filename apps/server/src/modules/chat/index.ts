@@ -133,6 +133,18 @@ const controlLabels: Record<string, string> = {
 
 const PAGE_CHARS = 8000
 
+/** 历史消息前标注的时间，例如“2026/12/17 12:49”，按 Asia/Shanghai 显示。 */
+const clock = (ms: number) =>
+  new Date(ms).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+
 /** 对话要尽快答复；后台委托无人等待，允许更多检索轮数与更长时间。 */
 const LIMITS = {
   chat: { maxTurns: 8, softMs: 90000, hardMs: 180000 },
@@ -317,6 +329,14 @@ function systemPrompt(input: {
     has('draft_delegation')
       ? '- 起草专用委托（draft_delegation）：逐条核对源码的研究报告、结合简历的持续岗位匹配、基于研究报告的版本追踪，这三类由你起草，用户在回答下方的草稿里确认后才执行。用户的请求属于这三类时直接起草，不要让用户自己去别处创建，也不要用 create_delegation 代替。'
       : '',
+    input.background
+      ? ''
+      : [
+          '## 理解用户的话',
+          '- 先按字面理解用户本轮的话。这句话本身就能独立成立时（一个新问题、一道题、一个新请求），直接回答它，不要把它当成在选之前回答里的编号。',
+          '- 只有你紧挨着的上一条回答列出了编号选项、而用户的话只能理解为在选这些选项时，才按选择处理；更早的回答和后台交付里的编号不算。编号对不上、或还有别的理解时，先按字面回答，再用一句话问是不是指之前的选项。',
+          '- 建立、修改、暂停、取消委托，记住或忘掉记忆，都会改变用户的数据。只在用户本轮明确要求、或明确同意你提出的具体操作时才做；拿不准就先问，不要先做。',
+        ].join('\n'),
     '## 边界',
     '- 结果只能投递到 Aide 站内，不能发邮件、微信、飞书或短信。',
     '- 不登录任何网站，不绕过验证码或反爬；需要登录的平台只能通过搜索引擎收录的公开页面获取信息，要说明覆盖不完整。',
@@ -595,7 +615,7 @@ export function openChat(
         name: 'control_delegation',
         label: '控制委托',
         description:
-          '暂停、恢复、取消一项委托，或只停止它以后的定时执行。必须使用 list_delegations 返回的 id；用户的说法可能对应多项委托时，先列出候选让用户选择，不要猜。取消后不可恢复。',
+          '暂停、恢复、取消一项委托，或只停止它以后的定时执行。只在用户本轮明确要求这样做时调用；用户的话含糊、编号对不上或可能有别的意思时，先问清楚，不要调用。必须使用 list_delegations 返回的 id；用户的说法可能对应多项委托时，先列出候选让用户选择，不要猜。取消后不可恢复。',
         parameters: {
           type: 'object',
           properties: {
@@ -693,7 +713,7 @@ export function openChat(
       name: 'update_delegation',
       label: '修改委托',
       description:
-        '修改一项委托的名称、要做的工作、完成标准或执行计划，修改立即生效。适用于 list_delegations 中类型为「后台委托」的委托，不论主题是什么；其他类型会被拒绝并说明去哪里改。必须使用 list_delegations 返回的 id；用户的说法可能对应多项委托时先让用户选择。只传需要改的字段；改计划时传 schedule 及对应的时间字段。',
+        '修改一项委托的名称、要做的工作、完成标准或执行计划，修改立即生效。只在用户本轮明确要求修改、或明确同意你提出的具体修改时调用；用户的话含糊、编号对不上或可能有别的意思时，先问清楚，不要调用。适用于 list_delegations 中类型为「后台委托」的委托，不论主题是什么；其他类型会被拒绝并说明去哪里改。必须使用 list_delegations 返回的 id；用户的说法可能对应多项委托时先让用户选择。只传需要改的字段；改计划时传 schedule 及对应的时间字段。',
       parameters: {
         type: 'object',
         properties: {
@@ -983,7 +1003,14 @@ export function openChat(
       .filter((t) => t.topic === history[index]?.topic && t.state !== 'writing')
       .slice(-20)
       .flatMap((t) => [
-        { role: 'user' as const, content: t.question },
+        {
+          role: 'user' as const,
+          // 标出每轮的时间与后台交付，模型才能分清哪些编号是很久以前提的、哪条不是用户发来的
+          content:
+            t.kind === 'task'
+              ? `（${clock(t.created)}，后台委托到点执行，这不是用户发来的消息）${t.question}`
+              : `（${clock(t.created)}）${t.question}`,
+        },
         {
           role: 'assistant' as const,
           content:

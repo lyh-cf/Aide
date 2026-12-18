@@ -83,6 +83,30 @@ async function fixture(script: (question: string) => Step[]) {
   }
 }
 
+test('发给模型的历史标出每轮时间与后台交付，系统提示要求先按字面理解、改数据前意思要明确', async () => {
+  const app = await fixture(() => [{ answer: () => '3' }])
+  try {
+    const at = Date.parse('2026-12-17T04:49:00Z')
+    app.db
+      .prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'chat',?)")
+      .run(randomUUID(), '能每天推送新闻吗', '我可以先做两件事：① 清单；② 方案。', at)
+    app.db
+      .prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'task',?)")
+      .run(randomUUID(), '委托「早报」', '今天的早报', at + 19 * 3600_000)
+    expect(await app.say('1+2')).toMatchObject({ state: 'done', answer: '3' })
+    const [system, ...history] = app.requests.at(-1)!.messages
+    expect(String(system!.content)).toContain('先按字面理解用户本轮的话')
+    expect(String(system!.content)).toContain('只在用户本轮明确要求、或明确同意你提出的具体操作时才做')
+    expect(history.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
+      '（2026/12/17 12:49）能每天推送新闻吗',
+      '（2026/12/18 07:49，后台委托到点执行，这不是用户发来的消息）委托「早报」',
+      '1+2',
+    ])
+  } finally {
+    app.close()
+  }
+})
+
 test('询问过去讨论过什么：交给模型调用 search_history 作答，没有相关记录时如实说明，不直接拼接无关片段', async () => {
   const app = await fixture((q) =>
     q.includes('上下文压缩')
@@ -255,7 +279,11 @@ test('停止或中断的那一轮仍进入下一轮的对话上下文，并标�
       .prepare("INSERT INTO turns(id,question,answer,state,kind,topic,created) VALUES(?,?,?,'interrupted','chat',1,?)")
       .run(broken, '再查一下 LangGraph', '', Date.now() - 1000)
     await app.say('刚才那个先不用了')
-    const messages = app.requests.at(-1)!.messages.slice(1).map((m) => `${m.role}:${String(m.content)}`)
+    // 历史里的用户消息带“（时间）”前缀，这里只核对正文与未答完的标注
+    const messages = app.requests
+      .at(-1)!
+      .messages.slice(1)
+      .map((m) => `${m.role}:${String(m.content).replace(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）/, '')}`)
     expect(messages).toEqual([
       'user:帮我调研一下开源 Agent 框架',
       'assistant:我来搜集一下最新的公开信息。\n（这次回答被用户停止，以上是停止前写出的部分）',
