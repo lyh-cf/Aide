@@ -1716,3 +1716,25 @@ test('B 已返回后撤权 A，A 不再读取，重启仍保留 B 并遵守最�
     vi.unstubAllEnvs()
   }
 })
+
+test('返工完成的第二版报告，通知标题写明版本，与第一版的通知分得开', async () => {
+  // 两次研究各要预留一次调用的上界，预算给到 2
+  const f = await prepared('alpha', 2)
+  const inbox = openNotifications(f.db)
+  inbox.configure({ timezone: 'Asia/Shanghai', dndStart: '00:00', dndEnd: '00:00', digestMinutes: 0 })
+  const worker = openResearch(f.db, f.resources, f.account.model, f.tasks, undefined, (input) => inbox.enqueue(input))
+  try {
+    await worker.scan()
+    const v1 = worker.status(f.id)!.versions[0]!.id
+    expect(worker.rework(f.id, v1, '', '补充工具调用说明', 'original')).toMatchObject({ status: 202 })
+    await worker.scan()
+    inbox.dispatch()
+    // 第一版完成时还只有一版，标题不带版本号；之后的版本带上
+    expect(inbox.overview().items.filter((i) => i.kind === 'research').map((i) => i.title)).toEqual([
+      'fixture@1 研究报告 v2 已完成',
+      'fixture@1 研究报告已完成',
+    ])
+  } finally {
+    f.close()
+  }
+})

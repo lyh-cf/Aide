@@ -179,7 +179,7 @@ export function Notifications() {
                   {item.action && !item.action.startsWith('continue:') && (
                     <button
                       type="button"
-                      className="btn-sm"
+                      className="quiet btn-sm"
                       onClick={async () => {
                         if (detailsRef.current) detailsRef.current.open = false
                         await client.invalidateQueries({ queryKey: ['chat'] })

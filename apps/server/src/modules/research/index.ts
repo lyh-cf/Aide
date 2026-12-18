@@ -819,10 +819,12 @@ export function openResearch(
         ).run(run.delegation,run.id,acceptance.status,noticeText,acceptance.checkedAt)
         if(acceptance.status==='complete'){
           db.prepare("UPDATE decisions SET status='resolved',resolution='supply',resolvedAt=? WHERE run=? AND status='pending'").run(acceptance.checkedAt,run.id)
+          // 版本号与卡片上的「报告 vN」一致：这项委托里第几份报告；只有一版时不写
+          const version=Number(db.prepare('SELECT COUNT(*) FROM runs WHERE delegation=? AND report IS NOT NULL').pluck().get(run.delegation))
           notify?.({
             delegation:run.delegation,
             kind:'research',
-            title:`${terms.source||terms.goal.slice(0,28)} 研究报告已完成`,
+            title:`${terms.source||terms.goal.slice(0,28)} 研究报告${version>1?` v${version} `:''}已完成`,
             body:noticeText,
             dedupeKey:`research:${run.id}:${file.id}`,
             action:String(db.prepare('SELECT origin FROM delegations WHERE id=?').pluck().get(run.delegation)),

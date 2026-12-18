@@ -880,8 +880,12 @@ async function driveDelegationAndResearch(page, meta) {
   if (!(await deliveryItem.innerText()).includes(deliveryText)) {
     throw new Error('Away brief item does not carry the delivery headline')
   }
-  const researchItems = await briefItems.filter({ hasText: 'sample@1.0 研究报告已完成' }).count()
-  if (researchItems !== 2) throw new Error(`Away brief lists ${researchItems} research reports, expected 2`)
+  // 第一版完成时只有一版，标题不带版本号；返工后的第二版写「v2」，两条分得开
+  const researchFirst = await briefItems.filter({ hasText: 'sample@1.0 研究报告已完成' }).count()
+  const researchSecond = await briefItems.filter({ hasText: 'sample@1.0 研究报告 v2 已完成' }).count()
+  if (researchFirst !== 1 || researchSecond !== 1) {
+    throw new Error(`Away brief research titles: first=${researchFirst} v2=${researchSecond}, expected 1 and 1`)
+  }
   // 顶部状态胶囊数的是同一批未读通知；执行中或待决定的委托优先显示
   const pulse = page.locator('.activity-pulse-pill')
   const unreadBefore = (await (await page.request.get(meta.url + '/api/private/notifications')).json()).unread

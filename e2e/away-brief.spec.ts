@@ -221,6 +221,14 @@ test('到了结束时间的后台委托在「我的委托」列表里写「已�
     await expect(drawer).toContainText('最近通知')
     await expect(drawer).toContainText('打开即算已读')
     for (const jargon of ['站内消息中心', '低打扰异步反馈']) await expect(drawer).not.toContainText(jargon)
+    // 手机宽度下「查看结果」按内容宽度显示，用浅色按钮，不拉满整行
+    await page.setViewportSize({ width: 390, height: 844 })
+    const item = page.getByRole('region', { name: '站内通知项' }).first()
+    const open = item.getByRole('button', { name: '查看结果' })
+    const [itemBox, openBox] = [await item.boundingBox(), await open.boundingBox()]
+    expect(openBox!.width).toBeLessThan(itemBox!.width / 2)
+    expect(await open.getAttribute('class')).toContain('quiet')
+    await page.setViewportSize({ width: 1280, height: 800 })
     await drawer.getByRole('button', { name: '收起' }).click()
     await expect(page.getByRole('region', { name: '委托进展简报' })).toHaveCount(0)
   } finally {

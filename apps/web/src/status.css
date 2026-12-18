@@ -1047,6 +1047,11 @@ textarea {
   border-left: 3px solid var(--accent);
 }
 
+/* 每条通知里的操作按内容宽度靠左，不拉满整行 */
+.notification-item > button {
+  justify-self: start;
+}
+
 .notif-prefs-disclosure {
   border-top: 1px solid var(--border);
   padding-top: 0.6rem;
