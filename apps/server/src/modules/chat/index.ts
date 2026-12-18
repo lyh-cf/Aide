@@ -7,6 +7,7 @@ import type { Account } from '../account/index.js'
 import type { MemoryService } from '../memory/index.js'
 import type { SearchService } from '../search/index.js'
 import { converse, describeModelFailure, type ConverseTool } from '../../adapters/pi/index.js'
+import type { Observer, RunTrace } from '../../adapters/langfuse/index.js'
 import { htmlToText } from './page.js'
 import { nextRunFor } from '../scheduler/index.js'
 
@@ -39,6 +40,7 @@ type ChatOptions = {
     action: string
     onTime?: boolean
   }) => unknown
+  observer?: Observer
 }
 
 const DelegationArgs = z.object({
@@ -517,6 +519,7 @@ export function openChat(
     limits: (typeof LIMITS)[keyof typeof LIMITS],
     signal?: AbortSignal,
     onUsage?: (usage: { input: number; output: number; cache: number }) => void,
+    trace?: RunTrace,
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
@@ -544,6 +547,7 @@ export function openChat(
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(limits.hardMs)]) : AbortSignal.timeout(limits.hardMs),
       limits,
       onUsage,
+      trace,
       onText: (delta) => {
         db.prepare("UPDATE turns SET answer=answer||? WHERE id=? AND state='writing'").run(delta, id)
       },
@@ -1027,6 +1031,13 @@ export function openChat(
       ])
     const stop = new AbortController()
     answering.set(input.id, stop)
+    const trace = options.observer?.start({
+      name: 'answer-chat-message',
+      session: `chat-topic-${history[index]?.topic ?? 0}`,
+      metadata: { feature: 'chat', turn: input.id, temporary: Boolean(history[index]?.memoryDisabled) },
+      input: input.question,
+    })
+    let error: string | undefined
     try {
       await respond(
         input.id,
@@ -1036,18 +1047,30 @@ export function openChat(
         chatTools(input.id, Boolean(history[index]?.memoryDisabled)),
         LIMITS.chat,
         stop.signal,
+        undefined,
+        trace,
       )
       db.prepare(
         "UPDATE turns SET state=CASE WHEN length(trim(answer))>0 THEN 'done' ELSE 'interrupted' END WHERE id=? AND state='writing'",
       ).run(input.id)
     } catch (cause) {
       const failure = describeModelFailure(cause, model.connection()?.model ?? '')
+      error = failure.message
       db.prepare("UPDATE turns SET state='interrupted',failure=? WHERE id=? AND state='writing'").run(
         JSON.stringify(failure),
         input.id,
       )
     } finally {
       answering.delete(input.id)
+      if (trace) {
+        const row = db.prepare('SELECT answer,state,stopped FROM turns WHERE id=?').get(input.id) as
+          | { answer: string; state: string; stopped: number }
+          | undefined
+        trace.end({
+          output: row?.answer,
+          ...(row?.stopped ? { warning: '用户停止了回答' } : error ? { error } : row?.state !== 'done' ? { warning: '回答没有完成' } : {}),
+        })
+      }
     }
   }
 
@@ -1148,10 +1171,17 @@ export function openChat(
       db.prepare('UPDATE task_runs SET turn=? WHERE id=?').run(turn, runId)
       let error: string | null = null
       let delivered = ''
+      const prompt = `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}${recap}`
+      const trace = options.observer?.start({
+        name: 'run-background-delegation',
+        session: `delegation-${run.delegation}`,
+        metadata: { feature: 'background', delegation: run.delegation, run: runId, attempt: run.attempts },
+        input: prompt,
+      })
       try {
         delivered = await respond(
           turn,
-          `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}${recap}`,
+          prompt,
           [],
           { delegation: run.delegation },
           [...workTools(), notifyTool],
@@ -1163,6 +1193,7 @@ export function openChat(
                 'UPDATE task_runs SET calls=calls+1,inputTokens=inputTokens+?,outputTokens=outputTokens+?,cacheTokens=cacheTokens+? WHERE id=?',
               )
               .run(usage.input, usage.output, usage.cache, runId),
+          trace,
         )
       } catch (cause) {
         error = describeModelFailure(cause, model.connection()?.model ?? '').message
@@ -1177,6 +1208,10 @@ export function openChat(
       db.prepare(
         `UPDATE turns SET state=? WHERE id=?`,
       ).run(error || !stillOwned ? 'interrupted' : 'done', turn)
+      trace?.end({
+        output: answer,
+        ...(error ? { error } : !stillOwned ? { warning: '执行期间委托被暂停、取消或重新开始，结果没有交付' } : {}),
+      })
       if (!stillOwned) {
         db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE id=? AND state='running'").run(Date.now(), runId)
         return false

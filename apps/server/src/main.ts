@@ -51,9 +51,19 @@ import { join } from 'node:path'
 import { openAccount } from './modules/account/index.js'
 import { accountRoutes } from './routes/account.js'
 import { useEnvProxy } from './proxy.js'
+import { openObserver } from './adapters/langfuse/index.js'
 
 useEnvProxy()
 const home = process.env.AIDE_HOME ?? join(homedir(), '.aide')
+const observer = openObserver(home)
+// 退出前把还没上报的追踪发出去，最多等 3 秒，再按原信号退出
+if (observer.enabled)
+  for (const signal of ['SIGTERM', 'SIGINT'] as const)
+    process.once(signal, () => {
+      void Promise.race([observer.shutdown(), new Promise((r) => setTimeout(r, 3000))]).finally(() =>
+        process.kill(process.pid, signal),
+      )
+    })
 const app = new Hono()
 app.get('/api/status', (c) => {
   c.header('Cache-Control', 'no-store')
@@ -70,7 +80,7 @@ app.route(
   progressRoutes(() => Number(cursor.get()), account.valid),
 )
 const resources = openResources(db, home, account.model.info)
-const research = openResearch(db, resources, account.model, delegations)
+const research = openResearch(db, resources, account.model, delegations, observer)
 app.get('/api/private/research/:id', (c) => {
   const state = research.status(c.req.param('id'))
   return state ? c.json(ResearchStatus.parse(state)) : c.body(null, 404)
@@ -186,6 +196,7 @@ const chat = openChat(
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
     materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id), withheld: () => materials.withheld() },
     notify: (input) => notifications.enqueue(input),
+    observer,
   },
 )
 scheduler.register('agent', (delegation, at) => chat.runDelegation(delegation, at))

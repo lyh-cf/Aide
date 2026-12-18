@@ -3,6 +3,7 @@ import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import type { Model } from '@earendil-works/pi-ai'
 import { obj, str, num } from '@earendil-works/pi-schema'
 import { compactContext } from './context.js'
+import { traceEvents, type ConverseTrace } from './converse.js'
 
 // 推理模型的思考内容也计入输出，上限要同时容下思考与整份报告
 const MAX_OUTPUT_TOKENS = 16384
@@ -21,6 +22,7 @@ export interface ResearchTask {
   lastCall?: () => boolean
   /** 核对草稿引用；返回修正说明时，禁用工具请模型修正一次，返回 null 表示无需修正或预算不够。 */
   review?: (draft: string) => string | null
+  trace?: ConverseTrace
 }
 export async function investigate(task: ResearchTask) {
   const progress: string[] = [...(task.initialProgress ?? [])]
@@ -95,6 +97,7 @@ export async function investigate(task: ResearchTask) {
     answer = ''
   let wrapUp: 'pending' | 'sent' | null = null
   let reviewing = false
+  const traced = traceEvents(task.trace)
   const tools = (grep ? [read, search, grep] : [read, search]).map((tool) => ({
     ...tool,
     execute: (id: string, params: any) =>
@@ -154,6 +157,7 @@ export async function investigate(task: ResearchTask) {
       },
     },
     (event) => {
+      traced.on(event)
       if (event.type === 'message_end' && event.message.role === 'assistant') {
         const message = event.message
         // 引用修正是可选的一次请求：它出错或被截断时保留原草稿，只有中止仍让研究失败
@@ -182,6 +186,7 @@ export async function investigate(task: ResearchTask) {
     (_model, context, options) => {
       if (!first) task.authorize()
       first = false
+      traced.begin(model.id, context)
       return streamSimple(model, context, {
         ...options,
         apiKey: config.key,
@@ -194,8 +199,8 @@ export async function investigate(task: ResearchTask) {
         },
       })
     },
-  )
+  ).finally(() => traced.close())
   return answer.trim()
 }
-export { converse, type ConverseTool } from './converse.js'
+export { converse, type ConverseTool, type ConverseTrace, type ModelResult } from './converse.js'
 export { describeModelFailure } from './failure.js'
