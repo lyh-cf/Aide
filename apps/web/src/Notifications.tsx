@@ -35,6 +35,12 @@ export function Notifications() {
   const detailsRef = useRef<HTMLDetailsElement>(null)
   const [note, setNote] = useState('')
   const [continueNote, setContinueNote] = useState('')
+  // 操作结果只在顶栏停留几秒，之后让出位置
+  useEffect(() => {
+    if (!continueNote) return
+    const timer = setTimeout(() => setContinueNote(''), 5000)
+    return () => clearTimeout(timer)
+  }, [continueNote])
 
   useEffect(() => {
     const closeIfOutside = (event: MouseEvent) => {

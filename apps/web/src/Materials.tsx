@@ -16,6 +16,12 @@ type MaterialRefRow = {
   fixedVersion: string | null
 }
 
+/** 资料引用下拉里的委托名称；研究委托接上项目与版本，后台委托的来源是固定文字，不显示。 */
+function referenceLabel(d: typeof Delegation._output) {
+  const goal = d.terms.goal.length > 40 ? d.terms.goal.slice(0, 40) + '…' : d.terms.goal
+  return d.terms.source && d.schedule?.purpose !== 'agent' ? `${goal} · ${d.terms.source}` : goal
+}
+
 export function Materials() {
   const client = useQueryClient()
   const materials = useQuery({
@@ -412,7 +418,7 @@ function MaterialCard({
               <select name="delegation" required>
                 {delegations.map((d) => (
                   <option key={d.id} value={d.id}>
-                    {d.terms.source || d.terms.goal.slice(0, 40)}
+                    {referenceLabel(d)}
                   </option>
                 ))}
               </select>

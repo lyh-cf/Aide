@@ -255,6 +255,7 @@ test('从报告结论建立追踪，收到重要更新后从通知发起后续�
     await expect(page.getByText('已创建后续研究草稿')).toBeVisible()
     await expect(page.getByLabel('研究目标')).toHaveValue(/采用 Pi Core/)
     await expect(page.getByLabel('研究目标')).toHaveValue(/v2\.0\.0 breaking change/)
+    await expect(page.getByText('已创建后续研究草稿')).toHaveCount(0, { timeout: 8000 })
     expect(reportId).toBeTruthy()
   } finally {
     await server.stop()

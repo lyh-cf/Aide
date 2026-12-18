@@ -231,6 +231,8 @@ button:disabled {
 
 label {
   display: grid;
+  /* 并排时标签会被拉到同一行高，内容仍从顶部排起，输入框不被拉高 */
+  align-content: start;
   gap: 0.38rem;
   font-size: 0.86rem;
   font-weight: 500;
