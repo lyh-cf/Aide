@@ -37,7 +37,12 @@ const QUESTIONS: readonly Question[] = [
 const INSTRUCTIONS_MAX = 3000
 const DISMISSED_KEY = 'aide-get-to-know-dismissed'
 
-type Tally = { remembered: number; instructions: boolean }
+// focus：用户答的“最近最关心的事”，结束页据此请助手提议一项后台委托
+type Tally = { remembered: number; instructions: boolean; focus?: string }
+
+/** 填进输入框的请求：先提议、用户同意后再建立，由用户决定发不发。 */
+export const proposeRequest = (focus: string) =>
+  `我最近最关心：${focus}。有什么可以交给你在后台定期帮我做的？先提议一项具体的（做什么、多久一次、几点），我同意后再建立。`
 type Phase =
   | { kind: 'invite' }
   | { kind: 'ask'; index: number; tally: Tally; notice?: string }
@@ -62,9 +67,11 @@ function writeDismissed() {
 export function GetToKnow({
   profile,
   reveal,
+  onPropose,
 }: {
   profile: typeof Profile._output
   reveal: boolean
+  onPropose: (request: string) => void
 }) {
   const client = useQueryClient()
   const memories = useAllMemories()
@@ -163,7 +170,11 @@ export function GetToKnow({
     if (problem) return setError(problem)
     if (question.target === 'memory')
       advance(
-        { ...tally, remembered: tally.remembered + 1 },
+        {
+          ...tally,
+          remembered: tally.remembered + 1,
+          ...(question.key === 'focus' ? { focus: text } : {}),
+        },
         `已记住「${question.prefix + text}」`,
       )
     else advance({ ...tally, instructions: true })
@@ -277,10 +288,25 @@ export function GetToKnow({
             <div role="status" className="inline-feedback ok">
               {`已记住 ${phase.tally.remembered} 条，回答要求${phase.tally.instructions ? '已更新' : '未改动'}。可以在「设置 → 记忆」和「设置 → 助手身份」里修改。`}
             </div>
+            {phase.tally.focus && (
+              <span>{`要我为「${phase.tally.focus}」在后台定期做点什么吗？我先提议，你同意了才会建立。`}</span>
+            )}
             <div className="controls">
+              {phase.tally.focus && (
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => {
+                    onPropose(proposeRequest(phase.tally.focus!))
+                    setPhase({ kind: 'closed' })
+                  }}
+                >
+                  {`让 ${profile.name} 提议一项`}
+                </button>
+              )}
               <button
                 type="button"
-                className="btn-sm"
+                className={phase.tally.focus ? 'btn-sm quiet' : 'btn-sm'}
                 onClick={() => setPhase({ kind: 'closed' })}
               >
                 好的

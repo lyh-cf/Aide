@@ -179,3 +179,46 @@ test('答案保存不了时在卡片里写明原因并停在这一步', async ({
     await server.stop()
   }
 })
+
+test('答了最近最关心的事后，可以让助手提议一项后台委托：只把请求填进输入框，不替用户发送', async ({ page }) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    const card = page.getByRole('region', { name: '了解你' })
+    await card.getByRole('button', { name: '开始' }).click()
+    await card.getByRole('button', { name: '跳过' }).click()
+    await card.getByRole('textbox').fill('准备下个月的面试')
+    await card.getByRole('button', { name: '保存并继续' }).click()
+    await card.getByRole('button', { name: '跳过' }).click()
+    await expect(card.getByRole('status')).toContainText('已记住 1 条')
+    const propose = card.getByRole('button', { name: /提议一项/ })
+    await expect(propose).toBeInViewport()
+    await propose.click()
+    await expect(card).toHaveCount(0)
+    const input = page.getByLabel('输入消息')
+    await expect(input).toBeFocused()
+    await expect(input).toHaveValue(/^我最近最关心：准备下个月的面试。.*先提议一项具体的.*我同意后再建立。$/)
+    await expect(page.getByRole('article')).toHaveCount(0)
+  } finally {
+    await server.stop()
+  }
+})
+
+test('没答最近最关心的事时，结束页不出现提议按钮', async ({ page }) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    const card = page.getByRole('region', { name: '了解你' })
+    await card.getByRole('button', { name: '开始' }).click()
+    await card.getByRole('textbox').fill('做后端开发')
+    await card.getByRole('button', { name: '保存并继续' }).click()
+    await card.getByRole('button', { name: '跳过' }).click()
+    await card.getByRole('button', { name: '跳过' }).click()
+    await expect(card.getByRole('status')).toContainText('已记住 1 条')
+    await expect(card.getByRole('button', { name: /提议一项/ })).toHaveCount(0)
+  } finally {
+    await server.stop()
+  }
+})

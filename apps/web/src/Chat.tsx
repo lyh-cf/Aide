@@ -386,7 +386,16 @@ export function Chat({
   // 时间线为空时放在欢迎区示例上方，否则放在最后一轮之后；了解你只在没有长期记忆时出现，复查只针对长期记忆，两张卡片不会同时出现
   const getToKnow = profile && (
     <>
-      <GetToKnow profile={profile} reveal={!origin} />
+      <GetToKnow
+        profile={profile}
+        reveal={!origin}
+        onPropose={(request) => {
+          setQuestion(request)
+          setId(crypto.randomUUID())
+          exitHistory()
+          textarea.current?.focus()
+        }}
+      />
       <MemoryReview profile={profile} reveal={!origin} />
     </>
   )

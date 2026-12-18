@@ -994,8 +994,22 @@ async function driveMaterialsAndMemory(page, meta) {
   await intro.getByRole('button', { name: '保存并继续' }).click()
   const introDone = intro.getByRole('status').filter({ hasText: '已记住 2 条，回答要求已更新' })
   await assertInViewport(introDone, viewport, 'get-to-know done')
-  await intro.getByRole('button', { name: '好的' }).click()
+  // 答了最近最关心的事：结束页可以让助手提议一项后台委托，点了只把请求填进输入框，不替用户发送
+  const propose = intro.getByRole('button', { name: /提议一项/ })
+  await assertInViewport(propose, viewport, 'get-to-know propose button')
+  await page.screenshot({ path: join(meta.evidenceDir, 'get-to-know-propose.png') })
+  const turnsBefore = await page.getByRole('article').count()
+  await propose.click()
   await intro.waitFor({ state: 'detached' })
+  const composer = page.getByLabel('输入消息')
+  const proposal = await composer.inputValue()
+  if (!proposal.startsWith('我最近最关心：下个月的面试。') || !proposal.includes('我同意后再建立')) {
+    throw new Error('Propose button did not fill the request: ' + proposal)
+  }
+  if (!(await composer.evaluate((el) => el === document.activeElement))) throw new Error('Composer not focused after propose')
+  await page.waitForTimeout(500)
+  if ((await page.getByRole('article').count()) !== turnsBefore) throw new Error('Propose button sent a message by itself')
+  await composer.fill('')
   // 第二视角：重载后卡片不再出现，设置里有这条长期记忆，回答要求末尾是第 3 题的答案
   await page.reload()
   await page.getByLabel('输入消息').waitFor()
