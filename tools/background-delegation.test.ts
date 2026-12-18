@@ -682,3 +682,124 @@ test('后台执行记录模型调用次数与 token 用量；重试累计，委�
     app.close()
   }
 })
+
+const daily = (app: Awaited<ReturnType<typeof fixture>>, goal: string, deliverable: string) =>
+  app.delegations.createScheduled(
+    app.origin('每天早上：' + goal),
+    terms(goal, deliverable),
+    { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+    app.clock.now,
+  )!
+
+/** 把时钟拨到某个时刻触发到期的执行，返回最后一次发给模型的消息。 */
+async function runAt(app: Awaited<ReturnType<typeof fixture>>, iso: string) {
+  app.clock.now = Date.parse(iso)
+  await app.scheduler.tick()
+  return JSON.stringify(app.model.requests.at(-1)!.messages)
+}
+
+const deliveries = (app: Awaited<ReturnType<typeof fixture>>) => app.chat.timeline().filter((t) => t.kind === 'task')
+
+test('后台交付可以评价：下一次执行在上次交付之后带上最近一次评价与说明，较早交付的评价在有更新的评价前一直有效；约定不变，对话历史里没有评价', async () => {
+  let count = 0
+  const app = await fixture(() => [{ answer: () => `第 ${++count} 次简报：一、二、三、四、五。` }])
+  try {
+    const created = daily(app, '开源模型简报', '列出过去一天开源大模型的重要动态，每条一句话')
+    const first = await runAt(app, '2026-12-17T01:00:01Z')
+    expect(first).not.toContain('那次交付的评价')
+    const [delivered] = deliveries(app)
+    expect(delivered!.delivery).toEqual({ feedback: null })
+    expect(app.chat.rateDelivery(delivered!.id, { rating: 'not_useful', note: '太长了，只要三条' })).toBe(204)
+    expect(app.chat.get(delivered!.id)!.delivery).toEqual({ feedback: { rating: 'not_useful', note: '太长了，只要三条' } })
+
+    const review = '用户对 2026/12/17 09:00 那次交付的评价：没用。说明：太长了，只要三条。'
+    const second = await runAt(app, '2026-12-18T01:00:01Z')
+    expect(second).toContain(review)
+    expect(second).toContain('以“要完成的工作”为准')
+    expect(second.indexOf(review)).toBeGreaterThan(second.indexOf('第 1 次简报'))
+    // 第 2 次交付没有评价，第 1 次的评价仍然有效
+    expect(await runAt(app, '2026-12-19T01:00:01Z')).toContain(review)
+
+    expect(app.chat.rateDelivery(deliveries(app)[1]!.id, { rating: 'useful', note: '' })).toBe(204)
+    const fourth = await runAt(app, '2026-12-20T01:00:01Z')
+    expect(fourth).toContain('用户对 2026/12/18 09:00 那次交付的评价：有用。')
+    expect(fourth).not.toContain('太长了')
+
+    expect(app.delegations.list().find((d) => d.id === created.id)).toMatchObject({
+      revision: 1,
+      terms: { deliverable: '列出过去一天开源大模型的重要动态，每条一句话' },
+    })
+    const id = randomUUID()
+    expect(app.chat.ask({ id, question: '这几天的简报你觉得怎么样' })).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
+    const history = JSON.stringify(app.model.requests.at(-1)!.messages)
+    expect(history).toContain('第 1 次简报')
+    expect(history).not.toContain('太长了')
+    expect(history).not.toContain('那次交付的评价')
+  } finally {
+    app.close()
+  }
+})
+
+test('评价只带进同一项委托的执行，不进入别的委托', async () => {
+  const app = await fixture((prompt) => [{ answer: () => (prompt.includes('委托「甲」') ? '甲的交付' : '乙的交付') }])
+  try {
+    daily(app, '甲', '整理甲')
+    daily(app, '乙', '整理乙')
+    await runAt(app, '2026-12-17T01:00:01Z')
+    const mine = deliveries(app).find((t) => t.answer === '甲的交付')!
+    expect(app.chat.rateDelivery(mine.id, { rating: 'not_useful', note: '只要一条' })).toBe(204)
+    await runAt(app, '2026-12-18T01:00:01Z')
+    const prompts = app.model.requests.slice(-2).map((r) => JSON.stringify(r.messages))
+    expect(prompts.find((p) => p.includes('现在执行委托「甲」'))).toContain('说明：只要一条。')
+    expect(prompts.find((p) => p.includes('现在执行委托「乙」'))).not.toContain('那次交付的评价')
+  } finally {
+    app.close()
+  }
+})
+
+test('只有还会再执行的委托的成功交付能评价：正在写、中断、一次性委托的交付与对话回答都不能；清除评价后下一次不带；取消委托后不能再评价', async () => {
+  let release!: () => void
+  const app = await fixture(() => [{ answer: () => '交付正文' }])
+  try {
+    oneShot(app, '整理笔记')
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    const once = deliveries(app)[0]!
+    expect(once).toMatchObject({ state: 'done', delivery: null })
+    expect(app.chat.rateDelivery(once.id, { rating: 'useful', note: '' })).toBe(409)
+    const chatTurn = app.origin('普通提问')
+    expect(app.chat.get(chatTurn)!.delivery).toBeNull()
+    expect(app.chat.rateDelivery(chatTurn, { rating: 'useful', note: '' })).toBe(409)
+
+    const created = daily(app, '每日简报', '整理简报')
+    app.model.control.gate = new Promise<void>((resolve) => (release = resolve))
+    app.clock.now = Date.parse('2026-12-17T01:00:01Z')
+    const pending = app.scheduler.tick()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const writing = deliveries(app).at(-1)!
+    expect(writing).toMatchObject({ state: 'writing', delivery: null })
+    expect(app.chat.rateDelivery(writing.id, { rating: 'useful', note: '' })).toBe(409)
+    app.model.control.failures = 1
+    release()
+    await pending
+    const interrupted = app.chat.get(writing.id)!
+    expect(interrupted).toMatchObject({ state: 'interrupted', delivery: null })
+    expect(app.chat.rateDelivery(interrupted.id, { rating: 'not_useful', note: '' })).toBe(409)
+
+    app.db.exec('UPDATE task_runs SET retryAt=0')
+    await app.chat.recoverDelegations()
+    const retried = deliveries(app).at(-1)!
+    expect(retried).toMatchObject({ state: 'done', delivery: { feedback: null } })
+    expect(app.chat.rateDelivery(retried.id, { rating: 'not_useful', note: '太长' })).toBe(204)
+    expect(app.chat.rateDelivery(retried.id, null)).toBe(204)
+    expect(app.chat.get(retried.id)!.delivery).toEqual({ feedback: null })
+    expect(await runAt(app, '2026-12-18T01:00:01Z')).not.toContain('那次交付的评价')
+
+    expect(app.chat.controlTask(created.id, 'cancel')).toBe(202)
+    expect(app.chat.get(retried.id)!.delivery).toBeNull()
+    expect(app.chat.rateDelivery(retried.id, { rating: 'useful', note: '' })).toBe(409)
+  } finally {
+    app.close()
+  }
+})

@@ -35,6 +35,6 @@
 
 - [Account and model service](./account-and-model.md) 覆盖首次建号、空白密码拦截、助手资料与回答要求、模型服务地址与预设、模型列表、密钥复用与换地址重填、调用失败状态、联网搜索密钥、登出与重登。
 - [Chat and temporal history](./chat-and-history.md) 覆盖未连接横幅、欢迎示例、快捷键与字数上限、Markdown 渲染、复制与引用、建议记住、新话题与记录搜索、无痕交流、决定记录与历史跨时间提问。
-- [Delegation and source research](./delegation-and-research.md) 覆盖研究草稿的两条来源与确认、只读资料授权、后台源码研究与验收、报告阅读与引用核验、追问与返工、后台委托卡片的修改、委托筛选与删除。
+- [Delegation and source research](./delegation-and-research.md) 覆盖研究草稿的两条来源与确认、只读资料授权、后台源码研究与验收、报告阅读与引用核验、追问与返工、后台委托卡片的修改、后台交付的「有用」「没用」评价、委托筛选与删除。
 - [Personal materials and scoped memory](./materials-and-memory.md) 覆盖本地文本导入、资料版本、一键切换模型处理、撤权与资料引用，对话里还没有长期记忆时的「了解你」三问卡片，以及默认长期、可限定委托的个人记忆的纠正、遗忘与按范围删除。
 - [Continuous tracking and responsive themes](./continuous-and-responsive.md) 覆盖持续运行计划、观察来源、岗位匹配单项反馈、报告影响追踪与站内通知续研、免打扰与待送达、开发诊断、外观切换与多视口零溢出。

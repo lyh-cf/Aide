@@ -570,3 +570,32 @@
   width: 100%;
   box-sizing: border-box;
 }
+
+/* 后台交付下方的评价：选中的评价用强调色，说明输入框占满一行 */
+.delivery-rating {
+  margin-top: 10px;
+  display: grid;
+  gap: 6px;
+}
+.delivery-rating .controls {
+  align-items: center;
+}
+.delivery-rating small {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.delivery-rating button[aria-pressed='true'] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+.delivery-rating-note {
+  display: flex;
+  gap: 6px;
+}
+.delivery-rating-note input {
+  flex: 1;
+  min-width: 0;
+}

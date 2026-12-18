@@ -177,6 +177,16 @@ export const Ask = z.object({
   memoryDisabled: z.boolean().optional(),
   history: HistoryQuery.optional(),
 })
+export const FeedbackRating = z.enum(['useful', 'not_useful'])
+export const DeliveryFeedback = z.object({
+  rating: FeedbackRating,
+  note: z.string().trim().max(200),
+})
+// 评价一次后台交付；rating 为 null 时清除评价
+export const RateDelivery = z.object({
+  rating: FeedbackRating.nullable(),
+  note: z.string().trim().max(200).default(''),
+})
 export const ToolActivity = z.object({
   tool: z.string(),
   label: z.string(),
@@ -225,6 +235,8 @@ export const Turn = Ask.extend({
       z.uuid().array(),
     )
     .default([]),
+  // 还会再执行的委托的成功交付才有：用户对这次交付的评价，下一次执行会参考
+  delivery: z.object({ feedback: DeliveryFeedback.nullable() }).nullable().default(null),
 })
 export const Timeline = z.array(Turn)
 export const SuggestionAction = z.object({

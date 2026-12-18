@@ -5,6 +5,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import Markdown from 'react-markdown'
 import gfm from 'remark-gfm'
 import {
+  DeliveryFeedback,
+  FeedbackRating,
   HistoryReference,
   HistoryReferences,
   HistoryResult,
@@ -795,6 +797,13 @@ export function Chat({
                           ),
                         )}
                       {t.state === 'done' && t.memories.length > 0 && <UsedMemories ids={t.memories} />}
+                      {t.delivery && (
+                        <DeliveryRating
+                          turnId={t.id}
+                          feedback={t.delivery.feedback}
+                          onChanged={() => client.invalidateQueries({ queryKey: ['chat'] })}
+                        />
+                      )}
                     </div>
                   </div>
                 )}
@@ -1466,6 +1475,82 @@ function MemorySuggestion({
       </div>
       {error && <small role="alert">{error}</small>}
     </aside>
+  )
+}
+
+const ratingLabels: Record<typeof FeedbackRating._output, string> = { useful: '有用', not_useful: '没用' }
+
+/** 后台交付下方的评价：有用或没用，可补一句说明，下一次执行会参考；再点一次已选的评价即清除。 */
+function DeliveryRating({
+  turnId,
+  feedback,
+  onChanged,
+}: {
+  turnId: string
+  feedback: typeof DeliveryFeedback._output | null
+  onChanged: () => Promise<unknown>
+}) {
+  const [draft, setDraft] = useState(feedback?.note ?? '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => setDraft(feedback?.note ?? ''), [feedback?.note])
+  async function save(next: typeof DeliveryFeedback._output | null) {
+    setBusy(true)
+    const response = await fetch(`${api}/${turnId}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(next ?? { rating: null }),
+    }).catch(() => null)
+    setBusy(false)
+    if (response?.status === 401) return notifyExpiredSession()
+    if (!response?.ok) return setError('没有保存，请重试')
+    setError('')
+    await onChanged()
+  }
+  return (
+    <div className="delivery-rating" role="group" aria-label="评价这次交付">
+      <div className="controls">
+        <small>这次交付</small>
+        {(['useful', 'not_useful'] as const).map((rating) => (
+          <button
+            key={rating}
+            type="button"
+            className="quiet btn-sm"
+            aria-pressed={feedback?.rating === rating}
+            disabled={busy}
+            onClick={() => void save(feedback?.rating === rating ? null : { rating, note: feedback?.note ?? '' })}
+          >
+            {ratingLabels[rating]}
+          </button>
+        ))}
+      </div>
+      {feedback && (
+        <>
+          <div className="delivery-rating-note">
+            <input
+              aria-label="补一句说明"
+              placeholder="例如：太长了，只要三条；多看开源模型"
+              value={draft}
+              maxLength={200}
+              onChange={(e) => setDraft(e.target.value)}
+            />
+            <button
+              type="button"
+              className="quiet btn-sm"
+              disabled={busy || draft.trim() === feedback.note}
+              onClick={() => void save({ rating: feedback.rating, note: draft.trim() })}
+            >
+              保存说明
+            </button>
+          </div>
+          <small role="status">
+            下次执行会参考：{ratingLabels[feedback.rating]}
+            {feedback.note && ' · ' + feedback.note}
+          </small>
+        </>
+      )}
+      {error && <small role="alert">{error}</small>}
+    </div>
   )
 }
 

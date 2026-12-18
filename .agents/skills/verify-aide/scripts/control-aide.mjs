@@ -272,6 +272,23 @@ const server = createServer(async (req, res) => {
     sseReply(res, '好的。' + String(results[results.length - 1].content))
     return
   }
+  // 每天的模拟简报：对话里建立，到点执行时交付一段固定正文，供驱动评价这次交付
+  if (lastUser.includes('现在执行委托「模拟简报」')) {
+    sseReply(res, '模拟简报：今天有三条开源模型动态。')
+    return
+  }
+  if (canCreate && lastUser.includes('模拟简报')) {
+    const results = (body.messages || []).filter((m) => m.role === 'tool')
+    if (!results.length) {
+      sseReply(res, '', {
+        name: 'create_delegation',
+        args: { title: '模拟简报', instruction: '列出过去一天开源模型的重要动态，每条一句话', schedule: 'daily', time_of_day: '08:00' },
+      })
+      return
+    }
+    sseReply(res, '好的。' + String(results[results.length - 1].content))
+    return
+  }
   if (raw.includes('只回答用户问题')) {
     sseReply(res, '选区追问核实：SDK 仅负责循环调度，权限校验由应用完成。')
     return
@@ -776,6 +793,54 @@ async function driveDelegationAndResearch(page, meta) {
     throw new Error('Background delegation still listed after delete')
   }
 
+  // 后台交付的评价：每天的模拟简报经计划接口提前到一秒后执行，交付下方点「没用」并补一句说明，重载后仍在
+  await page.getByRole('button', { name: '助手', exact: true }).click()
+  await input.fill('每天早上 8 点帮我整理模拟简报')
+  await input.press('Enter')
+  await page.getByText(/已建立并生效：模拟简报/).first().waitFor()
+  const brief = (
+    await (await page.request.get(meta.url + '/api/private/delegations')).json()
+  ).find((d) => d.terms.goal === '模拟简报')
+  const rescheduled = await page.request.put(meta.url + '/api/private/schedules/' + brief.id, {
+    headers: { origin: meta.url },
+    data: {
+      plan: { purpose: 'agent', kind: 'fixed_interval', timezone: 'Asia/Shanghai', everyMs: 86400000, at: Date.now() + 1000, firstBehavior: 'notify' },
+    },
+  })
+  if (rescheduled.status() !== 204) throw new Error(`Reschedule failed: ${rescheduled.status()}`)
+  const deliveryText = '模拟简报：今天有三条开源模型动态。'
+  const deliveredTurn = async () =>
+    (await (await page.request.get(meta.url + '/api/private/chat')).json()).find((t) => t.answer === deliveryText)
+  for (let i = 0; i < 50 && !(await deliveredTurn())?.delivery; i++) await page.waitForTimeout(200)
+  if (!(await deliveredTurn())?.delivery) throw new Error('Background delivery did not arrive within 10s')
+  await page.reload()
+  const rating = page
+    .getByRole('article')
+    .filter({ hasText: deliveryText })
+    .getByRole('group', { name: '评价这次交付' })
+  await rating.getByRole('button', { name: '没用', exact: true }).click()
+  await rating.getByLabel('补一句说明').fill('太长了，只要三条')
+  await rating.getByRole('button', { name: '保存说明' }).click()
+  const feedbackLine = rating.getByText('下次执行会参考：没用 · 太长了，只要三条')
+  const feedbackBox = await assertInViewport(feedbackLine, viewport, 'delivery-feedback-saved')
+  if ((await rating.getByRole('button', { name: '没用', exact: true }).getAttribute('aria-pressed')) !== 'true') {
+    throw new Error('Selected rating is not marked pressed')
+  }
+  const narrowView = { width: 390, height: 844 }
+  await page.setViewportSize(narrowView)
+  await feedbackLine.scrollIntoViewIfNeeded()
+  await assertInViewport(feedbackLine, narrowView, 'delivery-feedback at 390')
+  await assertNoHorizontalOverflow(page, 'delivery feedback at 390')
+  await page.screenshot({ path: join(meta.evidenceDir, 'delivery-feedback-390.png') })
+  await page.setViewportSize(viewport)
+  await page.reload()
+  await feedbackLine.waitFor()
+  await page.screenshot({ path: join(meta.evidenceDir, 'delivery-feedback-1280.png') })
+  const savedFeedback = (await deliveredTurn()).delivery.feedback
+  if (savedFeedback?.rating !== 'not_useful' || savedFeedback.note !== '太长了，只要三条') {
+    throw new Error('Delivery feedback not persisted: ' + JSON.stringify(savedFeedback))
+  }
+
   const overflow = await assertNoHorizontalOverflow(
     page,
     'delegation-and-research',
@@ -789,6 +854,8 @@ async function driveDelegationAndResearch(page, meta) {
     reworkVersionV2Created: true,
     backgroundTaskSavedFeedbackBox: taskSavedBox,
     backgroundTaskDeletedBeforeFirstRun: true,
+    deliveryFeedbackBox: feedbackBox,
+    deliveryFeedbackPersisted: savedFeedback,
     horizontalOverflowPx: overflow,
   }
 }

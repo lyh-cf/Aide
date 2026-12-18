@@ -1,7 +1,7 @@
 import { getCookie } from 'hono/cookie'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
-import { Ask, SuggestionAction } from '@aide/contracts'
+import { Ask, RateDelivery, SuggestionAction } from '@aide/contracts'
 import type { Chat } from '../modules/chat/index.js'
 
 export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
@@ -25,6 +25,12 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     const result = chat.resolveSuggestion(c.req.param('id'), index, input.data.action, input.data.text)
     if (!result) return c.body(null, 409)
     return c.json(result, result.status === 'stored' || result.status === 'dismissed' ? 200 : 422)
+  })
+  routes.post('/:id/feedback', async (c) => {
+    const input = RateDelivery.safeParse(await c.req.json().catch(() => null))
+    if (!input.success) return c.body(null, 400)
+    const { rating, note } = input.data
+    return c.body(null, chat.rateDelivery(c.req.param('id'), rating ? { rating, note } : null))
   })
   routes.get('/:id/events', (c) =>
     streamSSE(c, async (stream) => {

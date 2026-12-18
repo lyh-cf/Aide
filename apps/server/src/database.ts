@@ -514,7 +514,14 @@ export function openDatabase(home: string): Database.Database {
       ALTER TABLE turns ADD COLUMN memories TEXT;
       PRAGMA user_version=34;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 34)
+    if (db.pragma('user_version', { simple: true }) === 34)
+      db.exec(`
+      ALTER TABLE task_runs ADD COLUMN rating TEXT CHECK(rating IN ('useful','not_useful'));
+      ALTER TABLE task_runs ADD COLUMN note TEXT NOT NULL DEFAULT '';
+      CREATE INDEX task_runs_turn ON task_runs(turn);
+      PRAGMA user_version=35;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 35)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

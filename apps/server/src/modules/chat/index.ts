@@ -2,7 +2,7 @@ import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { Ask, Profile, SchedulePlan, Terms, Timeline, Turn, describeCadence } from '@aide/contracts'
+import { Ask, DeliveryFeedback, Profile, SchedulePlan, Terms, Timeline, Turn, describeCadence } from '@aide/contracts'
 import type { Account } from '../account/index.js'
 import type { MemoryService } from '../memory/index.js'
 import type { SearchService } from '../search/index.js'
@@ -456,6 +456,18 @@ function sameFact(a: string, b: string) {
   return norm(a) === norm(b)
 }
 
+// 还会再执行的后台委托；只有它们的交付值得评价
+const RATEABLE = `SELECT d.id FROM delegations d JOIN schedules s ON s.delegation=d.id
+  WHERE d.state IN ('Active','Paused') AND s.status IN ('active','paused')`
+// 每轮对话连同它作为后台交付的评价
+const TURNS = `SELECT u.*, r.id IS NOT NULL AS rateable, r.rating AS rating, r.note AS note FROM turns u
+  LEFT JOIN task_runs r ON r.turn=u.id AND r.state='succeeded' AND r.delegation IN (${RATEABLE})`
+
+const RATINGS = {
+  useful: { label: '有用', guide: '这次保持那次的做法' },
+  not_useful: { label: '没用', guide: '这次按这个评价调整' },
+} as const
+
 function parseTurn(row: any) {
   let history = row?.history ?? null
   if (typeof history === 'string') {
@@ -465,7 +477,8 @@ function parseTurn(row: any) {
       history = null
     }
   }
-  return Turn.parse({ ...row, history })
+  const delivery = row.rateable ? { feedback: row.rating ? { rating: row.rating, note: row.note } : null } : null
+  return Turn.parse({ ...row, history, delivery })
 }
 
 function storedHistoryRequest(value: unknown) {
@@ -515,7 +528,7 @@ export function openChat(
   db.exec("UPDATE turns SET state='interrupted' WHERE state='writing'")
   const timeline = () =>
     Timeline.parse(
-      db.prepare('SELECT * FROM turns ORDER BY rowid').all().map(parseTurn),
+      db.prepare(`${TURNS} ORDER BY u.rowid`).all().map(parseTurn),
     )
   function setActivity(id: string, activity: ActivityItem[]) {
     db.prepare('UPDATE turns SET activity=? WHERE id=?').run(
@@ -837,7 +850,7 @@ export function openChat(
   /** 用户在对话中明确要求记住或忘掉：原话须在本轮逐字出现，写入规则由记忆模块核验。 */
   /** 按建议的原话把一条待确认建议记为长期记忆；已有相同的生效记忆时只把卡片标为已记住。 */
   function saveSuggestion(turnId: string, index: number, edited?: string) {
-    const row = db.prepare('SELECT * FROM turns WHERE id=?').get(turnId)
+    const row = db.prepare(`${TURNS} WHERE u.id=?`).get(turnId)
     const turn = row ? parseTurn(row) : undefined
     const item = turn?.suggestions[index]
     if (!turn || !item || item.state !== 'pending' || !memory) return null
@@ -1029,7 +1042,7 @@ export function openChat(
   async function produce(input: typeof Ask._output) {
     const history = Timeline.parse(
       db
-        .prepare("SELECT * FROM turns WHERE kind IN ('chat','task') ORDER BY rowid")
+        .prepare(`${TURNS} WHERE u.kind IN ('chat','task') ORDER BY u.rowid`)
         .all()
         .map(parseTurn),
     )
@@ -1170,10 +1183,23 @@ export function openChat(
         const plan = db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(run.delegation)
         return typeof plan === 'string' ? SchedulePlan.parse(JSON.parse(plan)).timezone : 'Asia/Shanghai'
       })()
+      const when = (at: number) =>
+        new Date(at).toLocaleString('zh-CN', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
       const recap = previous?.answer.trim()
-        ? `\n上次交付（${new Date(previous.at).toLocaleString('zh-CN', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })} 那次执行，已经告诉用户）：\n${
+        ? `\n上次交付（${when(previous.at)} 那次执行，已经告诉用户）：\n${
             previous.answer.length > 6000 ? previous.answer.slice(0, 6000) + '\n……（以下省略）' : previous.answer
           }\n据此判断哪些是新的、避免重复；委托要求只报告新变化时以上次交付为基准，没有新变化就明确说明。`
+        : ''
+      // 用户最近一次评价过的交付，直到更新的交付被评价前一直有效
+      const rated = db
+        .prepare(
+          `SELECT scheduledAt AS at, rating, note FROM task_runs
+           WHERE delegation=? AND state='succeeded' AND rating IS NOT NULL AND id<>? ORDER BY rowid DESC LIMIT 1`,
+        )
+        .get(run.delegation, runId) as { at: number; rating: keyof typeof RATINGS; note: string } | undefined
+      const note = rated?.note.replace(/[。.!！?？；;\s]+$/u, '')
+      const review = rated
+        ? `\n用户对 ${when(rated.at)} 那次交付的评价：${RATINGS[rated.rating].label}。${note ? `说明：${note}。` : ''}${RATINGS[rated.rating].guide}；评价与“要完成的工作”冲突时以“要完成的工作”为准。`
         : ''
       // 是否值得主动提醒由模型判断；有上次交付时才采纳“不提醒”，第一次交付总会通知
       let decision: z.infer<typeof NotifyArgs> | null = null
@@ -1204,7 +1230,7 @@ export function openChat(
       db.prepare('UPDATE task_runs SET turn=? WHERE id=?').run(turn, runId)
       let error: string | null = null
       let delivered = ''
-      const prompt = `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}${recap}`
+      const prompt = `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}${recap}${review}`
       const trace = options.observer?.start({
         name: 'run-background-delegation',
         session: `delegation-${run.delegation}`,
@@ -1388,8 +1414,16 @@ export function openChat(
     stop,
     timeline,
     get(id: string) {
-      const row = db.prepare('SELECT * FROM turns WHERE id=?').get(id)
+      const row = db.prepare(`${TURNS} WHERE u.id=?`).get(id)
       return row ? parseTurn(row) : undefined
+    },
+
+    /** 用户评价一次后台交付，null 清除评价；只有还会再执行的委托的成功交付可以评价。 */
+    rateDelivery(id: string, feedback: z.infer<typeof DeliveryFeedback> | null) {
+      const changed = db
+        .prepare(`UPDATE task_runs SET rating=?,note=? WHERE turn=? AND state='succeeded' AND delegation IN (${RATEABLE})`)
+        .run(feedback?.rating ?? null, feedback?.note ?? '', id).changes
+      return changed ? 204 : 409
     },
     newTopic() {
       db.exec('UPDATE current_topic SET topic=topic+1')

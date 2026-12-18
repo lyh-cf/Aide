@@ -94,7 +94,7 @@ test('一致性快照排除明文密钥，恢复后保留遗忘/撤权/待办且
 
     const summary = restoreBackup(target, restored)
     expect(summary).toMatchObject({
-      databaseVersion: 34,
+      databaseVersion: 35,
       missingMaterials: [],
       missingReports: [],
       missingSources: [],
@@ -156,7 +156,7 @@ test('备份恢复会从旧 schema 迁移，并实际执行备份与恢复 CLI �
       { encoding: 'utf8' },
     )
     expect(restoredRun.status, restoredRun.stderr).toBe(0)
-    expect(restoredRun.stdout).toContain('"databaseVersion": 34')
+    expect(restoredRun.stdout).toContain('"databaseVersion": 35')
 
     const migrated = openDatabase(restored)
     try {
@@ -166,7 +166,7 @@ test('备份恢复会从旧 schema 迁移，并实际执行备份与恢复 CLI �
           .pluck()
           .get(),
       ).toBe('tracking_continues')
-      expect(migrated.pragma('user_version', { simple: true })).toBe(34)
+      expect(migrated.pragma('user_version', { simple: true })).toBe(35)
     } finally {
       migrated.close()
     }
