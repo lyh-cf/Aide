@@ -16,6 +16,7 @@ import {
   Turn,
 } from '@aide/contracts'
 import { formatClock, formatDayTime, formatTime } from './time.js'
+import { flash } from './locate.js'
 import { GetToKnow } from './GetToKnow.js'
 import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
@@ -54,6 +55,7 @@ function focusElement(id: string) {
   const tall = !!area && el.offsetHeight > area.clientHeight
   el.scrollIntoView({ behavior: 'smooth', block: tall ? 'start' : 'center' })
   el.focus({ preventScroll: true })
+  flash(el)
 }
 
 /** 定位到一轮对话，并把其中第一处匹配的文字滚到视口中间、用高亮标出；找不到时退回定位整轮。 */
@@ -61,6 +63,7 @@ function focusMatch(id: string, term: string) {
   const el = document.getElementById(id)
   if (!el) return
   el.focus({ preventScroll: true })
+  flash(el)
   const needle = term.toLowerCase()
   const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -390,9 +393,7 @@ export function Chat({
       ? `${runningDelegations.length} 项委托后台执行中`
       : decisionDelegations.length > 0
         ? `${decisionDelegations.length} 项待你决定`
-        : unread > 0
-          ? `${unread} 条新结果`
-          : '持续在线 · 随时可交代'
+        : `${unread} 条新结果`
   // 时间线为空时放在欢迎区示例上方，否则放在最后一轮之后；了解你只在没有长期记忆时出现，复查只针对长期记忆，两张卡片不会同时出现
   const getToKnow = profile && (
     <>
@@ -415,6 +416,7 @@ export function Chat({
       <section className="chat">
         <div className="chat-utility-bar">
           <div className="chat-utility-inner">
+            {pulseTone !== 'idle' && (
             <button
               type="button"
               className={'quiet activity-pulse-pill tone-' + pulseTone}
@@ -440,6 +442,7 @@ export function Chat({
               <span className="pulse-dot" aria-hidden="true" />
               <span>{pulseLabel}</span>
             </button>
+            )}
 
             <div className="toolbar">
               <input

@@ -3,12 +3,15 @@ import { test, expect } from '@playwright/test'
 import { writeFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { once } from 'node:events'
-test('打开 Aide 时能确认本机服务在线', async ({ page }) => {
+test('本机服务连得上时页面不显示连接状态', async ({ page }) => {
   const server = await start()
   try {
     expect(new URL(server.address).hostname).toBe('127.0.0.1')
+    const checked = page.waitForResponse((r) => r.url().endsWith('/api/status') && r.ok())
     await page.goto(server.address)
-    await expect(page.getByRole('status')).toHaveText('服务在线')
+    await checked
+    await expect(page.locator('.service-status-wrap')).toBeEmpty()
+    await expect(page.getByText('服务在线')).toHaveCount(0)
   } finally {
     await server.stop()
   }
@@ -18,13 +21,14 @@ test('停服后原页面提示断线，重启后可立即重查', async ({ page 
   let server = await start()
   try {
     await page.goto(server.address)
-    const status = page.getByRole('status')
-    await expect(status).toHaveText('服务在线')
+    const status = page.locator('.service-status-wrap')
+    await expect(page.getByLabel('密码').first()).toBeVisible()
+    await expect(status).toBeEmpty()
     await server.stop()
-    await expect(status).toHaveText('连接失败')
+    await expect(status).toContainText('连接失败')
     server = await start(new URL(server.address).port)
     await page.getByRole('button', { name: '重新连接' }).click()
-    await expect(status).toHaveText('服务在线')
+    await expect(status).toBeEmpty()
   } finally {
     await server.stop()
   }

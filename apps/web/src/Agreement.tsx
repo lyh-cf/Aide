@@ -8,6 +8,7 @@ import React, { useState } from 'react'
 import { Delegation, Delegations, DeletionImpact, describeCadence } from '@aide/contracts'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { formatTime } from './time.js'
+import { flash } from './locate.js'
 
 const base = '/api/private/delegations'
 type AgreementTerms = (typeof Delegation._output)['terms']
@@ -1093,6 +1094,7 @@ export function DelegationList({
                     const el = document.getElementById('delegation-' + item.id)
                     el?.focus({ preventScroll: true })
                     el?.scrollIntoView({ block: 'start' })
+                    if (el) flash(el)
                   }}
                 >
                   <span>{item.terms.goal}</span>

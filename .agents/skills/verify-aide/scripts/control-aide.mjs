@@ -541,6 +541,8 @@ async function driveAccountAndModel(page, meta) {
   await page.locator('.app-topbar h1', { hasText: '知微' }).waitFor()
   if ((await page.locator('.app-topbar').innerText()).includes('Aide')) throw new Error('Top bar still shows the product name Aide')
   if ((await page.title()) !== '知微 · 设置') throw new Error('Tab title is ' + (await page.title()))
+  // 服务连得上时顶栏不显示连接状态
+  if ((await page.locator('.app-topbar .service-status-wrap').innerText()).trim()) throw new Error('Topbar shows a connection status while connected')
 
   await page.getByRole('button', { name: 'DeepSeek', exact: true }).click()
   const presetVal = await page.getByLabel('服务地址').inputValue()
@@ -959,7 +961,16 @@ async function driveDelegationAndResearch(page, meta) {
     await (await page.request.get(meta.url + '/api/private/notifications')).json()
   ).unread
   if (unreadAfter !== 0) throw new Error(`Notifications still unread after 都看过了: ${unreadAfter}`)
-  if ((await pulse.innerText()).includes('条新结果')) throw new Error('Status pill still counts new results after 都看过了')
+  // 没有执行中、待决定或新结果时不显示状态胶囊
+  if (await pulse.count()) {
+    const left = (await pulse.innerText()).trim()
+    if (!/项委托后台执行中|项待你决定/.test(left)) throw new Error('Status pill still shown with nothing to report: ' + left)
+  }
+  // 点一轮里的文字（比如为了选中复制）不会给这一轮画描边
+  const clicked = page.getByRole('article').filter({ hasText: deliveryText }).first()
+  await clicked.locator('.answer-markdown').first().click()
+  const outline = await clicked.evaluate((el) => getComputedStyle(el).outlineStyle)
+  if (outline !== 'none') throw new Error('Clicked turn shows an outline: ' + outline)
 
   // 到了结束时间：计划经接口改为 2 秒后结束，变为已到期后通知一次「模拟简报 已结束」，「查看」跳到最后一次交付
   const expiring = await page.request.put(meta.url + '/api/private/schedules/' + brief.id, {

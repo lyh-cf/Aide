@@ -44,7 +44,7 @@
   scroll-margin-top: 11rem;
 }
 .delegations-page .agreement:focus {
-  outline: 2px solid var(--border-strong);
+  outline: none;
 }
 @media (min-width: 1000px) {
   .delegations-page.with-index {

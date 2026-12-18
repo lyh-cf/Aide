@@ -143,6 +143,10 @@ pre {
   gap: 0.5rem;
 }
 
+.service-status-wrap:empty {
+  display: none;
+}
+
 .service-pill {
   display: inline-flex;
   align-items: center;
@@ -159,10 +163,6 @@ pre {
   border-radius: 50%;
   background: #b98836;
   flex-shrink: 0;
-}
-
-.service-pill[data-state='success']::before {
-  background: #20805b;
 }
 
 .service-pill[data-state='error']::before {
@@ -732,8 +732,24 @@ textarea {
 }
 
 .chat-turn:focus {
+  outline: none;
+}
+
+.chat-turn:focus-visible,
+.morning-brief-card:focus-visible,
+.agreement:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
+}
+
+/* 跳转后的落点：底色闪一下再淡去 */
+@keyframes located {
+  from {
+    background-color: var(--surface-tint);
+  }
+}
+.located {
+  animation: located 1.6s ease-out;
 }
 
 .topic-divider {

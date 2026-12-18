@@ -109,7 +109,7 @@ test('回来简报列出离开期间的每一项交付：一句话概括、时�
 
     await brief.getByRole('button', { name: '都看过了' }).click()
     await expect(brief).toHaveCount(0)
-    await expect(page.getByRole('button', { name: '持续在线 · 随时可交代' })).toBeVisible()
+    await expect(page.locator('.activity-pulse-pill')).toHaveCount(0)
     await page.reload()
     await expect(page.getByRole('article').filter({ hasText: '简报第 2 期' })).toBeVisible()
     await expect(brief).toHaveCount(0)

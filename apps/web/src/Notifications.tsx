@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { NotificationOverview } from '@aide/contracts'
 import { formatTime } from './time.js'
+import { flash } from './locate.js'
 
 /** 待送达通知的说明，例如“免打扰中，1 条通知将在 明天 07:00 送达”。 */
 function heldNote(data: typeof NotificationOverview._output) {
@@ -223,6 +224,7 @@ export function Notifications() {
                           const el = document.getElementById(result.origin)
                           el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
                           el?.focus({ preventScroll: true })
+                          if (el) flash(el)
                         }, 100)
                       }}
                     >

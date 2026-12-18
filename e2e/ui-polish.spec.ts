@@ -77,3 +77,24 @@ test('英文浏览器里，每轮旁边的时间也是 24 小时制', async ({ b
     await context.close()
   }
 })
+
+test('没有执行中、待决定或新结果时对话页顶部不显示状态胶囊；点一轮对话里的文字选中时这一轮没有描边', async ({ page }) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await expect(page.getByLabel('搜索记录')).toBeVisible()
+    await expect(page.locator('.activity-pulse-pill')).toHaveCount(0)
+    await expect(page.getByText('持续在线')).toHaveCount(0)
+
+    await page.getByLabel('输入消息').fill(request)
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    const turn = page.getByRole('article').first()
+    await expect(turn.getByText('委托草稿')).toBeVisible({ timeout: 2000 })
+    // 鼠标点进来会让这一轮获得焦点（跳转定位要用），但不画描边；键盘焦点才描边
+    await turn.locator('.question').click()
+    expect(await turn.evaluate((el) => getComputedStyle(el).outlineStyle)).toBe('none')
+  } finally {
+    await server.stop()
+  }
+})

@@ -23,23 +23,22 @@ function App() {
     retry: false,
     refetchInterval: (q) => (q.state.status === 'error' ? false : 2000),
   })
+  // 连得上时不占位置；断开时才提示，并给出重新连接
   const statusBadge = (
-    <div className="service-status-wrap">
-      <p className="service-pill" role="status" data-state={query.status}>
-        {query.isError
-          ? '连接失败'
-          : query.isSuccess
-            ? '服务在线'
-            : '正在连接…'}
-      </p>
+    <div className="service-status-wrap" role="status">
       {query.isError && (
-        <button
-          type="button"
-          className="reconnect-btn"
-          onClick={() => void query.refetch()}
-        >
-          重新连接
-        </button>
+        <>
+          <p className="service-pill" data-state="error">
+            连接失败
+          </p>
+          <button
+            type="button"
+            className="reconnect-btn"
+            onClick={() => void query.refetch()}
+          >
+            重新连接
+          </button>
+        </>
       )}
     </div>
   )
