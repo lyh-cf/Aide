@@ -17,9 +17,9 @@ const statusLabel: Record<'active' | 'superseded' | 'forgotten', string> = {
   forgotten: '已遗忘',
 }
 
-export function Memories() {
-  const client = useQueryClient()
-  const data = useQuery({
+// 设置页和对话页共用这一份记忆列表，任一处保存后刷新同一个查询
+export function useAllMemories() {
+  return useQuery({
     queryKey: ['memories-all'],
     gcTime: 0,
     queryFn: async () =>
@@ -27,6 +27,11 @@ export function Memories() {
         await (await fetch('/api/private/memories/all')).json(),
       ),
   })
+}
+
+export function Memories() {
+  const client = useQueryClient()
+  const data = useAllMemories()
   const delegations = useQuery({
     queryKey: ['delegations'],
     gcTime: 0,

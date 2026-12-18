@@ -13,6 +13,7 @@ import {
   Turn,
 } from '@aide/contracts'
 import { formatTime } from './time.js'
+import { GetToKnow } from './GetToKnow.js'
 
 type HistoryRef = typeof HistoryReference._output
 
@@ -398,6 +399,8 @@ export function Chat({
         : deliveredDelegations.length > 0
           ? `${deliveredDelegations.length} 项已就绪可验收`
           : '持续在线 · 随时可交代'
+  // 时间线为空时放在欢迎区示例上方，否则放在最后一轮之后
+  const getToKnow = profile && <GetToKnow profile={profile} reveal={!origin} />
 
   return (
     <div className="chat-workspace">
@@ -687,6 +690,7 @@ export function Chat({
                     </span>
                   </div>
                 </div>
+                {getToKnow}
                 <div className="starter-cards-grid">
                   {STARTER_PROMPTS.map((item) => (
                     <button
@@ -933,6 +937,7 @@ export function Chat({
                 )}
               </article>
             ))}
+            {!!data?.length && getToKnow}
           </div>
         </div>
 

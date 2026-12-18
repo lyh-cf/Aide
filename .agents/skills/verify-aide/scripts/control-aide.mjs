@@ -833,6 +833,34 @@ async function driveMaterialsAndMemory(page, meta) {
   await v1.getByText(/已撤权/).waitFor()
   await card.getByText(/当前版本 v4 · 允许模型处理 · 可用/).waitFor()
 
+  // 还没有长期记忆时，对话里的「了解你」卡片一次问一个问题：答第 1 题、跳过第 2 题、答第 3 题
+  await page.getByRole('button', { name: '助手', exact: true }).click()
+  const intro = page.getByRole('region', { name: '了解你' })
+  const start = intro.getByRole('button', { name: '开始' })
+  await assertInViewport(start, viewport, 'get-to-know start')
+  await start.click()
+  await intro.getByRole('textbox').fill('做 TypeScript 后端，业余写 Agent')
+  await intro.getByRole('button', { name: '保存并继续' }).click()
+  await intro.getByText('已记住「我平时主要做：做 TypeScript 后端，业余写 Agent」').waitFor()
+  await intro.getByRole('button', { name: '跳过' }).click()
+  await intro.getByRole('textbox').fill('先给结论，再给理由')
+  await intro.getByRole('button', { name: '保存并继续' }).click()
+  const introDone = intro.getByRole('status').filter({ hasText: '已记住 1 条，回答要求已更新' })
+  await assertInViewport(introDone, viewport, 'get-to-know done')
+  await intro.getByRole('button', { name: '好的' }).click()
+  await intro.waitFor({ state: 'detached' })
+  // 第二视角：重载后卡片不再出现，设置里有这条长期记忆，回答要求末尾是第 3 题的答案
+  await page.reload()
+  await page.getByLabel('输入消息').waitFor()
+  if ((await page.getByRole('region', { name: '了解你' }).count()) !== 0) {
+    throw new Error('Get-to-know card reappeared after reload')
+  }
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('region', { name: '记忆 我平时主要做：做 TypeScript 后端，业余写 Agent' }).waitFor()
+  if (!(await page.getByLabel('回答要求').inputValue()).endsWith('先给结论，再给理由')) {
+    throw new Error('Get-to-know answer was not appended to 回答要求')
+  }
+
   // Scoped memory lifecycle
   await page.getByLabel('记忆内容').fill('只关注上海自托管 Agent 岗位')
   await page.getByRole('button', { name: '记住', exact: true }).click()
@@ -874,6 +902,7 @@ async function driveMaterialsAndMemory(page, meta) {
     feature: 'materials-and-memory',
     materialVersionsCreated: 4,
     materialV1Revoked: true,
+    getToKnowSavedMemoryAndInstructions: true,
     memoryCorrectedForgottenAndScopeDeleted: true,
     horizontalOverflowPx: overflow,
   }
