@@ -17,6 +17,7 @@ import {
 } from '@aide/contracts'
 import { formatTime } from './time.js'
 import { GetToKnow } from './GetToKnow.js'
+import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
 import { scopeLabel, useAllMemories } from './Memories.js'
 
@@ -387,8 +388,13 @@ export function Chat({
         : deliveredDelegations.length > 0
           ? `${deliveredDelegations.length} 项已就绪可验收`
           : '持续在线 · 随时可交代'
-  // 时间线为空时放在欢迎区示例上方，否则放在最后一轮之后
-  const getToKnow = profile && <GetToKnow profile={profile} reveal={!origin} />
+  // 时间线为空时放在欢迎区示例上方，否则放在最后一轮之后；了解你只在没有长期记忆时出现，复查只针对长期记忆，两张卡片不会同时出现
+  const getToKnow = profile && (
+    <>
+      <GetToKnow profile={profile} reveal={!origin} />
+      <MemoryReview profile={profile} reveal={!origin} />
+    </>
+  )
 
   return (
     <div className="chat-workspace">

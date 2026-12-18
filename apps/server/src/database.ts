@@ -521,7 +521,12 @@ export function openDatabase(home: string): Database.Database {
       CREATE INDEX task_runs_turn ON task_runs(turn);
       PRAGMA user_version=35;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 35)
+    if (db.pragma('user_version', { simple: true }) === 35)
+      db.exec(`
+      ALTER TABLE memories ADD COLUMN reviewAt INTEGER;
+      PRAGMA user_version=36;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 36)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

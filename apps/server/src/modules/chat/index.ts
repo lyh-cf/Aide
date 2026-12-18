@@ -378,6 +378,7 @@ const RememberArgs = z.object({
   quote: z.string().trim().min(1).max(4000),
   scope: z.enum(['global', 'exchange']),
   replaces: z.uuid().nullish(),
+  review_days: z.number().int().min(7).max(180).nullish(),
 })
 
 const ForgetArgs = z.object({ id: z.string().uuid() })
@@ -554,6 +555,8 @@ export function openChat(
     if (!config) throw Error('模型未配置')
     const profile = getProfile?.() ?? null
     const recalled = memory && memoryScope ? memory.contextForModel(memoryScope).memories : []
+    const now = Date.now()
+    const day = (ms: number) => new Date(ms).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
     const activity: ActivityItem[] = []
     // 只有后台执行使用 task 限额
     const background = limits === LIMITS.task
@@ -567,10 +570,13 @@ export function openChat(
         instructions: profile?.instructions?.trim() || '',
         memories: recalled.map(
           (item) =>
-            `id=${item.id}｜${item.scope === 'global' ? '长期' : item.scope === 'delegation' ? '委托' : '当前交流'}｜记于 ${new Date(item.validFrom).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })}｜${item.text}`,
+            `id=${item.id}｜${item.scope === 'global' ? '长期' : item.scope === 'delegation' ? '委托' : '当前交流'}｜记于 ${day(item.validFrom)}｜${item.text}` +
+            (item.reviewAt !== null && item.reviewAt <= now
+              ? `｜可能已过时（${day(item.reviewAt)} 起该复查），用户还没确认是否仍然成立；用到时说明这一点或先问用户`
+              : ''),
         ),
         tools: tools.map((tool) => tool.name),
-        now: Date.now(),
+        now,
         background,
       }),
       history,
@@ -927,8 +933,9 @@ export function openChat(
           properties: {
             text: { type: 'string', description: '要记住的内容，一句话' },
             quote: { type: 'string', description: '逐字摘自用户本轮原话' },
-            scope: { type: 'string', enum: ['global', 'exchange'], description: '关于用户本人、之后仍然成立的事实或偏好（住在哪、喜欢什么、长期约束）用 global；只针对眼前这件事（这次的岗位、这份文档）用 exchange' },
+            scope: { type: 'string', enum: ['global', 'exchange'], description: '关于用户本人的事实或偏好用 global，包括住在哪、喜欢什么、长期约束，也包括只在一段时间内成立、要填 review_days 的事；只针对眼前这件事（这次的岗位、这份文档）用 exchange' },
             replaces: { type: 'string', description: '用户更正或更新某条已有记忆（例如搬家、偏好变了）时，填那条记忆的 id；旧记忆标为已取代并保留历史。已有记忆意思相同就不要再记' },
+            review_days: { type: 'integer', minimum: 7, maximum: 180, description: '只在一段时间内成立的事（眼下的关注点、这个月的计划、暂时的处境）填多少天后该问用户是否仍然成立，scope 用 global；稳定的事实（职业、家人、长期偏好）不要填' },
           },
           required: ['text', 'quote', 'scope'],
         },
@@ -945,6 +952,8 @@ export function openChat(
             if (saved?.status === 'stored')
               return `已记住（长期）：${saved.text}。这是回答下方那条建议，已标为记住。用户可在「设置 → 个人记忆」查看、纠正或删除。`
           }
+          if (parsed.data.review_days && parsed.data.scope !== 'global')
+            return '没有记住：只有 scope 为 global 的长期记忆才会到期复查。关于用户本人、只在一段时间内成立的事，用 global 并保留 review_days 重新调用。'
           const replaced = parsed.data.replaces ? store.list().find((m) => m.id === parsed.data.replaces) : undefined
           const result = store.consider({
             text: parsed.data.text,
@@ -954,9 +963,13 @@ export function openChat(
             scope: parsed.data.scope,
             ...(parsed.data.scope === 'exchange' ? { exchange: turn } : {}),
             ...(parsed.data.replaces ? { supersedes: parsed.data.replaces } : {}),
+            ...(parsed.data.review_days ? { reviewDays: parsed.data.review_days } : {}),
           })
-          if (result.status === 'stored')
-            return `已记住（${result.memory!.scope === 'global' ? '长期' : '仅当前交流'}）：${result.memory!.text}。${replaced ? `原来的「${replaced.text}」已被取代，历史中保留。` : ''}用户可在「设置 → 个人记忆」查看、纠正或删除。`
+          if (result.status === 'stored') {
+            const saved = result.memory!
+            const review = saved.reviewAt === null ? '' : `${Math.round((saved.reviewAt - saved.validFrom) / 86_400_000)} 天后会问用户是否仍然成立。`
+            return `已记住（${saved.scope === 'global' ? '长期' : '仅当前交流'}）：${saved.text}。${review}${replaced ? `原来的「${replaced.text}」已被取代，历史中保留。` : ''}用户可在「设置 → 个人记忆」查看、纠正或删除。`
+          }
           if (result.status === 'clarify') return `暂未记住：${result.reason}。请向用户确认后再调用。`
           return `没有记住：${result.reason}。`
         },

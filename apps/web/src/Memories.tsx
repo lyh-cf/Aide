@@ -6,7 +6,7 @@ import {
   Memories as MemoriesSchema,
   Timeline,
 } from '@aide/contracts'
-import { formatTime } from './time.js'
+import { formatDate, formatTime } from './time.js'
 
 export const scopeLabel = (scope: 'exchange' | 'delegation' | 'global') =>
   scope === 'global' ? '长期' : scope === 'delegation' ? '委托' : '交流'
@@ -132,6 +132,12 @@ export function Memories() {
           {item.validUntil
             ? ' 至 ' + formatTime(item.validUntil)
             : ''}
+          {item.status === 'active' && item.reviewAt !== null && (
+            <>
+              {' · 复查：' + formatDate(item.reviewAt)}
+              {item.reviewAt <= Date.now() && ' · 该复查了'}
+            </>
+          )}
         </small>
       </div>
       <h3>{item.text}</h3>

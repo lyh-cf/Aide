@@ -18,7 +18,11 @@ type MemoryInputValue = {
   validUntil?: number
   materialVersion?: string
   supersedes?: string
+  reviewDays?: number
 }
+const DAY = 86_400_000
+// 用户确认或更正一条需要复查的记忆后，隔多少天再问
+const REVIEW_DAYS = 30
 const record =(row: any) => MemoryRecord.parse({ ...row, materialVersion: row.materialVersion ?? null })
 const fingerprint = (text: string) =>
   createHash('sha256').update(text.trim().toLowerCase()).digest('hex')
@@ -211,14 +215,23 @@ export function openMemory(
     const now = Date.now()
     const id = randomUUID()
     const stored = db.transaction(() => {
+      const old = input.supersedes ? from(input.supersedes) : null
       if (input.supersedes) {
-        const old = from(input.supersedes)
         if (!old || old.status !== 'active') return false
         db.prepare("UPDATE memories SET status='superseded',validUntil=? WHERE id=?").run(now, old.id)
         suppress(old.text, 'superseded', now)
       }
+      // 复查只针对长期记忆；没给天数时，取代一条需要复查的记忆也要复查
+      const reviewAt =
+        scope !== 'global'
+          ? null
+          : input.reviewDays
+            ? now + input.reviewDays * DAY
+            : old?.reviewAt
+              ? now + REVIEW_DAYS * DAY
+              : null
       db.prepare(
-        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,sourceTurn,status,supersedes,validFrom,validUntil,materialVersion,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,sourceTurn,status,supersedes,validFrom,validUntil,materialVersion,reviewAt,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       ).run(
         id,
         scope,
@@ -232,6 +245,7 @@ export function openMemory(
         now,
         input.validUntil ?? null,
         input.materialVersion ?? null,
+        reviewAt,
         now,
       )
       return true
@@ -259,7 +273,7 @@ export function openMemory(
       suppress(old.text, 'superseded', now)
       const next = randomUUID()
       db.prepare(
-        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,status,supersedes,validFrom,validUntil,materialVersion,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,status,supersedes,validFrom,validUntil,materialVersion,reviewAt,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
       ).run(
         next,
         old.scope,
@@ -272,10 +286,18 @@ export function openMemory(
         now,
         null,
         old.materialVersion,
+        old.reviewAt === null ? null : now + REVIEW_DAYS * DAY,
         now,
       )
       return from(next)
     }).immediate()
+  }
+  // 用户确认一条需要复查的记忆仍然成立，过一段时间再问
+  function review(id: string) {
+    const item = from(id)
+    if (!item || item.status !== 'active' || item.reviewAt === null) return null
+    db.prepare("UPDATE memories SET reviewAt=? WHERE id=? AND status='active'").run(Date.now() + REVIEW_DAYS * DAY, id)
+    return from(id)
   }
   function forget(id: string) {
     return db.transaction(() => {
@@ -409,6 +431,7 @@ export function openMemory(
     consider,
     suppressed,
     supersede,
+    review,
     forget,
     impact,
     remove,

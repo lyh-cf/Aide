@@ -7,9 +7,9 @@ type Question = {
   key: string
   question: string
   placeholder: string
-} & ({ target: 'memory'; prefix: string } | { target: 'instructions' })
+} & ({ target: 'memory'; prefix: string; reviewDays?: number } | { target: 'instructions' })
 
-// 每个问题的答案去向：记为长期记忆（带前缀），或追加到回答要求
+// 每个问题的答案去向：记为长期记忆（带前缀，只在一段时间内成立的带复查天数），或追加到回答要求
 const QUESTIONS: readonly Question[] = [
   {
     key: 'work',
@@ -24,6 +24,7 @@ const QUESTIONS: readonly Question[] = [
     placeholder: '例如：准备下个月的面试',
     target: 'memory',
     prefix: '我最近最关心：',
+    reviewDays: 30,
   },
   {
     key: 'style',
@@ -114,11 +115,11 @@ export function GetToKnow({
     setPhase({ kind: 'done', tally })
   }
 
-  async function remember(text: string, quote: string) {
+  async function remember(text: string, quote: string, reviewDays?: number) {
     const response = await fetch('/api/private/memories/consider', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, quote, source: 'user', scope: 'global' }),
+      body: JSON.stringify({ text, quote, source: 'user', scope: 'global', reviewDays }),
     }).catch(() => null)
     const result = response?.ok
       ? MemoryConsiderResult.parse(await response.json())
@@ -156,7 +157,7 @@ export function GetToKnow({
     setError('')
     const problem =
       question.target === 'memory'
-        ? await remember(question.prefix + text, text)
+        ? await remember(question.prefix + text, text, question.reviewDays)
         : await instruct(text)
     setBusy(false)
     if (problem) return setError(problem)

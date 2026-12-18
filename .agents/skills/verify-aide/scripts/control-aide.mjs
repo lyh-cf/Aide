@@ -970,7 +970,7 @@ async function driveMaterialsAndMemory(page, meta) {
   await v1.getByText(/已撤权/).waitFor()
   await card.getByText(/当前版本 v4 · 允许模型处理 · 可用/).waitFor()
 
-  // 还没有长期记忆时，对话里的「了解你」卡片一次问一个问题：答第 1 题、跳过第 2 题、答第 3 题
+  // 还没有长期记忆时，对话里的「了解你」卡片一次问一个问题：三题都答，第 2 题的“最近最关心”30 天后复查
   await page.getByRole('button', { name: '助手', exact: true }).click()
   const intro = page.getByRole('region', { name: '了解你' })
   const start = intro.getByRole('button', { name: '开始' })
@@ -979,10 +979,12 @@ async function driveMaterialsAndMemory(page, meta) {
   await intro.getByRole('textbox').fill('做 TypeScript 后端，业余写 Agent')
   await intro.getByRole('button', { name: '保存并继续' }).click()
   await intro.getByText('已记住「我平时主要做：做 TypeScript 后端，业余写 Agent」').waitFor()
-  await intro.getByRole('button', { name: '跳过' }).click()
+  await intro.getByRole('textbox').fill('下个月的面试')
+  await intro.getByRole('button', { name: '保存并继续' }).click()
+  await intro.getByText('已记住「我最近最关心：下个月的面试」').waitFor()
   await intro.getByRole('textbox').fill('先给结论，再给理由')
   await intro.getByRole('button', { name: '保存并继续' }).click()
-  const introDone = intro.getByRole('status').filter({ hasText: '已记住 1 条，回答要求已更新' })
+  const introDone = intro.getByRole('status').filter({ hasText: '已记住 2 条，回答要求已更新' })
   await assertInViewport(introDone, viewport, 'get-to-know done')
   await intro.getByRole('button', { name: '好的' }).click()
   await intro.waitFor({ state: 'detached' })
@@ -993,9 +995,22 @@ async function driveMaterialsAndMemory(page, meta) {
     throw new Error('Get-to-know card reappeared after reload')
   }
   await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByRole('region', { name: '记忆 我平时主要做：做 TypeScript 后端，业余写 Agent' }).waitFor()
+  const workCard = page.getByRole('region', { name: '记忆 我平时主要做：做 TypeScript 后端，业余写 Agent' })
+  await workCard.waitFor()
   if (!(await page.getByLabel('回答要求').inputValue()).endsWith('先给结论，再给理由')) {
     throw new Error('Get-to-know answer was not appended to 回答要求')
+  }
+  // 复查日期：“最近最关心”是 30 天后，“平时主要做”没有；到期后的核对卡片要等 30 天，脚本走不到
+  const reviewOn = new Date(Date.now() + 30 * 86_400_000).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+  const focusCard = page.getByRole('region', { name: '记忆 我最近最关心：下个月的面试' })
+  await focusCard.scrollIntoViewIfNeeded()
+  const focusReview = focusCard.getByText('复查：' + reviewOn)
+  await assertInViewport(focusReview, viewport, 'focus memory review date')
+  if ((await workCard.innerText()).includes('复查')) {
+    throw new Error('Stable get-to-know memory got a review date')
+  }
+  if ((await page.getByText('该复查了').count()) !== 0) {
+    throw new Error('A fresh memory is already marked due')
   }
 
   // 回答下方列出用到的记忆：展开后在视口内，标注不进正文；当场「忘掉」后显示已忘掉，设置里也是已遗忘
@@ -1070,6 +1085,7 @@ async function driveMaterialsAndMemory(page, meta) {
     materialVersionsCreated: 4,
     materialV1Revoked: true,
     getToKnowSavedMemoryAndInstructions: true,
+    focusMemoryReviewIn30Days: true,
     usedMemoryShownAndForgottenUnderAnswer: true,
     memoryCorrectedForgottenAndScopeDeleted: true,
     horizontalOverflowPx: overflow,

@@ -715,6 +715,8 @@ export const MemoryInput = z.object({
   materialVersion: z.uuid().optional(),
   // 用户更正已有记忆时，被取代的那条记忆
   supersedes: z.uuid().optional(),
+  // 只在一段时间内成立的长期记忆，记下多少天后问用户是否仍然成立
+  reviewDays: z.number().int().min(7).max(180).optional(),
 })
 export const MemoryRecord = z.object({
   id: z.uuid(),
@@ -729,6 +731,8 @@ export const MemoryRecord = z.object({
   validFrom: z.number().int(),
   validUntil: z.number().int().nullable(),
   materialVersion: z.string().nullable(),
+  // 到这个时间后，对话页会问用户这条是否仍然成立
+  reviewAt: z.number().int().nullable(),
   created: z.number().int(),
 })
 export const Memories = MemoryRecord.array()

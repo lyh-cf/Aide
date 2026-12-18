@@ -62,6 +62,7 @@ npm run build
 - 联网搜索 `#settings-search`：`"Tavily 搜索密钥"`、`button "保存搜索密钥"`。
 - 助手页：`searchbox "搜索记录"`、`textbox "输入消息"`（`Enter` 发送、`Shift+Enter` 换行）、隐藏的 `checkbox "启用历史提问"`（页面文字「引用」）与 `checkbox "临时交流（禁止写入记忆）"`（页面文字「无痕」）、`button "发送"`。
 - 对话页「了解你」卡片：`region "了解你"`，内含 `button "开始"`、`"以后再说"`、`"保存并继续"`、`"跳过"`、`"好的"`。
+- 对话页「核对一条记忆」卡片（只在有到期的长期记忆时出现）：`region "核对一条记忆"`，内含 `button "还是这样"`、`"有变化"`（`aria-expanded`）、`"不再适用"`，展开后 `textbox "现在的情况"`、`button "保存"`（用 `exact: true`）；操作结果在卡片里的 `status`。设置页记忆卡片说明行里的「复查：YYYY/MM/DD」「该复查了」。
 - 回答下方用到的记忆：每轮 `article` 里的 `group "用到的记忆"`（摘要「参考了 N 条记忆」），每条记忆是 `listitem`，内含 `button "更正"`（用 `exact: true`）、`"忘掉"`，更正时 `textbox "更正后的内容"`、`button "保存更正"`、`"取消更正"`。
 - 后台交付的评价：周期委托交付那一轮 `article` 里的 `group "评价这次交付"`，内含 `button "有用"`、`"没用"`（用 `exact: true`，选中时 `aria-pressed=true`），选了之后有 `textbox "补一句说明"`、`button "保存说明"` 和文字「下次执行会参考：…」。
 - 回来简报：对话页顶部 `region "委托进展简报"`，标题「你不在时」；每条未读通知是一个 `listitem`，内含 `button "查看"`（在条目内定位）；`button "都看过了"`；等你决定时有 `button "前往处理待办 →"`。

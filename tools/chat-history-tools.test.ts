@@ -549,6 +549,59 @@ test('系统提示中的每条记忆带记下的日期，模型能据此换算�
   }
 })
 
+test('到了复查时间的记忆仍在系统提示里，后面标明可能已过时、从哪天起该复查；没到期和没有复查时间的不标', async () => {
+  const app = await fixture(() => [{ answer: () => '好的' }])
+  try {
+    const remember = (text: string, reviewDays?: number) =>
+      app.memory.consider({ text, quote: text, source: 'user', scope: 'global', ...(reviewDays ? { reviewDays } : {}) }).memory!.id
+    const due = remember('我最近最关心：年后跳槽', 30)
+    const later = remember('我这个月在准备面试', 30)
+    const stable = remember('我是后端 Java 工程师')
+    app.db.prepare('UPDATE memories SET reviewAt=? WHERE id=?').run(Date.UTC(2026, 10, 2, 4), due)
+    await app.say('这周末我该怎么安排学习？')
+    const lines = String(app.requests.at(-1)!.messages[0]!.content).split('\n')
+    const line = (id: string) => lines.find((l) => l.includes(`id=${id}`)) ?? ''
+    expect(line(due)).toMatch(/｜我最近最关心：年后跳槽｜可能已过时（2026-11-02 起该复查）/)
+    expect(line(later)).toMatch(/｜我这个月在准备面试$/)
+    expect(line(stable)).toMatch(/｜我是后端 Java 工程师$/)
+  } finally {
+    app.close()
+  }
+})
+
+test('对话里记住只在一段时间内成立的事时，模型给出的复查天数写进记忆；天数超出 7 到 180 时不写入', async () => {
+  const app = await fixture((q) =>
+    q.includes('准备面试')
+      ? [{ tool: 'remember', args: { text: '我这个月在准备面试', quote: '我这个月在准备面试', scope: 'global', review_days: 30 } }, { answer: (r) => r[0]! }]
+      : q.includes('一直')
+        ? [{ tool: 'remember', args: { text: '我一直写 Java', quote: '我一直写 Java', scope: 'global', review_days: 3 } }, { answer: (r) => r[0]! }]
+        : q.includes('LangGraph')
+          ? [{ tool: 'remember', args: { text: '我最近在学 LangGraph', quote: '我最近在学 LangGraph', scope: 'exchange', review_days: 30 } }, { answer: (r) => r[0]! }]
+          : [{ tool: 'remember', args: { text: '我是后端 Java 工程师', quote: '我是后端 Java 工程师', scope: 'global' } }, { answer: (r) => r[0]! }],
+  )
+  try {
+    const before = Date.now()
+    const temporary = await app.say('记住：我这个月在准备面试')
+    expect(temporary.answer).toContain('已记住')
+    expect(temporary.answer).toContain('30 天后')
+    const stable = await app.say('记住：我是后端 Java 工程师')
+    expect(stable.answer).toContain('已记住')
+    expect((await app.say('记住：我一直写 Java')).answer).toContain('review_days')
+    // 只用于当前交流的记忆不复查，带了天数就不写入，免得模型告诉用户之后会再问
+    const exchange = await app.say('记住：我最近在学 LangGraph')
+    expect(exchange.answer).toContain('没有记住')
+    expect(exchange.answer).toContain('global')
+    const all = app.memory.list()
+    expect(all.map((m) => m.text).sort()).toEqual(['我是后端 Java 工程师', '我这个月在准备面试'])
+    const interview = all.find((m) => m.text === '我这个月在准备面试')!
+    expect(interview.reviewAt! - interview.validFrom).toBe(30 * 86_400_000)
+    expect(interview.validFrom).toBeGreaterThanOrEqual(before)
+    expect(all.find((m) => m.text === '我是后端 Java 工程师')!.reviewAt).toBeNull()
+  } finally {
+    app.close()
+  }
+})
+
 test('对话中更正已有记忆：remember 带 replaces 时旧记忆标为已取代并保留历史，新记忆记下来源；目标无效或原话不符时不写入', async () => {
   let oldId = ''
   const app = await fixture((q) =>

@@ -15,3 +15,8 @@ export function formatTime(ms: number | null | undefined, timeZone?: string): st
     return timeZone ? formatTime(ms) : '时间无效'
   }
 }
+
+/** 只显示日期，例如 2026/12/18。 */
+export function formatDate(ms: number): string {
+  return new Date(ms).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+}
