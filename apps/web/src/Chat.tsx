@@ -381,11 +381,15 @@ export function Chat({
     setAwayShown(far)
     if (!far) setUnseen((ids) => (ids.length ? [] : ids))
   }
-  // 内容或对话区的尺寸一变就重新判断，后出现的卡片、流式写出的回答都算在内
+  // 内容的尺寸一变就重新判断，后出现的卡片、流式写出的回答都算在内；
+  // 只是对话区本身变矮（上方出现简报、输入框长高）不是用户翻走，原本在底部的仍算在底部，也不移动位置
   useEffect(() => {
     const el = thread.current
     if (!el) return
-    const observer = new ResizeObserver(() => measureAway())
+    const observer = new ResizeObserver((entries) => {
+      if (!away.current && entries.every((entry) => entry.target === el)) return
+      measureAway()
+    })
     observer.observe(el)
     const timeline = el.querySelector('.chat-timeline')
     if (timeline) observer.observe(timeline)

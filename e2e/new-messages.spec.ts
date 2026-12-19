@@ -105,9 +105,24 @@ test('往上翻看时后台交付不把页面拉走，底部提示有新消息�
     await pill.click()
     await expect(first).toBeInViewport()
     await expect(page.getByRole('button', { name: /条新消息/ })).toHaveCount(0)
+    // 等跳转的平滑滚动停下来（连续两次读到同一位置），否则它会在下面滚到底之后又把页面带回交付处
+    await expect
+      .poll(async () => {
+        const before = await scroller.evaluate((el) => el.scrollTop)
+        await page.waitForTimeout(150)
+        return before === (await scroller.evaluate((el) => el.scrollTop))
+      })
+      .toBe(true)
     // 交付下面还可能有别的内容，跳过去之后不一定在底部；滚到底，「回到最新」消失
     await scroller.evaluate((el) => (el.scrollTop = el.scrollHeight))
     await expect(backToLatest).toHaveCount(0)
+
+    // 停在底部时对话区变矮（上方出现「你不在时」简报就会这样）不算翻走，仍贴着底部
+    await scroller.evaluate((el) => (el.style.flex = '0 0 ' + (el.clientHeight - 170) + 'px'))
+    // 等两帧，让尺寸变化的回调先跑完，再断言按钮没出现
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))
+    await expect(backToLatest).toHaveCount(0)
+    await scroller.evaluate((el) => (el.style.flex = ''))
 
     await app.runSoon()
     const second = page.locator('.chat-turn').filter({ hasText: '简报第 2 期' })
