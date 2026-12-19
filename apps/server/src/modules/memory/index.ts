@@ -377,35 +377,29 @@ export function openMemory(
       .all(at, at, input.delegation ?? '', input.exchange ?? '') as any[]
     return { at, memories: rows.map(record) }
   }
-  function contextForModel(input: {
-    delegation?: string
-    exchange?: string
-    at?: number
-  } = {}) {
+  type ModelScope = { delegation?: string; exchange?: string; at?: number }
+
+  function* modelCandidates(input: ModelScope) {
     const at = input.at ?? Date.now()
     const rows = db
       .prepare(
-        `SELECT * FROM memories
-         WHERE status='active' AND validFrom<=? AND (validUntil IS NULL OR validUntil>?)
-           AND (scope='global' OR (scope='delegation' AND scopeRef=?) OR (scope='exchange' AND scopeRef=?))
-         ORDER BY CASE scope WHEN 'exchange' THEN 0 WHEN 'delegation' THEN 1 ELSE 2 END, created DESC`,
+        `SELECT m.* FROM memories m
+         WHERE m.status='active' AND m.validFrom<=? AND (m.validUntil IS NULL OR m.validUntil>?)
+           AND (m.scope='global' OR (m.scope='delegation' AND m.scopeRef=?) OR (m.scope='exchange' AND m.scopeRef=?))
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.id=m.sourceTurn AND t.memoryDisabled=1)
+         ORDER BY CASE m.scope WHEN 'exchange' THEN 0 WHEN 'delegation' THEN 1 ELSE 2 END, m.created DESC, m.rowid DESC`,
       )
-      .all(at, at, input.delegation ?? '', input.exchange ?? '') as any[]
-    const memories = rows
-      .map(record)
-      .filter((item) => {
-        if (item.sourceTurn) {
-          const disabled = db
-            .prepare('SELECT memoryDisabled FROM turns WHERE id=?')
-            .pluck()
-            .get(item.sourceTurn)
-          if (disabled === 1) return false
-        }
-        if (item.materialVersion && materialAvailable && !materialAvailable(item.materialVersion))
-          return false
-        return true
-      })
-    return { at, memories }
+      .iterate(at, at, input.delegation ?? null, input.exchange ?? null)
+    for (const row of rows) {
+      const item = record(row)
+      if (item.materialVersion && materialAvailable && !materialAvailable(item.materialVersion)) continue
+      yield item
+    }
+  }
+
+  function contextForModel(input: ModelScope = {}) {
+    const at = input.at ?? Date.now()
+    return { at, memories: [...modelCandidates({ ...input, at })] }
   }
   function history(
     input: { delegation?: string; exchange?: string; at?: number } = {},
@@ -462,6 +456,7 @@ export function openMemory(
     impact,
     remove,
     resolve,
+    modelCandidates,
     contextForModel,
     history,
     rebuild,

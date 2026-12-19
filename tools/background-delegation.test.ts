@@ -272,6 +272,35 @@ test('后台执行使用用户的长期记忆与本委托的记忆，不带某�
   }
 })
 
+test('后台记忆超出预算时优先保留本委托约束和与交付物直接相关的长期偏好', async () => {
+  const app = await fixture(() => [{ answer: () => '已按约定交付。' }])
+  try {
+    const created = app.delegations.createScheduled(
+      app.origin('每天安排出行'), terms('每日安排', '规划骑行线路'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    const remember = (text: string, delegation?: string) => app.memory.consider({
+      source: 'user', text, quote: text, scope: delegation ? 'delegation' : 'global', delegation,
+    }).memory!
+    const scoped = remember('必须避开隧道', created.id)
+    const relevant = remember('我骑行时倾向沿江绿道')
+    const other = remember('骑行时避开旧城区', randomUUID())
+    for (let i = 0; i < 12; i++) remember(`第${i}项每日安排${'园艺'.repeat(465)}`)
+    app.clock.now = created.nextRun + 1000
+    await app.scheduler.tick()
+    const system = String(app.model.requests[0]!.messages[0]!.content)
+    const list = system.split('\n').filter((line) => line.startsWith('- id=')).join('\n')
+    expect(list.length).toBeLessThanOrEqual(4096)
+    expect(list).toContain(scoped.id)
+    expect(list).toContain(relevant.id)
+    expect(list).not.toContain(other.id)
+    expect(system).not.toContain('⟦记忆')
+  } finally {
+    app.close()
+  }
+})
+
 test('用户在设置里写的回答要求进入对话与后台执行的系统提示，并说明本轮要求与委托约定优先；没写时不出现这一节', async () => {
   const app = await fixture(() => [{ answer: () => '好的。' }])
   try {

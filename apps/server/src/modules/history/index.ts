@@ -7,6 +7,7 @@ import {
   HistoryResult,
   type HistoryReference,
 } from '@aide/contracts'
+import { keywordFeatures } from '../../keywords.js'
 import type { DelegationService } from '../delegation/index.js'
 import type { MaterialService } from '../materials/index.js'
 import type { MemoryService } from '../memory/index.js'
@@ -71,20 +72,6 @@ const fieldPatterns: [keyof Terms, RegExp][] = [
   ['acceptance', /验收/],
   ['stop', /终止|停止|结束/],
 ]
-
-function keywordFeatures(text: string) {
-  const lower = text.toLowerCase()
-  const features = new Set<string>()
-  for (const word of lower.match(/[a-z0-9]+/g) ?? [])
-    if (word.length >= 2) features.add(word)
-  for (const run of lower.match(/[\u4e00-\u9fff]+/g) ?? []) {
-    if (run.length === 1) features.add(run)
-    else
-      for (let index = 0; index < run.length - 1; index++)
-        features.add(run.slice(index, index + 2))
-  }
-  return features
-}
 
 const scopeNames = { global: '长期', delegation: '委托', exchange: '当前交流' } as const
 const turnKindNames: Record<string, string> = { chat: '对话', task: '后台交付', proposal: '委托草稿', clarify: '澄清' }

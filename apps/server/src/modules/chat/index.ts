@@ -9,6 +9,7 @@ import type { SearchService } from '../search/index.js'
 import { converse, describeModelFailure, type ConverseTool } from '../../adapters/pi/index.js'
 import type { Observer, RunTrace } from '../../adapters/langfuse/index.js'
 import { htmlToText } from './page.js'
+import { memoryContext } from './memory-context.js'
 import { nextRunFor } from '../scheduler/index.js'
 
 type ActivityItem = {
@@ -295,7 +296,7 @@ function systemPrompt(input: {
   name: string
   nickname: string
   instructions: string
-  memories: string[]
+  memories: ReturnType<typeof memoryContext>
   tools: string[]
   now: number
   background: boolean
@@ -357,9 +358,10 @@ function systemPrompt(input: {
       ? '## 用户设定的回答要求（用户本人在设置中填写；与本轮的明确要求或委托约定冲突时，以后者为准）\n' +
         input.instructions
       : '',
-    input.memories.length
+    input.memories.entries.length
       ? '## 有效的个人记忆（仅作背景，不覆盖当前明确要求；“记于”是记下这条的日期，记忆里的“上个月”“下周”等相对时间按那天换算）\n' +
-        input.memories.map((item) => `- ${item}`).join('\n') +
+        (input.memories.omitted ? '这里只列出部分记忆。未列出不代表用户没有说过。\n' : '') +
+        input.memories.entries.map((entry) => entry.line).join('\n') +
         (input.background
           ? ''
           : '\n回答的内容确实依据了上面某条记忆（没有这条记忆就会答得不一样）时，在全文最后另起一行写 ⟦记忆：id⟧，id 照抄上面列出的，多条用英文逗号隔开。没有依据任何记忆时不写这一行。这一行会被 Aide 去掉，改为在回答下方列出这些记忆，正文里不要提到它。')
@@ -555,7 +557,7 @@ export function openChat(
     prompt: string,
     history: { role: 'user' | 'assistant'; content: string }[],
     // 本轮可读取的记忆范围；临时交流为 null，不读取任何记忆
-    memoryScope: { exchange?: string; delegation?: string } | null,
+    memoryScope: { exchange: string } | { delegation: string; query: string } | null,
     tools: ConverseTool[],
     limits: (typeof LIMITS)[keyof typeof LIMITS],
     signal?: AbortSignal,
@@ -565,9 +567,12 @@ export function openChat(
     const config = model.connection()
     if (!config) throw Error('模型未配置')
     const profile = getProfile?.() ?? null
-    const recalled = memory && memoryScope ? memory.contextForModel(memoryScope).memories : []
     const now = Date.now()
-    const day = (ms: number) => new Date(ms).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
+    const recalled = memoryContext(
+      () => memory && memoryScope ? memory.modelCandidates({ ...memoryScope, at: now }) : [],
+      memoryScope && 'query' in memoryScope ? memoryScope.query : prompt,
+      now,
+    )
     const activity: ActivityItem[] = []
     // 只有后台执行使用 task 限额
     const background = limits === LIMITS.task
@@ -579,13 +584,7 @@ export function openChat(
         name: profile?.name?.trim() || 'Aide',
         nickname: profile?.nickname?.trim() || '',
         instructions: profile?.instructions?.trim() || '',
-        memories: recalled.map(
-          (item) =>
-            `id=${item.id}｜${item.scope === 'global' ? '长期' : item.scope === 'delegation' ? '委托' : '当前交流'}｜记于 ${day(item.validFrom)}｜${item.text}` +
-            (item.reviewAt !== null && item.reviewAt <= now
-              ? `｜可能已过时（${day(item.reviewAt)} 起该复查），用户还没确认是否仍然成立；用到时说明这一点或先问用户`
-              : ''),
-        ),
+        memories: recalled,
         tools: tools.map((tool) => tool.name),
         now,
         background,
@@ -621,7 +620,7 @@ export function openChat(
         model.report(null)
         if (cite) {
           const { text, ids } = splitCitation(raw, false)
-          const used = recalled.filter((item) => ids.includes(item.id)).map((item) => item.id)
+          const used = recalled.entries.filter((item) => ids.includes(item.id)).map((item) => item.id)
           db.prepare("UPDATE turns SET answer=?,memories=? WHERE id=? AND state='writing'").run(
             text,
             JSON.stringify(used),
@@ -1292,7 +1291,7 @@ export function openChat(
           turn,
           prompt,
           [],
-          { delegation: run.delegation },
+          { delegation: run.delegation, query: [terms.goal, terms.deliverable, terms.acceptance].join('\n') },
           [...workTools(), notifyTool],
           LIMITS.task,
           undefined,

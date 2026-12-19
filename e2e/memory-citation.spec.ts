@@ -4,6 +4,44 @@ import { scriptedServer } from './model-fixture.js'
 
 const ANSWER = '团子可以吃猫粮，你写代码时它会陪着你。'
 
+test('记忆很多时仍能引用较早的偏好，回答下只展示本轮提供的记忆', async ({ page }) => {
+  const provider = await scriptedServer(() => undefined)
+  const server = await start('0', { AIDE_MODEL_BASE: provider.base })
+  try {
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('cite')
+    await page.getByLabel('API 密钥').fill('fixture')
+    await page.getByText('验证并保存').click()
+    await expect(page.getByText('已验证 · cite')).toBeVisible()
+    const remember = async (text: string) => {
+      const response = await page.request.post(server.address + '/api/private/memories/consider', {
+        headers: { origin: server.address }, data: { text, quote: text, scope: 'global' },
+      })
+      return (await response.json()).memory.id as string
+    }
+    const target = await remember('我的周末偏好是找安静的步道散步')
+    const omitted = await remember('编辑器配色选浅色' + '示例'.repeat(320))
+    for (let i = 0; i < 12; i++) await remember(`第 ${i} 份笔记${'记录格式'.repeat(145)}`)
+    provider.answerFor = () => `可以去步道散步。\n⟦记忆：${target},${omitted}⟧`
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    const input = page.getByLabel('输入消息')
+    await input.fill('按我的周末偏好安排一天')
+    await input.press('Enter')
+    const cited = page.getByRole('group', { name: '这一轮的记忆' })
+    await expect(cited.locator('summary')).toHaveText('记忆：用到 1')
+    await cited.locator('summary').click()
+    await expect(cited).toContainText('安静的步道')
+    await expect(cited).not.toContainText('编辑器配色')
+    const system = String(JSON.parse(provider.requests[0]!).messages[0].content)
+    expect(system).toContain(target)
+    expect(system).not.toContain(omitted)
+    expect((await (await page.request.get(server.address + '/api/private/memories/all')).json())).toHaveLength(14)
+  } finally {
+    await server.stop()
+    provider.close()
+  }
+})
+
 async function noOverflow(page: Page) {
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
   expect(overflow).toBeLessThanOrEqual(1)
