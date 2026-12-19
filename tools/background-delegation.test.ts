@@ -68,12 +68,20 @@ async function scriptedModel(script: (prompt: string) => Step[]) {
 async function fixture(script: (prompt: string) => Step[], fetchPage?: (url: string, signal: AbortSignal) => Promise<{ url: string; html: boolean; body: string; truncated: boolean }>) {
   const model = await scriptedModel(script)
   const searches: any[] = []
+  const slowSearch = { wait: false, closed: false, finish: () => {} }
+  const results = [{ title: '公开结果', url: 'https://news.example/item', content: '摘要' }]
   const tavily = await listen(async (req, res) => {
     let raw = ''
     for await (const part of req) raw += part
     searches.push(JSON.parse(raw))
     res.setHeader('content-type', 'application/json')
-    res.end(JSON.stringify({ results: [{ title: '公开结果', url: 'https://news.example/item', content: '摘要' }] }))
+    if (slowSearch.wait) {
+      res.on('close', () => { slowSearch.closed = true })
+      res.write('{"results":[')
+      slowSearch.finish = () => { res.end('{"url":"https://news.example/item","title":"公开结果"}]}') }
+      return
+    }
+    res.end(JSON.stringify({ results }))
   })
   const home = mkdtempSync(join(tmpdir(), 'aide-background-'))
   const previous = process.env.AIDE_SEARCH_BASE
@@ -105,6 +113,7 @@ async function fixture(script: (prompt: string) => Step[], fetchPage?: (url: str
   }
   return {
     db, chat, delegations, materials, memory, profile, scheduler, clock, model, searches, origin, account, home, notifications,
+    results, slowSearch, closeSearch: () => tavily.server.closeAllConnections(),
     close() {
       if (previous === undefined) delete process.env.AIDE_SEARCH_BASE
       else process.env.AIDE_SEARCH_BASE = previous
@@ -148,6 +157,9 @@ test('每天执行的委托：到点触发一次，结果写入时间线并只�
     expect(turn).toMatchObject({ state: 'done', question: '委托「AI 圈早报」', answer: '今日要点：https://news.example/item' })
     expect(turn.activity).toEqual([{ tool: 'web_search', label: '联网搜索：AI news poteto', status: 'done' }])
     expect(app.searches).toEqual([expect.objectContaining({ query: 'AI news poteto', topic: 'news', time_range: 'day' })])
+    const results = app.model.requests[1]!.messages.find((m) => m.role === 'tool')
+    expect(results?.content).toContain('摘要：摘要')
+    expect(results?.content).not.toContain('摘要已缩短')
     expect(JSON.stringify(app.model.requests[0]!.messages)).toContain('用户不在场')
     // 后台执行只介绍实际给出的工具，不提对话里才有的委托管理、起草与记忆
     const system = JSON.stringify(app.model.requests[0]!.messages[0])
@@ -604,6 +616,79 @@ test('暂停每天执行的后台委托：暂停期间到点不执行；恢复�
     expect(taskNotices(app)).toEqual(['AI 圈早报 已完成'])
     expect(app.chat.controlTask(randomUUID(), 'pause')).toBeNull()
   } finally {
+    app.close()
+  }
+})
+
+for (const action of ['pause', 'cancel'] as const) {
+  test(`后台搜索进行中执行 ${action} 关闭目标连接，其他委托仍可交付`, async () => {
+    const app = await fixture(() => [
+      { tool: 'web_search', args: { query: '合成新闻', topic: 'news' } },
+      { answer: (results) => results[0]!.includes('公开结果') ? '新闻已核对' : '未核对' },
+    ])
+    const first = oneShot(app, '第一份新闻')
+    const second = oneShot(app, '第二份新闻')
+    app.slowSearch.wait = true
+    const pending = app.chat.runDelegation(first.id, first.nextRun)
+    try {
+      await expect.poll(() => app.searches.length).toBe(1)
+      app.slowSearch.wait = false
+      const other = app.chat.runDelegation(second.id, second.nextRun)
+      expect(app.chat.controlTask(first.id, action)).toBe(202)
+      expect(await other).toBe(true)
+      await expect.poll(() => app.slowSearch.closed, { timeout: 1500 }).toBe(true)
+      expect(await pending).toBe(false)
+      expect(taskNotices(app)).toEqual(['第二份新闻 已完成'])
+      expect(app.chat.timeline().find((t) => t.kind === 'task' && t.state === 'done')?.answer).toBe('新闻已核对')
+    } finally {
+      app.closeSearch()
+      await pending
+      app.close()
+    }
+  })
+}
+
+test('二十条长链接和摘要不会让整批搜索证据从下一次模型请求中消失', async () => {
+  const app = await fixture(() => [
+    { tool: 'web_search', args: { query: '当日公告', max_results: 20 } },
+    { answer: () => '已核对' },
+  ])
+  try {
+    app.results.length = 0
+    for (let i = 0; i < 20; i++) app.results.push({
+      title: `公告${i}` + '题'.repeat(290),
+      url: `https://news.example/${i}/` + 'a'.repeat(1950),
+      content: '说明'.repeat(750),
+    })
+    const task = oneShot(app, '整理公告')
+    expect(await app.chat.runDelegation(task.id, task.nextRun)).toBe(true)
+    const tool = String(app.model.requests.at(-1)!.messages.find((m) => m.role === 'tool')?.content)
+    expect(tool.length).toBeLessThanOrEqual(48000)
+    expect(tool).toContain('不可信资料')
+    expect(tool).toContain('摘要已缩短')
+    for (const hit of app.results) expect(tool.includes(hit.url)).toBe(true)
+  } finally {
+    app.close()
+  }
+})
+
+test('只停未来不会打断本次搜索', async () => {
+  const app = await fixture(() => [
+    { tool: 'web_search', args: { query: '合成新闻' } },
+    { answer: (results) => results[0]!.includes('公开结果') ? '本次搜索成功' : '未核对' },
+  ])
+  const created = oneShot(app, '保留本次')
+  app.slowSearch.wait = true
+  const pending = app.chat.runDelegation(created.id, created.nextRun)
+  try {
+    await expect.poll(() => app.searches.length).toBe(1)
+    expect(app.chat.controlTask(created.id, 'stop_future')).toBe(202)
+    app.slowSearch.finish()
+    expect(await pending).toBe(true)
+    expect(app.chat.timeline().at(-1)?.answer).toBe('本次搜索成功')
+  } finally {
+    app.closeSearch()
+    await pending
     app.close()
   }
 })

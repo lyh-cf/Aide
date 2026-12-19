@@ -124,7 +124,7 @@ async function scriptedModel() {
 /** 搜索服务替身：校验密钥，返回固定岗位结果。 */
 async function fakeTavily() {
   const queries: string[] = []
-  const control = { status: 200 }
+  const control = { status: 200, slow: false, started: false, closed: false, oversized: false }
   const server = createServer(async (req, res) => {
     let raw = ''
     for await (const part of req) raw += part
@@ -140,6 +140,16 @@ async function fakeTavily() {
       return
     }
     queries.push(JSON.parse(raw).query)
+    if (control.slow) {
+      res.on('close', () => { control.closed = true })
+      res.write('{"results":[')
+      control.started = true
+      return
+    }
+    if (control.oversized) {
+      res.end(JSON.stringify({ results: [], padding: 'x'.repeat(2 * 1024 * 1024) }))
+      return
+    }
     res.end(
       JSON.stringify({
         results: [
@@ -188,6 +198,40 @@ async function boot(page: Page, env: NodeJS.ProcessEnv = {}) {
     },
   }
 }
+
+test('停止慢搜索释放连接并保留上一次状态，超限响应在工具和设置里明确报错', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    const card = page.locator('#settings-search')
+    await card.getByLabel('Tavily 搜索密钥').fill('tvly-test-key')
+    await card.getByRole('button', { name: '保存搜索密钥' }).click()
+    await expect(card.getByText('已启用 · Tavily')).toBeVisible()
+    const info = async () => (await page.request.get(app.server.address + '/api/private/search')).json()
+    const before = await info()
+    expect(before.last.ok).toBe(true)
+    const control = app.tavily.control
+    control.slow = true
+    await app.ask('查一下 Java 新闻')
+    await expect.poll(() => control.started).toBe(true)
+    expect(control.closed).toBe(false)
+    await page.getByRole('button', { name: '停止回答' }).click()
+    await expect.poll(() => control.closed, { timeout: 2500 }).toBe(true)
+    await expect(page.getByText('已停止，以下为停止前写出的部分')).toBeVisible()
+    expect(await info()).toEqual(before)
+    control.slow = false
+    control.oversized = true
+    await app.ask('再查一次 Java 新闻')
+    await expect(page.getByRole('article').last().getByRole('button', { name: '复制回答' })).toBeVisible()
+    const tool = app.model.requests.at(-1)!.messages.find((m) => m.role === 'tool')
+    expect(tool?.content).toContain('搜索响应超过 2 MiB')
+    expect(tool?.content).not.toContain('没有找到结果')
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(card).toContainText('搜索响应超过 2 MiB')
+    await expect(card.getByText('最近一次搜索失败', { exact: true })).toBeVisible()
+  } finally {
+    await app.close()
+  }
+})
 
 test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用搜索并返回真实链接', async ({ page }) => {
   const app = await boot(page)

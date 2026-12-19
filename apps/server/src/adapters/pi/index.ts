@@ -202,5 +202,5 @@ export async function investigate(task: ResearchTask) {
   ).finally(() => traced.close())
   return answer.trim()
 }
-export { converse, type ConverseTool, type ConverseTrace, type ModelResult } from './converse.js'
+export { converse, TOOL_RESULT_BUDGET, type ConverseTool, type ConverseTrace, type ModelResult } from './converse.js'
 export { describeModelFailure } from './failure.js'
