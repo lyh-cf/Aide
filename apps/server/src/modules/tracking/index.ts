@@ -88,8 +88,7 @@ export function openTracking(
     const track = row(delegation)
     if (!track) return 0
     const keywords = JSON.parse(track.keywords) as string[]
-    let handled = 0
-    for (const change of observations.pendingChanges(delegation)) {
+    return observations.processPending(delegation, 'tracking', (change) => {
       const item = JSON.parse(change.value) as {
         title: string
         company?: string | null
@@ -117,21 +116,10 @@ export function openTracking(
           },
           at,
         )
-        observations.markChange(
-          change.id,
-          { important: true, tracking: track.id, matched },
-          'notified',
-        )
-      } else {
-        observations.markChange(
-          change.id,
-          { important: false, tracking: track.id },
-          'analyzed',
-        )
+        return { analysis: { important: true, tracking: track.id, matched }, notified: true }
       }
-      handled += 1
-    }
-    return handled
+      return { analysis: { important: false, tracking: track.id }, notified: false }
+    })
   }
 
   function continueFromNotification(notificationId: string) {

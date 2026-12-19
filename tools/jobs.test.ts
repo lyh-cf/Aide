@@ -149,6 +149,44 @@ test('岗位匹配先过滤城市和方向，来源请求不含简历，保留�
   }
 })
 
+test('不同来源的同编号岗位只关联所选来源在同一时刻最后登记的变化', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-job-pending-'))
+  const db = openDatabase(home)
+  try {
+    const id = delegation(db)
+    const materials = openMaterials(db, home)
+    const notifications = openNotifications(db)
+    const observations = openObservations(db, { notifications })
+    const jobs = openJobs(db, { materials, observations, notifications })
+    const material = materials.create({ name: '资料', text: 'TypeScript', source: '样本', purpose: '匹配', allowModel: true })
+    const add = (label: string) => observations.configure({
+      delegation: id, kind: 'jobs', label, url: `https://example.test/${label}`,
+      firstBehavior: 'notify', notifyPolicy: 'manual',
+    })!
+    const first = add('A')
+    const other = add('B')
+    const collect = (source: string, title: string) => {
+      const check = observations.begin(source, 1000)!
+      observations.complete(source, check.id, check.token, {
+        state: 'complete', items: [job('1', title, '上海', 'TypeScript')],
+      }, 1000)
+    }
+    collect(first, '第一版')
+    collect(first, '第二版')
+    collect(other, '其他来源')
+    expect(jobs.configure({ delegation: id, source: first, material, cities: [], directions: [] })).toBe(true)
+    expect(jobs.evaluate(id, 2000).evaluated).toBe(1)
+    const changes = observations.overview(id).changes
+    expect(changes.map((c) => [c.title, c.analysisState])).toEqual([
+      ['其他来源', 'pending'], ['第二版', 'notified'], ['第一版', 'pending'],
+    ])
+    expect(db.prepare("SELECT changeId FROM notification_queue WHERE kind='job-match'").pluck().all()).toEqual([changes[1]!.id])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('报告追踪只在关注词命中时通知，并可从通知幂等发起后续研究草稿', async () => {
   const mock = await scriptedServer((results, raw) => {
     if (raw.includes('只回答用户问题')) return undefined

@@ -55,6 +55,11 @@ type ChangeRow = {
   analysis: string | null
 }
 
+type PendingChange = Pick<ChangeRow, 'id' | 'kind' | 'fields' | 'value' | 'fingerprint'> & {
+  label: string
+  policy: string | null
+}
+
 export type FetchResult = {
   state: Coverage
   items?: Item[]
@@ -550,67 +555,63 @@ export function openObservations(
     return outcome
   }
 
+  function processPending(
+    delegation: string,
+    mode: 'generic' | 'tracking',
+    analyze: (change: PendingChange) => { analysis: unknown; notified: boolean },
+  ) {
+    const ids = db.prepare(`SELECT c.id FROM observation_changes c
+      JOIN observation_sources s ON s.id=c.source
+      WHERE s.delegation=? AND c.analysisState='pending'
+        AND (?='tracking' OR json_extract(s.config,'$.notifyPolicy') IS NOT 'manual')
+      ORDER BY c.created,c.rowid`).pluck().all(delegation, mode) as string[]
+    if (!ids.length) return 0
+    const lookup = db.prepare(`SELECT c.id,c.kind,c.fields,c.value,c.fingerprint,s.label,
+      json_extract(s.config,'$.notifyPolicy') AS policy
+      FROM observation_changes c JOIN observation_sources s ON s.id=c.source
+      WHERE c.id=? AND s.delegation=? AND c.analysisState='pending'`)
+    const save = db.prepare('UPDATE observation_changes SET analysis=?,analysisState=? WHERE id=?')
+    const processBatch = db.transaction((batch: string[]) => {
+      let handled = 0
+      for (const id of batch) {
+        const row = lookup.get(id, delegation) as PendingChange | undefined
+        if (!row) continue
+        const { analysis, notified } = analyze(row)
+        save.run(JSON.stringify(analysis), notified ? 'notified' : 'analyzed', id)
+        handled++
+      }
+      return handled
+    })
+    let handled = 0
+    const batchSize = 128
+    for (let i = 0; i < ids.length; i += batchSize)
+      handled += processBatch.immediate(ids.slice(i, i + batchSize))
+    return handled
+  }
+
   function analyzePending(delegation: string, at = Date.now()) {
     if (
       db.prepare('SELECT 1 FROM job_profiles WHERE delegation=?').get(delegation) ||
       db.prepare('SELECT 1 FROM report_tracks WHERE delegation=?').get(delegation)
     )
       return 0
-    return db.transaction(() => {
-      const rows = db
-        .prepare(
-          `SELECT c.*,s.label,s.delegation,s.config
-           FROM observation_changes c JOIN observation_sources s ON s.id=c.source
-           WHERE s.delegation=? AND c.analysisState='pending' ORDER BY c.created,c.rowid`,
-        )
-        .all(delegation) as (ChangeRow & {
-        label: string
-        delegation: string
-        config: string
-      })[]
-      let analyzed = 0
-      for (const row of rows) {
-        const config = JSON.parse(row.config) as { notifyPolicy?: string }
-        if (config.notifyPolicy === 'manual') continue
-        const item = JSON.parse(row.value) as Item
-        const important =
-          config.notifyPolicy === 'generic' &&
-          ['new', 'reappeared', 'removed'].includes(row.kind)
-        const analysis = {
-          important,
-          policy: config.notifyPolicy ?? 'generic',
-          kind: row.kind,
-          fields: JSON.parse(row.fields),
-        }
-        let queued = false
-        if (important && notifications) {
-          const label =
-            row.kind === 'new'
-              ? '新增'
-              : row.kind === 'reappeared'
-                ? '重新出现'
-                : '确认移除'
-          queued =
-            !!notifications.enqueue(
-              {
-                delegation: row.delegation,
-                changeId: row.id,
-                kind: 'observation-' + row.kind,
-                title: `${row.label} · ${label}：${item.title}`,
-                body: [item.title, item.company, item.city, item.url].filter(Boolean).join(' · '),
-                dedupeKey: `change:${row.id}`,
-                digestGroup: row.delegation,
-              },
-              at,
-            )
-        }
-        db.prepare(
-          'UPDATE observation_changes SET analysis=?,analysisState=? WHERE id=?',
-        ).run(JSON.stringify(analysis), queued ? 'notified' : 'analyzed', row.id)
-        analyzed += 1
-      }
-      return analyzed
-    }).immediate()
+    return processPending(delegation, 'generic', (row) => {
+      const important = row.policy === 'generic' && ['new', 'reappeared', 'removed'].includes(row.kind)
+      const analysis = { important, policy: row.policy ?? 'generic', kind: row.kind, fields: JSON.parse(row.fields) }
+      if (!important || !notifications) return { analysis, notified: false }
+      const item = JSON.parse(row.value) as Item
+      const label = row.kind === 'new' ? '新增' : row.kind === 'reappeared' ? '重新出现' : '确认移除'
+      const queued = notifications.enqueue({
+        delegation,
+        changeId: row.id,
+        kind: 'observation-' + row.kind,
+        title: `${row.label} · ${label}：${item.title}`,
+        body: [item.title, item.company, item.city, item.url].filter(Boolean).join(' · '),
+        dedupeKey: `change:${row.id}`,
+        digestGroup: delegation,
+      }, at)
+      return { analysis, notified: !!queued }
+    })
   }
 
   async function checkDelegation(
@@ -729,23 +730,13 @@ export function openObservations(
     return ObservationOverview.parse({ delegation, sources: state, changes })
   }
 
-  function pendingChanges(delegation: string) {
-    return db
-      .prepare(
-        `SELECT c.id,c.source,c.objectId,c.kind,c.fields,c.value,c.fingerprint,c.created
-         FROM observation_changes c JOIN observation_sources s ON s.id=c.source
-         WHERE s.delegation=? AND c.analysisState='pending' ORDER BY c.created,c.rowid`,
-      )
-      .all(delegation) as {
-      id: string
-      source: string
-      objectId: string
-      kind: string
-      fields: string
-      value: string
-      fingerprint: string
-      created: number
-    }[]
+  function pendingChanges(delegation: string, sourceId?: string) {
+    return db.prepare(
+      `SELECT c.id,c.source,c.objectId,c.kind
+       FROM observation_changes c JOIN observation_sources s ON s.id=c.source
+       WHERE s.delegation=? AND c.analysisState='pending' ${sourceId ? 'AND c.source=?' : ''}
+       ORDER BY c.created,c.rowid`,
+    ).all(...(sourceId ? [delegation, sourceId] : [delegation])) as Pick<ChangeRow, 'id' | 'source' | 'objectId' | 'kind'>[]
   }
 
   function activeObjects(delegation: string, sourceId?: string) {
@@ -793,6 +784,7 @@ export function openObservations(
     checkDelegation,
     analyzePending,
     overview,
+    processPending,
     pendingChanges,
     activeObjects,
     markChange,

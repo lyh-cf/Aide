@@ -136,10 +136,8 @@ export function openJobs(
     const cities = JSON.parse(row.cities) as string[]
     const directions = JSON.parse(row.directions) as string[]
     const jobs = observations.activeObjects(delegation, row.source)
-    const pending = observations.pendingChanges(delegation)
-    const pendingByJob = new Map<string, (typeof pending)[number]>()
-    for (const change of pending)
-      if (change.source === row.source) pendingByJob.set(change.objectId, change)
+    const pending = observations.pendingChanges(delegation, row.source)
+    const pendingByJob = new Map(pending.map((change) => [change.objectId, change]))
     const resumeFeatures = features(selectedMaterial.text)
     let evaluated = 0
     for (const object of jobs) {
