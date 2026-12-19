@@ -129,6 +129,30 @@ async function trial(mode) {
   }
 }
 
+async function deliverDuringFreeze() {
+  const stop = new AbortController()
+  let stalled
+  const read = scheduleReads((key, signal) => supervisedRead(key, signal, (job) => {
+    if (key === 'waiting') stalled = job
+  }))
+  const waiting = assert.rejects(read('waiting', { signal: stop.signal, timeoutMs: 15000 }), { name: 'AbortError' })
+  try {
+    await expect.poll(() => Boolean(stalled)).toBe(true)
+    await ready(stalled.browser)
+    await freeze(stalled.server)
+    const peer = await read('dynamic')
+    assert.equal(peer.text, headline)
+    const pid = stalled.server.process().pid
+    const paused = group(pid).some(([id, , , state]) => Number(id) === pid && state.startsWith('T'))
+    assert.ok(paused)
+    return { text: peer.text, paused }
+  } finally {
+    stop.abort()
+    await waiting
+    assertRetired(stalled)
+  }
+}
+
 const control = await baseline()
 assert.equal(control, 'pending')
 const trials = []
@@ -137,4 +161,5 @@ for (let i = 0; i < 5; i++) {
     trials.push(await trial(mode))
   }
 }
-console.log(JSON.stringify({ node: process.version, platform: process.platform, control, trials }, null, 2))
+const duringFreeze = await deliverDuringFreeze()
+console.log(JSON.stringify({ node: process.version, platform: process.platform, control, trials, duringFreeze }, null, 2))
