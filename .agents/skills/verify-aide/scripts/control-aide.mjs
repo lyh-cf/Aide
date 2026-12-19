@@ -197,6 +197,12 @@ const server = createServer(async (req, res) => {
       return
     }
     res.setHeader('content-type', 'application/json')
+    let payload = ''
+    for await (const part of req) payload += part
+    if (JSON.parse(payload).query === '合成超限新闻') {
+      res.end(JSON.stringify({ results: [], padding: 'x'.repeat(2 * 1024 * 1024) }))
+      return
+    }
     res.end(
       JSON.stringify({
         results: [
@@ -258,6 +264,15 @@ const server = createServer(async (req, res) => {
   const lastUser = String(
     [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content ?? '',
   )
+  if (lastUser === '核对超限搜索反馈') {
+    const result = body.messages.find((m) => m.role === 'tool')
+    if (!result) {
+      sseReply(res, '', { name: 'web_search', args: { query: '合成超限新闻', topic: 'news' } })
+      return
+    }
+    sseReply(res, String(result.content).includes('搜索响应超过 2 MiB') ? '本次搜索响应过大，无法核实新闻。' : '未识别超限。')
+    return
+  }
   if (lastUser === '核对合成报道的读取范围') {
     const result = body.messages.find((m) => m.role === 'tool')
     if (!result) {
@@ -827,6 +842,28 @@ async function driveChatAndHistory(page, meta) {
   const coverageBox = await assertInViewport(coverage, viewport, '截断说明')
   await page.screenshot({ path: join(meta.evidenceDir, 'page-coverage.png') })
   const coverageText = await coverage.innerText()
+  const searchApi = meta.url + '/api/private/search'
+  const settings = page.getByRole('button', { name: '设置', exact: true })
+  const chat = page.getByRole('button', { name: '助手', exact: true })
+  if (!(await (await page.request.get(searchApi)).json()).configured) {
+    await settings.click()
+    await page.getByLabel('Tavily 搜索密钥').fill('verify-tavily-key')
+    await page.getByRole('button', { name: '保存搜索密钥' }).click()
+    await page.getByText('已启用 · Tavily').waitFor()
+    await chat.click()
+  }
+  await input.fill('核对超限搜索反馈')
+  await input.press('Enter')
+  await page.getByText('本次搜索响应过大，无法核实新闻。', { exact: true }).waitFor()
+  await settings.click()
+  const warning = page.locator('#settings-search').getByText(/最近一次搜索失败：搜索响应超过 2 MiB/)
+  await warning.scrollIntoViewIfNeeded()
+  const searchLimitBox = await assertInViewport(warning, viewport, '超限搜索反馈')
+  const searchLimit = (await (await page.request.get(searchApi)).json()).last
+  if (searchLimit?.ok !== false || !searchLimit.message?.includes('搜索响应超过 2 MiB'))
+    throw Error('超限搜索没有留下明确的失败原因')
+  await page.screenshot({ path: join(meta.evidenceDir, 'search-limit.png') })
+  await chat.click()
   await page.getByLabel('搜索记录').fill('架构选型建议第一行')
   await page.getByRole('button', { name: '定位消息' }).first().click()
 
@@ -838,6 +875,8 @@ async function driveChatAndHistory(page, meta) {
     feature: 'chat-and-history',
     coverageBox,
     coverageText,
+    searchLimitBox,
+    searchLimit,
     attachmentBox,
     attachment: {
       uploadedBytes: file.bytes,

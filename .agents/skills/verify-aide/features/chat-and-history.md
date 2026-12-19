@@ -40,6 +40,7 @@ Preconditions:
 - **自动分话题、无痕与搜索。** 断言没有「新话题」按钮；把隔离实例数据库里所有轮次的时间往前拨 7 小时并重载，连发两次「上文还剩几轮」，替身按收到的历史回答「上文 0 轮」「上文 1 轮」，分隔线多出一条且写「M月D日 HH:MM」。再勾选「临时交流（禁止写入记忆）」后发送，最后一轮带「临时交流」标签，旁边的时间是 24 小时制的「HH:MM」（驱动的浏览器是英文环境，不能出现 AM/PM）；在「搜索记录」输入首轮原话并点第一个「定位消息」。
 - **回答下方的操作。** 断言首轮「复制回答」背景透明；鼠标移开后首轮的操作行 `opacity` 为 0，移上去后为 1。
 - **网页读取。** 在临时交流结束后、搜索定位前发送「核对合成报道的读取范围」。替身读取 `/fixtures/long-page`，工具必须返回首段和 2 MiB 截断说明，不含脚本填充、尾段或续读偏移。确认对应答复在视口内，截图 `page-coverage.png`。停止时是否关闭来源连接由 `e2e/chat-tools.spec.ts` 验证。
+- **超限搜索。** 没配置搜索时先在设置页保存本地替身密钥。发送「核对超限搜索反馈」，替身检查搜索工具收到超限错误。切到设置页核对「搜索响应超过 2 MiB」在视口内，读取最近一次诊断，截图 `search-limit.png`。返回助手页继续搜索定位。停止慢搜索另由 `e2e/chat-tools.spec.ts` 验证。
 - **溢出与截图。** 最后核对 `documentElement.scrollWidth - innerWidth <= 1`，截图 `chat-and-history.png`；引用选中内容那一步另有 `selection-quote.png`。
 - **执行命令。** `./.agents/skills/verify-aide/scripts/control-aide.mjs drive --run-id <id> --feature chat-and-history`
 
