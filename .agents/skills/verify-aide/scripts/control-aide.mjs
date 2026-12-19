@@ -687,6 +687,34 @@ async function driveChatAndHistory(page, meta) {
   await page.getByRole('button', { name: '助手', exact: true }).click()
 
   const input = page.getByLabel('输入消息')
+  const toggle = page.getByRole('button', { name: '附件', exact: true })
+  const tray = page.getByRole('region', { name: '本机附件' })
+  await toggle.click()
+  const sample = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  await tray.getByLabel('选择图片或视频').setInputFiles({ name: '合成图片.png', mimeType: 'image/png', buffer: sample })
+  const uploaded = tray.getByText('合成图片.png', { exact: true })
+  const attachmentBox = await assertInViewport(uploaded, viewport, '已保存的附件')
+  const api = meta.url + '/api/private/attachments'
+  const [file] = await (await page.request.get(api)).json()
+  if (file.bytes !== sample.length || file.name !== '合成图片.png') throw Error('附件记录不符')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await assertNoHorizontalOverflow(page, '本机附件')
+  await assertInViewport(uploaded, { height: 844 }, '窄屏附件')
+  await page.screenshot({ path: join(meta.evidenceDir, 'attachment-390.png') })
+  await page.setViewportSize(viewport)
+  const download = page.waitForEvent('download')
+  await tray.getByRole('link', { name: '下载原件' }).click()
+  if (!readFileSync(await (await download).path()).equals(sample)) throw Error('下载的原件与样本不符')
+  await tray.getByRole('button', { name: '引用信息' }).click()
+  const quote = await input.inputValue()
+  if (!quote.includes(file.id) || !quote.includes('image/png') || !quote.includes(`${sample.length} 字节`) || quote.includes(file.name))
+    throw Error('附件引用内容不符')
+  await toggle.click()
+  await tray.getByRole('button', { name: '删除原件' }).click()
+  await tray.getByRole('button', { name: '确认删除' }).click()
+  await uploaded.waitFor({ state: 'detached' })
+  if ((await page.request.get(`${api}/${file.id}`)).status() !== 404) throw Error('附件删除后仍可下载')
+  await toggle.click()
   await input.fill('架构选型建议第一行')
   await input.press('Shift+Enter')
   await input.type('第二行补充条件')
@@ -782,6 +810,7 @@ async function driveChatAndHistory(page, meta) {
   })
   return {
     feature: 'chat-and-history',
+    attachmentBox,
     markdownRendered: true,
     decisionRecordedAndQueried: true,
     temporaryExchangeTagged: true,

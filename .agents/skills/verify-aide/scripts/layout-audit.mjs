@@ -32,7 +32,7 @@ export async function auditLayout(page, evidenceDir) {
         throw Error(name + ' ' + width + ' overflow ' + overflow)
       if (name === '助手') {
         const box = await page.getByLabel('输入消息').boundingBox()
-        if (!box || box.y < 0 || box.y + box.height > height)
+        if (!box || box.x < 0 || box.x + box.width > width || box.y < 0 || box.y + box.height > height)
           throw Error('输入框超出视口 ' + width)
         if (i === 0 || i === 2)
           await page.screenshot({
