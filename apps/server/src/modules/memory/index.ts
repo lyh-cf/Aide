@@ -1,7 +1,6 @@
 import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  Memories,
   MemoryConsiderResult,
   MemoryDeletionImpact,
   MemoryRecord,
@@ -23,7 +22,15 @@ type MemoryInputValue = {
 const DAY = 86_400_000
 // 用户确认或更正一条需要复查的记忆后，隔多少天再问
 const REVIEW_DAYS = 30
-const record =(row: any) => MemoryRecord.parse({ ...row, materialVersion: row.materialVersion ?? null })
+const record = (row: unknown) => MemoryRecord.parse(row)
+function currentRecord(row: unknown, now: number) {
+  const item = record(row)
+  if (item.status === 'active' && item.validUntil !== null && item.validUntil <= now)
+    item.status = 'expired'
+  if (item.expiresAt !== null && item.reviewAt !== null && item.reviewAt >= item.expiresAt)
+    item.reviewAt = null
+  return item
+}
 const fingerprint = (text: string) =>
   createHash('sha256').update(text.trim().toLowerCase()).digest('hex')
 
@@ -33,12 +40,11 @@ export function openMemory(
 ) {
   function from(id: string) {
     const row = db.prepare('SELECT * FROM memories WHERE id=?').get(id)
-    return row ? record(row) : null
+    return row ? currentRecord(row, Date.now()) : null
   }
   function list() {
-    return Memories.parse(
-      (db.prepare('SELECT * FROM memories ORDER BY rowid DESC').all() as any[]).map(record),
-    )
+    const now = Date.now()
+    return db.prepare('SELECT * FROM memories ORDER BY rowid DESC').all().map((row) => currentRecord(row, now))
   }
   function suppress(text: string, reason: string, at: number) {
     const key = fingerprint(text)
@@ -71,10 +77,12 @@ export function openMemory(
     scope: 'exchange' | 'delegation' | 'global'
     scopeRef?: string | null
   }) {
-    const rows = scopeRows(input)
+    const now = Date.now()
+    const rows = scopeRows(input).map((row) => currentRecord(row, now))
     const count = (status: string) =>
       rows.filter((row) => row.status === status).length
     const active = count('active')
+    const expired = count('expired')
     const superseded = count('superseded')
     const forgotten = count('forgotten')
     const sourceTurns = new Set(
@@ -94,13 +102,14 @@ export function openMemory(
       reason: rows.length > 0 ? null : '该范围内没有可删除的记忆',
       memories: rows.length,
       active,
+      expired,
       superseded,
       forgotten,
       sourceTurns,
       materials,
       supersessions,
       effects: [
-        `原始记忆：永久删除 ${rows.length} 条${label}记忆的原文与原话依据（生效 ${active}、已取代 ${superseded}、已遗忘 ${forgotten}）。`,
+        `原始记忆：永久删除 ${rows.length} 条${label}记忆的原文与原话依据（生效 ${active}、已过期 ${expired}、已取代 ${superseded}、已遗忘 ${forgotten}）。`,
         `引用：删除 ${rows.length} 条原始记忆与 ${supersessions} 条取代关系；保留 ${sourceTurns} 个来源对话、${materials} 个资料版本和委托本身，不修改其他范围的记忆。`,
         '索引：当前没有独立的持久化记忆索引或摘要；之后重建只会读取剩余有效记忆。',
         '备份：不修改已导出的外部备份，其中副本按原备份保留策略处理；已发送给模型提供方的请求无法撤回。',
@@ -230,8 +239,11 @@ export function openMemory(
             : old?.reviewAt
               ? now + REVIEW_DAYS * DAY
               : null
+      const expiresAt = old?.expiresAt == null
+        ? input.validUntil ?? null
+        : Math.min(old.expiresAt, input.validUntil ?? old.expiresAt)
       db.prepare(
-        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,sourceTurn,status,supersedes,validFrom,validUntil,materialVersion,reviewAt,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,sourceTurn,status,supersedes,validFrom,validUntil,expiresAt,materialVersion,reviewAt,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       ).run(
         id,
         scope,
@@ -243,7 +255,8 @@ export function openMemory(
         'active',
         input.supersedes ?? null,
         now,
-        input.validUntil ?? null,
+        expiresAt,
+        expiresAt,
         input.materialVersion ?? null,
         reviewAt,
         now,
@@ -273,7 +286,7 @@ export function openMemory(
       suppress(old.text, 'superseded', now)
       const next = randomUUID()
       db.prepare(
-        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,status,supersedes,validFrom,validUntil,materialVersion,reviewAt,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO memories(id,scope,scopeRef,text,quote,source,status,supersedes,validFrom,validUntil,expiresAt,materialVersion,reviewAt,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       ).run(
         next,
         old.scope,
@@ -284,7 +297,8 @@ export function openMemory(
         'active',
         id,
         now,
-        null,
+        old.expiresAt,
+        old.expiresAt,
         old.materialVersion,
         old.reviewAt === null ? null : now + REVIEW_DAYS * DAY,
         now,
@@ -307,7 +321,7 @@ export function openMemory(
       const now = Date.now()
       db.prepare(
         "UPDATE memories SET status='forgotten',validUntil=?,forgottenTurn=COALESCE(?,forgottenTurn) WHERE id=? AND status!='forgotten'",
-      ).run(now, turn ?? null, id)
+      ).run(Math.min(item.validUntil ?? now, now), turn ?? null, id)
       suppress(item.text, 'forgotten', now)
       return true
     }).immediate()
@@ -317,13 +331,13 @@ export function openMemory(
   function restore(id: string) {
     return db.transaction(() => {
       const item = from(id)
-      if (!item || item.status === 'active') return null
       const now = Date.now()
+      if (!item || item.status === 'active' || (item.expiresAt !== null && item.expiresAt <= now)) return null
       // 更正过的记忆（不论之后是否又被忘掉）：后面那条又更正过时不能越过；后面那条生效时归档它
       const next = db.prepare('SELECT * FROM memories WHERE supersedes=?').get(id) as any
       if (next?.status === 'superseded') return null
       if (next?.status === 'active') {
-        db.prepare("UPDATE memories SET status='forgotten',validUntil=? WHERE id=?").run(now, next.id)
+        db.prepare("UPDATE memories SET status='forgotten',validUntil=? WHERE id=?").run(Math.min(next.validUntil ?? now, now), next.id)
         suppress(next.text, 'forgotten', now)
       }
       const previous = item.supersedes ? from(item.supersedes) : null
@@ -331,7 +345,7 @@ export function openMemory(
         db.prepare("UPDATE memories SET status='superseded',validUntil=? WHERE id=?").run(now, previous.id)
         suppress(previous.text, 'superseded', now)
       }
-      db.prepare("UPDATE memories SET status='active',validUntil=NULL WHERE id=?").run(id)
+      db.prepare("UPDATE memories SET status='active',validUntil=expiresAt WHERE id=?").run(id)
       db.prepare('DELETE FROM memory_suppressions WHERE fingerprint=?').run(fingerprint(item.text))
       return from(id)
     }).immediate()

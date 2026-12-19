@@ -10,6 +10,8 @@
 
 2026-12-20 · [ADR 137](../../../docs/adr/137.md) 自动提供的记忆列表限 4096 个 UTF-16 码元，超出时优先本轮或本委托的记忆。复跑 `npx vitest run tools/memory-citation.test.ts tools/background-delegation.test.ts`。
 
+2026-12-20 · [ADR 138](../../../docs/adr/138.md) 新建时可选有效至当天，截止后保留历史，停止复查和自动使用。[浏览器回归](../../../e2e/memory-expiry.spec.ts)
+
 ## 验收条件
 
 - [x] 区分当前交流、委托和长期范围，记录用户原话、时间、有效区间及取代关系。范围不明时确认。

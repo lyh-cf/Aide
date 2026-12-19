@@ -11,15 +11,21 @@ import { formatDate, formatTime } from './time.js'
 export const scopeLabel = (scope: 'exchange' | 'delegation' | 'global') =>
   scope === 'global' ? '长期' : scope === 'delegation' ? '委托' : '交流'
 
-const statusLabel: Record<'active' | 'superseded' | 'forgotten', string> = {
+export type MemoryItem = (typeof MemoriesSchema._output)[number]
+
+export const pastDeadline = (item: MemoryItem, now = Date.now()) =>
+  item.expiresAt !== null && item.expiresAt <= now
+
+const statusLabel: Record<MemoryItem['status'], string> = {
   active: '生效中',
+  expired: '已过期',
   superseded: '已取代',
   forgotten: '已遗忘',
 }
 
 // 设置页和对话页共用这一份记忆列表，任一处保存后刷新同一个查询
 export function useAllMemories() {
-  return useQuery({
+  const { data } = useQuery({
     queryKey: ['memories-all'],
     gcTime: 0,
     queryFn: async () =>
@@ -27,11 +33,27 @@ export function useAllMemories() {
         await (await fetch('/api/private/memories/all')).json(),
       ),
   })
+  const [tick, setTick] = useState(0)
+  const now = Date.now()
+  let next = Infinity
+  const items = data?.map((item) => {
+    if (item.expiresAt !== null && item.expiresAt > now) next = Math.min(next, item.expiresAt)
+    if (item.status !== 'active') return item
+    if (pastDeadline(item, now)) return { ...item, status: 'expired' as const }
+    if (item.reviewAt !== null && item.reviewAt > now) next = Math.min(next, item.reviewAt)
+    return item
+  })
+  useEffect(() => {
+    if (!Number.isFinite(next)) return
+    const timer = setTimeout(() => setTick((n) => n + 1), Math.min(next - Date.now(), 86400000))
+    return () => clearTimeout(timer)
+  }, [next, tick])
+  return items
 }
 
 export function Memories() {
   const client = useQueryClient()
-  const data = useAllMemories()
+  const memories = useAllMemories() ?? []
   const delegations = useQuery({
     queryKey: ['delegations'],
     gcTime: 0,
@@ -51,6 +73,7 @@ export function Memories() {
   )
 
   const [text, setText] = useState('')
+  const [until, setUntil] = useState('')
   // 留空表示长期记忆；选了委托则只用于那项委托
   const [delegationId, setDelegationId] = useState('')
   const [note, setNote] = useState('')
@@ -72,14 +95,14 @@ export function Memories() {
   }
 
   // 遗忘与恢复只在底部提示里反馈，顶部那行上一次操作的结果清掉
-  async function forget(item: { id: string; text: string }) {
+  async function forget(item: MemoryItem) {
     setNote('')
     const response = await fetch('/api/private/memories/' + item.id + '/forget', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     }).catch(() => null)
-    setToast(response?.ok ? { text: `已遗忘「${item.text}」`, undo: item.id } : { text: '遗忘失败，请刷新后重试' })
+    setToast(response?.ok ? { text: `已遗忘「${item.text}」`, undo: pastDeadline(item) ? undefined : item.id } : { text: '遗忘失败，请刷新后重试' })
     await refresh()
   }
 
@@ -129,19 +152,22 @@ export function Memories() {
     await refresh()
   }
 
-  const active = (data.data ?? []).filter((item) => item.status === 'active')
-  const history = (data.data ?? []).filter((item) => item.status !== 'active')
+  const active = memories.filter((item) => item.status === 'active')
+  const history = memories.filter((item) => item.status !== 'active')
+  const expired = history.filter((item) => item.status === 'expired').length
+  const undo = toast?.undo ? memories.find((item) => item.id === toast.undo) : undefined
 
   function memoryCard(item: (typeof MemoriesSchema._output)[number]) {
     const turn = item.sourceTurn
       ? timeline.data?.find((t) => t.id === item.sourceTurn)
       : undefined
     const previous = item.supersedes
-      ? data.data?.find((m) => m.id === item.supersedes)
+      ? memories.find((m) => m.id === item.supersedes)
       : undefined
-    const next = data.data?.find((m) => m.supersedes === item.id)
+    const next = memories.find((m) => m.supersedes === item.id)
     // 更正链往后又更正过时，不能越过中间那条恢复
-    const restorable = item.status !== 'active' && next?.status !== 'superseded'
+    const restorable = (item.status === 'forgotten' || item.status === 'superseded') &&
+      next?.status !== 'superseded' && !pastDeadline(item)
     const delegation =
       item.scope === 'delegation'
         ? delegations.data?.find((d) => d.id === item.scopeRef)
@@ -161,9 +187,9 @@ export function Memories() {
               : scopeLabel(item.scope)}{' '}
           · {statusLabel[item.status]} · 有效自{' '}
           {formatTime(item.validFrom)}
-          {item.validUntil
-            ? ' 至 ' + formatTime(item.validUntil)
-            : ''}
+          {item.validUntil !== null && (item.expiresAt === item.validUntil
+            ? ` · ${formatTime(item.validUntil)} 起失效`
+            : ' 至 ' + formatTime(item.validUntil))}
           {item.status === 'active' && item.reviewAt !== null && (
             <>
               {' · 复查：' + formatDate(item.reviewAt)}
@@ -208,7 +234,7 @@ export function Memories() {
       {next && (
         <small className="meta-line">已被「{next.text}」取代</small>
       )}
-      {editing === item.id ? (
+      {editing === item.id && item.status === 'active' ? (
         <form
           className="compact-form"
           onSubmit={async (e) => {
@@ -286,6 +312,9 @@ export function Memories() {
         onSubmit={async (e) => {
           e.preventDefault()
           const content = text.trim()
+          const validUntil = until ? new Date(`${until}T00:00:00`).setHours(24, 0, 0, 0) : undefined
+          if (validUntil !== undefined && (!Number.isFinite(validUntil) || validUntil <= Date.now()))
+            return setNote('有效至请选择今天或之后的日期')
           const response = await fetch('/api/private/memories/consider', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -295,11 +324,13 @@ export function Memories() {
               source: 'user',
               scope: delegationId ? 'delegation' : 'global',
               delegation: delegationId || undefined,
+              validUntil,
             }),
           }).catch(() => null)
           const result = response?.ok ? await response.json() : null
           if (result?.status === 'stored') {
             setText('')
+            setUntil('')
             setNote('已记住')
           } else {
             setNote(result?.reason ?? '保存失败')
@@ -314,7 +345,7 @@ export function Memories() {
           </span>
         </div>
 
-        <div className={activeDelegations.length ? 'form-grid-2' : undefined}>
+        <div className={activeDelegations.length ? 'form-grid-3' : 'form-grid-2'}>
           <label>
             记忆内容
             <input
@@ -324,6 +355,10 @@ export function Memories() {
               onChange={(e) => setText(e.target.value)}
               placeholder="如：我住在杭州，周末常带女儿出去玩"
             />
+          </label>
+          <label>
+            有效至（可选，含当天）
+            <input type="date" min={new Date().toLocaleDateString('sv-SE')} value={until} onChange={(e) => setUntil(e.target.value)} />
           </label>
           {activeDelegations.length > 0 && (
             <label>
@@ -365,7 +400,7 @@ export function Memories() {
       {active.map(memoryCard)}
       {history.length > 0 && (
         <details className="memory-history" aria-label="记忆历史">
-          <summary>历史：{history.length} 条已取代或已遗忘</summary>
+          <summary>历史：{history.length} 条{expired ? `，其中 ${expired} 条已过期` : '已取代或已遗忘'}</summary>
           {history.map(memoryCard)}
         </details>
       )}
@@ -373,15 +408,11 @@ export function Memories() {
       {toast && (
         <div className="undo-toast" role="status" aria-label="操作提示">
           <span>{toast.text}</span>
-          {toast.undo && (
+          {undo && !pastDeadline(undo) && (
             <button
               type="button"
               className="quiet btn-sm"
-              onClick={() => {
-                const id = toast.undo!
-                const text = data.data?.find((m) => m.id === id)?.text ?? ''
-                void restore({ id, text })
-              }}
+              onClick={() => void restore(undo)}
             >
               撤销
             </button>

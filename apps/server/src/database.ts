@@ -546,7 +546,13 @@ export function openDatabase(home: string): Database.Database {
       );
       PRAGMA user_version=39;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 39)
+    if (db.pragma('user_version', { simple: true }) === 39)
+      db.exec(`
+      ALTER TABLE memories ADD COLUMN expiresAt INTEGER;
+      UPDATE memories SET expiresAt=validUntil WHERE status='active' AND validUntil IS NOT NULL;
+      PRAGMA user_version=40;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 40)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

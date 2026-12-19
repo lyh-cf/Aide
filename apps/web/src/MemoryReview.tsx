@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { MemoryRecord, Profile } from '@aide/contracts'
-import { useAllMemories } from './Memories.js'
+import type { MemoryItem } from './Memories.js'
 import { formatDate } from './time.js'
 
 type Action = 'review' | 'supersede' | 'forget'
@@ -12,23 +12,25 @@ const brief = (text: string) => (text.length > 60 ? text.slice(0, 60) + '…' : 
 export function MemoryReview({
   profile,
   reveal,
+  memories,
 }: {
   profile: typeof Profile._output
   reveal: boolean
+  memories: MemoryItem[] | undefined
 }) {
   const client = useQueryClient()
-  const memories = useAllMemories()
   const [notice, setNotice] = useState('')
-  const [editing, setEditing] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const card = useRef<HTMLElement>(null)
 
   const now = Date.now()
-  const item = (memories.data ?? [])
+  const item = (memories ?? [])
     .filter((m) => m.status === 'active' && m.reviewAt !== null && m.reviewAt <= now)
     .sort((a, b) => a.reviewAt! - b.reviewAt!)[0]
+  const editing = editingId === item?.id
   const visible = !!item || !!notice
 
   useEffect(() => {
@@ -60,8 +62,8 @@ export function MemoryReview({
     await client.invalidateQueries({ queryKey: ['memories-all'] })
     setBusy(false)
     setError('')
-    setEditing(false)
-    const next = saved?.reviewAt ? `${formatDate(saved.reviewAt)} 再问你。` : ''
+    setEditingId(null)
+    const next = saved?.reviewAt ? `${formatDate(saved.reviewAt)} 再问你。` : '有效期不变。'
     setNotice(
       action === 'review'
         ? `好的，${next}`
@@ -98,7 +100,7 @@ export function MemoryReview({
                 disabled={busy}
                 onClick={() => {
                   setDraft(item.text)
-                  setEditing(!editing)
+                  setEditingId(editing ? null : item.id)
                 }}
               >
                 有变化

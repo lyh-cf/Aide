@@ -10,7 +10,6 @@ import {
   HistoryReference,
   HistoryReferences,
   HistoryResult,
-  MemoryRecord,
   Profile,
   Timeline,
   Turn,
@@ -23,7 +22,7 @@ import { GetToKnow } from './GetToKnow.js'
 import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
 import { useNotifications } from './Notifications.js'
-import { scopeLabel, useAllMemories } from './Memories.js'
+import { pastDeadline, scopeLabel, useAllMemories, type MemoryItem } from './Memories.js'
 
 type HistoryRef = typeof HistoryReference._output
 
@@ -204,6 +203,7 @@ export function Chat({
     setTemporal,
   } = draft
   const agreements = useDelegations()
+  const memories = useAllMemories()
   const [search, setSearch] = useState('')
   const [note, setNote] = useState('')
   const [retrying, setRetrying] = useState<string | null>(null)
@@ -449,6 +449,7 @@ export function Chat({
   const getToKnow = profile && (
     <>
       <GetToKnow
+        memories={memories}
         profile={profile}
         reveal={!origin}
         onPropose={(request) => {
@@ -458,7 +459,7 @@ export function Chat({
           textarea.current?.focus()
         }}
       />
-      <MemoryReview profile={profile} reveal={!origin} />
+      <MemoryReview profile={profile} reveal={!origin} memories={memories} />
     </>
   )
 
@@ -763,7 +764,7 @@ export function Chat({
                             />
                           ),
                         )}
-                      {t.state === 'done' && <AnswerMemories turn={t.id} used={t.memories} />}
+                      {t.state === 'done' && <AnswerMemories turn={t.id} used={t.memories} all={memories ?? []} />}
                       {t.delivery && (
                         <DeliveryRating
                           turnId={t.id}
@@ -1676,12 +1677,9 @@ function DeliveryRating({
   )
 }
 
-type MemoryItem = typeof MemoryRecord._output
-
 /** 这一轮回答里的记忆：依据了哪些、新记住了哪些、忘掉了哪些，都按记忆现在的状态显示；彻底删除的不列出。 */
-function AnswerMemories({ turn, used }: { turn: string; used: string[] }) {
+function AnswerMemories({ turn, used, all }: { turn: string; used: string[]; all: MemoryItem[] }) {
   const client = useQueryClient()
-  const all = useAllMemories().data ?? []
   const usedItems = used.flatMap((id) => all.find((m) => m.id === id) ?? [])
   const created = all.filter((m) => m.sourceTurn === turn)
   const forgotten = all.filter((m) => m.forgottenTurn === turn)
@@ -1758,25 +1756,21 @@ function ChangedMemory({
     await onChanged()
   }
   const action =
-    item.status === 'forgotten'
+    item.status === 'forgotten' && !pastDeadline(item)
       ? { label: '恢复', run: () => post(item.id, 'restore') }
       : kind === 'created' && item.status === 'active'
         ? { label: '撤销', run: () => (previous ? post(previous.id, 'restore') : post(item.id, 'forget')) }
         : null
-  const state =
-    kind === 'created'
-      ? item.status === 'forgotten'
-        ? '已撤销'
-        : item.status === 'superseded'
-          ? '之后又更正过'
-          : previous
-            ? `更正了「${previous.text}」`
-            : ''
-      : item.status === 'forgotten'
-        ? '已归档，可以恢复'
-        : item.status === 'active'
-          ? '已恢复'
-          : '之后又更正过'
+  const state = (() => {
+    if (item.status === 'expired') return '已过期'
+    if (item.status === 'superseded') return '之后又更正过'
+    if (item.status === 'forgotten') {
+      if (kind === 'created') return '已撤销'
+      return pastDeadline(item) ? '已归档，已过期' : '已归档，可以恢复'
+    }
+    if (kind === 'forgotten') return '已恢复'
+    return previous ? `更正了「${previous.text}」` : ''
+  })()
   return (
     <li>
       <span>{item.text}</span>
@@ -1824,13 +1818,13 @@ function UsedMemory({
     await onChanged()
   }
   const state =
-    item.status === 'forgotten'
-      ? ' · 已忘掉'
-      : item.status === 'superseded'
-        ? next
-          ? ` · 已更正为「${next.text}」`
-          : ' · 已更正'
-        : ''
+    item.status === 'expired'
+      ? ' · 已过期'
+      : item.status === 'forgotten'
+        ? ' · 已忘掉'
+        : item.status === 'superseded'
+          ? next ? ` · 已更正为「${next.text}」` : ' · 已更正'
+          : ''
   return (
     <li>
       <span>{item.text}</span>
@@ -1839,7 +1833,7 @@ function UsedMemory({
         {new Date(item.validFrom).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })}
         {state}
       </small>
-      {item.status === 'forgotten' && (
+      {item.status === 'forgotten' && !pastDeadline(item) && (
         <div className="controls">
           <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void act('restore')}>
             恢复

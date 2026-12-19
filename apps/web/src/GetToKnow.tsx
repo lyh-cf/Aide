@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { MemoryConsiderResult, Profile } from '@aide/contracts'
-import { useAllMemories } from './Memories.js'
+import type { MemoryItem } from './Memories.js'
 
 type Question = {
   key: string
@@ -66,15 +66,16 @@ function writeDismissed() {
 /** 还没有长期记忆时，以助手口吻一次问一个问题，把答案存为长期记忆或回答要求。reveal 为真时首次出现会滚进视口。 */
 export function GetToKnow({
   profile,
+  memories,
   reveal,
   onPropose,
 }: {
   profile: typeof Profile._output
+  memories: MemoryItem[] | undefined
   reveal: boolean
   onPropose: (request: string) => void
 }) {
   const client = useQueryClient()
-  const memories = useAllMemories()
   const [phase, setPhase] = useState<Phase>(() =>
     readDismissed() ? { kind: 'closed' } : { kind: 'invite' },
   )
@@ -83,13 +84,13 @@ export function GetToKnow({
   const [busy, setBusy] = useState(false)
   const card = useRef<HTMLElement>(null)
 
-  const knowsUser = (memories.data ?? []).some(
+  const knowsUser = (memories ?? []).some(
     (m) => m.scope === 'global' && m.status === 'active',
   )
   const visible =
     phase.kind === 'ask' ||
     phase.kind === 'done' ||
-    (phase.kind === 'invite' && !!memories.data && !knowsUser)
+    (phase.kind === 'invite' && !!memories && !knowsUser)
 
   useEffect(() => {
     if (!visible || !reveal) return

@@ -506,6 +506,24 @@ test('同样的内容已经在别处记住后，再点建议卡片上的记住�
   }
 })
 
+test('用户确认新建议时，同文的已过期记忆不会冒充生效记录', async () => {
+  const app = await fixture(() => [
+    { tool: 'suggest_memory', args: { text: '本月住在武汉', quote: '本月住在武汉' } },
+    { answer: () => '好的' },
+  ])
+  try {
+    const old = app.memory.consider({ text: '本月住在武汉', quote: '本月住在武汉', source: 'user', scope: 'global', validUntil: Date.now() - 1 }).memory!
+    const turn = await app.say('本月住在武汉，周末有什么好去处')
+    expect(app.chat.resolveSuggestion(turn.id, 0, 'save')).toMatchObject({ status: 'stored' })
+    const current = app.memory.contextForModel().memories
+    expect(current).toHaveLength(1)
+    expect(current[0]!.id).not.toBe(old.id)
+    expect(app.chat.get(turn.id)!.suggestions[0]!.memory).toBe(current[0]!.id)
+  } finally {
+    app.close()
+  }
+})
+
 test('建议记住的内容可以先修改再记住：写入修改后的内容，原话依据不变', async () => {
   const app = await fixture((q) =>
     q.startsWith('我女儿')

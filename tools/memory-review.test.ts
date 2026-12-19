@@ -121,6 +121,82 @@ test('更正一条带复查时间的记忆，新内容 30 天后再复查；更�
   }
 })
 
+test('截止时停止使用与复查，保留过去的有效区间，归档也不能延长期限', () => {
+  const f = fixture()
+  try {
+    const until = Date.now() - DAY
+    const expired = f.remember('本周在外地', { validUntil: until, reviewDays: 7 })
+    f.db.prepare('UPDATE memories SET validFrom=?,reviewAt=? WHERE id=?').run(until - DAY, until - 1, expired.id)
+    expect(f.memory.resolve({ at: until - 1 }).memories.map((m) => m.id)).toEqual([expired.id])
+    expect(f.memory.resolve({ at: until }).memories).toEqual([])
+    expect(f.memory.contextForModel({ at: until }).memories).toEqual([])
+    expect(f.memory.list()[0]?.status).toBe('expired')
+    expect(f.memory.review(expired.id)).toBeNull()
+    expect(f.memory.supersede(expired.id, '在家', '在家')).toBeNull()
+    expect(f.memory.consider({ text: '在家', quote: '在家', source: 'user', scope: 'global', supersedes: expired.id }).status).toBe('rejected')
+    expect(f.memory.impact({ scope: 'global' })).toMatchObject({ active: 0, expired: 1, memories: 1 })
+    expect(f.memory.forget(expired.id)).toBe(true)
+    expect(f.memory.restore(expired.id)).toBeNull()
+    expect(f.memory.list()[0]).toMatchObject({ status: 'forgotten', validUntil: until })
+  } finally {
+    f.close()
+  }
+})
+
+test('纠正、改回、撤销遗忘和对话取代都保留用户设置的截止时间', () => {
+  const f = fixture()
+  try {
+    const until = Date.now() + DAY
+    const original = f.remember('在杭州', { validUntil: until })
+    const corrected = f.memory.supersede(original.id, '在上海', '在上海')!
+    expect(corrected.validUntil).toBe(until)
+    expect(f.memory.restore(original.id)?.validUntil).toBe(until)
+    expect(f.memory.forget(original.id)).toBe(true)
+    expect(f.memory.restore(original.id)?.validUntil).toBe(until)
+    const next = f.remember('在北京', { supersedes: original.id, validUntil: until + DAY })
+    expect(next.validUntil).toBe(until)
+    expect(f.memory.contextForModel({ at: until }).memories).toEqual([])
+  } finally {
+    f.close()
+  }
+})
+
+test('下一次复查晚于有效截止时间时，不承诺继续提醒', () => {
+  const f = fixture()
+  try {
+    const until = Date.now() + DAY
+    const short = f.remember('明天在家办公', { validUntil: until, reviewDays: 7 })
+    expect(short.reviewAt).toBeNull()
+    f.dueNow(short.id)
+    expect(f.memory.review(short.id)).toMatchObject({ validUntil: until, reviewAt: null })
+    expect(f.memory.list()[0]?.reviewAt).toBeNull()
+  } finally {
+    f.close()
+  }
+})
+
+test('升级版本 39 只从活跃记忆迁移期限，旧归档的截止时间仍表示归档时间', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-memory-migrate-'))
+  let db = openDatabase(home)
+  try {
+    const memory = openMemory(db)
+    const until = Date.now() + DAY
+    const base = { source: 'user', scope: 'global' } as const
+    const active = memory.consider({ ...base, text: '短期', quote: '短期', validUntil: until }).memory!
+    const archived = memory.consider({ ...base, text: '已归档', quote: '已归档' }).memory!
+    memory.forget(archived.id)
+    db.exec('ALTER TABLE memories DROP COLUMN expiresAt; PRAGMA user_version=39;')
+    db.close()
+    db = openDatabase(home)
+    const migrated = openMemory(db)
+    expect(migrated.list().find((m) => m.id === active.id)?.expiresAt).toBe(until)
+    expect(migrated.restore(archived.id)).toMatchObject({ status: 'active', validUntil: null, expiresAt: null })
+  } finally {
+    if (db.open) db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('写入记忆的复查天数只接受 7 到 180 的整数', () => {
   const base = { text: '我最近最关心：年后跳槽', quote: '年后跳槽', source: 'user', scope: 'global' }
   for (const reviewDays of [7, 30, 180]) expect(MemoryInput.safeParse({ ...base, reviewDays }).success).toBe(true)

@@ -759,10 +759,12 @@ export const MemoryRecord = z.object({
   quote: z.string(),
   source: z.string(),
   sourceTurn: z.string().nullable(),
-  status: z.enum(['active', 'superseded', 'forgotten']),
+  status: z.enum(['active', 'superseded', 'forgotten', 'expired']),
   supersedes: z.uuid().nullable(),
   validFrom: z.number().int(),
   validUntil: z.number().int().nullable(),
+  // 用户指定的期限，归档时仍保留，恢复时不能超过它。
+  expiresAt: z.number().int().nullable(),
   materialVersion: z.string().nullable(),
   // 到这个时间后，对话页会问用户这条是否仍然成立
   reviewAt: z.number().int().nullable(),
@@ -803,6 +805,7 @@ export const MemoryDeletionImpact = z.object({
   reason: z.string().nullable(),
   memories: z.number().int(),
   active: z.number().int(),
+  expired: z.number().int(),
   superseded: z.number().int(),
   forgotten: z.number().int(),
   sourceTurns: z.number().int(),
