@@ -558,7 +558,13 @@ export function openDatabase(home: string): Database.Database {
         WHERE lifecycle='active' OR lifecycle='missing';
       PRAGMA user_version=41;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 41)
+    if (db.pragma('user_version', { simple: true }) === 41)
+      db.exec(`
+      CREATE INDEX turns_topic_time ON turns(topic,created);
+      CREATE INDEX turns_topic_window ON turns(topic) WHERE kind IN ('chat','task') AND state!='writing';
+      PRAGMA user_version=42;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 42)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

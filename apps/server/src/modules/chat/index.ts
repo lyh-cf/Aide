@@ -1087,17 +1087,19 @@ export function openChat(
   }
 
   async function produce(input: typeof Ask._output) {
-    const history = Timeline.parse(
-      db
-        .prepare(`${TURNS} WHERE u.kind IN ('chat','task') ORDER BY u.rowid`)
-        .all()
-        .map(parseTurn),
-    )
-    const index = history.findIndex((t) => t.id === input.id)
-    const messages = history
-      .slice(0, index)
-      .filter((t) => t.topic === history[index]?.topic && t.state !== 'writing')
-      .slice(-20)
+    const current = db.prepare('SELECT topic,memoryDisabled FROM turns WHERE id=?').get(input.id) as
+      | { topic: number; memoryDisabled: number }
+      | undefined
+    if (!current) return
+    const temporary = Boolean(current.memoryDisabled)
+    const messages = db
+      .prepare(`SELECT id,question,answer,kind,topic,created,state,stopped,suggestions FROM turns
+        WHERE topic=? AND rowid < (SELECT rowid FROM turns WHERE id=?)
+          AND kind IN ('chat','task') AND state!='writing'
+        ORDER BY rowid DESC LIMIT 20`)
+      .all(current.topic, input.id)
+      .reverse()
+      .map(parseTurn)
       .flatMap((t) => [
         {
           role: 'user' as const,
@@ -1125,8 +1127,8 @@ export function openChat(
     answering.set(input.id, stop)
     const trace = options.observer?.start({
       name: 'answer-chat-message',
-      session: `chat-topic-${history[index]?.topic ?? 0}`,
-      metadata: { feature: 'chat', turn: input.id, temporary: Boolean(history[index]?.memoryDisabled) },
+      session: `chat-topic-${current.topic}`,
+      metadata: { feature: 'chat', turn: input.id, temporary },
       input: input.question,
     })
     let error: string | undefined
@@ -1135,8 +1137,8 @@ export function openChat(
         input.id,
         input.question,
         messages,
-        history[index]?.memoryDisabled ? null : { exchange: input.id },
-        chatTools(input.id, Boolean(history[index]?.memoryDisabled)),
+        temporary ? null : { exchange: input.id },
+        chatTools(input.id, temporary),
         LIMITS.chat,
         stop.signal,
         undefined,

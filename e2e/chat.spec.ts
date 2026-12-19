@@ -222,6 +222,37 @@ test('对话页没有「新话题」按钮，第一轮上方写日期与时刻�
   }
 })
 
+test('超过二十轮后只带近期问答，早期消息仍可从搜索定位', async ({ page }) => {
+  const app = await chat(page, (res) => chunk(res, '窗口检查完成', true))
+  try {
+    for (let n = 1; n <= 22; n++) {
+      const response = await page.request.post(app.address + '/api/private/chat', {
+        headers: { origin: app.address }, data: { id: crypto.randomUUID(), question: `合成对话第${n}轮` },
+      })
+      expect(response.status()).toBe(202)
+    }
+    await expect.poll(async () => {
+      const rows = await (await page.request.get(app.address + '/api/private/chat')).json()
+      return rows.filter((r: { state: string }) => r.state === 'done').length
+    }).toBe(22)
+    await page.reload()
+    await app.ask('核对近期窗口')
+    await expect.poll(() => app.calls.length).toBe(23)
+    const messages = app.calls.at(-1)!
+    expect(messages).toHaveLength(41)
+    for (let n = 0; n < 20; n++) {
+      expect(messages[n * 2]!.content).toMatch(new RegExp(`合成对话第${n + 3}轮$`))
+      expect(messages[n * 2 + 1]).toEqual({ role: 'assistant', content: '窗口检查完成' })
+    }
+    expect(messages.at(-1)).toEqual({ role: 'user', content: '核对近期窗口' })
+    await page.getByLabel('搜索记录').fill('合成对话第1轮')
+    await page.getByRole('button', { name: '定位消息' }).click()
+    await expect(page.locator('article:focus')).toContainText('合成对话第1轮')
+  } finally {
+    await app.close()
+  }
+})
+
 test('发送成功但浏览器丢失响应时，再次发送仍沿用原请求标识', async ({
   page,
 }) => {

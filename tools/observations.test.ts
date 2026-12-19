@@ -354,7 +354,7 @@ test('版本 40 的已移除、暂缺与活跃对象升级后仍能区分重现�
   const home = mkdtempSync(join(tmpdir(), 'aide-observation-upgrade-'))
   let db = openDatabase(home)
   try {
-    db.exec('DROP INDEX IF EXISTS observation_live; PRAGMA user_version=40;')
+    db.exec('DROP INDEX turns_topic_window; DROP INDEX turns_topic_time; DROP INDEX observation_live; PRAGMA user_version=40;')
     const id = delegation(db)
     const old = openObservations(db)
     old.configure({
@@ -367,7 +367,7 @@ test('版本 40 的已移除、暂缺与活跃对象升级后仍能区分重现�
     await old.checkDelegation(id, 3000, async () => ({ state: 'complete', items: [c] }))
     db.close()
     db = openDatabase(home)
-    expect(db.pragma('user_version', { simple: true })).toBe(41)
+    expect(db.pragma('user_version', { simple: true })).toBe(42)
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='observation_live'").pluck().get()).toBe('observation_live')
     const service = openObservations(db)
     await service.checkDelegation(id, 4000, async () => ({ state: 'complete', items: [a, c] }))

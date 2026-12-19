@@ -1,4 +1,4 @@
-import { test, expect } from 'vitest'
+import { test, expect, vi } from 'vitest'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -106,6 +106,95 @@ test('发给模型的历史标出每轮时间与后台交付，系统提示要�
     app.close()
   }
 })
+
+test('版本 41 升级保留原话题、历史和临时交流标记，话题时间与窗口索引均可用', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-turn-migration-'))
+  let db = openDatabase(home)
+  try {
+    db.exec('DROP INDEX IF EXISTS turns_topic_time; DROP INDEX IF EXISTS turns_topic_window; PRAGMA user_version=41;')
+    const id = randomUUID()
+    db.prepare(`INSERT INTO turns(id,question,answer,state,topic,kind,created,memoryDisabled)
+      VALUES(?,'旧问题','旧回答','done',3,'chat',1000,1)`).run(id)
+    db.exec('UPDATE current_topic SET topic=3')
+    db.close()
+    db = openDatabase(home)
+    expect(db.pragma('user_version', { simple: true })).toBe(42)
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'turns_topic_%' ORDER BY name").pluck().all())
+      .toEqual(['turns_topic_time', 'turns_topic_window'])
+    expect(db.prepare('SELECT topic FROM current_topic').pluck().get()).toBe(3)
+    const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
+    expect(chat.timeline()).toMatchObject([{ id, question: '旧问题', answer: '旧回答', topic: 3, memoryDisabled: true }])
+  } finally {
+    if (db.open) db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('原位重试按原话题及写入顺序选满二十轮，跨过提案、澄清和生成中的回答', async () => {
+  const app = await fixture(() => [{ answer: () => '重试完成' }])
+  try {
+    const insert = app.db.prepare(`INSERT INTO turns(id,question,answer,state,kind,topic,created,stopped,suggestions,memoryDisabled)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`)
+    const at = Date.UTC(2026, 0, 2, 1)
+    const add = (question: string, answer: string, kind = 'chat', state = 'done', topic = 1) =>
+      insert.run(randomUUID(), question, answer, state, kind, topic, at, 0, '[]', 0)
+    add('窗口外', '不应带入')
+    for (let n = 0; n < 16; n++) add(`普通 ${n}`, `答复 ${n}`)
+    add('活跃回答', '还在写', 'chat', 'writing')
+    add('澄清', '澄清回复', 'clarify')
+    add('提案', '提案回复', 'proposal')
+    add('别的话题', '其他信息', 'chat', 'done', 2)
+    add('后台', '任务结果', 'task')
+    insert.run(randomUUID(), '手动停止', '片段', 'interrupted', 'chat', 1, at, 1, '[]', 0)
+    add('意外中断', '', 'chat', 'interrupted')
+    const suggestions = ['pending', 'saved', 'dismissed'].map((state) => ({ text: `建议 ${state}`, quote: '原话', state, memory: null }))
+    insert.run(randomUUID(), '待确认', '原回答', 'done', 'chat', 1, at - 60000, 0, JSON.stringify(suggestions), 0)
+    const id = randomUUID()
+    insert.run(id, '请重试', '旧片段', 'interrupted', 'chat', 1, at, 0, '[]', 1)
+    add('后来的问题', '后来的回答')
+    app.db.exec('UPDATE current_topic SET topic=2')
+    expect(app.chat.retry(id)).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    const request = app.requests.at(-1)!
+    expect(request.tools).not.toContain('search_history')
+    expect(request.tools).not.toContain('remember')
+    const messages = request.messages.filter((m) => m.role !== 'system')
+    const expected = Array.from({ length: 16 }, (_, n) => [`（2026/01/02 09:00）普通 ${n}`, `答复 ${n}`]).flat()
+    expected.push(
+      '（2026/01/02 09:00，后台委托到点执行，这不是用户发来的消息）后台', '任务结果',
+      '（2026/01/02 09:00）手动停止', '片段\n（这次回答被用户停止，以上是停止前写出的部分）',
+      '（2026/01/02 09:00）意外中断', '（这次回答没有完成）',
+      '（2026/01/02 08:59）待确认', '原回答\n（回答下方有一条待用户确认的记忆建议：「建议 pending」；由用户自己点选，回答里不要再提这条建议）',
+      '请重试',
+    )
+    expect(messages).toEqual(expected.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content })))
+    expect(app.chat.get(id)).toMatchObject({ topic: 1, memoryDisabled: true, answer: '重试完成' })
+  } finally {
+    app.close()
+  }
+})
+
+for (const delta of [-1, 0]) {
+  test(`当前话题的最新时间距今 6 小时加 ${delta} 毫秒时，切换边界与模型上文一致`, async () => {
+    const app = await fixture(() => [{ answer: () => '收到' }])
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      const add = app.db.prepare(`INSERT INTO turns(id,question,answer,state,topic,kind,created)
+        VALUES(?,?,'回答','done',?,?,?)`)
+      add.run(randomUUID(), '同话题提案', 1, 'proposal', now - 6 * 3600_000 - delta)
+      add.run(randomUUID(), '早先问答', 1, 'chat', now - 7 * 3600_000)
+      add.run(randomUUID(), '其他话题', 3, 'chat', now)
+      const turn = await app.say('接着聊')
+      expect(turn.topic).toBe(delta === 0 ? 2 : 1)
+      const users = app.requests[0]!.messages.filter((m) => m.role === 'user').map((m) => m.content)
+      expect(users).toEqual(delta === 0 ? ['接着聊'] : [expect.stringMatching(/早先问答$/), '接着聊'])
+    } finally {
+      clock.mockRestore()
+      app.close()
+    }
+  })
+}
 
 test('距上一轮超过 6 小时再开口时自动开始新话题：之前的对话不再发给模型，新话题里接着聊仍带上下文', async () => {
   const app = await fixture(() => [{ answer: () => '好' }])

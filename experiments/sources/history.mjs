@@ -39,7 +39,7 @@ async function seed(home, count) {
         insert.run(source, id, JSON.stringify({ id, title: '已移除', summary }))
       }
     }).immediate()
-    if (upgrade) db.exec('DROP INDEX observation_live; PRAGMA user_version=40;')
+    if (upgrade) db.exec('DROP INDEX turns_topic_window; DROP INDEX turns_topic_time; DROP INDEX observation_live; PRAGMA user_version=40;')
     return draft.id
   } finally {
     db.close()
@@ -51,7 +51,7 @@ async function measure(home, id, count, state) {
   const db = openDatabase(home)
   const openMs = performance.now() - opening
   try {
-    if (upgrade) assert.equal(db.pragma('user_version', { simple: true }), 41)
+    if (upgrade) assert.equal(db.pragma('user_version', { simple: true }), 42)
     const service = openObservations(db)
     const beforeKiB = process.resourceUsage().maxRSS
     const start = performance.now()
