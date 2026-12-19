@@ -85,6 +85,7 @@ npm run build
 - 后台交付的评价：周期委托交付那一轮 `article` 里的 `group "评价这次交付"`，内含 `button "有用"`、`"没用"`（用 `exact: true`，选中时 `aria-pressed=true`），选了之后有 `textbox "补一句说明"`、`button "保存说明"` 和文字「下次执行会参考：…」。
 - 回来简报：对话页顶部 `region "委托进展简报"`，标题「你不在时」；每条未读通知是一个 `listitem`，内含 `button "查看"`（在条目内定位）；`button "都看过了"`；等你决定时有 `button "前往处理待办 →"`。
 - 委托卡片带 `.agreement` 类（设置页的资料卡片也带这个类），`id` 为 `delegation-<委托 id>`；后台委托卡片含「后台委托」字样，研究委托卡片含「持续观察来源」。卡片里的 `region "观察来源 <来源名>"`、`region "岗位匹配 <岗位名>"`（两个同名岗位要再按城市过滤）；`dialog "删除委托确认"`。
+- `continuous-and-responsive` 在模拟版本源的分页响应中核对新增、旧对象保留和说明位置，恢复完整列表后核对提示消失。保存 `source-coverage.png`，回执 `sourceCoverage` 包含两次检查结果及提示坐标。
 - 报告阅读器 `dialog "研究报告"`，内含 `region "报告追问与返工"`；顶栏抽屉里每条通知是 `region "站内通知项"`。
 - 设置页点击「保存个人资料」后，用 `getByRole('alert').filter({ hasText: '资料正文过长，请分段保存' })` 定位超限提示。`materials-and-memory` 保存 `material-limit.png`，核对提示位置、输入内容和资料列表。三个入口的请求次数由 `e2e/materials.spec.ts` 核对。
 - 设置页资料卡片 `region "资料 <资料名称>"`，记忆卡片 `region "记忆 <记忆内容>"`，折叠的 `group "记忆历史"`，`dialog "删除记忆范围确认"`。

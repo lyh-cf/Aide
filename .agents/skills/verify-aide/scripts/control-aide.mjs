@@ -86,6 +86,7 @@ const MOCK_SERVER_SOURCE = `
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
 
+let paged = false
 let releases = [
   {
     id: 1,
@@ -172,10 +173,18 @@ const server = createServer(async (req, res) => {
   }
   if (url === '/fixtures/releases' && req.method === 'GET') {
     res.setHeader('content-type', 'application/json')
-    res.end(JSON.stringify(releases))
+    if (paged) res.setHeader('link', '</fixtures/releases?page=2>; rel="next"')
+    res.end(JSON.stringify(paged ? releases.slice(-1) : releases))
+    return
+  }
+  if (url === '/fixtures/releases/restore' && req.method === 'POST') {
+    paged = false
+    res.writeHead(204)
+    res.end()
     return
   }
   if (url === '/fixtures/releases/bump' && req.method === 'POST') {
+    paged = true
     releases = [
       ...releases,
       {
@@ -1561,9 +1570,30 @@ async function driveContinuousAndResponsive(page, meta) {
     .click()
   await firstAgreement.getByText('已建立报告影响追踪').waitFor()
 
+  const releasePanel = firstAgreement.getByRole('region', { name: '观察来源 模拟版本源' })
+  const checkSources = firstAgreement.getByRole('button', { name: '立即检查来源' })
+  async function releaseSnapshot() {
+    const snapshot = await (await page.request.get(meta.url + '/api/private/observations/' + firstId)).json()
+    const source = snapshot.sources.find((s) => s.label === '模拟版本源')
+    const changes = snapshot.changes.filter((c) => c.source === source.id)
+    if (source.objects !== 2 || changes.length !== 1 || changes[0].kind !== 'new' || changes[0].objectId !== '2')
+      throw Error('版本源应保留两个对象，只记录第二个版本的新增')
+    return { coverage: source.coverage, note: source.coverageNote, objects: source.objects, newId: changes[0].objectId }
+  }
   await fetch(meta.mockOrigin + '/fixtures/releases/bump', { method: 'POST' })
-  await firstAgreement.getByRole('button', { name: '立即检查来源' }).click()
-  await page.waitForTimeout(1200)
+  await checkSources.click()
+  const reason = releasePanel.getByText('来源还有其他分页。未看到的条目保留原状态。')
+  await reason.scrollIntoViewIfNeeded()
+  const coverageBox = await assertInViewport(reason, viewport, '分页说明')
+  const partial = await releaseSnapshot()
+  if (partial.coverage !== 'partial' || partial.note !== '来源还有其他分页') throw Error('分页说明与检查记录不符')
+  await page.screenshot({ path: join(meta.evidenceDir, 'source-coverage.png') })
+  await fetch(meta.mockOrigin + '/fixtures/releases/restore', { method: 'POST' })
+  await checkSources.click()
+  await releasePanel.getByText(/覆盖：完整/).waitFor()
+  await reason.waitFor({ state: 'hidden' })
+  const restored = await releaseSnapshot()
+  if (restored.coverage !== 'complete' || restored.note !== null) throw Error('完整来源仍保留分页说明')
 
   await page.getByText('站内通知', { exact: true }).click()
   const notice = page
@@ -1616,6 +1646,7 @@ async function driveContinuousAndResponsive(page, meta) {
     feature: 'continuous-and-responsive',
     jobFeedbackIsolated: true,
     jobFeedbackFlags: flagged,
+    sourceCoverage: { partial, restored, coverageBox },
     trackingNotificationContinuedToDraft: true,
     themeCycle: themes,
     diagnosticsOpenedWithoutSecrets: true,
