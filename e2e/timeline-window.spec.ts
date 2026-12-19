@@ -33,12 +33,108 @@ async function longChat(page: Page, writing = false) {
     await page.getByRole('button', { name: '助手', exact: true }).click()
     const turns = page.locator('.chat-turn')
     await expect(turns.last()).toContainText('旧问题第239轮')
-    return { ids, close, turns, dir: server.dir }
+    return { ids, close, turns, dir: server.dir, address: server.address }
   } catch (error) {
     await close()
     throw error
   }
 }
+
+test('设置和助手不下载全部问答，旧正文按需获取，引用面板打开后才读取选项', async ({ page }) => {
+  const requests: string[] = []
+  page.on('request', (request) => {
+    if (request.method() === 'GET') requests.push(new URL(request.url()).pathname)
+  })
+  const app = await longChat(page)
+  try {
+    const api = app.address + '/api/private/chat'
+    expect(requests).not.toContain('/api/private/chat')
+    expect(requests).not.toContain('/api/private/history/references')
+    expect(requests).toContain('/api/private/chat/page')
+    const first = await (await page.request.get(api + '/page')).json()
+    expect(first.total).toBe(240)
+    expect(first.entries).toHaveLength(60)
+    expect(JSON.stringify(first)).not.toContain('早期松鼠')
+    expect((await page.request.get(api + '/page?start=-1')).status()).toBe(400)
+    expect((await page.request.get(api + '/page?start=0&limit=61')).status()).toBe(400)
+    expect((await page.request.get(api + '/page?start=0&around=' + app.ids[3])).status()).toBe(400)
+    const small = await (await page.request.get(api + '/page?start=0&limit=2')).json()
+    expect(small.entries).toMatchObject([
+      { index: 0, topicStart: true, turn: { id: app.ids[0] } },
+      { index: 1, topicStart: false, turn: { id: app.ids[1] } },
+    ])
+    expect(first.entries[0].topicStart).toBe(false)
+    expect((await page.request.get(api + '/page?around=' + crypto.randomUUID())).status()).toBe(404)
+    const near = await (await page.request.get(api + '/page?around=' + app.ids[3])).json()
+    expect(near.entries[3]).toMatchObject({ index: 3, turn: { id: app.ids[3] } })
+    const query = page.waitForRequest((r) => r.url() === api + '/search' && r.method() === 'POST', { timeout: 5000 })
+    await page.getByLabel('搜索记录').fill('早期松鼠')
+    expect((await query).postDataJSON().term).toBe('早期松鼠')
+    await page.getByRole('button', { name: '定位消息' }).click()
+    const old = page.locator(`[id="${app.ids[3]}"]`)
+    await expect(old).toBeFocused()
+    await expect(old).toBeInViewport()
+    expect(requests).not.toContain('/api/private/history/references')
+    const options = page.waitForResponse((r) => r.url() === app.address + '/api/private/history/references')
+    await old.getByRole('button', { name: '引用此消息' }).click()
+    const refs = await (await options).text()
+    expect(JSON.parse(refs)).toHaveLength(240)
+    console.log('合成历史 240 轮，打开引用后选项响应字节数', Buffer.byteLength(refs))
+    await expect(page.getByRole('combobox', { name: '引用对象' })).toHaveValue(`message:${app.ids[3]}:`)
+  } finally {
+    await app.close()
+  }
+})
+
+test('设置页只取记忆来源时间，点击早期来源按编号返回原文', async ({ page }) => {
+  const app = await longChat(page)
+  try {
+    const sourceTurn = app.ids[3]!
+    const saved = await page.request.post(app.address + '/api/private/memories/consider', {
+      headers: { origin: app.address },
+      data: { text: '合成记忆来源', quote: '旧问题第3轮', sourceTurn, source: 'user', scope: 'global' },
+    })
+    expect((await saved.json()).status).toBe('stored')
+    const requests: string[] = []
+    page.on('request', (request) => requests.push(new URL(request.url()).pathname))
+    const timeResponse = page.waitForResponse((r) => r.url() === app.address + '/api/private/chat/memory-times')
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const button = page.getByRole('button', { name: /来自 .* 的对话/ })
+    await expect(button).toBeVisible()
+    expect(requests).toContain('/api/private/chat/memory-times')
+    expect(requests).not.toContain('/api/private/chat')
+    expect(requests).not.toContain('/api/private/chat/page')
+    const times = await (await timeResponse).text()
+    expect(JSON.parse(times)).toEqual([{ id: sourceTurn, created: expect.any(Number) }])
+    console.log('合成历史 240 轮，设置页一条记忆来源时间响应字节数', Buffer.byteLength(times))
+    await button.click()
+    const target = page.locator(`[id="${sourceTurn}"]`)
+    await expect(target).toBeFocused()
+    await expect(target).toBeInViewport()
+    await expect(target).toContainText('早期松鼠')
+  } finally {
+    await app.close()
+  }
+})
+
+test('匹配结果分页保持倒序，关闭搜索再输入同一词时从第一页开始', async ({ page }) => {
+  const app = await longChat(page)
+  try {
+    const search = page.getByLabel('搜索记录')
+    const hits = page.getByRole('button', { name: '定位消息' })
+    await search.fill('旧问题')
+    await expect(hits).toHaveCount(60)
+    await expect(hits.first()).toContainText('旧问题第239轮')
+    await page.getByRole('button', { name: '下一页匹配' }).click()
+    await expect(hits.first()).toContainText('旧问题第179轮')
+    await hits.first().click()
+    await expect(page.locator('article:focus')).toContainText('旧问题第179轮')
+    await search.fill('旧问题')
+    await expect(hits.first()).toContainText('旧问题第239轮')
+  } finally {
+    await app.close()
+  }
+})
 
 test('长时间线上翻分段展开，锚点、输入草稿和话题分隔保持正确', async ({ page }) => {
   const app = await longChat(page)
@@ -61,6 +157,28 @@ test('长时间线上翻分段展开，锚点、输入草稿和话题分隔保�
     await expect(page.locator('.topic-divider')).toHaveCount(1)
     await expect(page.getByLabel('输入消息')).toHaveValue('未发送的草稿')
     expect(await app.turns.evaluateAll((rows) => rows.map((el) => el.id))).toEqual(app.ids)
+  } finally {
+    await app.close()
+  }
+})
+
+test('已展开旧页刷新失败时仍显示新回答，原位置可再次展开', async ({ page }) => {
+  const app = await longChat(page)
+  try {
+    await page.getByRole('button', { name: '查看更早的 60 轮' }).click()
+    await expect(app.turns).toHaveCount(120)
+    await page.route('**/api/private/chat/page?start=*', (route) => route.abort())
+    await page.getByLabel('输入消息').fill('请继续说')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(app.turns.last()).toContainText('窗口外的消息也可以继续追问。')
+    await expect(page.getByText('早期对话刷新失败，已保留上次内容')).toBeVisible()
+    await expect(app.turns).toHaveCount(121)
+    await expect(app.turns.first()).toHaveAttribute('id', app.ids[120]!)
+    await expect(app.turns.first()).toContainText('消息正文 120')
+    await page.unroute('**/api/private/chat/page?start=*')
+    await page.getByRole('button', { name: '重新刷新对话' }).click()
+    await expect(page.getByText('早期对话刷新失败，已保留上次内容')).toHaveCount(0)
+    await expect(app.turns).toHaveCount(121)
   } finally {
     await app.close()
   }

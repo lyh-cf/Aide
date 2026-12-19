@@ -4,7 +4,7 @@ import {
   Delegations,
   MemoryDeletionImpact,
   Memories as MemoriesSchema,
-  Timeline,
+  MemoryTurnTimes,
 } from '@aide/contracts'
 import { formatDate, formatTime } from './time.js'
 
@@ -63,10 +63,11 @@ export function Memories() {
       ),
   })
   const timeline = useQuery({
-    queryKey: ['chat'],
+    queryKey: ['memory-turn-times', memories.map((item) => item.sourceTurn)],
+    enabled: memories.some((item) => item.sourceTurn),
     gcTime: 0,
     queryFn: async () =>
-      Timeline.parse(await (await fetch('/api/private/chat')).json()),
+      MemoryTurnTimes.parse(await (await fetch('/api/private/chat/memory-times')).json()),
   })
   const activeDelegations = (delegations.data ?? []).filter(
     (d) => d.state === 'Active' || d.state === 'Paused',

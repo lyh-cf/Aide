@@ -1,12 +1,26 @@
 import { getCookie } from 'hono/cookie'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
-import { Ask, RateDelivery, SuggestionAction } from '@aide/contracts'
+import {
+  Ask, MemoryTurnTimes, RateDelivery, SuggestionAction, TimelineMatches, TimelinePage, TimelineQuery, TimelineSearch,
+} from '@aide/contracts'
 import type { Chat } from '../modules/chat/index.js'
 
 export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
   const routes = new Hono()
   routes.get('/', (c) => c.json(chat.timeline()))
+  routes.get('/page', (c) => {
+    const query = TimelineQuery.safeParse(c.req.query())
+    if (!query.success) return c.body(null, 400)
+    const page = chat.page(query.data)
+    return page ? c.json(TimelinePage.parse(page)) : c.body(null, 404)
+  })
+  routes.post('/search', async (c) => {
+    const input = TimelineSearch.safeParse(await c.req.json().catch(() => null))
+    if (!input.success) return c.body(null, 400)
+    return c.json(TimelineMatches.parse(chat.searchTimeline(input.data)))
+  })
+  routes.get('/memory-times', (c) => c.json(MemoryTurnTimes.parse(chat.memoryTurnTimes())))
   routes.post('/', async (c) => {
     const input = Ask.safeParse(await c.req.json().catch(() => null))
     if (!input.success) return c.body(null, 400)

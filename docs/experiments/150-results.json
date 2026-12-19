@@ -1,0 +1,20 @@
+{
+  "baselineCommit": "972e999",
+  "viewport": [1280, 900],
+  "before": [
+    {"turns": 2000, "apiMedianMs": 36, "apiBytes": 3900701, "apiMB": 3.72, "chatViewMs": 86, "keyMedianMs": 22, "nodes": 2755, "articles": 60, "heapMB": 28},
+    {"turns": 2000, "apiMedianMs": 36, "apiBytes": 3900701, "apiMB": 3.72, "chatViewMs": 92, "keyMedianMs": 19, "nodes": 2755, "articles": 60, "heapMB": 32},
+    {"turns": 2000, "apiMedianMs": 34, "apiBytes": 3900701, "apiMB": 3.72, "chatViewMs": 133, "keyMedianMs": 10, "nodes": 2755, "articles": 60, "heapMB": 14},
+    {"turns": 2000, "apiMedianMs": 35, "apiBytes": 3900701, "apiMB": 3.72, "chatViewMs": 131, "keyMedianMs": 19, "nodes": 2755, "articles": 60, "heapMB": 14},
+    {"turns": 2000, "apiMedianMs": 34, "apiBytes": 3900701, "apiMB": 3.72, "chatViewMs": 119, "keyMedianMs": 14, "nodes": 2755, "articles": 60, "heapMB": 14}
+  ],
+  "final": [
+    {"turns": 2000, "apiMedianMs": 5, "apiBytes": 119600, "apiMB": 0.11, "chatViewMs": 75, "keyMedianMs": 22, "nodes": 2755, "articles": 60, "heapMB": 14},
+    {"turns": 2000, "apiMedianMs": 4, "apiBytes": 119600, "apiMB": 0.11, "chatViewMs": 71, "keyMedianMs": 21, "nodes": 2755, "articles": 60, "heapMB": 14},
+    {"turns": 2000, "apiMedianMs": 4, "apiBytes": 119600, "apiMB": 0.11, "chatViewMs": 73, "keyMedianMs": 20, "nodes": 2755, "articles": 60, "heapMB": 13},
+    {"turns": 2000, "apiMedianMs": 4, "apiBytes": 119600, "apiMB": 0.11, "chatViewMs": 75, "keyMedianMs": 19, "nodes": 2755, "articles": 60, "heapMB": 13},
+    {"turns": 2000, "apiMedianMs": 4, "apiBytes": 119600, "apiMB": 0.11, "chatViewMs": 72, "keyMedianMs": 20, "nodes": 2755, "articles": 60, "heapMB": 13}
+  ],
+  "browserRequests": {"turns": 240, "referenceOptions": 240, "referenceBytes": [62051, 62051], "memorySources": 1, "memoryTimesBytes": [71, 71]},
+  "large": {"turns": 27000, "answerBytes": 110592000, "recentBytes": 265286, "recentTurns": 60, "searchBytes": 166, "locatedIndex": 0}
+}

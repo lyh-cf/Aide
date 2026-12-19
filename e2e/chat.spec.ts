@@ -289,7 +289,7 @@ test('回答中刷新，后续片段无需反复下载完整历史', async ({ pa
     await expect(page.getByText('先读', { exact: true })).toBeVisible()
     await page.reload()
     await expect(page.getByText('先读', { exact: true })).toBeVisible()
-    await page.route('**/api/private/chat', (route) => route.abort())
+    await page.route('**/api/private/chat/page*', (route) => route.abort())
     finish()
     await expect(page.getByText('先读后答')).toBeVisible({ timeout: 2000 })
     expect(app.calls).toHaveLength(1)

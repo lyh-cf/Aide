@@ -239,6 +239,25 @@ export const Turn = Ask.extend({
   delivery: z.object({ feedback: DeliveryFeedback.nullable() }).nullable().default(null),
 })
 export const Timeline = z.array(Turn)
+export const timelinePageSize = 60
+export const TimelineQuery = z.object({
+  start: z.coerce.number().int().nonnegative().optional(),
+  limit: z.coerce.number().int().min(1).max(timelinePageSize).optional(),
+  around: z.uuid().optional(),
+}).refine((input) => input.start === undefined ? input.limit === undefined : input.around === undefined)
+export const TimelinePage = z.object({
+  total: z.number().int().nonnegative(),
+  entries: z.array(z.object({ index: z.number().int().nonnegative(), topicStart: z.boolean(), turn: Turn })),
+})
+export const TimelineSearch = z.object({
+  term: z.string().trim().min(1).max(16000),
+  skip: z.number().int().nonnegative().default(0),
+})
+export const TimelineMatches = z.object({
+  total: z.number().int().nonnegative(),
+  items: z.array(z.object({ id: z.uuid(), created: z.number().int(), question: z.string(), answer: z.string() })),
+})
+export const MemoryTurnTimes = z.array(z.object({ id: z.uuid(), created: z.number().int() }))
 export const SuggestionAction = z.object({
   action: z.enum(['save', 'dismiss']),
   // 用户在记住前改过的内容；不填则按建议原文记住

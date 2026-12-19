@@ -11,11 +11,12 @@ import {
   HistoryReferences,
   HistoryResult,
   Profile,
-  Timeline,
+  timelinePageSize as pageSize,
   Turn,
 } from '@aide/contracts'
 import { formatClock, formatDayTime, formatTime } from './time.js'
 import { flash } from './locate.js'
+import { useTimeline, useTimelineSearch } from './useTimeline.js'
 import { materialTextError } from './materialText.js'
 import { Attachments } from './Attachments.js'
 import { GetToKnow } from './GetToKnow.js'
@@ -26,7 +27,6 @@ import { pastDeadline, scopeLabel, useAllMemories, type MemoryItem } from './Mem
 
 type HistoryRef = typeof HistoryReference._output
 
-const pageSize = 60
 const api = '/api/private/chat'
 const historyApi = '/api/private/history'
 const kindLabels: Record<string, string> = {
@@ -219,17 +219,11 @@ export function Chat({
   const textarea = useRef<HTMLTextAreaElement>(null)
   const retryLock = useRef<string | null>(null)
 
-  const { data, refetch } = useQuery({
-    queryKey: ['chat'],
-    gcTime: 0,
-    queryFn: async () => {
-      const response = await fetch(api)
-      if (response.status === 401) notifyExpiredSession()
-      return Timeline.parse(await response.json())
-    },
-  })
+  const { data: page, refetch, load, update, error: timelineError } = useTimeline()
+  const data = useMemo(() => page?.entries.map((entry) => entry.turn), [page])
   const references = useQuery({
     queryKey: ['history-references'],
+    enabled: historyMode,
     gcTime: 0,
     queryFn: async () => {
       const response = await fetch(historyApi + '/references')
@@ -239,36 +233,18 @@ export function Chat({
   })
 
   const thread = useRef<HTMLDivElement>(null)
-  const [initialStart, setInitialStart] = useState<number | null>(null)
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const anchor = useRef<{ element: HTMLElement; top: number } | null>(null)
   const [destination, setDestination] = useState<{ id: string; term?: string } | null>(null)
-  const start = initialStart ?? Math.max(0, (data?.length ?? 0) - pageSize)
-  useLayoutEffect(() => {
-    if (data?.length && initialStart === null) setInitialStart(start)
-  }, [data, initialStart, start])
+  const visible = useMemo(() => page?.entries.map((entry, i, entries) => ({
+    ...entry,
+    gap: entry.index - (entries[i - 1]?.index ?? -1) - 1,
+  })) ?? [], [page])
 
-  const visible = useMemo(() => {
-    const pinned = new Set(agreements.data?.map((item) => item.origin))
-    const rows: { turn: typeof Turn._output; index: number; gap: number }[] = []
-    let gap = 0
-    data?.forEach((turn, index) => {
-      if (index < start && turn.state !== 'writing' && !pinned.has(turn.id) && !expanded.has(turn.id)) {
-        gap++
-        return
-      }
-      rows.push({ turn, index, gap })
-      gap = 0
+  function reveal(from: number, count: number, keep?: string) {
+    void load(`?start=${from}&limit=${count}`, () => {
+      const element = keep && document.getElementById(keep)
+      if (element) anchor.current = { element, top: element.getBoundingClientRect().top }
     })
-    return rows
-  }, [data, start, expanded, agreements.data])
-
-  function reveal(from: number, to: number, keep?: string) {
-    if (!data) return
-    const element = keep && document.getElementById(keep)
-    if (element) anchor.current = { element, top: element.getBoundingClientRect().top }
-    const ids = data.slice(from, to).map((turn) => turn.id)
-    setExpanded((prior) => new Set([...prior, ...ids]))
   }
   useLayoutEffect(() => {
     const pinned = anchor.current
@@ -276,24 +252,19 @@ export function Chat({
       thread.current.scrollTop += pinned.element.getBoundingClientRect().top - pinned.top
       anchor.current = null
     }
-  }, [expanded])
+  }, [page])
 
   function locate(id: string, term?: string) {
-    if (!document.getElementById(id)) {
-      const index = data?.findIndex((turn) => turn.id === id) ?? -1
-      if (index < 0) return
-      const from = Math.max(0, index - pageSize / 2)
-      reveal(from, from + pageSize)
-    }
-    setDestination({ id, term })
+    if (document.getElementById(id)) setDestination({ id, term })
+    else void load(`?around=${encodeURIComponent(id)}`, () => setDestination({ id, term }))
   }
   useLayoutEffect(() => {
-    if (!destination) return
+    if (!destination || !document.getElementById(destination.id)) return
     if (destination.term) focusMatch(destination.id, destination.term)
     else focusElement(destination.id)
     setDestination(null)
-  }, [destination])
-  const originAvailable = !!origin && data?.some((turn) => turn.id === origin.id)
+  }, [destination, page])
+  const originAvailable = !!origin && !!page
   useEffect(() => {
     if (origin && originAvailable) locate(origin.id)
   }, [origin, originAvailable])
@@ -305,10 +276,6 @@ export function Chat({
   useEffect(() => {
     if (runSignature) void refetch()
   }, [runSignature])
-
-  useEffect(() => {
-    if (historyMode) void references.refetch()
-  }, [historyMode])
 
   const client = useQueryClient()
   const writing = data?.find((t) => t.state === 'writing' && t.kind === 'chat')?.id
@@ -329,10 +296,6 @@ export function Chat({
   }, [settled, client])
   const [stopping, setStopping] = useState(false)
 
-  useLayoutEffect(() => {
-    if (streaming && start > 0) setExpanded((prior) => new Set([...prior, ...streaming.split(',')]))
-  }, [streaming, start])
-
   useEffect(() => {
     if (!streaming) return
     const sources = streaming.split(',').map((id) => {
@@ -341,13 +304,11 @@ export function Chat({
         const turn = Turn.parse(JSON.parse(event.data))
         if (turn.state !== 'writing') {
           events.close()
-          void references.refetch()
+          void client.invalidateQueries({ queryKey: ['history-references'] })
           // 这一轮的工具可能改了别的轮次（例如把之前的记忆建议标为已记住），写完后整体刷新一次
           void refetch()
         }
-        client.setQueryData<typeof Timeline._output>(['chat'], (prior) =>
-          prior?.map((t) => (t.id === turn.id ? turn : t)),
-        )
+        update(turn)
       }
       events.onerror = () => void refetch()
       return events
@@ -381,7 +342,7 @@ export function Chat({
     if (response?.status === 401) return notifyExpiredSession()
     if (!response?.ok) return setNote('历史查询失败，请刷新后重试')
     setNote('')
-    await Promise.all([refetch(), references.refetch()])
+    await Promise.all([refetch(), client.invalidateQueries({ queryKey: ['history-references'] })])
   }
 
   const fallbackReference = (() => {
@@ -412,14 +373,8 @@ export function Chat({
   const maxQuestionLength = historyMode ? 8000 : 16000
   const overLimit = trimmedQuestion.length > maxQuestionLength
 
-  // 最近的对话排在前面
-  const searchHits = search.trim()
-    ? (data?.filter((t) =>
-        (t.question + ' ' + t.answer)
-          .toLowerCase()
-          .includes(search.trim().toLowerCase()),
-      ) ?? []).reverse()
-    : []
+  const matches = useTimelineSearch(search)
+  const searchHits = matches.data?.items ?? []
 
   const latest = data?.at(-1)
   const previousLatest = useRef<string | null>(null)
@@ -571,13 +526,26 @@ export function Chat({
             </div>
           </div>
 
+          {timelineError && <div role="alert">{timelineError}</div>}
+          {page?.staleEarlier && (
+            <div role="alert">
+              <span>早期对话刷新失败，已保留上次内容</span>
+              <button type="button" className="quiet btn-sm" onClick={() => void refetch()}>重新刷新对话</button>
+            </div>
+          )}
           {search.trim() && (
             <aside className="search-results chat-utility-inner">
-              {searchHits.length === 0 ? (
+              {matches.isPending ? <small>正在搜索…</small> : matches.isError ? (
+                <button type="button" onClick={() => void matches.refetch()}>搜索失败，重试</button>
+              ) : !matches.data.total ? (
                 <small className="muted-hint">未找到匹配的对话记录</small>
               ) : (
                 <>
-                  <small className="muted-hint">{searchHits.length} 条匹配，最近的在前</small>
+                  <small className="muted-hint">{matches.data.total} 条匹配，最近的在前</small>
+                  {matches.skip > 0 && <button type="button" onClick={matches.previous}>上一页匹配</button>}
+                  {matches.skip + searchHits.length < matches.data.total && (
+                    <button type="button" onClick={matches.next}>下一页匹配</button>
+                  )}
                   {searchHits.map((t) => (
                     <button
                       key={t.id}
@@ -750,17 +718,17 @@ export function Chat({
               </div>
             )}
 
-            {data && visible.flatMap(({ turn: t, index: i, gap }) => [
+            {page && visible.flatMap(({ turn: t, index: i, gap, topicStart }) => [
               gap > 0 && (
                 <div key={'gap-' + t.id} className="timeline-gap">
                   {i > gap && gap > pageSize && (
                     <button type="button" className="quiet btn-sm"
-                      onClick={() => reveal(i - gap, i - gap + pageSize)}>
+                      onClick={() => reveal(i - gap, pageSize)}>
                       查看后续的 {pageSize} 轮
                     </button>
                   )}
                   <button type="button" className="quiet btn-sm"
-                    onClick={() => reveal(i - Math.min(gap, pageSize), i, t.id)}>
+                    onClick={() => reveal(i - Math.min(gap, pageSize), Math.min(gap, pageSize), t.id)}>
                     查看更早的 {Math.min(gap, pageSize)} 轮
                   </button>
                   {gap > pageSize && <small>共 {gap} 轮未展开</small>}
@@ -770,9 +738,9 @@ export function Chat({
                 key={t.id}
                 id={t.id}
                 tabIndex={-1}
-                className={'chat-turn' + (i === data.length - 1 ? ' latest' : '')}
+                className={'chat-turn' + (i === page.total - 1 ? ' latest' : '')}
               >
-                {(i === 0 || data[i - 1]?.topic !== t.topic) && (
+                {topicStart && (
                   <h3 className="topic-divider">{formatDayTime(t.created)}</h3>
                 )}
                 <div className="turn-user-row">
@@ -868,7 +836,7 @@ export function Chat({
                         onClick={() => {
                           setHistoryMode(true)
                           setReferenceKey('message:' + t.id + ':')
-                          void references.refetch()
+                          void client.invalidateQueries({ queryKey: ['history-references'] })
                           textarea.current?.focus()
                         }}
                       >
@@ -1079,7 +1047,7 @@ export function Chat({
             await Promise.all([
               refetch(),
               agreements.refetch(),
-              references.refetch(),
+              client.invalidateQueries({ queryKey: ['history-references'] }),
             ])
           }}
         >
@@ -1230,7 +1198,7 @@ export function Chat({
                       setNote(`已保存资料「${savedName}」，对话和委托中可以让我参考它`)
                       await Promise.all([
                         client.invalidateQueries({ queryKey: ['materials'] }),
-                        references.refetch(),
+                        client.invalidateQueries({ queryKey: ['history-references'] }),
                       ])
                     }}
                   >

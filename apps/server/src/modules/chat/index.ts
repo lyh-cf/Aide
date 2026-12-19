@@ -2,7 +2,10 @@ import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { Ask, DeliveryFeedback, Profile, SchedulePlan, Terms, Timeline, Turn, describeCadence, shortDateTime } from '@aide/contracts'
+import {
+  Ask, DeliveryFeedback, Profile, SchedulePlan, Terms, Timeline, Turn, describeCadence, shortDateTime,
+  timelinePageSize, type TimelineQuery, type TimelineSearch, type TimelineMatches,
+} from '@aide/contracts'
 import type { Account } from '../account/index.js'
 import type { MemoryService } from '../memory/index.js'
 import type { SearchService } from '../search/index.js'
@@ -552,6 +555,58 @@ export function openChat(
     Timeline.parse(
       db.prepare(`${TURNS} ORDER BY u.rowid`).all().map(parseTurn),
     )
+  const page = db.transaction(({ start, around, limit = timelinePageSize }: typeof TimelineQuery._output) => {
+    const total = db.prepare('SELECT COUNT(*) FROM turns').pluck().get() as number
+    const latest = start === undefined && !around
+    let offset = start ?? Math.max(0, total - timelinePageSize)
+    const position = db.prepare('SELECT COUNT(*) FROM turns WHERE rowid < ?').pluck()
+    if (around) {
+      const target = db.prepare('SELECT rowid FROM turns WHERE id=?').pluck().get(around)
+      if (target === undefined) return null
+      offset = Math.max(0, Number(position.get(target)) - timelinePageSize / 2)
+    }
+    const ids = db.prepare('SELECT rowid FROM turns ORDER BY rowid LIMIT ? OFFSET ?')
+      .pluck().all(limit, offset) as number[]
+    const indexes = new Map(ids.map((rowid, i) => [rowid, offset + i]))
+    if (latest && offset > 0) {
+      const pinned = db.prepare(`SELECT rowid FROM turns WHERE rowid < ? AND state='writing'
+        UNION SELECT u.rowid FROM delegations d JOIN turns u ON u.id=d.origin WHERE u.rowid < ?`)
+        .pluck().all(ids[0], ids[0]) as number[]
+      for (const rowid of pinned) indexes.set(rowid, Number(position.get(rowid)))
+    }
+    const get = db.prepare(`${TURNS} WHERE u.rowid=?`)
+    const prior = db.prepare('SELECT topic FROM turns WHERE rowid < ? ORDER BY rowid DESC LIMIT 1').pluck()
+    const entries = [...indexes].sort((a, b) => a[0] - b[0]).map(([rowid, index]) => {
+      const turn = parseTurn(get.get(rowid))
+      return { index, topicStart: prior.get(rowid) !== turn.topic, turn }
+    })
+    return { total, entries }
+  })
+
+  function searchTimeline({ term, skip }: typeof TimelineSearch._output) {
+    const items: typeof TimelineMatches._output.items = []
+    const needle = term.toLowerCase()
+    function snippet(text: string) {
+      const at = text.toLowerCase().indexOf(needle)
+      if (at < 0) return text.slice(0, 64)
+      const start = Math.max(0, at - 24)
+      return (start ? '…' : '') + text.slice(start, at + term.length + 40)
+    }
+    let total = 0
+    const rows = db.prepare('SELECT id,created,question,answer FROM turns ORDER BY rowid DESC').iterate()
+    for (const row of rows as Iterable<(typeof items)[number]>) {
+      if (!(row.question + ' ' + row.answer).toLowerCase().includes(needle)) continue
+      if (total++ < skip || items.length >= timelinePageSize) continue
+      items.push({ id: row.id, created: row.created, question: snippet(row.question), answer: snippet(row.answer) })
+    }
+    return { total, items }
+  }
+
+  function memoryTurnTimes() {
+    return db.prepare(`SELECT id,created FROM turns WHERE id IN
+      (SELECT sourceTurn FROM memories WHERE sourceTurn IS NOT NULL)`).all()
+  }
+
   function setActivity(id: string, activity: ActivityItem[]) {
     db.prepare('UPDATE turns SET activity=? WHERE id=?').run(
       JSON.stringify(activity.map(({ tool, label, status }) => ({ tool, label, status }))),
@@ -1500,6 +1555,9 @@ export function openChat(
     reviseTask,
     stop,
     timeline,
+    page: (query: typeof TimelineQuery._output) => page(query),
+    searchTimeline,
+    memoryTurnTimes,
     get(id: string) {
       const row = db.prepare(`${TURNS} WHERE u.id=?`).get(id)
       return row ? parseTurn(row) : undefined

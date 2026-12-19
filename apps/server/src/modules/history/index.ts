@@ -328,7 +328,7 @@ export function openHistory(
   }
 
   function resolveMessage(reference: Reference, question: string, temporal: Temporal) {
-    const turn = turns().find((item) => item.id === reference.id)
+    const turn = db.prepare('SELECT * FROM turns WHERE id=?').get(reference.id) as TurnRow | undefined
     if (!turn)
       return unavailable('找不到所引用的消息，可能已被删除。', '消息不存在，不能读取其内容。', temporal)
     const decisions = decisionRows(db, turn.id)
@@ -375,13 +375,13 @@ export function openHistory(
     version: string | null | undefined,
     current: boolean,
   ) {
-    const origin = turns().find((turn) => turn.id === delegation.origin)
+    const origin = originalTime(db, delegation.origin)
     const revisions = delegation.revisions
     if (current) {
       const latest = revisions.find((item) => item.revision === delegation.revision)
       if (latest)
         return { version: String(latest.revision), terms: delegation.terms, at: latest.created }
-      return { version: '0', terms: delegation.terms, at: origin?.created ?? 0 }
+      return { version: '0', terms: delegation.terms, at: origin }
     }
     if (version) {
       const selected = revisions.find((item) => String(item.revision) === version)
@@ -391,7 +391,7 @@ export function openHistory(
     const earliest = revisions[0]
     if (earliest)
       return { version: String(earliest.revision), terms: earliest.terms, at: earliest.created }
-    return { version: '0', terms: delegation.terms, at: origin?.created ?? 0 }
+    return { version: '0', terms: delegation.terms, at: origin }
   }
 
   function resolveDelegation(reference: Reference, question: string, temporal: Temporal) {
@@ -759,8 +759,8 @@ export function openHistory(
 
   function references() {
     const entries: (typeof HistoryReferences._output)[number][] = []
-    for (const turn of turns()) {
-      if (turn.state !== 'done') continue
+    const messages = db.prepare("SELECT id,question,kind,created FROM turns WHERE state='done' ORDER BY rowid").iterate()
+    for (const turn of messages as Iterable<Pick<TurnRow, 'id' | 'question' | 'kind' | 'created'>>) {
       entries.push({
         key: `message:${turn.id}:`,
         reference: { kind: 'message', id: turn.id, version: null },
