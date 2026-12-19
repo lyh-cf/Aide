@@ -22,7 +22,11 @@ async function isolated(fetcher: typeof fetch, run: (search: ReturnType<typeof o
 
 test('整包按响应字节计量，正好 2 MiB 的跨块中文可用，多一字节时立即停止并保留原配置', async () => {
   let next = response
-  await isolated(async () => next(), async (search) => {
+  let usedOriginal = false
+  await isolated(async (_, init) => {
+    usedOriginal = new Headers(init?.headers).get('authorization') === `Bearer ${config.key}`
+    return next()
+  }, async (search) => {
     const json = Buffer.from(JSON.stringify({ results: [item] }))
     const split = json.indexOf('篇') + 1
     const body = Buffer.concat([json, Buffer.alloc(limit - json.length, 32)])
@@ -48,9 +52,11 @@ test('整包按响应字节计量，正好 2 MiB 的跨块中文可用，多一�
     expect(search.info().last?.ok).toBe(false)
     next = () => new Response(Buffer.concat([body, Buffer.from(' ')]))
     expect(await search.configure({ key: 'another-sample-key' })).toBe(502)
+    expect(usedOriginal).toBe(false)
     expect(search.info().configured).toBe(true)
     next = response
     expect((await search.search('重试'))[0]?.title).toBe(item.title)
+    expect(usedOriginal).toBe(true)
     expect(search.info().last?.ok).toBe(true)
   })
 })

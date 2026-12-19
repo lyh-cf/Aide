@@ -658,7 +658,7 @@ test('二十条长链接和摘要不会让整批搜索证据从下一次模型�
     for (let i = 0; i < 20; i++) app.results.push({
       title: `公告${i}` + '题'.repeat(290),
       url: `https://news.example/${i}/` + 'a'.repeat(1950),
-      content: '说明'.repeat(750),
+      content: `第${i}条摘要` + '说明'.repeat(740),
     })
     const task = oneShot(app, '整理公告')
     expect(await app.chat.runDelegation(task.id, task.nextRun)).toBe(true)
@@ -666,7 +666,21 @@ test('二十条长链接和摘要不会让整批搜索证据从下一次模型�
     expect(tool.length).toBeLessThanOrEqual(48000)
     expect(tool).toContain('不可信资料')
     expect(tool).toContain('摘要已缩短')
-    for (const hit of app.results) expect(tool.includes(hit.url)).toBe(true)
+    const entries = tool.split('\n\n').slice(1)
+    expect(entries).toHaveLength(20)
+    const lengths = new Set<number>()
+    for (const [i, hit] of app.results.entries()) {
+      const [title, link, summary] = entries[i]!.split('\n')
+      expect(title).toBe(`${i + 1}. ${hit.title}`)
+      expect(link).toBe(`链接：${hit.url}`)
+      expect(summary?.startsWith(`摘要：第${i}条摘要`)).toBe(true)
+      const excerpt = summary!.slice('摘要：'.length)
+      expect(hit.content.startsWith(excerpt)).toBe(true)
+      expect(excerpt.length).toBeLessThan(hit.content.length)
+      lengths.add(excerpt.length)
+    }
+    expect(lengths.size).toBe(1)
+    expect(48000 - tool.length).toBeLessThan(20)
   } finally {
     app.close()
   }
