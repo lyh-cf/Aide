@@ -51,8 +51,8 @@ test('回答下方列出模型标注用到的记忆，可以当场更正或忘�
     await turn.getByRole('button', { name: '复制回答' }).click()
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(ANSWER)
 
-    const cited = turn.getByRole('group', { name: '用到的记忆' })
-    await expect(cited.locator('summary')).toHaveText('参考了 2 条记忆')
+    const cited = turn.getByRole('group', { name: '这一轮的记忆' })
+    await expect(cited.locator('summary')).toHaveText('记忆：用到 2')
     await expect(cited.getByText('我养了一只叫团子的猫')).toBeHidden()
     await cited.locator('summary').click()
     const cat = cited.getByRole('listitem').filter({ hasText: '我养了一只叫团子的猫' })
@@ -72,6 +72,8 @@ test('回答下方列出模型标注用到的记忆，可以当场更正或忘�
     await job.getByRole('button', { name: '忘掉' }).click()
     await expect(job).toContainText('已忘掉')
     await expect(job.getByRole('button', { name: '忘掉' })).toHaveCount(0)
+    // 忘掉只是归档，当场可以恢复
+    await expect(job.getByRole('button', { name: '恢复' })).toBeVisible()
     await noOverflow(page)
 
     await page.setViewportSize({ width: 390, height: 844 })
@@ -87,12 +89,12 @@ test('回答下方列出模型标注用到的记忆，可以当场更正或忘�
     await expect(page.getByRole('region', { name: '记忆 我是后端 Java 工程师' })).toContainText('已遗忘')
 
     await page.getByRole('button', { name: '助手', exact: true }).click()
-    await expect(cited.locator('summary')).toHaveText('参考了 2 条记忆')
+    await expect(cited.locator('summary')).toHaveText('记忆：用到 2')
     await input.fill('解释一下 HTTP 304')
     await input.press('Enter')
     const plain = page.getByRole('article').last()
     await expect(plain.getByRole('button', { name: '复制回答' })).toBeVisible()
-    await expect(plain.getByRole('group', { name: '用到的记忆' })).toHaveCount(0)
+    await expect(plain.getByRole('group', { name: '这一轮的记忆' })).toHaveCount(0)
 
     // 删掉全部长期记忆后，那条回答下方没有可列的记忆，整块不再显示
     await page.getByRole('button', { name: '设置', exact: true }).click()
@@ -101,7 +103,7 @@ test('回答下方列出模型标注用到的记忆，可以当场更正或忘�
     await expect(page.getByRole('status').filter({ hasText: '已永久删除 4 条长期记忆' })).toBeVisible()
     await page.getByRole('button', { name: '助手', exact: true }).click()
     await expect(page.getByRole('article').first()).toContainText(ANSWER)
-    await expect(page.getByRole('group', { name: '用到的记忆' })).toHaveCount(0)
+    await expect(page.getByRole('group', { name: '这一轮的记忆' })).toHaveCount(0)
   } finally {
     await server.stop()
     provider.close()

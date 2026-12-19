@@ -299,16 +299,42 @@ export function openMemory(
     db.prepare("UPDATE memories SET reviewAt=? WHERE id=? AND status='active'").run(Date.now() + REVIEW_DAYS * DAY, id)
     return from(id)
   }
-  function forget(id: string) {
+  // 忘掉只是归档：原文保留，可以恢复；在对话里忘掉时记下是哪一轮，恢复后仍保留，回答下方据此列出
+  function forget(id: string, turn?: string) {
     return db.transaction(() => {
       const item = from(id)
       if (!item || item.status === 'forgotten') return false
       const now = Date.now()
       db.prepare(
-        "UPDATE memories SET status='forgotten',validUntil=? WHERE id=? AND status!='forgotten'",
-      ).run(now, id)
+        "UPDATE memories SET status='forgotten',validUntil=?,forgottenTurn=COALESCE(?,forgottenTurn) WHERE id=? AND status!='forgotten'",
+      ).run(now, turn ?? null, id)
       suppress(item.text, 'forgotten', now)
       return true
+    }).immediate()
+  }
+  // 把忘掉或被更正的一条恢复为生效，同一件事始终只有一条生效：
+  // 恢复被更正的旧记忆时，更正后的新记忆归档；恢复一条更正时，它更正的旧记忆重新标为已取代
+  function restore(id: string) {
+    return db.transaction(() => {
+      const item = from(id)
+      if (!item || item.status === 'active') return null
+      const now = Date.now()
+      const next = db.prepare('SELECT * FROM memories WHERE supersedes=?').get(id) as any
+      if (item.status === 'superseded') {
+        if (next?.status === 'superseded') return null
+        if (next?.status === 'active') {
+          db.prepare("UPDATE memories SET status='forgotten',validUntil=? WHERE id=?").run(now, next.id)
+          suppress(next.text, 'forgotten', now)
+        }
+      }
+      const previous = item.supersedes ? from(item.supersedes) : null
+      if (previous?.status === 'active') {
+        db.prepare("UPDATE memories SET status='superseded',validUntil=? WHERE id=?").run(now, previous.id)
+        suppress(previous.text, 'superseded', now)
+      }
+      db.prepare("UPDATE memories SET status='active',validUntil=NULL WHERE id=?").run(id)
+      db.prepare('DELETE FROM memory_suppressions WHERE fingerprint=?').run(fingerprint(item.text))
+      return from(id)
     }).immediate()
   }
   function remove(
@@ -433,6 +459,7 @@ export function openMemory(
     supersede,
     review,
     forget,
+    restore,
     impact,
     remove,
     resolve,

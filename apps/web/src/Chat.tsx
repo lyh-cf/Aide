@@ -276,6 +276,8 @@ export function Chat({
         if (turn.state !== 'writing') {
           events.close()
           void references.refetch()
+          // 这一轮可能记住或忘掉了记忆，回答下方的记忆一组按最新状态显示
+          void client.invalidateQueries({ queryKey: ['memories-all'] })
           // 这一轮的工具可能改了别的轮次（例如把之前的记忆建议标为已记住），写完后整体刷新一次
           void refetch()
         }
@@ -755,7 +757,7 @@ export function Chat({
                             />
                           ),
                         )}
-                      {t.state === 'done' && t.memories.length > 0 && <UsedMemories ids={t.memories} />}
+                      {t.state === 'done' && <AnswerMemories turn={t.id} used={t.memories} />}
                       {t.delivery && (
                         <DeliveryRating
                           turnId={t.id}
@@ -1648,26 +1650,121 @@ function DeliveryRating({
 
 type MemoryItem = typeof MemoryRecord._output
 
-/** 这一轮回答依据了的个人记忆，按记忆现在的状态显示；已删除的不列出。 */
-function UsedMemories({ ids }: { ids: string[] }) {
+/** 这一轮回答里的记忆：依据了哪些、新记住了哪些、忘掉了哪些，都按记忆现在的状态显示；彻底删除的不列出。 */
+function AnswerMemories({ turn, used }: { turn: string; used: string[] }) {
   const client = useQueryClient()
   const all = useAllMemories().data ?? []
-  const items = ids.flatMap((id) => all.find((m) => m.id === id) ?? [])
-  if (!items.length) return null
+  const usedItems = used.flatMap((id) => all.find((m) => m.id === id) ?? [])
+  const created = all.filter((m) => m.sourceTurn === turn)
+  const forgotten = all.filter((m) => m.forgottenTurn === turn)
+  if (!usedItems.length && !created.length && !forgotten.length) return null
+  const refresh = () => client.invalidateQueries({ queryKey: ['memories-all'] })
+  const counts = [
+    usedItems.length ? `用到 ${usedItems.length}` : '',
+    created.length ? `新增 ${created.length}` : '',
+    forgotten.length ? `删除 ${forgotten.length}` : '',
+  ].filter(Boolean)
   return (
-    <details className="used-memories" aria-label="用到的记忆">
-      <summary>参考了 {items.length} 条记忆</summary>
-      <ul>
-        {items.map((item) => (
-          <UsedMemory
-            key={item.id}
-            item={item}
-            next={all.find((m) => m.supersedes === item.id)}
-            onChanged={() => client.invalidateQueries({ queryKey: ['memories-all'] })}
-          />
-        ))}
-      </ul>
+    <details className="used-memories" aria-label="这一轮的记忆">
+      <summary>记忆：{counts.join(' · ')}</summary>
+      {usedItems.length > 0 && (
+        <section aria-label="用到">
+          <h4>用到</h4>
+          <ul>
+            {usedItems.map((item) => (
+              <UsedMemory key={item.id} item={item} next={all.find((m) => m.supersedes === item.id)} onChanged={refresh} />
+            ))}
+          </ul>
+        </section>
+      )}
+      {created.length > 0 && (
+        <section aria-label="新增">
+          <h4>新增</h4>
+          <ul>
+            {created.map((item) => (
+              <ChangedMemory key={item.id} kind="created" item={item} all={all} onChanged={refresh} />
+            ))}
+          </ul>
+        </section>
+      )}
+      {forgotten.length > 0 && (
+        <section aria-label="删除">
+          <h4>删除</h4>
+          <ul>
+            {forgotten.map((item) => (
+              <ChangedMemory key={item.id} kind="forgotten" item={item} all={all} onChanged={refresh} />
+            ))}
+          </ul>
+        </section>
+      )}
     </details>
+  )
+}
+
+/** 这一轮新记住或忘掉的一条：新记住的可以撤销（是更正时撤销即恢复原来那条），忘掉的可以恢复。 */
+function ChangedMemory({
+  kind,
+  item,
+  all,
+  onChanged,
+}: {
+  kind: 'created' | 'forgotten'
+  item: MemoryItem
+  all: MemoryItem[]
+  onChanged: () => Promise<unknown>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const previous = item.supersedes ? all.find((m) => m.id === item.supersedes) : undefined
+  async function post(id: string, action: 'forget' | 'restore') {
+    setBusy(true)
+    const response = await fetch(`/api/private/memories/${id}/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).catch(() => null)
+    setBusy(false)
+    if (response?.status === 401) return notifyExpiredSession()
+    if (!response?.ok) return setError('没有改成，请刷新后重试')
+    setError('')
+    await onChanged()
+  }
+  const action =
+    item.status === 'forgotten'
+      ? { label: '恢复', run: () => post(item.id, 'restore') }
+      : kind === 'created' && item.status === 'active'
+        ? { label: '撤销', run: () => (previous ? post(previous.id, 'restore') : post(item.id, 'forget')) }
+        : null
+  const state =
+    kind === 'created'
+      ? item.status === 'forgotten'
+        ? '已撤销'
+        : item.status === 'superseded'
+          ? '之后又更正过'
+          : previous
+            ? `更正了「${previous.text}」`
+            : ''
+      : item.status === 'forgotten'
+        ? '已归档，可以恢复'
+        : item.status === 'active'
+          ? '已恢复'
+          : '之后又更正过'
+  return (
+    <li>
+      <span>{item.text}</span>
+      <small className="meta-line">
+        {scopeLabel(item.scope)}
+        {state && ' · ' + state}
+      </small>
+      {action && (
+        <div className="controls">
+          <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void action.run()}>
+            {action.label}
+          </button>
+        </div>
+      )}
+      {error && <small role="alert">{error}</small>}
+    </li>
   )
 }
 
@@ -1684,7 +1781,7 @@ function UsedMemory({
   const [draft, setDraft] = useState(item.text)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  async function act(action: 'supersede' | 'forget') {
+  async function act(action: 'supersede' | 'forget' | 'restore') {
     setBusy(true)
     const response = await fetch(`/api/private/memories/${item.id}/${action}`, {
       method: 'POST',
@@ -1714,6 +1811,13 @@ function UsedMemory({
         {new Date(item.validFrom).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })}
         {state}
       </small>
+      {item.status === 'forgotten' && (
+        <div className="controls">
+          <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void act('restore')}>
+            恢复
+          </button>
+        </div>
+      )}
       {item.status === 'active' &&
         (editing ? (
           <form

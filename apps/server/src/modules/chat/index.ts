@@ -1015,7 +1015,7 @@ export function openChat(
           if (!parsed.success) return '记忆 id 无效'
           const item = store.list().find((m) => m.id === parsed.data.id)
           if (!item) return '找不到这条记忆，请核对 id。'
-          return store.forget(parsed.data.id)
+          return store.forget(parsed.data.id, turn)
             ? `已忘记：${item.text}。之后不会再使用，也不会被自动重新写入。`
             : '这条记忆已经忘记过了。'
         },

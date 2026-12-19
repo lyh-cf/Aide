@@ -754,6 +754,8 @@ export const MemoryRecord = z.object({
   materialVersion: z.string().nullable(),
   // 到这个时间后，对话页会问用户这条是否仍然成立
   reviewAt: z.number().int().nullable(),
+  // 最近一次在对话里被忘掉的那一轮；恢复后仍保留
+  forgottenTurn: z.string().nullable().default(null),
   created: z.number().int(),
 })
 export const Memories = MemoryRecord.array()

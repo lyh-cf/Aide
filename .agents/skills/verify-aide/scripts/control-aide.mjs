@@ -300,6 +300,16 @@ const server = createServer(async (req, res) => {
     sseReply(res, '选区追问核实：SDK 仅负责循环调度，权限校验由应用完成。')
     return
   }
+  // 用户说「记住我习惯用 Vim」时调用 remember，供驱动核对回答下方的「新增」与撤销
+  if (lastUser.includes('记住我习惯用 Vim') && raw.includes('"remember"')) {
+    const results = (body.messages || []).filter((m) => m.role === 'tool')
+    if (!results.length) {
+      sseReply(res, '', { name: 'remember', args: { text: '用户习惯用 Vim', quote: '我习惯用 Vim', scope: 'global' } })
+      return
+    }
+    sseReply(res, '好的，记下了。')
+    return
+  }
   // 提问带「我的背景」时，像真实模型一样在末尾标注系统提示里列出的全部记忆
   const memoryIds = [
     ...String(body.messages?.[0]?.content ?? '').matchAll(/^- id=([0-9a-f-]{36})｜/gm),
@@ -1195,14 +1205,14 @@ async function driveMaterialsAndMemory(page, meta) {
     throw new Error('A fresh memory is already marked due')
   }
 
-  // 回答下方列出用到的记忆：展开后在视口内，标注不进正文；当场「忘掉」后显示已忘掉，设置里也是已遗忘
+  // 回答下方这一轮的记忆：展开后在视口内，标注不进正文；当场「忘掉」后显示已忘掉，可以恢复，设置里也是已遗忘
   const learned = '我平时主要做：做 TypeScript 后端，业余写 Agent'
   const backgroundQuestion = '结合我的背景，推荐一个周末项目'
   await page.getByRole('button', { name: '助手', exact: true }).click()
   await page.getByLabel('输入消息').fill(backgroundQuestion)
   await page.getByLabel('输入消息').press('Enter')
   const citedTurn = page.getByRole('article').filter({ hasText: backgroundQuestion }).last()
-  const cited = citedTurn.getByRole('group', { name: '用到的记忆' })
+  const cited = citedTurn.getByRole('group', { name: '这一轮的记忆' })
   await cited.locator('summary').click()
   const usedMemory = cited.getByRole('listitem').filter({ hasText: learned })
   await usedMemory.scrollIntoViewIfNeeded()
@@ -1218,8 +1228,38 @@ async function driveMaterialsAndMemory(page, meta) {
   await assertNoHorizontalOverflow(page, 'used memories at 390')
   await page.screenshot({ path: join(meta.evidenceDir, 'used-memories-390.png') })
   await page.setViewportSize(viewport)
+  // 当场「忘掉」只是归档：可以「恢复」，恢复后又能更正；再忘掉一次，供下面核对设置页
   await usedMemory.getByRole('button', { name: '忘掉' }).click()
   await assertInViewport(usedMemory.getByText(/已忘掉/), viewport, 'used memory forgotten')
+  await usedMemory.getByRole('button', { name: '恢复' }).click()
+  await usedMemory.getByRole('button', { name: '更正', exact: true }).waitFor()
+  await usedMemory.getByRole('button', { name: '忘掉' }).click()
+  await usedMemory.getByText(/已忘掉/).waitFor()
+
+  // 这一轮新记住的列在「新增」里：撤销后归档为已撤销，接口里是已遗忘；再恢复
+  const vimQuestion = '记住我习惯用 Vim'
+  await page.getByLabel('输入消息').fill(vimQuestion)
+  await page.getByLabel('输入消息').press('Enter')
+  const vimTurn = page.getByRole('article').filter({ hasText: vimQuestion }).last()
+  const vimGroup = vimTurn.getByRole('group', { name: '这一轮的记忆' })
+  await vimGroup.locator('summary').waitFor({ timeout: 10000 })
+  if ((await vimGroup.locator('summary').innerText()).trim() !== '记忆：新增 1') {
+    throw new Error('Remember turn summary: ' + (await vimGroup.locator('summary').innerText()))
+  }
+  await vimGroup.locator('summary').click()
+  const vimItem = vimGroup.getByRole('listitem').filter({ hasText: '用户习惯用 Vim' })
+  await vimItem.getByRole('button', { name: '撤销' }).click()
+  await vimItem.getByText(/已撤销/).waitFor()
+  await vimItem.scrollIntoViewIfNeeded()
+  await assertInViewport(vimItem, viewport, 'undone memory item')
+  await page.screenshot({ path: join(meta.evidenceDir, 'memory-changes-1280.png') })
+  const vimStatus = async () =>
+    (await (await page.request.get(meta.url + '/api/private/memories/all')).json()).find((m) => m.text === '用户习惯用 Vim')?.status
+  if ((await vimStatus()) !== 'forgotten') throw new Error('Undone memory is not archived: ' + (await vimStatus()))
+  await vimItem.getByRole('button', { name: '恢复' }).click()
+  await vimItem.getByRole('button', { name: '撤销' }).waitFor()
+  if ((await vimStatus()) !== 'active') throw new Error('Restored memory is not active: ' + (await vimStatus()))
+
   await page.getByRole('button', { name: '设置', exact: true }).click()
   const forgottenHistory = page.getByRole('group', { name: '记忆历史' })
   if (!(await forgottenHistory.evaluate((el) => el.open))) await forgottenHistory.locator('summary').click()

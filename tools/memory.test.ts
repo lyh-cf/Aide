@@ -221,3 +221,46 @@ test('删除按范围清除原始记忆和取代链，说明引用与备份影�
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('忘掉只是归档，可以恢复；恢复一次更正前后的任意一条，同一件事始终只有一条生效', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-memory-restore-'))
+  const db = openDatabase(home)
+  const memory = openMemory(db)
+  const status = (id: string) => memory.list().find((m) => m.id === id)?.status
+  const active = () => memory.resolve().memories.map((m) => m.text)
+  try {
+    const city = memory.consider({ text: '我住在杭州', quote: '我住在杭州', source: 'user', scope: 'global' }).memory!
+    expect(memory.restore(city.id)).toBeNull()
+
+    // 在对话里忘掉：记下是哪一轮；恢复后生效，那一轮仍记着；迟到写入的抑制也解除
+    expect(memory.forget(city.id, 'turn-forget')).toBe(true)
+    expect(memory.list().find((m) => m.id === city.id)).toMatchObject({ status: 'forgotten', forgottenTurn: 'turn-forget' })
+    expect(memory.suppressed('我住在杭州')).toBe(true)
+    expect(memory.restore(city.id)).toMatchObject({ status: 'active', validUntil: null, forgottenTurn: 'turn-forget' })
+    expect(memory.suppressed('我住在杭州')).toBe(false)
+    expect(active()).toEqual(['我住在杭州'])
+    // 在设置里再忘掉不带轮次，保留上次的轮次
+    memory.forget(city.id)
+    expect(memory.list().find((m) => m.id === city.id)?.forgottenTurn).toBe('turn-forget')
+    memory.restore(city.id)
+
+    // 更正后恢复旧的：新的归档；再恢复新的：旧的重新标为已取代
+    const moved = memory.supersede(city.id, '我住在上海', '我搬到上海了')!
+    expect(active()).toEqual(['我住在上海'])
+    expect(memory.restore(city.id)).toMatchObject({ status: 'active' })
+    expect(status(moved.id)).toBe('forgotten')
+    expect(active()).toEqual(['我住在杭州'])
+    expect(memory.restore(moved.id)).toMatchObject({ status: 'active' })
+    expect(status(city.id)).toBe('superseded')
+    expect(active()).toEqual(['我住在上海'])
+
+    // 又更正了一次之后，最早那条不能越过中间那条直接恢复
+    const again = memory.supersede(moved.id, '我住在深圳', '我又搬到深圳了')!
+    expect(memory.restore(city.id)).toBeNull()
+    expect(active()).toEqual(['我住在深圳'])
+    expect(status(again.id)).toBe('active')
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

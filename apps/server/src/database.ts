@@ -526,7 +526,12 @@ export function openDatabase(home: string): Database.Database {
       ALTER TABLE memories ADD COLUMN reviewAt INTEGER;
       PRAGMA user_version=36;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 36)
+    if (db.pragma('user_version', { simple: true }) === 36)
+      db.exec(`
+      ALTER TABLE memories ADD COLUMN forgottenTurn TEXT;
+      PRAGMA user_version=37;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 37)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

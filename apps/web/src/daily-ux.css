@@ -600,7 +600,7 @@
   gap: 0.6rem;
 }
 
-/* 回答下方用到的记忆：默认折叠，展开后每条可以更正或忘掉 */
+/* 回答下方这一轮的记忆：默认折叠，展开后分用到、新增、删除三组 */
 .used-memories {
   margin-top: 8px;
 }
@@ -610,9 +610,18 @@
   line-height: 1.4;
   color: var(--text-muted);
 }
-.used-memories > ul {
+.used-memories > section {
+  margin-top: 8px;
+}
+.used-memories h4 {
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.used-memories ul {
   list-style: none;
-  margin: 6px 0 0;
+  margin: 0;
   padding: 0;
   display: grid;
   gap: 6px;
