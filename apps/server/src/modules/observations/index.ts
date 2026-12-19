@@ -238,9 +238,19 @@ export async function fetchPublicSource(
       'application/vnd.github+json, application/json',
       dependencies.lookup ?? defaultLookup,
     )
-    if (!response.ok)
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
       return { state: 'failed', error: `来源返回 HTTP ${response.status}` }
-    const data: unknown = await response.json().catch(() => null)
+    }
+    const payload = await readPrefix(response, 8 * 1024 * 1024).catch(() => null)
+    if (!payload) return { state: 'failed', error: '来源响应未读完，本次未更新观察基准' }
+    if (payload.truncated) return { state: 'failed', error: '来源响应超过 8 MiB，本次未更新观察基准' }
+    let data: unknown
+    try {
+      data = JSON.parse(payload.body)
+    } catch {
+      return { state: 'unknown', error: '来源响应不是有效的 JSON' }
+    }
     return parseSourceList(source, data, response)
   } catch (error) {
     return {
@@ -270,9 +280,13 @@ export async function fetchPublicPage(
     await response.body?.cancel().catch(() => {})
     throw new Error('不是可读取的文本网页')
   }
+  const { body, truncated } = await readPrefix(response, 2 * 1024 * 1024)
+  return { url, html: /html/.test(type), body, truncated }
+}
+
+async function readPrefix(response: Response, remaining: number) {
   const reader = response.body?.getReader()
   const decoder = new TextDecoder()
-  let remaining = 2 * 1024 * 1024
   let body = ''
   let truncated = false
   while (reader) {
@@ -287,7 +301,7 @@ export async function fetchPublicPage(
     remaining -= value.byteLength
   }
   if (!truncated) body += decoder.decode()
-  return { url, html: /html/.test(type), body, truncated }
+  return { body, truncated }
 }
 
 export function openObservations(

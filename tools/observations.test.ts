@@ -428,6 +428,51 @@ test('单个来源全部损坏后保留基准并退避，其他来源继续推�
   }
 })
 
+test('来源先超字节再超条数，只提醒一次失败，不推进基准或阻塞另一来源', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-source-limits-'))
+  const db = openDatabase(home)
+  const notifications = openNotifications(db)
+  const observations = openObservations(db, { notifications })
+  const id = delegation(db)
+  const base = [{ id: 1, tag_name: '首版' }]
+  const updated = [...base, { id: 2, tag_name: '次版' }]
+  const json = (rows: unknown[]) => new Response(JSON.stringify(rows))
+  const get = vi.fn()
+    .mockResolvedValueOnce(json(base)).mockResolvedValueOnce(json(base))
+    .mockResolvedValueOnce(new Response('[]' + ' '.repeat(8 * 1024 * 1024))).mockResolvedValueOnce(json(updated))
+    .mockResolvedValueOnce(json(Array(5001).fill(updated[1]))).mockResolvedValueOnce(json(updated))
+    .mockResolvedValueOnce(json(base)).mockResolvedValueOnce(json(updated))
+  vi.stubGlobal('fetch', get)
+  try {
+    for (const label of ['甲', '乙']) observations.configure({
+      delegation: id, kind: 'releases', url: `https://93.184.216.34/${label}`,
+      label, firstBehavior: 'baseline', notifyPolicy: 'generic',
+    })
+    await observations.checkDelegation(id, 1000)
+    await observations.checkDelegation(id, 2000)
+    expect(observations.overview(id).sources[0]).toMatchObject({
+      coverage: 'failed', lastSuccess: 1000, objects: 1, nextAttempt: 62000, lastError: expect.stringContaining('超过 8 MiB'),
+    })
+    await observations.checkDelegation(id, 62000)
+    const { sources, changes } = observations.overview(id)
+    expect(sources[0]).toMatchObject({
+      coverage: 'failed', lastSuccess: 1000, objects: 1, consecutiveFailures: 2,
+      nextAttempt: 182000, lastError: expect.stringContaining('超过 5000 条'),
+    })
+    expect(sources[1]).toMatchObject({ coverage: 'complete', objects: 2, lastSuccess: 62000 })
+    expect(changes).toMatchObject([{ source: sources[1]!.id, kind: 'new', title: '次版' }])
+    await observations.checkDelegation(id, 182000)
+    const recovered = observations.overview(id)
+    expect(recovered.sources[0]).toMatchObject({ coverage: 'complete', lastUnchanged: 1, lastError: null, nextAttempt: null })
+    expect(recovered.changes).toEqual(changes)
+    notifications.dispatch(182000)
+    expect(notifications.overview().items.map((n) => n.kind).sort()).toEqual(['observation-new', 'source-failed'])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 const jobPayload = JSON.stringify({
   jobs: [
     {

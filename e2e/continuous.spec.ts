@@ -95,6 +95,57 @@ test('版本列表分页或条目损坏时保留旧版本并接收确定新增�
   }
 })
 
+test('来源响应超限时关闭未结束的连接，页面保留基准并显示重试时间', async ({ page }) => {
+  let oversized = false
+  let closed = false
+  const source = createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json')
+    if (!oversized) return res.end(JSON.stringify([{ id: 1, tag_name: '首版' }]))
+    res.on('close', () => { closed = true })
+    res.write('[]')
+    res.write(' '.repeat(8 * 1024 * 1024))
+  })
+  source.listen(0, '127.0.0.1')
+  await once(source, 'listening')
+  const address = source.address()
+  if (!address || typeof address === 'string') throw Error()
+  const server = await start('0', { AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1' })
+  try {
+    await setup(page, server.address)
+    const id = await delegation(page, server.address, '请研究项目 limits 的源码')
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByText('持续观察来源').click()
+    await page.getByLabel('来源类型').selectOption('releases')
+    await page.getByLabel('来源名称').fill('合成大列表')
+    await page.getByLabel('来源地址').fill(`http://127.0.0.1:${address.port}/releases`)
+    await page.getByRole('button', { name: '添加来源' }).click()
+    const panel = page.getByRole('region', { name: '观察来源 合成大列表' })
+    await expect(panel).toBeVisible()
+    const check = page.getByRole('button', { name: '立即检查来源' })
+    await check.click()
+    await expect(panel).toContainText('覆盖：完整 · 对象 1')
+    oversized = true
+    await check.click()
+    await expect.poll(() => closed, { timeout: 4000 }).toBe(true)
+    await expect(panel).toContainText('来源响应超过 8 MiB')
+    await expect(panel).toContainText('覆盖：失败 · 对象 1')
+    const overview = await page.request.get(server.address + '/api/private/observations/' + id)
+    const [state] = (await overview.json()).sources
+    expect(state.nextAttempt).toBe(state.lastChecked + 60000)
+    const retry = await page.evaluate((ms: number) => {
+      const date = new Date(ms)
+      const pad = (n: number) => String(n).padStart(2, '0')
+      return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+    }, state.nextAttempt)
+    await expect(panel).toContainText('下次重试 ' + retry)
+    await expect(page.locator('.observation-change')).toHaveCount(0)
+  } finally {
+    source.closeAllConnections()
+    source.close()
+    await server.stop()
+  }
+})
+
 test('招聘来源配置、匹配、单项拒绝与采集失败保留上次结果', async ({ page }) => {
   let fail = false
   const source = createServer((_req, res) => {

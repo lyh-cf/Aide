@@ -39,6 +39,8 @@ export function parseSourceList(source: Source, data: unknown, response: Respons
     state: 'unknown' as const,
     error: source.kind === 'releases' ? '来源响应不是发布列表' : '来源响应不是结构化岗位列表',
   }
+  if (rows.length > 5000)
+    return { state: 'failed' as const, error: '来源列表超过 5000 条，本次未更新观察基准' }
   const unique = new Map<string, Item>()
   const conflicts = new Set<string>()
   let invalid = 0
