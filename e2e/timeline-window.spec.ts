@@ -85,8 +85,9 @@ test('窗口外仍在生成的轮次结束后留在原位', async ({ page }) => 
   }
 })
 
-test('窄屏搜索和引用跨过未展开的消息，刷新后证据仍能定位原轮次', async ({ page }) => {
+test('390 像素宽搜索和引用跨过未展开的消息，刷新后证据仍能定位原轮次', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => innerWidth)).toBe(390)
   const app = await longChat(page)
   try {
     const old = page.locator(`[id="${app.ids[3]}"]`)
@@ -106,6 +107,7 @@ test('窄屏搜索和引用跨过未展开的消息，刷新后证据仍能定�
     await expect(locate).toBeVisible()
     await page.reload()
     await expect(locate).toBeVisible()
+    expect(await page.evaluate(() => innerWidth)).toBe(390)
     await expect(old).toHaveCount(0)
     await locate.click()
     await expect(old).toBeFocused()
