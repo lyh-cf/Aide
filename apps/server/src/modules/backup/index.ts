@@ -1,7 +1,11 @@
-import type Database from 'better-sqlite3'
+import Database from 'better-sqlite3'
+import { Attachment } from '@aide/contracts'
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  closeSync,
   copyFileSync,
+  openSync,
+  readSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -15,10 +19,26 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { openDatabase } from '../../database.js'
 
-const digest = (path: string) =>
-  createHash('sha256').update(readFileSync(path)).digest('hex')
+function digest(path: string) {
+  const hash = createHash('sha256')
+  const buffer = Buffer.allocUnsafe(64 * 1024)
+  const fd = openSync(path, 'r')
+  try {
+    for (;;) {
+      const bytes = readSync(fd, buffer, 0, buffer.length, null)
+      if (!bytes) return hash.digest('hex')
+      hash.update(buffer.subarray(0, bytes))
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
 
-const copyRoots = ['materials', 'sources', 'reports']
+const copyRoots = ['materials', 'sources', 'reports', 'attachments']
+
+function attachments(db: Database.Database) {
+  return Attachment.array().parse(db.prepare('SELECT * FROM attachments ORDER BY id').all())
+}
 
 function excluded(name: string) {
   return (
@@ -88,11 +108,10 @@ function filesUnder(root: string, directory: string, output: BackupFile[]) {
     if (info.isSymbolicLink()) continue
     if (info.isDirectory()) filesUnder(root, join(directory, entry.name), output)
     else if (info.isFile()) {
-      const buffer = readFileSync(path)
       output.push({
         path: join(directory, entry.name),
-        digest: createHash('sha256').update(buffer).digest('hex'),
-        size: buffer.length,
+        digest: digest(path),
+        size: info.size,
       })
     }
   }
@@ -106,12 +125,23 @@ export function createBackup(db: Database.Database, home: string, target: string
   db.prepare('VACUUM INTO ?').run(database)
   const files: { path: string; digest: string; size: number }[] = []
   for (const root of copyRoots) {
-    filesUnder(home, root, files)
-    for (const file of files.filter((item) => item.path.startsWith(root + '/'))) {
-      const destination = join(target, file.path)
-      mkdirSync(join(destination, '..'), { recursive: true, mode: 0o700 })
-      copyFileSync(join(home, file.path), destination)
+    if (root !== 'attachments') filesUnder(home, root, files)
+  }
+  const snapshot = new Database(database, { fileMustExist: true })
+  try {
+    for (const file of attachments(snapshot)) {
+      const path = join('attachments', file.id)
+      const info = lstatSync(join(home, path))
+      if (!info.isFile() || info.size !== file.bytes) throw Error('附件原件不可用')
+      files.push({ path, digest: file.digest, size: file.bytes })
     }
+  } finally {
+    snapshot.close()
+  }
+  for (const file of files) {
+    const destination = join(target, file.path)
+    mkdirSync(join(destination, '..'), { recursive: true, mode: 0o700 })
+    copyFileSync(join(home, file.path), destination)
   }
   for (const file of files) {
     const destination = join(target, file.path)
@@ -136,6 +166,13 @@ export function createBackup(db: Database.Database, home: string, target: string
 export function verifyHome(home: string) {
   const db = openDatabase(home)
   try {
+    const missingAttachments = attachments(db).filter((file) => {
+      try {
+        return digest(join(home, 'attachments', file.id)) !== file.digest
+      } catch {
+        return true
+      }
+    })
     const missingMaterials = (
       db
         .prepare(
@@ -182,6 +219,7 @@ export function verifyHome(home: string) {
     const count = (sql: string) => Number(db.prepare(sql).pluck().get())
     return {
       databaseVersion: Number(db.pragma('user_version', { simple: true })),
+      missingAttachments: missingAttachments.map((item) => item.id),
       missingMaterials: missingMaterials.map((item) => item.id),
       missingReports: missingReports.map((item) => item.report),
       missingSources,

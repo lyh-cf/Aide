@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import {
+  AttachmentType,
   Credentials,
   Profile,
   ModelConfig,
@@ -22,10 +23,11 @@ export function accountRoutes(account: Account) {
       ?.split(';', 1)[0]
       ?.trim()
       .toLowerCase()
+    const upload = c.req.method === 'POST' && url.pathname === '/api/private/attachments'
     if (
       c.req.method !== 'GET' &&
       (c.req.header('origin') !== url.origin ||
-        contentType !== 'application/json')
+        (upload ? !AttachmentType.safeParse(contentType).success : contentType !== 'application/json'))
     )
       return c.body(null, 403)
     await next()

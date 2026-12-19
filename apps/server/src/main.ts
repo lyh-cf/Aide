@@ -2,6 +2,8 @@ import { progressRoutes } from './routes/progress.js'
 import { openResearch } from './modules/research/index.js'
 import { openResources } from './modules/resources/index.js'
 import { openMaterials } from './modules/materials/index.js'
+import { openAttachments } from './modules/attachments/index.js'
+import { attachmentRoutes } from './routes/attachments.js'
 import { openMemory } from './modules/memory/index.js'
 import { openHistory } from './modules/history/index.js'
 import { openScheduler } from './modules/scheduler/index.js'
@@ -166,6 +168,7 @@ const tracking = openTracking(db, {
   configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
 })
 app.route('/api/private/materials', materialRoutes(materials))
+app.route('/api/private/attachments', attachmentRoutes(openAttachments(db, home), account.valid))
 app.route('/api/private/memories', memoryRoutes(memory))
 app.route('/api/private/history', historyRoutes(history))
 app.route('/api/private/schedules', scheduleRoutes(scheduler))

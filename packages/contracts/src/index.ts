@@ -677,6 +677,18 @@ export const Resource = z.object({
   count: z.number(),
 })
 export const Resources = Resource.array()
+export const AttachmentType = z.enum(['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm'])
+export const AttachmentInput = z.object({
+  name: z.string().min(1).max(255).regex(/^[^/\\\x00-\x1f\x7f]+$/),
+  type: AttachmentType,
+  bytes: z.number().int().positive().max(128 * 1024 * 1024),
+})
+export const Attachment = AttachmentInput.extend({
+  id: z.uuid(),
+  digest: z.string().length(64),
+  created: z.number().int(),
+})
+
 export const MaterialInput = z.object({
   name: z.string().trim().min(1).max(120),
   text: z.string().min(1).max(524288),

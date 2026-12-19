@@ -531,7 +531,15 @@ export function openDatabase(home: string): Database.Database {
       ALTER TABLE memories ADD COLUMN forgottenTurn TEXT;
       PRAGMA user_version=37;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 37)
+    if (db.pragma('user_version', { simple: true }) === 37)
+      db.exec(`
+      CREATE TABLE attachments(
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
+        bytes INTEGER NOT NULL, digest TEXT NOT NULL, created INTEGER NOT NULL
+      );
+      PRAGMA user_version=38;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 38)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

@@ -18,6 +18,7 @@ import {
 import { formatClock, formatDayTime, formatTime } from './time.js'
 import { flash } from './locate.js'
 import { materialTextError } from './materialText.js'
+import { Attachments } from './Attachments.js'
 import { GetToKnow } from './GetToKnow.js'
 import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
@@ -206,7 +207,7 @@ export function Chat({
   const [search, setSearch] = useState('')
   const [note, setNote] = useState('')
   const [retrying, setRetrying] = useState<string | null>(null)
-  const [materialOpen, setMaterialOpen] = useState(false)
+  const [tray, setTray] = useState<'materials' | 'attachments' | null>(null)
   const [matName, setMatName] = useState('')
   const [matText, setMatText] = useState('')
   const [matError, setMatError] = useState<string | null>(null)
@@ -1027,7 +1028,14 @@ export function Chat({
           )}
 
           <div className="composer-scroll-area">
-            {materialOpen && (
+            {tray === 'attachments' && (
+              <Attachments onQuote={(text) => {
+                setQuestion((prev) => (prev ? prev + '\n' : '') + text)
+                setTray(null)
+                textarea.current?.focus()
+              }} />
+            )}
+            {tray === 'materials' && (
               <section
                 className="composer-tray"
                 aria-label="在对话中快捷上传资料"
@@ -1063,7 +1071,7 @@ export function Chat({
                     <button
                       type="button"
                       className="quiet btn-sm"
-                      onClick={() => setMaterialOpen(false)}
+                      onClick={() => setTray(null)}
                     >
                       收起
                     </button>
@@ -1137,7 +1145,7 @@ export function Chat({
                       setMatPurpose('')
                       setMatText('')
                       setMatSource('')
-                      setMaterialOpen(false)
+                      setTray((current) => current === 'materials' ? null : current)
                       setNote(`已保存资料「${savedName}」，对话和委托中可以让我参考它`)
                       await Promise.all([
                         client.invalidateQueries({ queryKey: ['materials'] }),
@@ -1210,9 +1218,9 @@ export function Chat({
               <button
                 type="button"
                 className={
-                  'quiet composer-pill' + (materialOpen ? ' active' : '')
+                  'quiet composer-pill' + (tray === 'materials' ? ' active' : '')
                 }
-                onClick={() => setMaterialOpen((v) => !v)}
+                onClick={() => setTray(tray === 'materials' ? null : 'materials')}
                 title="上传资料"
               >
                 <svg
@@ -1229,6 +1237,14 @@ export function Chat({
                   <path d="M12 5v14M5 12h14" />
                 </svg>
                 <span>资料</span>
+              </button>
+              <button
+                type="button"
+                className={'quiet composer-pill' + (tray === 'attachments' ? ' active' : '')}
+                aria-expanded={tray === 'attachments'}
+                onClick={() => setTray(tray === 'attachments' ? null : 'attachments')}
+              >
+                附件
               </button>
 
               <label

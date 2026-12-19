@@ -422,7 +422,8 @@
   background: var(--quiet-hover);
 }
 
-.composer-pill.active {
+.composer-pill.active,
+.composer-pill.active:hover:not(:disabled) {
   background: var(--accent);
   color: var(--accent-fg);
   border-color: var(--accent);
@@ -543,6 +544,15 @@
     padding: 0.32rem 0.75rem;
     min-height: 2rem;
     font-size: 0.8rem;
+  }
+}
+
+@media (max-width: 380px) {
+  .composer-pills .composer-pill {
+    padding-inline: 0.42rem;
+  }
+  .composer-pills .composer-pill svg {
+    display: none;
   }
 }
 
