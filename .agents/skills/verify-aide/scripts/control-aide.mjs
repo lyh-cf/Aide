@@ -725,6 +725,19 @@ async function checkTimelineWindow(page, meta, viewport) {
   const db = new (createRequire(join(repoRoot, 'apps/server/package.json'))('better-sqlite3'))(join(meta.home, 'aide.sqlite'))
   const ids = Array.from({ length: 240 }, () => randomUUID())
   const marker = '早期合成记录·松鼠'
+  const requests = { recent: 0, earlier: 0, around: 0, search: 0, full: 0, references: 0 }
+  const record = (request) => {
+    const { pathname, searchParams } = new URL(request.url())
+    if (pathname === '/api/private/chat/page') {
+      if (searchParams.has('start')) requests.earlier++
+      else if (searchParams.get('around') === ids[3]) requests.around++
+      else requests.recent++
+    }
+    if (pathname === '/api/private/chat/search' && request.method() === 'POST') requests.search++
+    if (pathname === '/api/private/chat' && request.method() === 'GET') requests.full++
+    if (pathname === '/api/private/history/references') requests.references++
+  }
+  page.on('request', record)
   try {
     const insert = db.prepare(`INSERT INTO turns(id,question,answer,state,kind,topic,created)
       SELECT ?,?,?,'done','chat',topic,? FROM current_topic`)
@@ -756,8 +769,11 @@ async function checkTimelineWindow(page, meta, viewport) {
     const located = await turns.count()
     if (located > 180) throw Error('定位旧消息时展开了无关轮次')
     await page.screenshot({ path: join(meta.evidenceDir, 'timeline-window.png') })
-    return { initial, expanded, shift, located, targetBox }
+    if (!requests.recent || !requests.earlier || !requests.around || !requests.search || requests.full || requests.references)
+      throw Error('时间线请求范围不符 ' + JSON.stringify(requests))
+    return { initial, expanded, shift, located, targetBox, requests }
   } finally {
+    page.off('request', record)
     const remove = db.prepare('DELETE FROM turns WHERE id=?')
     db.transaction(() => { for (const id of ids) remove.run(id) }).immediate()
     db.close()

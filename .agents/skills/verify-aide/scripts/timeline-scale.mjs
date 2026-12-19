@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// 时间线变长后的开销：每个 N 起一个隔离实例，写入 N 轮合成对话，
-// 测 GET /api/private/chat 的耗时与大小、从设置切回对话页到最后一轮出现的时间、页面内按键到下一帧的中位数与 DOM 规模。
 // 用法：timeline-scale.mjs 100 500 2000（需先 npm run build）
 import { mkdtempSync, rmSync, readFileSync, openSync, closeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -39,7 +37,16 @@ for (const n of sizes) {
     db.close()
     const times = []
     let bytes = 0
-    for (let k = 0; k < 5; k++) { const t = performance.now(); const body = await (await call('/api/private/chat')).text(); times.push(performance.now() - t); bytes = Buffer.byteLength(body) }
+    for (let k = 0; k < 5; k++) {
+      const t = performance.now()
+      const response = await call('/api/private/chat/page')
+      const body = await response.text()
+      times.push(performance.now() - t)
+      const { total, entries } = JSON.parse(body)
+      if (!response.ok || total !== n || entries.length !== Math.min(n, 60) || entries.at(-1)?.index !== n - 1)
+        throw Error('近期页的总数、轮数或末条位置不一致')
+      bytes = Buffer.byteLength(body)
+    }
     times.sort((a, b) => a - b)
     const browser = await chromium.launch()
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage()

@@ -67,9 +67,9 @@ npm run build
 ./.agents/skills/verify-aide/scripts/timeline-scale.mjs 100 500 2000
 ```
 
-每行输出一个轮数的 `apiMedianMs`（五次时间线接口耗时中位数）、`apiBytes`（响应文本的 UTF-8 字节数）、`apiMB`（按 MiB 换算）、`chatViewMs`（从设置切回对话页到最后一轮进入滚动区视口）、`keyMedianMs`（按键到下一帧后回调的耗时，排序取中间偏上项）和 DOM 节点数。旧版脚本曾用字符串长度表示响应大小，不能直接与字节数比较。
+每行输出一个轮数的 `apiMedianMs`（五次近期页接口耗时中位数）、`apiBytes`（一次近期页响应文本的 UTF-8 字节数）、`apiMB`（按 MiB 换算）、`chatViewMs`（从设置切回对话页到最后一轮进入滚动区视口）、`keyMedianMs`（按键到下一帧后回调的耗时，排序取中间偏上项）和 DOM 节点数。旧版脚本曾用字符串长度表示响应大小，不能直接与字节数比较。
 
-`chat-and-history` 在隔离库临时加入 240 轮合成历史，检查初始轮数、展开位置和搜索定位。保留 `timeline-window.png` 和 `timelineWindow` 回执，随后按合成编号清理。
+`chat-and-history` 在隔离库临时加入 240 轮合成历史，检查初始轮数、展开位置和搜索定位。保留 `timeline-window.png` 和 `timelineWindow` 回执，随后按合成编号清理。`timelineWindow.requests` 核对近期页、早期页、搜索及按编号定位均有请求，未请求全量对话或引用列表。
 
 关键句柄约定：
 - 主导航 `navigation "主导航"`：`button` `"助手"`、`"我的委托"`、`"设置"`（用 `exact: true`）；外观切换：`button` `/^外观：/`；消息中心：`summary` `"站内通知"`（抽屉标题是「最近通知」，没有待送达时副标题「打开即算已读」）。
