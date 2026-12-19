@@ -167,6 +167,8 @@ test('下一次复查晚于有效截止时间时，不承诺继续提醒', () =>
     const until = Date.now() + DAY
     const short = f.remember('明天在家办公', { validUntil: until, reviewDays: 7 })
     expect(short.reviewAt).toBeNull()
+    f.db.prepare('UPDATE memories SET reviewAt=expiresAt WHERE id=?').run(short.id)
+    expect(f.memory.list()[0]?.reviewAt).toBeNull()
     f.dueNow(short.id)
     expect(f.memory.review(short.id)).toMatchObject({ validUntil: until, reviewAt: null })
     expect(f.memory.list()[0]?.reviewAt).toBeNull()

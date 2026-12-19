@@ -75,6 +75,19 @@ test('每条回答下方的记忆分用到、新增、删除：新增的可以�
     expect(await memoryStatus(page, server.address, '用户住在杭州')).toBe('active')
 
     // 更正：新增那条写明更正了什么；撤销后原来那条恢复生效，新的一条归档
+    // 让网页第一次读到更正这一轮时，回答和记忆都已写完。
+    await page.route('**/api/private/chat', async (route) => {
+      if (route.request().method() !== 'POST' || route.request().postDataJSON().question !== '我搬到上海了')
+        return route.continue()
+      const response = await route.fetch()
+      const { id } = route.request().postDataJSON()
+      await expect.poll(async () => {
+        const turns = await (await page.request.get(server.address + '/api/private/chat')).json()
+        return turns.find((turn: { id: string }) => turn.id === id)?.state
+      }).toBe('done')
+      expect(await memoryStatus(page, server.address, '用户住在上海')).toBe('active')
+      await route.fulfill({ status: response.status() })
+    })
     const third = await ask('我搬到上海了')
     await expect(third.locator('summary')).toHaveText('记忆：新增 1')
     await third.locator('summary').click()

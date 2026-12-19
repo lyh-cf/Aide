@@ -80,6 +80,27 @@ test('编辑复查内容时第一条过期，下一条不会沿用上一条草�
   }
 })
 
+test('设置页停留跨过午夜时自动把限期记忆移入历史', async ({ page }) => {
+  const server = await start()
+  try {
+    await page.clock.install({ time: new Date('2032-02-29T12:00:00Z') })
+    await setup(page, server.address)
+    const today = await page.evaluate(() => new Date().toLocaleDateString('sv-SE'))
+    await page.getByLabel('记忆内容').fill('这周住在青岛')
+    await page.getByLabel('有效至（可选，含当天）').fill(today)
+    await page.getByRole('button', { name: '记住', exact: true }).click()
+    const card = page.getByRole('region', { name: '记忆 这周住在青岛' })
+    await expect(card).toContainText('生效中')
+    await page.clock.fastForward(day)
+    const history = page.getByRole('group', { name: '记忆历史' })
+    await expect(history.locator('summary')).toContainText('1 条已过期')
+    await history.locator('summary').click()
+    await expect(card).toContainText('已过期')
+  } finally {
+    await server.stop()
+  }
+})
+
 test('设置有效至当天，跨过本地午夜后旧回答的引用显示已过期', async ({ page }) => {
   const provider = await scriptedServer(() => undefined)
   const server = await start('0', { AIDE_MODEL_BASE: provider.base })

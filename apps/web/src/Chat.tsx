@@ -260,14 +260,16 @@ export function Chat({
     .filter((t) => t.state === 'writing')
     .map((t) => t.id)
     .join(',')
-  // 每次有一轮写完或中断，都重新读取模型状态，让顶部标签反映最近一次调用是否成功
+  // 首次读取时就已结束的回答也要刷新模型状态和记忆列表。
   const settled = (data ?? [])
     .filter((t) => t.state !== 'writing')
     .map((t) => t.id + t.state + (t.failure?.kind ?? ''))
     .join(',')
   useEffect(() => {
-    if (settled) void client.invalidateQueries({ queryKey: ['model'] })
-  }, [settled])
+    if (!settled) return
+    void client.invalidateQueries({ queryKey: ['model'] })
+    void client.invalidateQueries({ queryKey: ['memories-all'] })
+  }, [settled, client])
   const [stopping, setStopping] = useState(false)
 
   useEffect(() => {
@@ -279,8 +281,6 @@ export function Chat({
         if (turn.state !== 'writing') {
           events.close()
           void references.refetch()
-          // 这一轮可能记住或忘掉了记忆，回答下方的记忆一组按最新状态显示
-          void client.invalidateQueries({ queryKey: ['memories-all'] })
           // 这一轮的工具可能改了别的轮次（例如把之前的记忆建议标为已记住），写完后整体刷新一次
           void refetch()
         }
