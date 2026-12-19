@@ -160,6 +160,11 @@ function sseReply(res, content, toolCall) {
 
 const server = createServer(async (req, res) => {
   const url = req.url || '/'
+  if (url === '/fixtures/long-page') {
+    res.setHeader('content-type', 'text/html; charset=utf-8')
+    res.end('<p>合成报道首段</p><script>' + 'x'.repeat(2 * 1024 * 1024) + '</script><p>合成报道尾段</p>')
+    return
+  }
   if (url === '/fixtures/jobs') {
     res.setHeader('content-type', 'application/json')
     res.end(JSON.stringify(jobsPayload))
@@ -253,6 +258,18 @@ const server = createServer(async (req, res) => {
   const lastUser = String(
     [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content ?? '',
   )
+  if (lastUser === '核对合成报道的读取范围') {
+    const result = body.messages.find((m) => m.role === 'tool')
+    if (!result) {
+      sseReply(res, '', { name: 'fetch_page', args: { url: 'http://127.0.0.1:' + server.address().port + '/fixtures/long-page' } })
+      return
+    }
+    const text = String(result.content)
+    const complete = text.includes('只读取了前 2 MiB') && text.includes('合成报道首段') &&
+      !text.includes('合成报道尾段') && !text.includes('xxxx') && !text.includes('offset=')
+    sseReply(res, complete ? '合成报道首段可核对，超出 2 MiB 的后文未读取。' : '读取范围和证据不符。')
+    return
+  }
   if (lastUser.includes('上文还剩几轮')) {
     const earlier = (body.messages || []).filter((m) => m.role === 'user').length - 1
     sseReply(res, '上文 ' + earlier + ' 轮')
@@ -804,6 +821,12 @@ async function driveChatAndHistory(page, meta) {
   const turnTime = (await page.getByRole('article').last().locator('.turn-time').innerText()).trim()
   if (!/^\d{2}:\d{2}$/.test(turnTime)) throw new Error('Turn time is not HH:MM: ' + turnTime)
 
+  await input.fill('核对合成报道的读取范围')
+  await input.press('Enter')
+  const coverage = page.getByText('合成报道首段可核对，超出 2 MiB 的后文未读取。', { exact: true })
+  const coverageBox = await assertInViewport(coverage, viewport, '截断说明')
+  await page.screenshot({ path: join(meta.evidenceDir, 'page-coverage.png') })
+  const coverageText = await coverage.innerText()
   await page.getByLabel('搜索记录').fill('架构选型建议第一行')
   await page.getByRole('button', { name: '定位消息' }).first().click()
 
@@ -813,6 +836,8 @@ async function driveChatAndHistory(page, meta) {
   })
   return {
     feature: 'chat-and-history',
+    coverageBox,
+    coverageText,
     attachmentBox,
     attachment: {
       uploadedBytes: file.bytes,
