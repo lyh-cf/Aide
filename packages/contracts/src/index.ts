@@ -437,6 +437,7 @@ export const ObservationSourceState = z.object({
   label: z.string(),
   firstBehavior: z.enum(['baseline', 'notify']),
   coverage: ObservationCoverage,
+  coverageNote: z.string().nullable(),
   lastChecked: z.number().int().nullable(),
   lastSuccess: z.number().int().nullable(),
   lastError: z.string().nullable(),

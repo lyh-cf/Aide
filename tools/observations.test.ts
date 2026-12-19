@@ -350,6 +350,84 @@ test('网页响应恰好 2 MiB 时保留跨块的完整汉字，越界时只留�
   expect(ascii.truncated).toBe(true)
 })
 
+test('连续两次不完整检查只通知确定新增，恢复后两次完整缺失才通知移除', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-source-coverage-'))
+  const db = openDatabase(home)
+  const notifications = openNotifications(db)
+  const observations = openObservations(db, { notifications })
+  const id = delegation(db)
+  const original = { id: 1, title: '原有岗位' }
+  const added = { id: 2, title: '新岗位' }
+  const json = (jobs: unknown[], total: number) => new Response(JSON.stringify({ jobs, meta: { total } }))
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(json([original], 1))
+    .mockResolvedValueOnce(json([added, added], 2))
+    .mockResolvedValueOnce(json([added, { id: 1, title: '   ' }], 2))
+    .mockResolvedValueOnce(json([added], 1))
+    .mockResolvedValueOnce(json([added], 1))
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    observations.configure({ delegation: id, kind: 'jobs', url: 'https://93.184.216.34/jobs', label: '样本', firstBehavior: 'baseline', notifyPolicy: 'generic' })
+    await observations.checkDelegation(id, 1000)
+    await observations.checkDelegation(id, 2000)
+    await observations.checkDelegation(id, 3000)
+    notifications.dispatch(3000)
+    const partial = observations.overview(id)
+    expect(partial.sources[0]).toMatchObject({
+      coverage: 'partial', objects: 2, consecutiveFailures: 0, lastUnchanged: null,
+      coverageNote: '1 条记录无法核实，来源标明共 2 条，本次核实 1 条', lastError: null, nextAttempt: null,
+    })
+    expect(partial.changes.map((change) => change.kind)).toEqual(['new'])
+    expect(notifications.overview().items.map((notice) => notice.kind)).toEqual(['observation-new'])
+    await observations.checkDelegation(id, 4000)
+    expect(observations.overview(id).changes.map((change) => change.kind)).toEqual(['missing', 'new'])
+    await observations.checkDelegation(id, 5000)
+    notifications.dispatch(5000)
+    expect(observations.overview(id).changes.map((change) => change.kind)).toEqual(['removed', 'missing', 'new'])
+    expect(notifications.overview().items.filter((notice) => notice.kind === 'observation-removed')).toHaveLength(1)
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('单个来源全部损坏后保留基准并退避，其他来源继续推进，恢复时不重复报新增', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-source-recovery-'))
+  const db = openDatabase(home)
+  const observations = openObservations(db)
+  const id = delegation(db)
+  const base = [{ id: 1, tag_name: '首版' }]
+  const updated = [...base, { id: 2, tag_name: '次版' }]
+  const json = (rows: unknown[]) => new Response(JSON.stringify(rows))
+  const get = vi.fn()
+    .mockResolvedValueOnce(json(base)).mockResolvedValueOnce(json(base))
+    .mockResolvedValueOnce(json([{ id: 1, tag_name: ' ' }])).mockResolvedValueOnce(json(updated))
+    .mockResolvedValueOnce(json(updated))
+    .mockResolvedValueOnce(json(base)).mockResolvedValueOnce(json(updated))
+  vi.stubGlobal('fetch', get)
+  try {
+    for (const label of ['甲', '乙']) observations.configure({
+      delegation: id, kind: 'releases', url: `https://93.184.216.34/${label}`,
+      label, firstBehavior: 'baseline', notifyPolicy: 'generic',
+    })
+    await observations.checkDelegation(id, 1000)
+    await observations.checkDelegation(id, 2000)
+    const { sources, changes } = observations.overview(id)
+    expect(sources[0]).toMatchObject({ coverage: 'unknown', objects: 1, lastSuccess: 1000, nextAttempt: 62000 })
+    expect(sources[1]).toMatchObject({ coverage: 'complete', objects: 2, lastSuccess: 2000 })
+    expect(changes).toMatchObject([{ source: sources[1]!.id, kind: 'new', title: '次版' }])
+    await observations.checkDelegation(id, 61999)
+    expect(get).toHaveBeenCalledTimes(5)
+    await observations.checkDelegation(id, 62000)
+    const recovered = observations.overview(id)
+    expect(recovered.sources[0]).toMatchObject({ coverage: 'complete', lastUnchanged: 1, lastError: null, nextAttempt: null })
+    expect(recovered.changes).toEqual(changes)
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 const jobPayload = JSON.stringify({
   jobs: [
     {

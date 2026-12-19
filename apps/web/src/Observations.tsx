@@ -212,6 +212,9 @@ export function ObservationPanel({ delegation }: { delegation: string }) {
               ? ` · 本次未变 ${source.lastUnchanged}`
               : ''}
           </div>
+          {source.coverage === 'partial' && (
+            <div>{source.coverageNote ?? '本次只核实了部分内容'}。未看到的条目保留原状态。</div>
+          )}
           {source.unverifiedSince !== null && (
             <div role="alert">
               无法核实区间：

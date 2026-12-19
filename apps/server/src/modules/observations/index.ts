@@ -11,6 +11,7 @@ import {
 } from '@aide/contracts'
 export { normalizeObservationUrl } from '@aide/contracts'
 import type { NotificationService } from '../notifications/index.js'
+import { parseSourceList } from './source-list.js'
 
 type Item = typeof ObservationItem._output
 type Coverage = typeof ObservationCoverage._output
@@ -57,6 +58,7 @@ type ChangeRow = {
 export type FetchResult = {
   state: Coverage
   items?: Item[]
+  note?: string
   error?: string
 }
 
@@ -238,71 +240,8 @@ export async function fetchPublicSource(
     )
     if (!response.ok)
       return { state: 'failed', error: `来源返回 HTTP ${response.status}` }
-    const data = (await response.json().catch(() => null)) as any
-    if (source.kind === 'releases') {
-      if (!Array.isArray(data))
-        return { state: 'unknown', error: '来源响应不是发布列表' }
-      const items: Item[] = data
-        .filter((item) => item && typeof item.id === 'number' && item.tag_name)
-        .map((item) => ({
-          id: String(item.id),
-          title: String(item.tag_name),
-          company: source.label,
-          city: null,
-          url: item.html_url ? String(item.html_url) : source.url,
-          summary: item.body ? String(item.body).slice(0, 4000) : '',
-          updatedAt: item.published_at ? Date.parse(item.published_at) : null,
-        }))
-      return { state: 'complete', items }
-    }
-    if (Array.isArray(data)) {
-      const items: Item[] = data
-        .filter(
-          (item: any) => item && item.id !== undefined && (item.text || item.title),
-        )
-        .map((item: any) => ({
-          id: String(item.id),
-          title: String(item.text ?? item.title),
-          company: String(source.label),
-          city: item.categories?.location
-            ? String(item.categories.location)
-            : item.location
-              ? String(item.location)
-              : null,
-          url: item.hostedUrl
-            ? String(item.hostedUrl)
-            : item.applyUrl
-              ? String(item.applyUrl)
-              : source.url,
-          summary: item.descriptionPlain
-            ? String(item.descriptionPlain).slice(0, 4000)
-            : item.description
-              ? String(item.description).slice(0, 4000)
-              : '',
-          updatedAt:
-            typeof item.createdAt === 'number' ? item.createdAt : null,
-        }))
-      return { state: 'complete', items }
-    }
-    if (!data || !Array.isArray(data.jobs))
-      return { state: 'unknown', error: '来源响应不是结构化岗位列表' }
-    const items: Item[] = data.jobs
-      .filter((item: any) => item && item.id !== undefined && item.title)
-      .map((item: any) => ({
-        id: String(item.id),
-        title: String(item.title),
-        company: String(data.company ?? source.label),
-        city: item.location?.name ? String(item.location.name) : null,
-        url: item.absolute_url ? String(item.absolute_url) : source.url,
-        summary: item.content ? String(item.content).slice(0, 4000) : '',
-        updatedAt: item.updated_at ? Date.parse(item.updated_at) : null,
-      }))
-    const total = Number(data.meta?.total)
-    return {
-      state:
-        Number.isFinite(total) && items.length < total ? 'partial' : 'complete',
-      items,
-    }
+    const data: unknown = await response.json().catch(() => null)
+    return parseSourceList(source, data, response)
   } catch (error) {
     return {
       state: 'failed',
@@ -576,8 +515,8 @@ export function openObservations(
       ).run(result.state, at, at, sourceId)
       db.prepare(
         `UPDATE observation_checks
-         SET state=?,finished=?,coverage=?,inserted=?,changed=?,removed=? WHERE id=?`,
-      ).run(result.state, at, result.state, inserted, changed, removed, checkId)
+         SET state=?,finished=?,coverage=?,inserted=?,changed=?,removed=?,error=? WHERE id=?`,
+      ).run(result.state, at, result.state, inserted, changed, removed, result.note ?? null, checkId)
       return { status: result.state, inserted, changed, removed }
     }).immediate()
     if ('failures' in outcome && outcome.firstFailure && notifications) {
@@ -714,9 +653,12 @@ export function openObservations(
       )
       const latest = db
         .prepare(
-          'SELECT state,inserted,changed FROM observation_checks WHERE source=? ORDER BY started DESC,rowid DESC LIMIT 1',
+          `SELECT state,inserted,changed,error FROM observation_checks
+           WHERE source=? AND coverage IS NOT NULL ORDER BY started DESC,rowid DESC LIMIT 1`,
         )
-        .get(source.id) as { state: string; inserted: number; changed: number } | undefined
+        .get(source.id) as
+          | { state: string; inserted: number; changed: number; error: string | null }
+          | undefined
       const lastUnchanged =
         latest?.state === 'complete'
           ? Math.max(0, objects - latest.inserted - latest.changed)
@@ -734,6 +676,7 @@ export function openObservations(
           (JSON.parse(source.config) as { firstBehavior?: 'baseline' | 'notify' })
             .firstBehavior ?? 'baseline',
         coverage: source.coverage,
+        coverageNote: latest?.state === 'partial' ? latest.error : null,
         lastChecked: source.lastChecked,
         lastSuccess: source.lastSuccess,
         lastError: source.lastError,
