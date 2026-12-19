@@ -181,7 +181,7 @@ test('迟到 Attempt 不推进基准，失败按退避重试，重启后仍能�
 
     const restarted = openObservations(db, { notifications })
     expect(restarted.pendingChanges(delegationId)).toHaveLength(1)
-    expect(restarted.analyzePending(delegationId, 4000)).toBe(1)
+    expect(await restarted.analyzePending(delegationId, 4000)).toBe(1)
     expect(restarted.pendingChanges(delegationId)).toHaveLength(0)
     expect(restarted.overview(delegationId).changes[0]?.analysisState).toBe('notified')
 

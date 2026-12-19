@@ -144,7 +144,7 @@ scheduler.register('jobs', async (delegation, at) => {
 })
 scheduler.register('track', async (delegation, at) => {
   await observations.checkDelegation(delegation, at)
-  tracking.handlePending(delegation, at)
+  await tracking.handlePending(delegation, at)
   return true
 })
 const notificationTimer = setInterval(() => {
@@ -176,7 +176,7 @@ app.route(
   '/api/private/observations',
   observationRoutes(observations, async (delegation) => {
     jobs.evaluate(delegation)
-    tracking.handlePending(delegation)
+    await tracking.handlePending(delegation)
   }),
 )
 app.route('/api/private/jobs', jobRoutes(jobs))

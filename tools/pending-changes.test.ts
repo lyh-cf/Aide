@@ -21,11 +21,72 @@ function fixture(home: string) {
   const resources = openResources(db, home, account.model.info)
   const research = openResearch(db, resources, account.model, delegations)
   const tracking = openTracking(db, { delegations, notifications, observations, research, configureSchedule: () => false })
-  return { db, delegations, notifications, observations, tracking }
+  return { db, delegations, notifications, observations, tracking, research }
+}
+
+for (const action of ['pause', 'cancel', 'stop_future', 'retarget', 'parallel', 'manual', 'profile', 'revision', 'paused'] as const) {
+  test(`分析批次间处理 ${action}，已提交项不重做`, async () => {
+    const home = mkdtempSync(join(tmpdir(), 'aide-yield-'))
+    const app = fixture(home)
+    try {
+      const origin = randomUUID()
+      app.delegations.propose({ id: origin, question: '请研究项目 yielding 的源码' })
+      const draft = app.delegations.list().find((d) => d.origin === origin)!
+      const id = draft.id
+      app.delegations.confirm(id, { ...draft.terms, source: 'yielding@1' })
+      const source = app.observations.configure({
+        delegation: id, kind: 'releases', label: '样本', url: 'https://example.test/releases',
+        firstBehavior: 'notify', notifyPolicy: 'generic',
+      })!
+      const items = Array.from({ length: 300 }, (_, n) => ({ id: String(n), title: `公告 ${n}` }))
+      const check = app.observations.begin(source, 1000)!
+      app.observations.complete(source, check.id, check.token, { state: 'complete', items }, 1000)
+      const track = () => app.db.prepare(`INSERT INTO report_tracks
+        (delegation,id,reportDelegation,reportVersion,conclusion,keywords,created) VALUES(?,?,?,?,?,?,?)`)
+        .run(id, randomUUID(), id, randomUUID(), '合成结论', '["公告"]', 1000)
+      if (action === 'retarget') track()
+      if (action === 'manual') app.db.prepare("UPDATE delegations SET state='Paused' WHERE id=?").run(id)
+      const analyze = () => action === 'retarget' ? app.tracking.handlePending(id) : app.observations.analyzePending(id)
+      const running = analyze()
+      const pending = () => app.observations.pendingChanges(id).length
+      const queued = () => app.notifications.overview().pending
+      expect(pending()).toBe(172)
+      if (action === 'retarget') app.db.prepare('UPDATE report_tracks SET keywords=? WHERE delegation=?').run('["新条件"]', id)
+      else if (action === 'profile') track()
+      else if (action === 'revision') app.db.prepare('UPDATE delegations SET revision=revision+1 WHERE id=?').run(id)
+      else if (action === 'paused') app.db.prepare("UPDATE delegations SET state='Paused' WHERE id=?").run(id)
+      else if (action === 'parallel') {
+        const both = await Promise.all([running, analyze()])
+        expect(both[0] + both[1]).toBe(300)
+      } else if (action !== 'manual') {
+        const control = app.db.prepare(`SELECT d.state,d.revision,r.control FROM delegations d
+          JOIN runs r ON r.delegation=d.id WHERE d.id=?`)
+        expect(control.get(id)).toEqual({ state: 'Active', revision: 1, control: null })
+        expect(app.research.control(id, action)).toBe(202)
+        expect(control.get(id)).toEqual({ state: 'Active', revision: 1, control: action })
+      }
+      await running
+      if (action === 'pause' || action === 'cancel' || action === 'stop_future') {
+        expect(app.delegations.list().find((task) => task.id === id)).toMatchObject({
+          state: 'Active', revision: 1, control: action,
+        })
+      }
+      const stopped = ['pause', 'cancel', 'retarget', 'profile', 'revision', 'paused'].includes(action)
+      expect(pending()).toBe(stopped ? 172 : 0)
+      expect(queued()).toBe(stopped ? 128 : 300)
+      if (action === 'retarget') {
+        expect(await analyze()).toBe(172)
+        expect(queued()).toBe(128)
+      }
+    } finally {
+      app.db.close()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 }
 
 for (const path of ['通用分析', '报告追踪']) {
-  test(`${path}中断后已提交的变化与通知一一对应，重开数据库后按原顺序补齐`, () => {
+  test(`${path}中断后已提交的变化与通知一一对应，重开数据库后按原顺序补齐`, async () => {
     const home = mkdtempSync(join(tmpdir(), 'aide-pending-'))
     let app = fixture(home)
     try {
@@ -60,7 +121,7 @@ for (const path of ['通用分析', '报告追踪']) {
       const expected = Array.from({ length: 265 }, (_, i) => String(i))
       app.db.exec(`CREATE TEMP TRIGGER fail_analysis BEFORE UPDATE OF analysisState ON main.observation_changes
         WHEN OLD.objectId='150' BEGIN SELECT RAISE(ABORT,'合成中断'); END;`)
-      expect(analyze).toThrow('合成中断')
+      await expect(analyze()).rejects.toThrow('合成中断')
       const saved = committed()
       expect(saved).toHaveLength(128)
       expect(saved).toEqual(expected.slice(0, saved.length))
@@ -68,8 +129,8 @@ for (const path of ['通用分析', '报告追踪']) {
       expect(delivered()).toEqual(saved)
       app.db.close()
       app = fixture(home)
-      expect(analyze()).toBe(265 - saved.length)
-      expect(analyze()).toBe(0)
+      expect(await analyze()).toBe(265 - saved.length)
+      expect(await analyze()).toBe(0)
       app.notifications.dispatch(5000)
       expect(app.notifications.dispatch(5000)).toBe(0)
       expect(committed()).toEqual(expected)

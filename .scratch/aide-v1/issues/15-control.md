@@ -8,6 +8,8 @@
 
 阶段 3 · [开发索引](../../../docs/Aide-Tickets.md) · [产品规格](../../../docs/Aide-Spec.md) · [实验与交付要求](../../../docs/Aide-Spec-Sharpened.md)
 
+2026-12-20 · [ADR 147](../../../docs/adr/147.md) 核对批次间暂停、取消、仅停未来和已暂停时主动检查。[回放](../../../tools/pending-changes.test.ts)
+
 ## 验收条件
 
 - [x] 先保存控制意图，再显示正在暂停或取消，执行器确认后更新状态。暂停恢复沿用 Run 并更换 Attempt。

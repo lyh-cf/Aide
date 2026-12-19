@@ -60,7 +60,7 @@ function seed(home, mode) {
   }
 }
 
-function measure(home, mode, id) {
+async function measure(home, mode, id) {
   const db = openDatabase(home)
   try {
     const notifications = openNotifications(db)
@@ -70,7 +70,7 @@ function measure(home, mode, id) {
     const beforeKiB = process.resourceUsage().maxRSS
     const start = performance.now()
     const handled = mode === 'jobs' ? jobs.evaluate(id, 3000).evaluated
-      : mode === 'track' ? tracking.handlePending(id, 3000) : observations.analyzePending(id, 3000)
+      : mode === 'track' ? await tracking.handlePending(id, 3000) : await observations.analyzePending(id, 3000)
     const elapsedMs = performance.now() - start
     const afterKiB = process.resourceUsage().maxRSS
     const pending = db.prepare("SELECT COUNT(*) FROM observation_changes WHERE analysisState='pending'").pluck().get()
@@ -87,7 +87,7 @@ function measure(home, mode, id) {
 }
 
 if (process.argv[2] === 'measure') {
-  measure(...process.argv.slice(3))
+  await measure(...process.argv.slice(3))
 } else {
   for (let n = 0; n < 5; n++) {
     for (const mode of modes) {

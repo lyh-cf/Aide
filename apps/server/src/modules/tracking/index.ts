@@ -84,11 +84,13 @@ export function openTracking(
       : null
   }
 
-  function handlePending(delegation: string, at = Date.now()) {
+  async function handlePending(delegation: string, at = Date.now()) {
     const track = row(delegation)
     if (!track) return 0
     const keywords = JSON.parse(track.keywords) as string[]
-    return observations.processPending(delegation, 'tracking', (change) => {
+    const snapshot = JSON.stringify(track)
+    const isCurrent = () => JSON.stringify(row(delegation)) === snapshot
+    return observations.processPending(delegation, 'tracking', isCurrent, (change) => {
       const item = JSON.parse(change.value) as {
         title: string
         company?: string | null

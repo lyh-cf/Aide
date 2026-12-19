@@ -254,7 +254,7 @@ test('报告追踪只在关注词命中时通知，并可从通知幂等发起�
     expect(tracking.configure(trackInput)).toMatchObject({ schedule: 'kept' })
     expect(plan()).toMatchObject({ purpose: 'track', timeOfDay: '21:30' })
     await observations.checkDelegation(trackDelegation, 1000, fetcher)
-    expect(tracking.handlePending(trackDelegation, 1000)).toBe(0)
+    expect(await tracking.handlePending(trackDelegation, 1000)).toBe(0)
     expect(notifications.overview().pending).toBe(0)
 
     snapshot = {
@@ -265,7 +265,7 @@ test('报告追踪只在关注词命中时通知，并可从通知幂等发起�
       ],
     }
     await observations.checkDelegation(trackDelegation, 2000, fetcher)
-    expect(tracking.handlePending(trackDelegation, 2000)).toBe(1)
+    expect(await tracking.handlePending(trackDelegation, 2000)).toBe(1)
     await notifications.dispatch(2000)
     const impact = notifications.overview().items.find((item) => item.kind === 'tracking-impact')!
     expect(impact.body).toContain('采用 Pi Core')

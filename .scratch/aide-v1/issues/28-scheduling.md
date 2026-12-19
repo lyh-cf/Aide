@@ -8,6 +8,8 @@
 
 阶段 5 · [开发索引](../../../docs/Aide-Tickets.md) · [产品规格](../../../docs/Aide-Spec.md) · [实验与交付要求](../../../docs/Aide-Spec-Sharpened.md)
 
+2026-12-20 · [ADR 147](../../../docs/adr/147.md) 调度追踪等待批次处理结束，回放暂停后恢复再手动检查。[独立服务实验](../../../experiments/concurrency/foreground.ts)
+
 ## 验收条件
 
 - [x] 支持指定时间、日历时间、固定间隔与完成后间隔。说明轮询延迟和漏跑策略，无目标时不唤醒模型。

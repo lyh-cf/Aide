@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
+import { setImmediate } from 'node:timers/promises'
 import {
   normalizeObservationUrl,
   ObservationCoverage,
@@ -555,11 +556,20 @@ export function openObservations(
     return outcome
   }
 
-  function processPending(
+  async function processPending(
     delegation: string,
     mode: 'generic' | 'tracking',
+    isCurrent: () => boolean,
     analyze: (change: PendingChange) => { analysis: unknown; notified: boolean },
   ) {
+    if (!isCurrent()) return 0
+    const allowed = db.prepare(`SELECT state,revision FROM delegations d
+      WHERE d.id=? AND d.state IN ('Active','Paused') AND NOT EXISTS (
+        SELECT 1 FROM runs WHERE delegation=d.id AND control IN ('pause','cancel')
+      )`)
+    const scope = () => allowed.get(delegation) as { state: string; revision: number } | undefined
+    const initial = scope()
+    if (!initial) return 0
     const ids = db.prepare(`SELECT c.id FROM observation_changes c
       JOIN observation_sources s ON s.id=c.source
       WHERE s.delegation=? AND c.analysisState='pending'
@@ -572,6 +582,8 @@ export function openObservations(
       WHERE c.id=? AND s.delegation=? AND c.analysisState='pending'`)
     const save = db.prepare('UPDATE observation_changes SET analysis=?,analysisState=? WHERE id=?')
     const processBatch = db.transaction((batch: string[]) => {
+      const current = scope()
+      if (current?.state !== initial.state || current.revision !== initial.revision || !isCurrent()) return null
       let handled = 0
       for (const id of batch) {
         const row = lookup.get(id, delegation) as PendingChange | undefined
@@ -584,18 +596,20 @@ export function openObservations(
     })
     let handled = 0
     const batchSize = 128
-    for (let i = 0; i < ids.length; i += batchSize)
-      handled += processBatch.immediate(ids.slice(i, i + batchSize))
+    for (let i = 0; i < ids.length; i += batchSize) {
+      if (i > 0) await setImmediate()
+      const committed = processBatch.immediate(ids.slice(i, i + batchSize))
+      if (committed === null) break
+      handled += committed
+    }
     return handled
   }
 
   function analyzePending(delegation: string, at = Date.now()) {
-    if (
-      db.prepare('SELECT 1 FROM job_profiles WHERE delegation=?').get(delegation) ||
-      db.prepare('SELECT 1 FROM report_tracks WHERE delegation=?').get(delegation)
-    )
-      return 0
-    return processPending(delegation, 'generic', (row) => {
+    const specialized = db.prepare(`SELECT 1 FROM job_profiles WHERE delegation=?
+      UNION ALL SELECT 1 FROM report_tracks WHERE delegation=?`)
+    const isGeneric = () => !specialized.get(delegation, delegation)
+    return processPending(delegation, 'generic', isGeneric, (row) => {
       const important = row.policy === 'generic' && ['new', 'reappeared', 'removed'].includes(row.kind)
       const analysis = { important, policy: row.policy ?? 'generic', kind: row.kind, fields: JSON.parse(row.fields) }
       if (!important || !notifications) return { analysis, notified: false }
@@ -647,7 +661,7 @@ export function openObservations(
       }
       complete(source.id, started.id, started.token, result, at)
     }
-    analyzePending(delegation, at)
+    await analyzePending(delegation, at)
     return list.length > 0
   }
 
