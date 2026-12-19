@@ -50,7 +50,7 @@ export function compactContext(
     afterChars: beforeChars,
     offloaded: 0,
     keptMessages: 0,
-    progressChars: progress.length,
+    progressChars: 0,
   }
   if (beforeChars <= config.maxChars || messages.length <= config.keepMessages)
     return { messages, stats: empty }
@@ -59,6 +59,12 @@ export function compactContext(
   let offloaded = 0
   const compacted = [...messages]
   let total = beforeChars
+  if (userIndex >= 0 && progress) {
+    const user = messages[userIndex]!
+    const updated = withProgress(user, progress)
+    compacted[userIndex] = updated
+    total += messageChars(updated) - messageChars(user)
+  }
   for (let index = 0; index < cut && total > config.maxChars; index++) {
     const message = compacted[index]!
     if (message.role !== 'toolResult') continue
@@ -71,22 +77,23 @@ export function compactContext(
         },
       ],
     } as AgentMessage
-    total += messageChars(placeholder) - messageChars(message)
+    const saved = messageChars(message) - messageChars(placeholder)
+    if (saved <= 0) continue
+    total -= saved
     compacted[index] = placeholder
     offloaded++
   }
-  if (userIndex >= 0 && compacted[userIndex]!.role === 'user')
-    compacted[userIndex] = withProgress(compacted[userIndex]!, progress)
-  const afterChars = compacted.reduce((sum, item) => sum + messageChars(item), 0)
+  if (total >= beforeChars)
+    return { messages, stats: { ...empty, reason: 'threshold' as const, keptMessages: config.keepMessages } }
   return {
     messages: compacted,
     stats: {
       reason: 'threshold' as const,
       beforeChars,
-      afterChars,
+      afterChars: total,
       offloaded,
       keptMessages: config.keepMessages,
-      progressChars: progress.length,
+      progressChars: userIndex >= 0 ? progress.length : 0,
     },
   }
 }

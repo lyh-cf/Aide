@@ -86,11 +86,16 @@ test('结构化上下文卸载旧工具输出，保留配对和进度，并能�
       )
       expect(JSON.stringify(event)).not.toContain('EARLY_SDK_EVIDENCE')
       expect(JSON.stringify(event)).not.toContain('xxxx')
-      if ((event.offloaded as number) > 0)
-        expect(event.afterChars as number).toBeLessThan(
-          event.beforeChars as number,
-        )
+      if (event.offloaded === 0) {
+        expect(event.afterChars).toBe(event.beforeChars)
+        expect(event.progressChars).toBe(0)
+      } else {
+        expect(event.afterChars as number).toBeLessThan(event.beforeChars as number)
+      }
     }
+    const firstPair = mock.requests.find((request) => request.includes('EARLY_SDK_EVIDENCE') && request.includes('appCall'))
+    expect(firstPair).toBeDefined()
+    expect(firstPair).not.toContain('结构化进度')
     const finalRequest = mock.requests.at(-1)!
     expect(finalRequest).toContain('结构化进度')
     expect(finalRequest).toContain('旧工具输出已卸载')
@@ -135,6 +140,44 @@ test('结构化上下文卸载旧工具输出，保留配对和进度，并能�
     mock.close()
     vi.unstubAllEnvs()
   }
+})
+
+function sourceResult(id: string, text: string) {
+  return {
+    role: 'toolResult' as const, toolCallId: id, toolName: 'read_source',
+    content: [{ type: 'text' as const, text }], isError: false, timestamp: 1,
+  }
+}
+
+test('计入进度后才判断是否达标，短结果保留，达到阈值后保留较新原文', () => {
+  const progress = '已读 a.ts:1\n'.repeat(40)
+  const messages = [
+    { role: 'user' as const, content: '只读 A', timestamp: 0 },
+    sourceResult('miss', '未找到符号'),
+    ...['a', 'b', 'c', 'd', 'e'].map((id) => sourceResult(id, id.repeat(1000))),
+  ]
+  const original = JSON.stringify(messages)
+  const result = compactContext(messages, progress, { maxChars: 4400, keepMessages: 2 })
+  const actual = result.messages.reduce((sum, { content }) =>
+    sum + (typeof content === 'string' ? content.length : JSON.stringify(content).length), 0)
+  expect(actual).toBeLessThanOrEqual(4400)
+  expect(result.stats).toMatchObject({ afterChars: actual, offloaded: 2, progressChars: progress.length })
+  expect(result.messages[0]?.content).toContain(progress)
+  expect(result.messages[1]).toEqual(messages[1])
+  expect(result.messages.slice(4)).toEqual(messages.slice(4))
+  expect(JSON.stringify(messages)).toBe(original)
+})
+
+test('旧结果省下的空间放不下进度时，保留原文且不计入卸载', () => {
+  const messages = [
+    { role: 'user' as const, content: '仅研究 A', timestamp: 0 },
+    sourceResult('a', 'a'.repeat(200)),
+    sourceResult('b', 'b'.repeat(500)),
+    sourceResult('c', 'c'.repeat(500)),
+  ]
+  const result = compactContext(messages, '进度'.repeat(200), { maxChars: 900, keepMessages: 2 })
+  expect(result.stats).toMatchObject({ offloaded: 0, progressChars: 0, afterChars: result.stats.beforeChars })
+  expect(result.messages).toEqual(messages)
 })
 
 test('上下文压缩只替换旧工具正文并保留首条约束和调用配对', () => {

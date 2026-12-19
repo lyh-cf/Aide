@@ -25,3 +25,5 @@
 - US43 · 作为维护者，我希望按需查看执行尝试、用量、上下文组成和恢复记录，以便定位故障且不暴露无关隐私。
 
 2026-12-16 · npm run verify 通过 78 项 Vitest、26 项 Chromium 与依赖检查。完成四种策略的固定长输出对照，接入结构化进度、旧工具输出卸载、调用配对保留、早期证据重读和只记录组成/原因的上下文事件；真实模型质量与费用未验证。[策略基准](../../../experiments/context/bench.ts) · [原始结果](../../../docs/experiments/21-results.json) · [应用回归](../../../tools/context.test.ts) · [决策与局限](../../../docs/adr/021.md)
+
+2026-12-20 · [ADR 133](../../../docs/adr/133.md) 补充进度超限和无收益替换的失败样本。`npx vitest run tools/context.test.ts` 五项通过，`npm run verify` 通过。隔离实例的五条浏览器旅程通过，初稿与返工各触发两次有效卸载。
