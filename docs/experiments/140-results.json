@@ -1,0 +1,67 @@
+{
+  "node": "v22.23.2",
+  "pages": [
+    {
+      "key": "static",
+      "plain": "周六自然馆延长开放至二十点",
+      "rendered": "周六自然馆延长开放至二十点"
+    },
+    {
+      "key": "dynamic",
+      "plain": "",
+      "rendered": "周六自然馆延长开放至二十点"
+    }
+  ],
+  "chromium": "145.0.7632.6",
+  "limits": {
+    "exactLength": 8000,
+    "exactTruncated": false,
+    "excerptLength": 7999,
+    "truncated": true,
+    "denied": [
+      "GET",
+      "POST"
+    ],
+    "observedByPage": "rejected,rejected"
+  },
+  "storage": {
+    "shared": "仅本任务",
+    "simultaneous": "独立存储",
+    "ownerStillOpen": true
+  },
+  "scheduling": {
+    "contextCountsAtOpen": [
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      1,
+      2,
+      2,
+      2,
+      1,
+      1
+    ],
+    "openedWhileWaiting": 0,
+    "resumed": "周六自然馆延长开放至二十点",
+    "closedTogether": true,
+    "remaining": 0,
+    "afterTimeout": "独立存储"
+  },
+  "failures": {
+    "empty": "未取得可见正文",
+    "unknown": "未登记的样本",
+    "overflow": "等待队列已满",
+    "queuedCancel": "AbortError",
+    "queuedTimeout": "TimeoutError",
+    "runningA": "AbortError",
+    "runningB": "AbortError",
+    "runningTimeout": "TimeoutError"
+  },
+  "cleanup": {
+    "disconnected": true,
+    "removed": true
+  }
+}

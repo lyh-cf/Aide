@@ -20,6 +20,7 @@
     "formal:scheduler-control:repro": "tsx formal/scheduler-control/repro.ts",
     "bench:sqlite": "tsx experiments/sqlite/bench.ts",
     "bench:attachments": "node experiments/attachments/bench.mjs",
+    "bench:browser": "node experiments/browser/bench.mjs",
     "bench:pi": "tsx experiments/pi/report.ts",
     "bench:retrieval": "tsx experiments/retrieval/bench.ts",
     "backup": "tsx tools/backup.ts",
