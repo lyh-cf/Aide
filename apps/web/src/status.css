@@ -1945,6 +1945,14 @@ table {
   padding: 20px 0;
   gap: 26px;
 }
+.timeline-gap {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+}
 .empty-welcome {
   text-align: center;
   margin: clamp(16px, 12vh, 136px) auto 0;

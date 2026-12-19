@@ -71,7 +71,7 @@ const MODEL_PRESETS = [
 
 export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   const [view, setView] = useState<ViewName>(() => viewFromHash(location.hash))
-  const [origin, setOrigin] = useState('')
+  const [origin, setOrigin] = useState<{ id: string } | null>(null)
   const [authNote, setAuthNote] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -101,7 +101,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
       } else if (detail && typeof detail === 'object' && detail.view) {
         setView(detail.view)
         if (detail.origin) {
-          setOrigin(detail.origin)
+          setOrigin({ id: detail.origin })
           location.hash = 'chat'
         }
         if (detail.target) {
@@ -174,7 +174,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
     ).length ?? 0
 
   function switchView(next: ViewName, targetId?: string) {
-    setOrigin('')
+    setOrigin(null)
     setView(next)
     location.hash =
       next === '助手'
@@ -391,7 +391,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
         ) : view === '我的委托' ? (
           <DelegationList
             locate={(id) => {
-              setOrigin(id)
+              setOrigin({ id })
               setView('助手')
               location.hash = 'chat'
             }}

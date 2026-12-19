@@ -1,5 +1,7 @@
 import { test, expect, type Page } from '@playwright/test'
 import { createServer } from 'node:http'
+import Database from 'better-sqlite3'
+import { join } from 'node:path'
 import { once } from 'node:events'
 import { start, setup } from './fixture.js'
 
@@ -55,6 +57,20 @@ async function boot(page: Page) {
   await expect(page.getByText('已验证 · sample')).toBeVisible()
   await page.getByRole('button', { name: '助手', exact: true }).click()
   return {
+    async extendHistory(batch: string) {
+      const db = new Database(join(server.dir, 'aide.sqlite'))
+      try {
+        const insert = db.prepare(`INSERT INTO turns(id,question,answer,state,kind,created)
+          VALUES(?,?,?,'done','chat',?)`)
+        db.transaction(() => {
+          for (let i = 0; i < 180; i++) insert.run(crypto.randomUUID(), `${batch}第${i}轮`, '合成历史', Date.now())
+        })()
+      } finally {
+        db.close()
+      }
+      await page.reload()
+      await expect(page.locator('.chat-turn').last()).toContainText(`${batch}第179轮`)
+    },
     async ask(question: string, expected: string) {
       await page.getByLabel('输入消息').fill(question)
       await page.getByRole('button', { name: '发送', exact: true }).click()
@@ -76,6 +92,44 @@ async function boot(page: Page) {
     },
   }
 }
+
+test('长历史保留旧委托，翻阅时接收交付，可从站内通知反复跳回未展开的交付', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    await app.ask('每天早上 9 点给我一份开源模型简报', '好的。')
+    await app.extendHistory('第一批')
+    const turns = page.locator('.chat-turn')
+    await expect(turns).toHaveCount(61)
+    await expect(turns.first().locator('.agreement')).toHaveCount(1)
+    const area = page.locator('.conversation-scroll')
+    await area.evaluate((el) => { el.scrollTop = 0 })
+    await expect(page.getByRole('button', { name: '回到最新' })).toBeVisible()
+    await app.runSoon()
+    const pill = page.getByRole('button', { name: '1 条新消息' })
+    await expect(pill).toBeVisible({ timeout: 10000 })
+    expect(await area.evaluate((el) => el.scrollTop)).toBe(0)
+    await pill.click()
+    const delivery = turns.filter({ hasText: '简报第 1 期' })
+    await expect(delivery).toBeInViewport()
+    await app.extendHistory('第二批')
+    await expect(delivery).toHaveCount(0)
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    for (let n = 0; n < 2; n++) {
+      await page.getByText('站内通知', { exact: true }).click()
+      await page.getByRole('region', { name: '站内通知项' }).filter({ hasText: '简报第 1 期' })
+        .getByRole('button', { name: '查看结果' }).click()
+      await expect(delivery).toBeFocused()
+      await expect(delivery).toBeInViewport()
+      expect(await turns.count()).toBeLessThanOrEqual(121)
+      await page.getByRole('button', { name: '回到最新' }).click()
+      await expect(turns.last()).toBeInViewport()
+    }
+    await app.ask('继续说说', '第 40 段')
+    await expect(turns.last().locator('.turn-user-row')).toBeInViewport()
+  } finally {
+    await app.close()
+  }
+})
 
 test('往上翻看时后台交付不把页面拉走，底部提示有新消息，点一下跳到那一轮；在底部时照常显示；自己发消息总会跳到新的一轮', async ({ page }) => {
   const app = await boot(page)

@@ -1,6 +1,6 @@
 import './daily-ux.css'
 import { Agreement, useDelegations, command } from './Agreement.js'
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import Markdown from 'react-markdown'
 import gfm from 'remark-gfm'
@@ -26,6 +26,7 @@ import { pastDeadline, scopeLabel, useAllMemories, type MemoryItem } from './Mem
 
 type HistoryRef = typeof HistoryReference._output
 
+const pageSize = 60
 const api = '/api/private/chat'
 const historyApi = '/api/private/history'
 const kindLabels: Record<string, string> = {
@@ -179,7 +180,7 @@ export function Chat({
   onOpenDelegations,
   draft,
 }: {
-  origin: string
+  origin: { id: string } | null
   profile?: typeof Profile._output
   modelConnected?: boolean
   onOpenSettings?: (target?: string) => void
@@ -237,9 +238,65 @@ export function Chat({
     },
   })
 
+  const thread = useRef<HTMLDivElement>(null)
+  const [initialStart, setInitialStart] = useState<number | null>(null)
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  const anchor = useRef<{ element: HTMLElement; top: number } | null>(null)
+  const [destination, setDestination] = useState<{ id: string; term?: string } | null>(null)
+  const start = initialStart ?? Math.max(0, (data?.length ?? 0) - pageSize)
+  useLayoutEffect(() => {
+    if (data?.length && initialStart === null) setInitialStart(start)
+  }, [data, initialStart, start])
+
+  const visible = useMemo(() => {
+    const pinned = new Set(agreements.data?.map((item) => item.origin))
+    const rows: { turn: typeof Turn._output; index: number; gap: number }[] = []
+    let gap = 0
+    data?.forEach((turn, index) => {
+      if (index < start && turn.state !== 'writing' && !pinned.has(turn.id) && !expanded.has(turn.id)) {
+        gap++
+        return
+      }
+      rows.push({ turn, index, gap })
+      gap = 0
+    })
+    return rows
+  }, [data, start, expanded, agreements.data])
+
+  function reveal(from: number, to: number, keep?: string) {
+    if (!data) return
+    const element = keep && document.getElementById(keep)
+    if (element) anchor.current = { element, top: element.getBoundingClientRect().top }
+    const ids = data.slice(from, to).map((turn) => turn.id)
+    setExpanded((prior) => new Set([...prior, ...ids]))
+  }
+  useLayoutEffect(() => {
+    const pinned = anchor.current
+    if (pinned && thread.current) {
+      thread.current.scrollTop += pinned.element.getBoundingClientRect().top - pinned.top
+      anchor.current = null
+    }
+  }, [expanded])
+
+  function locate(id: string, term?: string) {
+    if (!document.getElementById(id)) {
+      const index = data?.findIndex((turn) => turn.id === id) ?? -1
+      if (index < 0) return
+      const from = Math.max(0, index - pageSize / 2)
+      reveal(from, from + pageSize)
+    }
+    setDestination({ id, term })
+  }
+  useLayoutEffect(() => {
+    if (!destination) return
+    if (destination.term) focusMatch(destination.id, destination.term)
+    else focusElement(destination.id)
+    setDestination(null)
+  }, [destination])
+  const originAvailable = !!origin && data?.some((turn) => turn.id === origin.id)
   useEffect(() => {
-    if (origin && data) focusElement(origin)
-  }, [origin, !!data])
+    if (origin && originAvailable) locate(origin.id)
+  }, [origin, originAvailable])
 
   // 后台委托开始、结束或又到点执行一次时，把它写入的结果拉进时间线；周期委托两次都成功时只有上次执行时间会变
   const runSignature = (agreements.data ?? [])
@@ -271,6 +328,10 @@ export function Chat({
     void client.invalidateQueries({ queryKey: ['memories-all'] })
   }, [settled, client])
   const [stopping, setStopping] = useState(false)
+
+  useLayoutEffect(() => {
+    if (streaming && start > 0) setExpanded((prior) => new Set([...prior, ...streaming.split(',')]))
+  }, [streaming, start])
 
   useEffect(() => {
     if (!streaming) return
@@ -360,15 +421,18 @@ export function Chat({
       ) ?? []).reverse()
     : []
 
-  const thread = useRef<HTMLDivElement>(null)
   const latest = data?.at(-1)
+  const previousLatest = useRef<string | null>(null)
   // 离底部超过 160px 算离开了底部；离开期间到达的后台交付记在 unseen 里，不把页面拉走
   const away = useRef(false)
   const [awayShown, setAwayShown] = useState(false)
   const [unseen, setUnseen] = useState<string[]>([])
   // 在浏览器重新计算尺寸之前决定跳不跳，用的还是新一轮插入前的离底部状态
   useLayoutEffect(() => {
-    if (!latest || origin) return
+    if (!latest || previousLatest.current === latest.id) return
+    const firstLoad = previousLatest.current === null
+    previousLatest.current = latest.id
+    if (firstLoad && originAvailable) return
     const el = document.getElementById(latest.id)
     if (!el || !thread.current) return
     if (latest.kind === 'task' && away.current) {
@@ -377,7 +441,7 @@ export function Chat({
     }
     thread.current.scrollTop = el.offsetTop
     setUnseen([])
-  }, [latest?.id, origin])
+  }, [latest?.id, originAvailable])
   function measureAway() {
     const el = thread.current
     if (!el) return
@@ -523,7 +587,7 @@ export function Chat({
                       onClick={() => {
                         const term = search.trim()
                         setSearch('')
-                        focusMatch(t.id, term)
+                        locate(t.id, term)
                       }}
                     >
                       <span className="search-hit-time">{formatTime(t.created)}</span>
@@ -686,7 +750,22 @@ export function Chat({
               </div>
             )}
 
-            {data?.map((t, i) => (
+            {data && visible.flatMap(({ turn: t, index: i, gap }) => [
+              gap > 0 && (
+                <div key={'gap-' + t.id} className="timeline-gap">
+                  {i > gap && gap > pageSize && (
+                    <button type="button" className="quiet btn-sm"
+                      onClick={() => reveal(i - gap, i - gap + pageSize)}>
+                      查看后续的 {pageSize} 轮
+                    </button>
+                  )}
+                  <button type="button" className="quiet btn-sm"
+                    onClick={() => reveal(i - Math.min(gap, pageSize), i, t.id)}>
+                    查看更早的 {Math.min(gap, pageSize)} 轮
+                  </button>
+                  {gap > pageSize && <small>共 {gap} 轮未展开</small>}
+                </div>
+              ),
               <article
                 key={t.id}
                 id={t.id}
@@ -745,6 +824,7 @@ export function Chat({
                       {t.history && (
                         <HistoryAnswer
                           result={t.history}
+                          onLocate={locate}
                           onChoose={(reference, when) =>
                             void sendHistory(t.question, reference, when)
                           }
@@ -919,8 +999,8 @@ export function Chat({
                     </button>
                   </div>
                 )}
-              </article>
-            ))}
+              </article>,
+            ])}
             {!!data?.length && getToKnow}
           </div>
           {awayShown && (
@@ -1952,8 +2032,10 @@ function DecisionForm({
 function HistoryAnswer({
   result,
   onChoose,
+  onLocate,
 }: {
   result: typeof HistoryResult._output
+  onLocate: (id: string) => void
   onChoose: (
     reference: HistoryRef | undefined,
     when: 'then' | 'now' | 'compare',
@@ -2014,7 +2096,7 @@ function HistoryAnswer({
               <button
                 type="button"
                 className="quiet btn-sm"
-                onClick={() => focusElement(item.objectId)}
+                onClick={() => onLocate(item.objectId)}
               >
                 定位原消息
               </button>
