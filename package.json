@@ -27,7 +27,8 @@
     "bench:tracking": "tsx experiments/tracking/compare.ts",
     "bench:jobs-real": "tsx experiments/jobs/real-source.ts",
     "eval:memory-capture": "tsx experiments/memory-capture/run.ts",
-    "eval:conversation": "tsx experiments/conversation/run.ts"
+    "eval:conversation": "tsx experiments/conversation/run.ts",
+    "eval:delivery": "tsx experiments/delivery/run.ts"
   },
   "devDependencies": {
     "@earendil-works/chord": "1.10.0",
