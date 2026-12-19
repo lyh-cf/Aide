@@ -76,7 +76,7 @@ npm run build
 - 模型服务：预设按钮（`"OpenAI"`、`"DeepSeek"`、`"OpenRouter"`、`"SiliconFlow"`、`"Ollama 本地"`）、`"服务地址"`、`"模型名称"`、`button "获取模型"`、`"筛选模型"`、`"API 密钥"`、`"单次调用费用上界（美元）"`、`button "验证并保存"`。
 - 联网搜索 `#settings-search`：`"Tavily 搜索密钥"`、`button "保存搜索密钥"`。
 - 助手页：`searchbox "搜索记录"`、`textbox "输入消息"`（`Enter` 发送、`Shift+Enter` 换行）、隐藏的 `checkbox "启用历史提问"`（页面文字「引用」）与 `checkbox "临时交流（禁止写入记忆）"`（页面文字「无痕」）、`button "发送"`。
-- 对话页 `button "附件"` 展开 `region "本机附件"`，用「选择图片或视频」上传。`chat-and-history` 核对下载原件、引用信息和确认删除，保存 `attachment-390.png`。只用隔离实例的合成文件。
+- 对话页 `button "附件"` 展开 `region "本机附件"`，用「选择图片或视频」上传。`chat-and-history` 核对下载原件、引用信息和确认删除，保存 `attachment-390.png`。`chat-and-history.proof.json` 的 `attachment` 记录上传和下载字节数、逐字节比对结果、引用是否包含编号和文件名、删除后下载状态码。只用隔离实例的合成文件。
 - 对话页「了解你」卡片：`region "了解你"`，内含 `button "开始"`、`"以后再说"`、`"保存并继续"`、`"跳过"`、`"好的"`。
 - 对话页「核对一条记忆」卡片（只在有到期的长期记忆时出现）：`region "核对一条记忆"`，内含 `button "还是这样"`、`"有变化"`（`aria-expanded`）、`"不再适用"`，展开后 `textbox "现在的情况"`、`button "保存"`（用 `exact: true`）；操作结果在卡片里的 `status`。设置页记忆卡片说明行里的「复查：YYYY/MM/DD」「该复查了」。
 - 回答下方这一轮的记忆：每轮 `article` 里的 `group "这一轮的记忆"`（摘要「记忆：用到 N · 新增 N · 删除 N」，为 0 的一组不写），里面分 `region "用到"` `"新增"` `"删除"`，每条记忆是 `listitem`。「用到」里生效中的带 `button "更正"`（用 `exact: true`）、`"忘掉"`，已忘掉的带 `"恢复"`，更正时 `textbox "更正后的内容"`、`button "保存更正"`、`"取消更正"`；「新增」里生效中的带 `"撤销"`、已撤销的带 `"恢复"`；「删除」里还没恢复的带 `"恢复"`。

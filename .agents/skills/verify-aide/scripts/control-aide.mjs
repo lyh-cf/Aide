@@ -704,7 +704,9 @@ async function driveChatAndHistory(page, meta) {
   await page.setViewportSize(viewport)
   const download = page.waitForEvent('download')
   await tray.getByRole('link', { name: '下载原件' }).click()
-  if (!readFileSync(await (await download).path()).equals(sample)) throw Error('下载的原件与样本不符')
+  const downloaded = readFileSync(await (await download).path())
+  const matchesSample = downloaded.equals(sample)
+  if (!matchesSample) throw Error('下载的原件与样本不符')
   await tray.getByRole('button', { name: '引用信息' }).click()
   const quote = await input.inputValue()
   if (!quote.includes(file.id) || !quote.includes('image/png') || !quote.includes(`${sample.length} 字节`) || quote.includes(file.name))
@@ -713,7 +715,8 @@ async function driveChatAndHistory(page, meta) {
   await tray.getByRole('button', { name: '删除原件' }).click()
   await tray.getByRole('button', { name: '确认删除' }).click()
   await uploaded.waitFor({ state: 'detached' })
-  if ((await page.request.get(`${api}/${file.id}`)).status() !== 404) throw Error('附件删除后仍可下载')
+  const statusAfterDelete = (await page.request.get(`${api}/${file.id}`)).status()
+  if (statusAfterDelete !== 404) throw Error('附件删除后仍可下载')
   await toggle.click()
   await input.fill('架构选型建议第一行')
   await input.press('Shift+Enter')
@@ -811,6 +814,14 @@ async function driveChatAndHistory(page, meta) {
   return {
     feature: 'chat-and-history',
     attachmentBox,
+    attachment: {
+      uploadedBytes: file.bytes,
+      downloadedBytes: downloaded.length,
+      matchesSample,
+      quotedId: quote.includes(file.id),
+      quotedName: quote.includes(file.name),
+      statusAfterDelete,
+    },
     markdownRendered: true,
     decisionRecordedAndQueried: true,
     temporaryExchangeTagged: true,
