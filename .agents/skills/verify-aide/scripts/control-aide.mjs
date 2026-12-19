@@ -1320,6 +1320,13 @@ async function driveMaterialsAndMemory(page, meta) {
 
   // Scoped memory lifecycle
   await page.getByLabel('记忆内容').fill('只关注上海自托管 Agent 岗位')
+  const deadlineField = page.getByLabel('有效至（可选，含当天）')
+  const deadline = await page.evaluate(() => {
+    const day = new Date()
+    day.setDate(day.getDate() + 7)
+    return { date: day.toLocaleDateString('sv-SE'), end: day.setHours(24, 0, 0, 0) }
+  })
+  await deadlineField.fill(deadline.date)
   await page.getByRole('button', { name: '记住', exact: true }).click()
   await page.getByText('已记住').waitFor()
   if ((await page.getByLabel('记忆内容').inputValue()) !== '') {
@@ -1329,6 +1336,11 @@ async function driveMaterialsAndMemory(page, meta) {
   const memCard = page.getByRole('region', {
     name: '记忆 只关注上海自托管 Agent 岗位',
   })
+  const deadlineNote = memCard.getByText(/起失效/)
+  await deadlineNote.scrollIntoViewIfNeeded()
+  const deadlineBox = await assertInViewport(deadlineNote, viewport, '记忆有效期')
+  if (await deadlineField.inputValue()) throw Error('保存后有效期没有清空')
+  await page.screenshot({ path: join(meta.evidenceDir, 'memory-deadline.png') })
   await memCard.getByRole('button', { name: '纠正' }).click()
   await page
     .getByLabel('纠正后的记忆内容')
@@ -1347,6 +1359,10 @@ async function driveMaterialsAndMemory(page, meta) {
   await toast.getByRole('button', { name: '撤销' }).click()
   await toast.getByText('已恢复「关注上海与杭州自托管 Agent 岗位」').waitFor()
   await corrected.getByText(/生效中/).waitFor()
+  const rows = await (await page.request.get(meta.url + '/api/private/memories/all')).json()
+  const restored = rows.find((item) => item.text === '关注上海与杭州自托管 Agent 岗位')
+  if (restored?.status !== 'active' || restored.validUntil !== deadline.end || restored.expiresAt !== deadline.end)
+    throw Error('纠正和撤销遗忘后记忆有效期不符')
   await corrected.getByRole('button', { name: '遗忘' }).click()
   const history = page.getByRole('group', { name: '记忆历史' })
   if (!(await history.evaluate((el) => el.open))) await history.locator('summary').click()
@@ -1368,6 +1384,9 @@ async function driveMaterialsAndMemory(page, meta) {
   return {
     feature: 'materials-and-memory',
     materialLimitBox,
+    deadlineBox,
+    selectedDeadline: deadline.end,
+    restoredDeadline: restored.validUntil,
     materialVersionsCreated: 4,
     materialV1Revoked: true,
     getToKnowSavedMemoryAndInstructions: true,
