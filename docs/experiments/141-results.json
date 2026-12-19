@@ -1,0 +1,17 @@
+{
+  "node": "v22.23.2",
+  "platform": "darwin",
+  "control": "pending",
+  "trials": [
+    {"mode": "cancel", "reason": "AbortError", "releaseMs": 267, "rssKiB": [273632, 273328], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "timeout", "reason": "TimeoutError", "releaseMs": 267, "rssKiB": [272912, 272704], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "timeout", "reason": "TimeoutError", "releaseMs": 269, "rssKiB": [273152, 273424], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "cancel", "reason": "AbortError", "releaseMs": 266, "rssKiB": [273024, 272816], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "cancel", "reason": "AbortError", "releaseMs": 263, "rssKiB": [272832, 272848], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "timeout", "reason": "TimeoutError", "releaseMs": 263, "rssKiB": [272944, 272624], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "timeout", "reason": "TimeoutError", "releaseMs": 265, "rssKiB": [272912, 272752], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "cancel", "reason": "AbortError", "releaseMs": 265, "rssKiB": [273200, 273296], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "cancel", "reason": "AbortError", "releaseMs": 264, "rssKiB": [273008, 272928], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true},
+    {"mode": "timeout", "reason": "TimeoutError", "releaseMs": 270, "rssKiB": [272784, 272864], "exits": ["SIGKILL", 0, 0], "peer": "展览预约将在周五开放", "next": "周六自然馆延长开放至二十点", "chromium": "145.0.7632.6", "remaining": [0, 0, 0], "homesRemoved": true}
+  ]
+}

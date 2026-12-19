@@ -25,6 +25,14 @@ export const pages = new Map([
     localStorage.setItem('sample', '仅本任务')
     document.body.dataset.ready = 'yes'
   `)],
+  ['delayed', shell(`
+    window.addEventListener('publish', () => {
+      const article = document.createElement('article')
+      article.textContent = '展览预约将在周五开放'
+      document.querySelector('main').append(article)
+    }, { once: true })
+    document.body.dataset.ready = 'yes'
+  `)],
   ['storage', shell(`
     const article = document.createElement('article')
     article.textContent = localStorage.getItem('sample') ?? '独立存储'
