@@ -1883,6 +1883,33 @@ table {
   width: min(48rem, calc(100% - 28px));
   margin-inline: auto;
 }
+/* 离开对话底部时浮在底部中间的按钮：没有新消息只有箭头，有新消息时写出条数；高度为 0，不占内容位置 */
+.jump-latest-dock {
+  position: sticky;
+  bottom: 12px;
+  z-index: 2;
+  height: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  pointer-events: none;
+}
+.jump-latest {
+  pointer-events: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.38rem 0.85rem;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-md);
+}
+.jump-latest.icon-only {
+  padding: 0.45rem;
+}
 .chat-header-card {
   display: grid;
   grid-template-columns: 1fr auto;

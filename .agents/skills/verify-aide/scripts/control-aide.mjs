@@ -894,6 +894,15 @@ async function driveDelegationAndResearch(page, meta) {
   const brief = (
     await (await page.request.get(meta.url + '/api/private/delegations')).json()
   ).find((d) => d.terms.goal === '模拟简报')
+  // 交付前先往上翻到顶：交付到达时页面不能被拉走，底部出现「1 条新消息」，点一下才跳到这一轮
+  const scroller = page.locator('.conversation-scroll')
+  if (!(await scroller.evaluate((el) => el.scrollHeight - el.clientHeight > 400))) {
+    throw new Error('Conversation too short to scroll away from the bottom before the delivery')
+  }
+  await scroller.evaluate((el) => (el.scrollTop = 0))
+  await page.getByRole('button', { name: '回到最新' }).waitFor({ timeout: 3000 }).catch(() => {
+    throw new Error('No 回到最新 button after scrolling to the top')
+  })
   const rescheduled = await page.request.put(meta.url + '/api/private/schedules/' + brief.id, {
     headers: { origin: meta.url },
     data: {
@@ -902,7 +911,21 @@ async function driveDelegationAndResearch(page, meta) {
   })
   if (rescheduled.status() !== 204) throw new Error(`Reschedule failed: ${rescheduled.status()}`)
   const deliveryText = '模拟简报：今天有三条开源模型动态。'
-  // 页面一直开着，交付写完后要自己出现在时间线里，不刷新
+  await page.getByRole('article').filter({ hasText: deliveryText }).waitFor({ state: 'attached', timeout: 10000 }).catch(() => {
+    throw new Error('Background delivery did not appear in the open timeline within 10s')
+  })
+  const newMessages = page.getByRole('button', { name: '1 条新消息' })
+  await newMessages.waitFor({ timeout: 3000 }).catch(() => {
+    throw new Error('No 1 条新消息 pill while scrolled up during a delivery')
+  })
+  if ((await scroller.evaluate((el) => el.scrollTop)) !== 0) {
+    throw new Error('Delivery moved the page while the user was scrolled up')
+  }
+  const pillBox = await newMessages.boundingBox()
+  if (!pillBox || pillBox.height < 28) throw new Error(`1 条新消息 pill is squashed: height ${pillBox?.height}`)
+  await page.screenshot({ path: join(meta.evidenceDir, 'new-message-pill.png') })
+  await newMessages.click()
+  // 页面一直开着，交付写完后要自己出现在时间线里，不刷新；点了「1 条新消息」之后在视口里
   const rating = page
     .getByRole('article')
     .filter({ hasText: deliveryText })

@@ -1,6 +1,6 @@
 import './daily-ux.css'
 import { Agreement, useDelegations, command } from './Agreement.js'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import Markdown from 'react-markdown'
 import gfm from 'remark-gfm'
@@ -356,12 +356,49 @@ export function Chat({
     : []
 
   const thread = useRef<HTMLDivElement>(null)
-  const latest = data?.at(-1)?.id
-  useEffect(() => {
+  const latest = data?.at(-1)
+  // 离底部超过 160px 算离开了底部；离开期间到达的后台交付记在 unseen 里，不把页面拉走
+  const away = useRef(false)
+  const [awayShown, setAwayShown] = useState(false)
+  const [unseen, setUnseen] = useState<string[]>([])
+  // 在浏览器重新计算尺寸之前决定跳不跳，用的还是新一轮插入前的离底部状态
+  useLayoutEffect(() => {
     if (!latest || origin) return
-    const el = document.getElementById(latest)
-    if (el && thread.current) thread.current.scrollTop = el.offsetTop
-  }, [latest, origin])
+    const el = document.getElementById(latest.id)
+    if (!el || !thread.current) return
+    if (latest.kind === 'task' && away.current) {
+      setUnseen((ids) => (ids.includes(latest.id) ? ids : [...ids, latest.id]))
+      return
+    }
+    thread.current.scrollTop = el.offsetTop
+    setUnseen([])
+  }, [latest?.id, origin])
+  function measureAway() {
+    const el = thread.current
+    if (!el) return
+    const far = el.scrollHeight - el.scrollTop - el.clientHeight > 160
+    away.current = far
+    setAwayShown(far)
+    if (!far) setUnseen((ids) => (ids.length ? [] : ids))
+  }
+  // 内容或对话区的尺寸一变就重新判断，后出现的卡片、流式写出的回答都算在内
+  useEffect(() => {
+    const el = thread.current
+    if (!el) return
+    const observer = new ResizeObserver(() => measureAway())
+    observer.observe(el)
+    const timeline = el.querySelector('.chat-timeline')
+    if (timeline) observer.observe(timeline)
+    return () => observer.disconnect()
+  }, [])
+  function jumpToLatest() {
+    const el = thread.current
+    if (!el) return
+    const first = unseen[0] ? document.getElementById(unseen[0]) : null
+    el.scrollTo({ top: first ? first.offsetTop : el.scrollHeight, behavior: 'smooth' })
+    if (first) flash(first)
+    setUnseen([])
+  }
 
   const notifications = useNotifications()
   const allDelegations = agreements.data ?? []
@@ -499,7 +536,7 @@ export function Chat({
           }}
         />
 
-        <div className="conversation-scroll" ref={thread}>
+        <div className="conversation-scroll" ref={thread} onScroll={measureAway}>
           {historyMode && (
             <section
               className="composer-tray history-top-panel"
@@ -873,6 +910,19 @@ export function Chat({
             ))}
             {!!data?.length && getToKnow}
           </div>
+          {awayShown && (
+            <div className="jump-latest-dock">
+              <button
+                type="button"
+                className={'quiet jump-latest' + (unseen.length ? '' : ' icon-only')}
+                aria-label={unseen.length ? `${unseen.length} 条新消息` : '回到最新'}
+                onClick={jumpToLatest}
+              >
+                {unseen.length > 0 && <span>{unseen.length} 条新消息</span>}
+                <ActionIcon d={ICONS.down} />
+              </button>
+            </div>
+          )}
         </div>
 
         <SelectionQuote
@@ -1365,6 +1415,7 @@ const ICONS = {
   quote: 'M4 19.5V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8l-4 3.5ZM8.5 9h7M8.5 12h4',
   delegate: 'M8 5H5v15h14V5h-3M8 3h8v4H8zM8.5 13.5l2.5 2.5 4.5-5',
   decision: 'M12 3v18M7 7h10M5 7l-2.5 6a3 3 0 0 0 5 0L5 7Zm14 0-2.5 6a3 3 0 0 0 5 0L19 7Z',
+  down: 'M12 5v14M6 13l6 6 6-6',
 }
 
 /** 回答下方操作按钮前的小图标。 */
