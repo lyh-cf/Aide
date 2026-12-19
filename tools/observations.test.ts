@@ -9,6 +9,7 @@ import { openDatabase } from '../apps/server/src/database.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import {
+  fetchPublicPage,
   fetchPublicSource,
   openObservations,
   type FetchResult,
@@ -308,6 +309,45 @@ test('站内通知持久化去重，跨夜免打扰延后并在摘要窗口合�
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
+})
+
+test('网页响应恰好 2 MiB 时保留跨块的完整汉字，越界时只留完整的 UTF-8 前缀', async () => {
+  const size = 2 * 1024 * 1024
+  const url = 'https://93.184.216.34/news'
+  const headers = { 'content-type': 'text/plain' }
+  const bytes = Buffer.from('界')
+  const exact = new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.concat([Buffer.alloc(size - 3, 65), bytes.subarray(0, 1)]))
+      controller.enqueue(bytes.subarray(1))
+      controller.close()
+    },
+  })
+  let cancelled = false
+  let pulls = 0
+  const tooLong = new ReadableStream({
+    pull(controller) {
+      pulls++
+      controller.enqueue(pulls === 1 ? Buffer.alloc(size - 2, 65) : Buffer.from('界后文'))
+    },
+    cancel() { cancelled = true },
+  }, { highWaterMark: 0 })
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(new Response(exact, { headers }))
+    .mockResolvedValueOnce(new Response(tooLong, { headers }))
+    .mockResolvedValueOnce(new Response('A'.repeat(size + 1), { headers })))
+  const full = await fetchPublicPage(url)
+  expect(full.body.endsWith('界')).toBe(true)
+  expect(Buffer.byteLength(full.body)).toBe(size)
+  const partial = await fetchPublicPage(url)
+  expect(Buffer.byteLength(partial.body)).toBe(size - 2)
+  expect(partial.body.endsWith('A')).toBe(true)
+  expect({ cancelled, pulls }).toEqual({ cancelled: true, pulls: 2 })
+  expect(full).toMatchObject({ truncated: false })
+  expect(partial).toMatchObject({ truncated: true })
+  const ascii = await fetchPublicPage(url)
+  expect(ascii.body.length).toBe(size)
+  expect(ascii.truncated).toBe(true)
 })
 
 const jobPayload = JSON.stringify({

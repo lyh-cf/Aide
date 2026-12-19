@@ -195,15 +195,17 @@ function changedFields(before: Item, after: Item) {
 }
 
 /** 只访问公网主机，逐跳校验重定向目标；失败时抛出可读原因。 */
-async function guardedFetch(raw: string, accept: string, lookup: HostLookup) {
+async function guardedFetch(raw: string, accept: string, lookup: HostLookup, signal?: AbortSignal) {
   const allowLocal = allowLocalSources()
   let current = publicSourceUrl(raw, allowLocal)
   for (let redirects = 0; ; redirects++) {
+    if (signal?.aborted) throw signal.reason
     await assertPublicHost(current, lookup, allowLocal)
+    if (signal?.aborted) throw signal.reason
     const response = await fetch(current, {
       headers: { accept, 'user-agent': 'Aide-Personal-Agent/1.0' },
       redirect: 'manual',
-      signal: AbortSignal.timeout(10000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
     })
     if (response.status < 300 || response.status >= 400)
       return { response, url: current.toString() }
@@ -309,15 +311,16 @@ export async function fetchPublicSource(
   }
 }
 
-/** 读取一个公开网页的正文文本，响应体最多读取 2 MiB。 */
+/** 保留公开网页响应的前 2 MiB，超出时舍弃末尾未解完的字符并标明截断。 */
 export async function fetchPublicPage(
   raw: string,
-  dependencies: { lookup?: HostLookup } = {},
+  dependencies: { lookup?: HostLookup; signal?: AbortSignal } = {},
 ) {
   const { response, url } = await guardedFetch(
     raw,
     'text/html, text/plain, application/json;q=0.9, */*;q=0.5',
     dependencies.lookup ?? defaultLookup,
+    dependencies.signal,
   )
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
@@ -329,20 +332,23 @@ export async function fetchPublicPage(
     throw new Error('不是可读取的文本网页')
   }
   const reader = response.body?.getReader()
-  const chunks: Uint8Array[] = []
-  let size = 0
+  const decoder = new TextDecoder()
+  let remaining = 2 * 1024 * 1024
+  let body = ''
+  let truncated = false
   while (reader) {
     const { done, value } = await reader.read()
     if (done) break
-    size += value.byteLength
-    chunks.push(value)
-    if (size > 2 * 1024 * 1024) {
+    body += decoder.decode(value.subarray(0, remaining), { stream: true })
+    if (value.byteLength > remaining) {
+      truncated = true
       await reader.cancel().catch(() => {})
       break
     }
+    remaining -= value.byteLength
   }
-  const body = new TextDecoder().decode(Buffer.concat(chunks))
-  return { url, html: /html/.test(type), body }
+  if (!truncated) body += decoder.decode()
+  return { url, html: /html/.test(type), body, truncated }
 }
 
 export function openObservations(

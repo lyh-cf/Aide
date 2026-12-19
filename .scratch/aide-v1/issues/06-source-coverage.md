@@ -8,6 +8,8 @@
 
 阶段 1 · [开发索引](../../../docs/Aide-Tickets.md) · [产品规格](../../../docs/Aide-Spec.md) · [实验与交付要求](../../../docs/Aide-Spec-Sharpened.md)
 
+2026-12-20 · [ADR 139](../../../docs/adr/139.md) 合成大网页验证 `fetch_page` 的前缀上限与未核实范围提示，未扩展真实站点覆盖。[浏览器回归](../../../e2e/chat-tools.spec.ts)
+
 ## 验收条件
 
 - [x] 对 GitHub Releases、公开招聘页及 RSS 保存带时间的脱敏样本，记录分页、稳定标识、更新延迟和使用限制。

@@ -65,7 +65,7 @@ async function scriptedModel(script: (prompt: string) => Step[]) {
   return { ...model, requests, control }
 }
 
-async function fixture(script: (prompt: string) => Step[]) {
+async function fixture(script: (prompt: string) => Step[], fetchPage?: (url: string, signal: AbortSignal) => Promise<{ url: string; html: boolean; body: string; truncated: boolean }>) {
   const model = await scriptedModel(script)
   const searches: any[] = []
   const tavily = await listen(async (req, res) => {
@@ -89,6 +89,7 @@ async function fixture(script: (prompt: string) => Step[]) {
   const profile = { current: null as null | { name: string; avatar: '🌿'; nickname: string; instructions?: string } }
   const chat = openChat(db, account.model, delegations, memory, undefined, () => profile.current, {
     search: openSearch(home),
+    fetchPage,
     materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id), withheld: () => materials.withheld() },
     notify: (input) => notifications.enqueue(input),
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
@@ -603,6 +604,106 @@ test('暂停每天执行的后台委托：暂停期间到点不执行；恢复�
     expect(taskNotices(app)).toEqual(['AI 圈早报 已完成'])
     expect(app.chat.controlTask(randomUUID(), 'pause')).toBeNull()
   } finally {
+    app.close()
+  }
+})
+
+test('后台网页标题有界，分页避开半个字符，最后一页仍标明截断', async () => {
+  const url = 'https://news.example/article'
+  const page = '<head><title>' + '标题'.repeat(10000) + '</title></head>' + 'a'.repeat(7999) + '🌿尾页'
+  const app = await fixture(() => [
+    { tool: 'fetch_page', args: { url } },
+    { tool: 'fetch_page', args: { url, offset: 7999 } },
+    { tool: 'fetch_page', args: { url, offset: 9000 } },
+    { answer: () => '已标记缺口' },
+  ], async () => ({ url, html: true, body: page, truncated: true }))
+  try {
+    oneShot(app, '核对原文')
+    app.clock.now += 2000
+    await app.scheduler.tick()
+    const results = app.model.requests.at(-1)!.messages.filter((m) => m.role === 'tool').map((m) => String(m.content))
+    expect(results).toHaveLength(3)
+    for (const result of results) {
+      expect(result.length).toBeLessThan(8500)
+      expect(result).toContain('只读取了前 2 MiB')
+      expect(result).not.toContain('�')
+    }
+    expect(results[0]).toContain('offset=7999')
+    expect(results[1]).toContain('🌿尾页')
+    expect(results[1]).not.toContain('offset=')
+    expect(results[2]).toContain('已超出本次读取的正文范围')
+    expect(results[2]).not.toContain('需要登录')
+  } finally {
+    app.close()
+  }
+})
+
+for (const action of ['pause', 'cancel', 'stop_future'] as const) {
+  test(`后台读取网页时执行 ${action}，只有停止未来计划会保留本次读取`, async () => {
+    const url = 'https://news.example/item'
+    let started = false
+    let aborted = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const app = await fixture(() => [
+      { tool: 'fetch_page', args: { url } }, { answer: () => '本次结果' },
+    ], async (_, signal) => {
+      started = true
+      signal?.addEventListener('abort', () => { aborted = true; release() }, { once: true })
+      await gate
+      return { url, html: false, body: '合成报道', truncated: false }
+    })
+    const created = oneShot(app, '读网页')
+    app.clock.now += 2000
+    const pending = app.scheduler.tick()
+    try {
+      await expect.poll(() => started).toBe(true)
+      expect(app.chat.controlTask(created.id, action)).toBe(202)
+      expect(aborted).toBe(action !== 'stop_future')
+      release()
+      await pending
+      expect(taskNotices(app)).toEqual(action === 'stop_future' ? ['读网页 已完成'] : [])
+      expect(taskRuns(app)).toMatchObject([{ state: action === 'pause' ? 'paused' : action === 'cancel' ? 'cancelled' : 'succeeded' }])
+    } finally {
+      release()
+      await pending
+      app.close()
+    }
+  })
+}
+
+test('同时读取网页时，取消一个委托不会中断另一个委托', async () => {
+  const signals = new Map<string, AbortSignal>()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const app = await fixture((prompt) => [
+    { tool: 'fetch_page', args: { url: 'https://news.example/' + (prompt.includes('第一份') ? 'one' : 'two') } },
+    { answer: () => '已核对' },
+  ], async (url, signal) => {
+    signals.set(url, signal)
+    await gate
+    return { url, html: false, body: '完整原文', truncated: false }
+  })
+  const first = oneShot(app, '第一份')
+  const second = oneShot(app, '第二份')
+  const pending = Promise.all([
+    app.chat.runDelegation(first.id, first.nextRun),
+    app.chat.runDelegation(second.id, second.nextRun),
+  ])
+  try {
+    await expect.poll(() => signals.size).toBe(2)
+    expect(app.chat.controlTask(first.id, 'cancel')).toBe(202)
+    expect(signals.get('https://news.example/one')?.aborted).toBe(true)
+    expect(signals.get('https://news.example/two')?.aborted).toBe(false)
+    release()
+    expect(await pending).toEqual([false, true])
+    expect(taskNotices(app)).toEqual(['第二份 已完成'])
+    const result = app.model.requests.at(-1)!.messages.find((m) => m.role === 'tool')
+    expect(String(result?.content)).toContain('完整原文')
+    expect(String(result?.content)).not.toContain('后文未核实')
+  } finally {
+    release()
+    await pending
     app.close()
   }
 })

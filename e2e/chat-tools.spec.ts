@@ -335,7 +335,7 @@ async function pageServer() {
   const server = createServer((_req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8')
     res.end(
-      '<html><head><title>Java 后端工程师 &amp; 示例</title><script>window.secret=1</script></head>' +
+      '<html><head><title>Java 后端工程师 &amp; 示例</title><script><!-- window.secret=1</script></head>' +
         '<body><h1>岗位职责</h1><p>负责 Spring Boot 服务&nbsp;设计</p><ul><li>五年经验</li></ul></body></html>',
     )
   })
@@ -452,6 +452,56 @@ test('免打扰期间送达的结果：抽屉写明通知何时送达，可以�
     await expect(notice.getByRole('button', { name: '查看结果' })).toBeVisible()
     await expect(drawer).not.toContainText('待发送通知摘要')
   } finally {
+    await app.close()
+  }
+})
+
+test('网页只读到前一部分时，模型能区分已取得的正文和未读取的后文', async ({ page }) => {
+  const site = createServer((_req, res) => {
+    res.setHeader('content-type', 'text/html')
+    res.end('<head><title>样本标题</title></head><p>首段证据</p><script>' + 'x'.repeat(2 * 1024 * 1024) + '</script><p>末尾证据</p>')
+  })
+  const origin = await listen(site)
+  const app = await boot(page, { AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1' })
+  try {
+    await app.ask('读一下 ' + origin + '/article')
+    const answer = page.getByText(/网页结果：/)
+    await expect(answer).toContainText('只读取了前 2 MiB')
+    await expect(answer).toContainText('首段证据')
+    const tool = String(app.model.requests.at(-1)!.messages.find((m) => m.role === 'tool')?.content)
+    expect(tool).toContain('不可信资料')
+    expect(tool).not.toContain('末尾证据')
+    expect(tool).not.toContain('xxxx')
+    expect(tool).not.toContain('offset=')
+  } finally {
+    await app.close()
+    site.closeAllConnections()
+    site.close()
+  }
+})
+
+test('点击停止回答会关闭正在读取的网页连接', async ({ page }) => {
+  let started = false
+  let closed = false
+  const site = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.on('close', () => { closed = true })
+    res.write('正文还没结束')
+    started = true
+  })
+  const origin = await listen(site)
+  const app = await boot(page, { AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1' })
+  try {
+    await app.ask('读一下 ' + origin + '/slow')
+    await expect.poll(() => started).toBe(true)
+    expect(closed).toBe(false)
+    await page.getByRole('button', { name: '停止回答' }).click()
+    await expect.poll(() => closed, { timeout: 2500 }).toBe(true)
+    await expect(page.getByText('已停止，以下为停止前写出的部分')).toBeVisible()
+    expect(app.model.requests).toHaveLength(1)
+  } finally {
+    site.closeAllConnections()
+    site.close()
     await app.close()
   }
 })

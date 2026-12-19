@@ -194,7 +194,7 @@ const chat = openChat(
   () => account.profile(),
   {
     search,
-    fetchPage: (url) => fetchPublicPage(url),
+    fetchPage: (url, signal) => fetchPublicPage(url, { signal }),
     control: (delegation, action) => research.control(delegation, action),
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
     materials: { list: () => materials.forModel(), read: (id) => materials.readForModel(id), withheld: () => materials.withheld() },

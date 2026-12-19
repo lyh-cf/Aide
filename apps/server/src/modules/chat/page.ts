@@ -21,8 +21,8 @@ function decode(text: string) {
 export function htmlToText(html: string) {
   const title = decode(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '').trim()
   const body = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(script|style|noscript|svg|template|head)\b[\s\S]*?<\/\1>/gi, '')
+    .replace(/<!--[\s\S]*?(?:-->|$)|<(script|style|noscript|svg|template)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+    .replace(/<head\b[\s\S]*?<\/head\s*>/gi, '')
     .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href: string, text: string) => {
       const label = text.replace(/<[^>]+>/g, '').trim()
       return /^https?:/i.test(href) && label ? `${label}（${href}）` : label

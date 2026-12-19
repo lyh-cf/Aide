@@ -8,6 +8,8 @@
 
 阶段 3 · [开发索引](../../../docs/Aide-Tickets.md) · [产品规格](../../../docs/Aide-Spec.md) · [实验与交付要求](../../../docs/Aide-Spec-Sharpened.md)
 
+2026-12-20 · [ADR 139](../../../docs/adr/139.md) 验证暂停、取消只中止目标委托的网页读取。只停未来保留当前执行。[委托控制回归](../../../tools/background-delegation.test.ts)
+
 ## 验收条件
 
 - [x] 同一委托仅一个有资格的 Run，每个 Run 仅一个有效 Attempt。不同委托的上下文、额度和资料互不串用。

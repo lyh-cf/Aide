@@ -97,7 +97,7 @@ export type ConverseTool = {
   label: string
   description: string
   parameters: Record<string, unknown>
-  execute: (args: Record<string, unknown>) => Promise<string>
+  execute: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string>
 }
 
 export type ConverseTask = {
@@ -176,7 +176,7 @@ export async function converse(task: ConverseTask) {
     description: tool.description,
     parameters: tool.parameters as any,
     async execute(_id: string, params: unknown) {
-      const text = await tool.execute((params ?? {}) as Record<string, unknown>)
+      const text = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
       return { content: [{ type: 'text' as const, text }], details: {} }
     },
   }))
@@ -202,10 +202,7 @@ export async function converse(task: ConverseTask) {
   let failure: string | null = null
   let wroteText = false
   let separate = false
-  const controller = new AbortController()
-  const abort = () => controller.abort()
   const traced = traceEvents(task.trace)
-  task.signal.addEventListener('abort', abort, { once: true })
   try {
     await runAgentLoop(
       [{ role: 'user', timestamp: Date.now(), content: task.prompt }],
@@ -283,7 +280,7 @@ export async function converse(task: ConverseTask) {
             wrapUp = 'pending'
         }
       },
-      controller.signal,
+      task.signal,
       (_model, context, options) => {
         traced.begin(model.id, context)
         return streamSimple(model, context, {
@@ -298,7 +295,6 @@ export async function converse(task: ConverseTask) {
     )
   } finally {
     traced.close()
-    task.signal.removeEventListener('abort', abort)
   }
   if (failure && !answer.trim()) throw Error(failure)
   return answer.trim()

@@ -72,7 +72,7 @@ const search = {
 async function fetchPage(url: string) {
   const item = CORPUS.find((c) => c.url === url)
   if (!item) throw Error('网页无法读取')
-  return { url, html: false, body: item.body }
+  return { url, html: false, body: item.body, truncated: false }
 }
 
 /** brief：委托没写篇幅；detailed：委托明确要求完整详细，用来确认默认篇幅不会盖过用户的要求。 */
