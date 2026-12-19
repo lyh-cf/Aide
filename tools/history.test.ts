@@ -20,7 +20,7 @@ function services(home: string, db: ReturnType<typeof openDatabase>) {
   const resources = openResources(db, home, account.model.info)
   const research = openResearch(db, resources, account.model, delegations)
   const materials = openMaterials(db, home)
-  const memory = openMemory(db, (version) => materials.isAvailable(version))
+  const memory = openMemory(db, materials.isAvailable)
   const history = openHistory(db, { delegations, materials, research, memory })
   const chat = openChat(db, account.model, delegations, memory, history)
   return { account, delegations, resources, research, materials, memory, history, chat }
@@ -107,6 +107,85 @@ test('历史问答按当时与现在区分旧建议和已否决决定，并持�
     rmSync(home, { recursive: true, force: true })
     mock.close()
     vi.unstubAllEnvs()
+  }
+})
+
+test('用户本地查阅仅本地资料后，下一轮普通回答的请求不带这次查阅的原文', async () => {
+  const mock = await scriptedServer(() => undefined)
+  const home = mkdtempSync(join(tmpdir(), 'aide-local-recall-'))
+  const db = openDatabase(home)
+  try {
+    vi.stubEnv('AIDE_MODEL_BASE', mock.base)
+    const app = services(home, db)
+    await app.account.model.verify({ key: 'sample', model: 'test' }, () => true)
+    const id = app.materials.create({ name: '合成资料', text: 'LOCAL_NOTE_718', source: '粘贴', purpose: '回放', allowModel: false })
+    const local = randomUUID()
+    expect(app.chat.ask({ id: local, question: '查看本地原文', history: { reference: { kind: 'material', id }, temporal: 'now' } })).toBe(202)
+    expect(app.chat.get(local)?.answer).toContain('LOCAL_NOTE_718')
+    const next = randomUUID()
+    expect(app.chat.ask({ id: next, question: '说一句问候' })).toBe(202)
+    await expect.poll(() => app.chat.get(next)?.state).toBe('done')
+    expect(mock.requests).toHaveLength(1)
+    expect(mock.requests[0]).not.toContain('LOCAL_NOTE_718')
+    expect(app.chat.get(local)?.answer).toContain('LOCAL_NOTE_718')
+  } finally {
+    db.close()
+    mock.close()
+    vi.unstubAllEnvs()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('历史工具与自动记忆跟随资料版本授权，换版和撤权后不回退，过期及其他范围不可见', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-recall-access-'))
+  const db = openDatabase(home)
+  try {
+    const { history, materials, memory } = services(home, db)
+    const input = { name: '合成资料', text: '青石地图 旧版', source: '粘贴', purpose: '回放', allowModel: true }
+    const id = materials.create(input)
+    const v1 = materials.list()[0]!.current!.id
+    const remember = (text: string, materialVersion?: string) => memory.consider({
+      text, quote: text, source: 'user', scope: 'global', materialVersion,
+    }).memory!
+    const linked = remember('青石地图 早期偏好', v1)
+    const query = () => history.ask({ question: '青石地图', auto: true, forModel: true }).evidence
+    expect(query().map((r) => r.objectId).sort()).toEqual([id, linked.id].sort())
+    expect(memory.contextForModel().memories.map((m) => m.id)).toContain(linked.id)
+    const v2 = materials.update(id, { ...input, text: '青石地图 新版' })!
+    expect(query()).toMatchObject([{ objectId: id, version: v2, snippet: '青石地图 新版' }])
+    expect(memory.contextForModel().memories).toEqual([])
+    expect(materials.revoke(v2)).toBe(true)
+    expect(query()).toEqual([])
+    expect(history.ask({ question: '当时', reference: { kind: 'material', id, version: v1 }, temporal: 'then' }).answer).toContain('旧版')
+    const expired = remember('青石地图 短期偏好')
+    db.prepare('UPDATE memories SET validUntil=?,expiresAt=? WHERE id=?').run(Date.now(), Date.now(), expired.id)
+    const forgotten = remember('青石地图 遗忘偏好')
+    expect(memory.forget(forgotten.id)).toBeTruthy()
+    const scoped = memory.consider({
+      text: '青石地图 委托偏好', quote: '青石地图', source: 'user', scope: 'delegation', delegation: randomUUID(),
+    })
+    expect(scoped.status).toBe('stored')
+    expect(query()).toEqual([])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('同分同时间的八条消息逆序写入后，自动历史仍按编号升序取前五条', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-recall-ties-'))
+  const db = openDatabase(home)
+  try {
+    const { history } = services(home, db)
+    const ids = Array.from({ length: 8 }, (_, n) => `00000000-0000-4000-8000-00000000000${n}`)
+    const insert = db.prepare(`INSERT INTO turns(id,question,answer,state,kind,created)
+      VALUES(?,'星海观测','相同内容','done','chat',1000)`)
+    for (const id of [...ids].reverse()) insert.run(id)
+    const result = history.ask({ question: '星海观测', auto: true })
+    expect(result.evidence.map((item) => item.objectId)).toEqual(ids.slice(0, 5))
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
   }
 })
 

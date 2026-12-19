@@ -110,7 +110,13 @@ export function openMaterials(db: Database.Database, home: string) {
       return null
     }
   }
-  function isAvailable(versionId: string) {
+  function isAvailable(versionId: string, forModel = false) {
+    if (forModel) {
+      const current = db.prepare(`SELECT id,allowModel FROM material_versions
+        WHERE material=(SELECT material FROM material_versions WHERE id=?) ORDER BY version DESC LIMIT 1`)
+        .get(versionId) as { id: string; allowModel: number } | undefined
+      if (current?.id !== versionId || !current.allowModel) return false
+    }
     return !!readVersion(versionId)
   }
   function revoke(versionId: string) {

@@ -20,7 +20,7 @@ test('遗忘阻止迟到重建，撤权资料和临时交流不进入后续模�
   const account = openAccount(home, db)
   const tasks = openDelegations(db)
   const materials = openMaterials(db, home)
-  const memory = openMemory(db, (version) => materials.isAvailable(version))
+  const memory = openMemory(db, materials.isAvailable)
   const chat = openChat(db, account.model, tasks, memory)
   try {
     await account.model.verify({ key: 'sample', model: 'test' }, () => true)

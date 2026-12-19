@@ -31,7 +31,7 @@ async function once(say: string, id: string, expect: boolean): Promise<Outcome> 
   try {
     const account = openAccount(home, db)
     const materials = openMaterials(db, home)
-    const memory = openMemory(db, (version) => materials.isAvailable(version))
+    const memory = openMemory(db, materials.isAvailable)
     const chat = openChat(db, account.model, openDelegations(db), memory, undefined, () => ({
       name: 'Aide',
       avatar: '🌿',

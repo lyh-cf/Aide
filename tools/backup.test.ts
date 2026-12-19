@@ -35,7 +35,7 @@ test('一致性快照排除明文密钥，恢复后保留遗忘/撤权/待办且
       allowModel: true,
     })
     const current = materials.list().find((item) => item.id === material)!.current!
-    const memory = openMemory(db, (version) => materials.isAvailable(version))
+    const memory = openMemory(db, materials.isAvailable)
     const remembered = memory.consider({
       text: '长期偏好：可恢复记忆',
       quote: '以后记住可恢复记忆',

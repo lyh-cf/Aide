@@ -459,6 +459,7 @@ type HistoryResolver = {
     temporal?: 'then' | 'now' | 'compare'
     auto?: boolean
     day?: string
+    forModel?: boolean
   }): typeof import('@aide/contracts').HistoryResult._output
 }
 
@@ -795,7 +796,7 @@ export function openChat(
         if (!parsed.success) throw Error('检索参数无效')
         const temporal = parsed.data.temporal ?? 'now'
         const day = parsed.data.date ?? undefined
-        const result = historyResolver!.ask({ question: parsed.data.query, temporal, auto: true, day })
+        const result = historyResolver!.ask({ question: parsed.data.query, temporal, auto: true, day, forModel: true })
         if (result.status === 'ambiguous')
           return `有多项同样相关的委托，不能确定指哪一项，请让用户选择：${result.choices.map((c) => c.label).join('；')}`
         const evidence = result.evidence.filter((item) => item.objectId !== turn)
@@ -1151,6 +1152,7 @@ export function openChat(
       .prepare(`SELECT id,question,answer,kind,topic,created,state,stopped,suggestions FROM turns
         WHERE topic=? AND rowid < (SELECT rowid FROM turns WHERE id=?)
           AND kind IN ('chat','task') AND state!='writing'
+          AND (history IS NULL OR (json_valid(history) AND json_extract(history,'$.request') IS NULL))
         ORDER BY rowid DESC LIMIT 20`)
       .all(current.topic, input.id)
       .reverse()

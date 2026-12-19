@@ -155,7 +155,7 @@ const notificationTimer = setInterval(() => {
 notificationTimer.unref()
 app.route('/api/private/resources', resourceRoutes(resources))
 const materials = openMaterials(db, home)
-const memory = openMemory(db, (version) => materials.isAvailable(version))
+const memory = openMemory(db, materials.isAvailable)
 const history = openHistory(db, { delegations, materials, research, memory })
 const observations = openObservations(db, { notifications })
 const jobs = openJobs(db, { materials, observations, notifications })

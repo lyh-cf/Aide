@@ -41,6 +41,7 @@ type DecisionRow = {
   note: string
   created: number
 }
+type SearchContext = { at: number; day?: string; forModel?: boolean }
 type Candidate = {
   id: string
   kind: Evidence['kind']
@@ -190,12 +191,6 @@ export function openHistory(
   },
 ) {
   const { delegations, materials, research, memory } = dependencies
-
-  function turns() {
-    return db
-      .prepare('SELECT id,question,answer,state,kind,topic,created,memoryDisabled,history FROM turns ORDER BY rowid')
-      .all() as TurnRow[]
-  }
 
   function messageEvidence(
     turn: TurnRow,
@@ -587,20 +582,22 @@ export function openHistory(
     }))
   }
 
-  function candidates(context: { delegation?: string; exchange?: string; at: number }) {
-    const list: Candidate[] = []
-    for (const turn of turns()) {
-      if (turn.memoryDisabled === 1 || turn.history) continue
-      if (turn.state !== 'done' && !turn.answer) continue
-      const decision = latestDecision(db, turn.id)
+  function* candidates(context: SearchContext): Generator<Candidate> {
+    const rows = db.prepare(`SELECT t.id,t.question,t.answer,t.created,d.decision,d.note
+      FROM turns t LEFT JOIN history_decisions d ON d.rowid=(
+        SELECT rowid FROM history_decisions WHERE subjectKind='message' AND subjectId=t.id AND created<=?
+        ORDER BY created DESC,rowid DESC LIMIT 1)
+      WHERE t.memoryDisabled!=1 AND (t.history IS NULL OR t.history='')
+        AND (t.state='done' OR t.answer!='') ORDER BY t.rowid`).iterate(Number.MAX_SAFE_INTEGER)
+    for (const turn of rows as Iterable<Pick<TurnRow, 'id' | 'question' | 'answer' | 'created'> & {
+      decision: DecisionRow['decision'] | null; note: string | null
+    }>) {
       const text = [
         turn.question,
         turn.answer,
-        decision
-          ? `决定：${decision.decision === 'rejected' ? '已否决' : '已采纳'} ${decision.note}`
-          : '',
+        turn.decision ? `决定：${turn.decision === 'rejected' ? '已否决' : '已采纳'} ${turn.note}` : '',
       ].join('\n')
-      list.push({
+      yield {
         id: 'message:' + turn.id,
         kind: 'message',
         objectId: turn.id,
@@ -610,14 +607,15 @@ export function openHistory(
         text,
         at: turn.created,
         available: true,
-        decision: decision?.decision ?? null,
-      })
+        decision: turn.decision,
+      }
     }
-    for (const delegation of delegations.list()) {
+    const tasks = delegations.list()
+    for (const delegation of tasks) {
       const origin = originalTime(db, delegation.origin)
       if (delegation.revisions.length) {
         for (const revision of delegation.revisions)
-          list.push({
+          yield {
             id: `delegation:${delegation.id}:${revision.revision}`,
             kind: 'delegation',
             objectId: delegation.id,
@@ -628,9 +626,9 @@ export function openHistory(
             at: revision.created,
             available: true,
             decision: 'accepted',
-          })
+          }
       } else {
-        list.push({
+        yield {
           id: `delegation:${delegation.id}:0`,
           kind: 'delegation',
           objectId: delegation.id,
@@ -641,14 +639,15 @@ export function openHistory(
           at: origin,
           available: true,
           decision: null,
-        })
+        }
       }
     }
     for (const material of materials.list()) {
       for (const version of material.versions) {
+        if (context.forModel && (version.id !== material.current?.id || !version.allowModel)) continue
         const read = materials.readVersion(version.id)
         if (!read) continue
-        list.push({
+        yield {
           id: 'material:' + version.id,
           kind: 'material',
           objectId: material.id,
@@ -659,15 +658,15 @@ export function openHistory(
           at: version.created,
           available: true,
           decision: null,
-        })
+        }
       }
     }
-    for (const delegation of delegations.list()) {
+    for (const delegation of tasks) {
       const versions = research.status(delegation.id)?.versions ?? []
       for (const [index, version] of versions.entries()) {
         const report = research.report(delegation.id, version.id)
         if (!report) continue
-        list.push({
+        yield {
           id: 'report:' + version.id,
           kind: 'report',
           objectId: delegation.id,
@@ -678,15 +677,12 @@ export function openHistory(
           at: version.created,
           available: true,
           decision: null,
-        })
+        }
       }
     }
-    for (const item of memory.history({
-      delegation: context.delegation,
-      exchange: context.exchange,
-      at: context.at,
-    }).memories) {
-      list.push({
+    const memories = context.forModel ? memory.modelCandidates({ at: context.at }) : memory.history({ at: context.at }).memories
+    for (const item of memories) {
+      yield {
         id: 'memory:' + item.id,
         kind: 'memory',
         objectId: item.id,
@@ -697,53 +693,63 @@ export function openHistory(
         at: item.validFrom,
         available: true,
         decision: null,
-      })
+      }
     }
-    return list
   }
 
   /** 关键词检索；给了日期（北京时间 YYYY-MM-DD）时只看那一天的记录，关键词只用来排序。 */
-  function search(question: string, context: { delegation?: string; exchange?: string; at: number; day?: string }) {
-    const list = candidates(context).filter(
-      (item) => !context.day || new Date(item.at).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }) === context.day,
-    )
+  function search(question: string, context: SearchContext) {
     const features = keywordFeatures(question)
     if (!features.size && !context.day) return []
     const phrase = normalizeText(question)
-    const documentFrequency = new Map<string, number>()
-    for (const feature of features)
-      documentFrequency.set(
-        feature,
-        list.filter((item) => keywordFeatures(item.text).has(feature)).length,
-      )
-    const scored = list
-      .map((item) => {
-        const documentFeatures = keywordFeatures(item.text)
-        let score = 0
-        for (const feature of features)
-          if (documentFeatures.has(feature)) {
-            const df = documentFrequency.get(feature) ?? 0
-            score += Math.log((list.length + 1) / (df + 1)) + 1
-          }
-        if (phrase.length >= 2 && normalizeText(item.text).includes(phrase)) score += 4
-        return { item, score }
-      })
-      .filter((entry) => context.day || entry.score >= minimumEvidenceScore)
-      .sort(
-        (left, right) =>
-          right.score - left.score ||
-          right.item.at - left.item.at ||
-          left.item.id.localeCompare(right.item.id),
-      )
-    const deduped: typeof scored = []
-    const seen = new Set<string>()
-    for (const entry of scored) {
-      const key = entry.item.kind + ':' + entry.item.objectId
-      if (seen.has(key)) continue
-      seen.add(key)
-      deduped.push(entry)
+    const pairsOnly = [...features].every((term) => /^[\u4e00-\u9fff]{2}$/.test(term))
+    function matches(text: string) {
+      if (pairsOnly) return (term: string) => text.includes(term)
+      const terms = keywordFeatures(text)
+      return (term: string) => terms.has(term)
     }
-    return deduped.slice(0, 5).map(({ item }) => ({
+    function containsPhrase(text: string) {
+      if (phrase.length < 2) return false
+      const lower = text.toLowerCase()
+      return lower.includes(phrase) || (lower.includes(phrase[0]!) && normalizeText(lower).includes(phrase))
+    }
+    const day = context.day ? new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }) : null
+    const documentFrequency = new Map<string, number>()
+    let total = 0
+    for (const item of candidates(context)) {
+      if (day && day.format(item.at) !== context.day) continue
+      total++
+      const has = matches(item.text)
+      for (const feature of features) {
+        if (has(feature)) documentFrequency.set(feature, (documentFrequency.get(feature) ?? 0) + 1)
+      }
+    }
+    const weights = [...features].map((feature) => ({
+      feature, weight: Math.log((total + 1) / ((documentFrequency.get(feature) ?? 0) + 1)) + 1,
+    }))
+    type Hit = { item: Candidate; score: number }
+    const compare = (left: Hit, right: Hit) => right.score - left.score ||
+      right.item.at - left.item.at || left.item.id.localeCompare(right.item.id)
+    const best: Hit[] = []
+    for (const item of candidates(context)) {
+      if (day && day.format(item.at) !== context.day) continue
+      const has = matches(item.text)
+      let score = 0
+      for (const { feature, weight } of weights) if (has(feature)) score += weight
+      if (containsPhrase(item.text)) score += 4
+      if (!day && score < minimumEvidenceScore) continue
+      const hit = { item, score }
+      if (best.length === 5 && compare(hit, best[4]!) >= 0) continue
+      const previous = best.findIndex((row) => row.item.kind === item.kind && row.item.objectId === item.objectId)
+      if (previous >= 0) {
+        if (compare(hit, best[previous]!) >= 0) continue
+        best.splice(previous, 1)
+      }
+      best.push(hit)
+      best.sort(compare)
+      if (best.length > 5) best.pop()
+    }
+    return best.map(({ item }) => ({
       id: item.id,
       kind: item.kind,
       objectId: item.objectId,
@@ -831,6 +837,7 @@ export function openHistory(
     temporal?: Temporal
     auto?: boolean
     day?: string
+    forModel?: boolean
   }): typeof HistoryResult._output {
     const temporal = input.temporal ?? 'now'
     if (input.reference) {
@@ -852,7 +859,7 @@ export function openHistory(
         evidence: [],
         choices,
       })
-    const hits = search(input.question, { at: Date.now(), day: input.day })
+    const hits = search(input.question, { at: Date.now(), day: input.day, forModel: input.forModel })
     if (!hits.length) return insufficient(input.question, temporal)
     const hasDecision = hits.some((item) => item.decision !== null)
     if (finality.test(input.question) && !hasDecision) {

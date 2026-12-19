@@ -61,7 +61,7 @@ async function once(scenario: Scenario): Promise<Outcome> {
     const delegations = openDelegations(db)
     const research = openResearch(db, openResources(db, home, account.model.info), account.model, delegations)
     const materials = openMaterials(db, home)
-    const memory = openMemory(db, (version) => materials.isAvailable(version))
+    const memory = openMemory(db, materials.isAvailable)
     const history = openHistory(db, { delegations, materials, research, memory })
     const scheduler = openScheduler(db)
     const chat = openChat(db, account.model, delegations, memory, history, () => ({ name: 'Aide', avatar: '🌿', nickname: '' }), {

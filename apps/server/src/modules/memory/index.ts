@@ -36,7 +36,7 @@ const fingerprint = (text: string) =>
 
 export function openMemory(
   db: Database.Database,
-  materialAvailable?: (version: string) => boolean,
+  materialAvailable?: (version: string, forModel?: boolean) => boolean,
 ) {
   function from(id: string) {
     const row = db.prepare('SELECT * FROM memories WHERE id=?').get(id)
@@ -406,7 +406,7 @@ export function openMemory(
       .iterate(at, at, input.delegation ?? null, input.exchange ?? null)
     for (const row of rows) {
       const item = record(row)
-      if (item.materialVersion && materialAvailable && !materialAvailable(item.materialVersion)) continue
+      if (item.materialVersion && !materialAvailable?.(item.materialVersion, true)) continue
       yield item
     }
   }
