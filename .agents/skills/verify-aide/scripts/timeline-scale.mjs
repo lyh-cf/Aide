@@ -39,7 +39,7 @@ for (const n of sizes) {
     db.close()
     const times = []
     let bytes = 0
-    for (let k = 0; k < 5; k++) { const t = performance.now(); const body = await (await call('/api/private/chat')).text(); times.push(performance.now() - t); bytes = body.length }
+    for (let k = 0; k < 5; k++) { const t = performance.now(); const body = await (await call('/api/private/chat')).text(); times.push(performance.now() - t); bytes = Buffer.byteLength(body) }
     times.sort((a, b) => a - b)
     const browser = await chromium.launch()
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage()
@@ -50,7 +50,12 @@ for (const n of sizes) {
     await page.getByRole('button', { name: '设置', exact: true }).click()
     const t0 = performance.now()
     await page.getByRole('button', { name: '助手', exact: true }).click()
-    await page.getByRole('article').last().waitFor({ timeout: 60000 })
+    await page.waitForFunction((question) => {
+      const turn = document.querySelector('.chat-turn.latest')
+      const area = document.querySelector('.conversation-scroll')?.getBoundingClientRect()
+      const rect = turn?.getBoundingClientRect()
+      return turn?.textContent.includes(question) && area && rect && rect.top < area.bottom && rect.bottom > area.top
+    }, `第 ${n - 1} 个问题：帮我看看这个`, { timeout: 60000 })
     const paint = performance.now() - t0
     const dom = await page.evaluate(() => ({ nodes: document.querySelectorAll('*').length, articles: document.querySelectorAll('article').length, heapMB: Math.round((performance.memory?.usedJSHeapSize ?? 0) / 1048576) }))
     // 在页面里计时：从按键事件到下一帧绘制，避免把测试工具找元素的时间算进去

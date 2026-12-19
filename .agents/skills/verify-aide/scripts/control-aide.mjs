@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { auditLayout } from './layout-audit.mjs'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync,
   existsSync,
@@ -721,6 +721,50 @@ async function driveAccountAndModel(page, meta) {
   }
 }
 
+async function checkTimelineWindow(page, meta, viewport) {
+  const db = new (createRequire(join(repoRoot, 'apps/server/package.json'))('better-sqlite3'))(join(meta.home, 'aide.sqlite'))
+  const ids = Array.from({ length: 240 }, () => randomUUID())
+  const marker = '早期合成记录·松鼠'
+  try {
+    const insert = db.prepare(`INSERT INTO turns(id,question,answer,state,kind,topic,created)
+      SELECT ?,?,?,'done','chat',topic,? FROM current_topic`)
+    db.transaction(() => {
+      ids.forEach((id, i) => insert.run(id, `合成问题 ${i}`, i === 3 ? marker : '合成回答', Date.now()))
+    }).immediate()
+    await page.reload()
+    const turns = page.locator('.chat-turn')
+    await turns.last().getByText('合成问题 239', { exact: true }).waitFor()
+    const initial = await turns.count()
+    if (initial !== 60 || await page.getByText(marker).count()) throw Error('初次显示的轮次范围不符')
+    await page.locator('.conversation-scroll').evaluate((el) => { el.scrollTop = 0 })
+    const first = page.locator(`[id="${ids[180]}"]`)
+    const top = (await first.boundingBox()).y
+    await page.getByRole('button', { name: '查看更早的 60 轮' }).click()
+    await turns.nth(119).waitFor()
+    const expanded = await turns.count()
+    const shift = Math.abs((await first.boundingBox()).y - top)
+    if (expanded !== 120 || shift > 2) throw Error('展开后轮数或阅读位置不符')
+    await page.getByLabel('搜索记录').fill(marker)
+    await page.getByRole('button', { name: '定位消息' }).click()
+    await page.waitForFunction((id) => {
+      const el = document.getElementById(id)
+      const area = el?.closest('.conversation-scroll')?.getBoundingClientRect()
+      const rect = el?.getBoundingClientRect()
+      return el === document.activeElement && area && rect && rect.top >= area.top && rect.bottom <= area.bottom
+    }, ids[3])
+    const targetBox = await assertInViewport(page.getByText(marker, { exact: true }), viewport, '窗口外消息')
+    const located = await turns.count()
+    if (located > 180) throw Error('定位旧消息时展开了无关轮次')
+    await page.screenshot({ path: join(meta.evidenceDir, 'timeline-window.png') })
+    return { initial, expanded, shift, located, targetBox }
+  } finally {
+    const remove = db.prepare('DELETE FROM turns WHERE id=?')
+    db.transaction(() => { for (const id of ids) remove.run(id) }).immediate()
+    db.close()
+    await page.reload()
+  }
+}
+
 async function driveChatAndHistory(page, meta) {
   const viewport = { width: 1280, height: 900 }
   await page.setViewportSize(viewport)
@@ -880,8 +924,10 @@ async function driveChatAndHistory(page, meta) {
   await page.screenshot({
     path: join(meta.evidenceDir, 'chat-and-history.png'),
   })
+  const timelineWindow = await checkTimelineWindow(page, meta, viewport)
   return {
     feature: 'chat-and-history',
+    timelineWindow,
     coverageBox,
     coverageText,
     searchLimitBox,
