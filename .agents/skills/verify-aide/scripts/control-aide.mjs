@@ -1114,7 +1114,20 @@ async function driveMaterialsAndMemory(page, meta) {
     })
   await page.locator('#settings-materials').getByLabel('用途').first().fill('了解我的技术背景')
   await page.locator('#settings-materials').getByLabel('允许已授权模型处理').first().check()
-  await page.getByRole('button', { name: '保存个人资料' }).click()
+  const content = page.getByPlaceholder('粘贴资料正文…')
+  const imported = await content.inputValue()
+  const oversized = ('a'.repeat(511) + '\n').repeat(1024) + '末'
+  await content.fill(oversized)
+  const saveMaterial = page.getByRole('button', { name: '保存个人资料' })
+  await saveMaterial.click()
+  const limitWarning = page.getByRole('alert').filter({ hasText: '资料正文过长，请分段保存' })
+  const materialLimitBox = await assertInViewport(limitWarning, viewport, '个人资料正文超限提示')
+  if ((await content.inputValue()) !== oversized) throw new Error('资料超限后正文发生变化')
+  const current = await (await page.request.get(meta.url + '/api/private/materials')).json()
+  if (current.some((item) => item.name === 'candidate-profile')) throw new Error('超限资料被保存')
+  await page.screenshot({ path: join(meta.evidenceDir, 'material-limit.png') })
+  await content.fill(imported)
+  await saveMaterial.click()
   await page.getByText('已保存个人资料新版本').waitFor()
   if ((await page.getByLabel('资料名称').inputValue()) !== '') {
     throw new Error('Material form did not reset after save')
@@ -1314,6 +1327,7 @@ async function driveMaterialsAndMemory(page, meta) {
   })
   return {
     feature: 'materials-and-memory',
+    materialLimitBox,
     materialVersionsCreated: 4,
     materialV1Revoked: true,
     getToKnowSavedMemoryAndInstructions: true,

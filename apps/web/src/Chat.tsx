@@ -17,6 +17,7 @@ import {
 } from '@aide/contracts'
 import { formatClock, formatDayTime, formatTime } from './time.js'
 import { flash } from './locate.js'
+import { materialTextError } from './materialText.js'
 import { GetToKnow } from './GetToKnow.js'
 import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
@@ -208,6 +209,7 @@ export function Chat({
   const [materialOpen, setMaterialOpen] = useState(false)
   const [matName, setMatName] = useState('')
   const [matText, setMatText] = useState('')
+  const [matError, setMatError] = useState<string | null>(null)
   const [matSource, setMatSource] = useState('')
   const [matPurpose, setMatPurpose] = useState('')
   const [matAllowModel, setMatAllowModel] = useState(true)
@@ -1049,6 +1051,7 @@ export function Chat({
                           }
                           const text = await file.text()
                           setMatText(text)
+                          setMatError(null)
                           setMatSource(file.name)
                           if (!matName.trim()) {
                             setMatName(file.name.replace(/\.[^.]+$/, ''))
@@ -1096,7 +1099,10 @@ export function Chat({
                   className="bordered-textarea"
                   rows={2}
                   value={matText}
-                  onChange={(e) => setMatText(e.target.value)}
+                  onChange={(e) => {
+                    setMatText(e.target.value)
+                    setMatError(null)
+                  }}
                   placeholder="粘贴或选择本地资料…"
                 />
                 <div className="controls">
@@ -1106,6 +1112,8 @@ export function Chat({
                     disabled={matBusy || !matName.trim() || !matPurpose.trim() || !matText.trim()}
                     onClick={async () => {
                       if (matBusy) return
+                      const error = materialTextError(matText)
+                      if (error) return setMatError(error)
                       setMatBusy(true)
                       const res = await fetch('/api/private/materials', {
                         method: 'POST',
@@ -1139,6 +1147,7 @@ export function Chat({
                   >
                     {matBusy ? '保存中…' : '保存资料版本'}
                   </button>
+                  {matError && <span role="alert" className="inline-feedback error">{matError}</span>}
                 </div>
               </section>
             )}

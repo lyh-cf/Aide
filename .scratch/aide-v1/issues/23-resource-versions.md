@@ -24,3 +24,5 @@
 - US41 · 作为用户，我希望原始文件保持只读，以便助手的任何修订都不破坏原件。
 
 2026-12-16 · npm run verify 通过 80 项 Vitest、28 项 Chromium 与依赖检查。不可变版本、来源/用途/授权、动态与固定引用、Run 冻结、撤权与缺失不回退、仅本地资料隔离均有回归；招聘 Worker 接入留待票 32。[应用回归](../../../tools/materials.test.ts) · [浏览器回归](../../../e2e/materials.spec.ts) · [决策与限制](../../../docs/adr/023.md)
+
+2026-12-20 · [ADR 134](../../../docs/adr/134.md) 补充三处超长粘贴的浏览器回归及[请求流边界测试](../../../tools/material-upload.test.ts)。`npm run verify` 与 `verify-aide` 五条旅程通过。文件选择仍限 512 KiB，正文按原契约校验，个人资料请求整包限 4 MiB。

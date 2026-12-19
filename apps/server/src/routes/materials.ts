@@ -1,9 +1,12 @@
 import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { MaterialInput, MaterialModelAccess, MaterialReferenceInput, MaterialResolve } from '@aide/contracts'
 import type { MaterialService } from '../modules/materials/index.js'
 
 export function materialRoutes(materials: MaterialService) {
   const api = new Hono()
+  // 正文达到长度上限且全部采用 JSON Unicode 转义时占 3 MiB，另留 1 MiB 容纳元数据和格式开销。
+  api.use('*', bodyLimit({ maxSize: 4 * 1024 * 1024 }))
   api.get('/', (c) => c.json(materials.list()))
   api.post('/', async (c) => {
     const body = MaterialInput.safeParse(await c.req.json().catch(() => null))

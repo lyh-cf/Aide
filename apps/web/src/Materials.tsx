@@ -7,6 +7,7 @@ import {
   Delegation,
 } from '@aide/contracts'
 import { formatTime } from './time.js'
+import { materialTextError } from './materialText.js'
 
 type MaterialRefRow = {
   id: string
@@ -82,6 +83,8 @@ export function Materials() {
             })
             return
           }
+          const error = materialTextError(text)
+          if (error) return setFeedback({ kind: 'error', text: error })
           setBusy(true)
           setFeedback(null)
           try {
@@ -262,6 +265,7 @@ function MaterialCard({
   onChanged: () => Promise<void>
 }) {
   const [refMode, setRefMode] = useState<'dynamic' | 'fixed'>('dynamic')
+  const [versionError, setVersionError] = useState<string | null>(null)
   const [cardNote, setCardNote] = useState<{
     kind: 'ok' | 'error'
     text: string
@@ -350,11 +354,17 @@ function MaterialCard({
             e.preventDefault()
             const form = e.currentTarget
             const data = new FormData(form)
+            const text = data.get('text')
+            const error = materialTextError(text)
+            if (error) {
+              setCardNote(null)
+              return setVersionError(error)
+            }
             const ok = await post(
               '/' + item.id + '/versions',
               {
                 name: item.name,
-                text: data.get('text'),
+                text,
                 source: data.get('source'),
                 purpose: data.get('purpose'),
                 allowModel: data.get('allowModel') === 'on',
@@ -369,6 +379,7 @@ function MaterialCard({
             <textarea
               name="text"
               required
+              onChange={() => setVersionError(null)}
               rows={3}
               className="bordered-textarea"
             />
@@ -389,6 +400,7 @@ function MaterialCard({
           </label>
           <div className="form-actions">
             <button type="submit">创建新版本</button>
+            {versionError && <span role="alert" className="inline-feedback error">{versionError}</span>}
           </div>
         </form>
       </details>
