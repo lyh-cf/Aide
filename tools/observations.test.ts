@@ -350,6 +350,75 @@ test('网页响应恰好 2 MiB 时保留跨块的完整汉字，越界时只留�
   expect(ascii.truncated).toBe(true)
 })
 
+test('版本 40 的已移除、暂缺与活跃对象升级后仍能区分重现、移除和未变', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-observation-upgrade-'))
+  let db = openDatabase(home)
+  try {
+    db.exec('DROP INDEX IF EXISTS observation_live; PRAGMA user_version=40;')
+    const id = delegation(db)
+    const old = openObservations(db)
+    old.configure({
+      delegation: id, kind: 'jobs', url: 'https://example.test/jobs', label: '样本',
+      firstBehavior: 'baseline', notifyPolicy: 'generic',
+    })
+    const a = item('a', '甲'), b = item('b', '乙'), c = item('c', '丙')
+    await old.checkDelegation(id, 1000, async () => ({ state: 'complete', items: [a, b, c] }))
+    await old.checkDelegation(id, 2000, async () => ({ state: 'complete', items: [b, c] }))
+    await old.checkDelegation(id, 3000, async () => ({ state: 'complete', items: [c] }))
+    db.close()
+    db = openDatabase(home)
+    expect(db.pragma('user_version', { simple: true })).toBe(41)
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='observation_live'").pluck().get()).toBe('observation_live')
+    const service = openObservations(db)
+    await service.checkDelegation(id, 4000, async () => ({ state: 'complete', items: [a, c] }))
+    const overview = service.overview(id)
+    expect(overview.sources[0]).toMatchObject({ objects: 2, lastUnchanged: 1 })
+    expect(overview.changes.filter((change) => change.created === 4000)).toMatchObject([
+      { objectId: 'b', kind: 'removed' }, { objectId: 'a', kind: 'reappeared' },
+    ])
+  } finally {
+    if (db.open) db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('跨批核对缺失时每项只推进一次，部分检查保留未见项，重现仍能核对旧字段', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-history-check-'))
+  const db = openDatabase(home)
+  const notifications = openNotifications(db)
+  const service = openObservations(db, { notifications })
+  const id = delegation(db)
+  try {
+    const source = service.configure({
+      delegation: id, kind: 'jobs', url: 'https://example.test/list', label: '样本',
+      firstBehavior: 'baseline', notifyPolicy: 'generic',
+    })!
+    const records = Array.from({ length: 521 }, (_, n) => item(`编号-${n}`, `原记录 ${n}`))
+    const check = (at: number, items: typeof records, state: 'complete' | 'partial' = 'complete') =>
+      service.checkDelegation(id, at, async () => ({ state, items }))
+    const counts = () => db.prepare(`SELECT lifecycle, COUNT(*) AS n FROM observation_objects
+      WHERE source=? GROUP BY lifecycle ORDER BY lifecycle`).all(source)
+    await check(1000, records)
+    await check(2000, [records[0]!])
+    expect(counts()).toEqual([{ lifecycle: 'active', n: 1 }, { lifecycle: 'missing', n: 520 }])
+    await check(3000, [records[1]!], 'partial')
+    expect(counts()).toEqual([{ lifecycle: 'active', n: 2 }, { lifecycle: 'missing', n: 519 }])
+    await check(4000, [records[0]!])
+    expect(counts()).toEqual([{ lifecycle: 'active', n: 1 }, { lifecycle: 'missing', n: 1 }, { lifecycle: 'removed', n: 519 }])
+    const returned = item('编号-520', '原记录 520', '杭州')
+    await check(5000, [returned], 'partial')
+    await check(6000, [returned], 'partial')
+    const overview = service.overview(id)
+    expect(overview.changes[0]).toMatchObject({ objectId: returned.id, kind: 'reappeared', fields: ['city'] })
+    expect(counts()).toEqual([{ lifecycle: 'active', n: 2 }, { lifecycle: 'missing', n: 1 }, { lifecycle: 'removed', n: 518 }])
+    expect(db.prepare(`SELECT COUNT(*) FROM notification_queue q JOIN observation_changes c ON c.id=q.changeId
+      WHERE c.source=? AND c.objectId=? AND c.kind='reappeared'`).pluck().get(source, returned.id)).toBe(1)
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('连续两次不完整检查只通知确定新增，恢复后两次完整缺失才通知移除', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-source-coverage-'))
   const db = openDatabase(home)

@@ -135,7 +135,9 @@ test('岗位匹配先过滤城市和方向，来源请求不含简历，保留�
 
     snapshot = { state: 'complete', items: [job('b', 'Development Engineer', '北京', 'TypeScript Agent runtime')] }
     await observations.checkDelegation(delegationId, 6000, fetcher)
+    expect(observations.activeObjects(delegationId, source).map((row) => row.objectId)).toEqual(['b'])
     await observations.checkDelegation(delegationId, 7000, fetcher)
+    expect(observations.activeObjects(delegationId, source).map((row) => row.objectId)).toEqual(['b'])
     const beforeRemoved = jobs.list(delegationId, true).length
     jobs.evaluate(delegationId, 7000)
     expect(jobs.list(delegationId, true)).toHaveLength(beforeRemoved)

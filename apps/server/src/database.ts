@@ -552,7 +552,13 @@ export function openDatabase(home: string): Database.Database {
       UPDATE memories SET expiresAt=validUntil WHERE status='active' AND validUntil IS NOT NULL;
       PRAGMA user_version=40;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 40)
+    if (db.pragma('user_version', { simple: true }) === 40)
+      db.exec(`
+      CREATE INDEX observation_live ON observation_objects(source,objectId)
+        WHERE lifecycle='active' OR lifecycle='missing';
+      PRAGMA user_version=41;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 41)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

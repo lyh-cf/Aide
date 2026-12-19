@@ -367,6 +367,19 @@ export function openObservations(
     }).immediate()
   }
 
+  function* absenceCandidates(sourceId: string) {
+    const page = db.prepare(`SELECT objectId FROM observation_objects
+      WHERE source=? AND (lifecycle='active' OR lifecycle='missing')
+        AND objectId>? ORDER BY objectId LIMIT 256`).pluck()
+    let cursor = ''
+    while (true) {
+      const ids = page.all(sourceId, cursor) as string[]
+      if (!ids.length) return
+      yield* ids
+      cursor = ids[ids.length - 1]!
+    }
+  }
+
   function complete(
     sourceId: string,
     checkId: string,
@@ -404,16 +417,20 @@ export function openObservations(
         return { status: result.state, failures, firstFailure: failures === 1 }
       }
       const parsedItems = ObservationItem.array().parse(result.items ?? [])
-      const parsed = [...new Map(parsedItems.map((item) => [item.id, item])).values()]
-      const existing = new Map(
-        (
-          db
-            .prepare('SELECT * FROM observation_objects WHERE source=?')
-            .all(sourceId) as ObjectRow[]
-        ).map((item) => [item.objectId, item]),
+      const present = new Map(parsedItems.map((item) => [item.id, item]))
+      const lookup = db.prepare('SELECT * FROM observation_objects WHERE source=? AND objectId=?')
+      const updateObject = db.prepare(
+        `UPDATE observation_objects
+         SET payload=?,fingerprint=?,lifecycle='active',missingCount=0,lastSeen=?,
+             lastChanged=CASE WHEN ? THEN ? ELSE lastChanged END
+         WHERE source=? AND objectId=?`,
+      )
+      const insertObject = db.prepare(
+        `INSERT INTO observation_objects
+         (source,objectId,payload,fingerprint,lifecycle,missingCount,firstSeen,lastSeen,lastChanged)
+         VALUES(?,?,?,?,'active',0,?,?,?)`,
       )
       const hadBaseline = source.lastSuccess !== null
-      const present = new Set(parsed.map((item) => item.id))
       let inserted = 0
       let changed = 0
       let removed = 0
@@ -442,9 +459,9 @@ export function openObservations(
           )
         return !!result.changes
       }
-      for (const item of parsed) {
+      for (const item of present.values()) {
         const hash = fingerprint(item)
-        const previous = existing.get(item.id)
+        const previous = lookup.get(sourceId, item.id) as ObjectRow | undefined
         let kind: ChangeRow['kind'] | null = null
         let fields: string[] = []
         if (!previous) {
@@ -459,27 +476,9 @@ export function openObservations(
           fields = changedFields(JSON.parse(previous.payload) as Item, item)
           changed += 1
         }
-        if (previous)
-          db.prepare(
-            `UPDATE observation_objects
-             SET payload=?,fingerprint=?,lifecycle='active',missingCount=0,lastSeen=?,
-                 lastChanged=CASE WHEN ? THEN ? ELSE lastChanged END
-             WHERE source=? AND objectId=?`,
-          ).run(
-            JSON.stringify(item),
-            hash,
-            at,
-            kind !== null ? 1 : 0,
-            at,
-            sourceId,
-            item.id,
-          )
-        else
-          db.prepare(
-            `INSERT INTO observation_objects
-             (source,objectId,payload,fingerprint,lifecycle,missingCount,firstSeen,lastSeen,lastChanged)
-             VALUES(?,?,?,?,'active',0,?,?,?)`,
-          ).run(sourceId, item.id, JSON.stringify(item), hash, at, at, at)
+        const payload = JSON.stringify(item)
+        if (previous) updateObject.run(payload, hash, at, kind !== null ? 1 : 0, at, sourceId, item.id)
+        else insertObject.run(sourceId, item.id, payload, hash, at, at, at)
         if (kind) {
           const notifyFirst =
             !hadBaseline && config.firstBehavior === 'notify' && kind === 'new'
@@ -493,8 +492,9 @@ export function openObservations(
         }
       }
       if (result.state === 'complete') {
-        for (const previous of existing.values()) {
-          if (present.has(previous.objectId)) continue
+        for (const objectId of absenceCandidates(sourceId)) {
+          if (present.has(objectId)) continue
+          const previous = lookup.get(sourceId, objectId) as ObjectRow
           const item = JSON.parse(previous.payload) as Item
           if (previous.lifecycle === 'active') {
             db.prepare(
@@ -753,7 +753,7 @@ export function openObservations(
       .prepare(
         `SELECT o.source,o.objectId,o.payload,o.fingerprint,o.lifecycle,o.lastSeen,o.lastChanged
          FROM observation_objects o JOIN observation_sources s ON s.id=o.source
-         WHERE s.delegation=? ${sourceId ? 'AND o.source=?' : ''}
+         WHERE s.delegation=? AND o.lifecycle='active' ${sourceId ? 'AND o.source=?' : ''}
          ORDER BY o.objectId`,
       )
       .all(...(sourceId ? [delegation, sourceId] : [delegation])) as {

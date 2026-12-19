@@ -135,9 +135,7 @@ export function openJobs(
     if (!selectedMaterial) return { evaluated: 0, gap: '简历版本已撤权或不可用' }
     const cities = JSON.parse(row.cities) as string[]
     const directions = JSON.parse(row.directions) as string[]
-    const jobs = observations
-      .activeObjects(delegation, row.source)
-      .filter((item) => item.lifecycle === 'active')
+    const jobs = observations.activeObjects(delegation, row.source)
     const pending = observations.pendingChanges(delegation)
     const pendingByJob = new Map<string, (typeof pending)[number]>()
     for (const change of pending)
