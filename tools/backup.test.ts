@@ -94,7 +94,7 @@ test('一致性快照排除明文密钥，恢复后保留遗忘/撤权/待办且
 
     const summary = restoreBackup(target, restored)
     expect(summary).toMatchObject({
-      databaseVersion: 38,
+      databaseVersion: 39,
       missingMaterials: [],
       missingReports: [],
       missingSources: [],
@@ -141,7 +141,7 @@ test('备份恢复会从旧 schema 迁移，并实际执行备份与恢复 CLI �
     tasks.propose({ id: randomUUID(), question: '请研究项目 legacy 的源码' })
     const draft = tasks.list()[0]!
     tasks.confirm(draft.id, { ...draft.terms, source: 'legacy@1' })
-    db.exec('DROP TABLE attachments; DROP TABLE tracking_continues; ALTER TABLE turns DROP COLUMN activity; DROP TABLE task_runs; ALTER TABLE turns DROP COLUMN stopped; ALTER TABLE turns DROP COLUMN suggestions; ALTER TABLE turns DROP COLUMN failure; ALTER TABLE turns DROP COLUMN memories; DROP TRIGGER progress_inbox_read; ALTER TABLE inbox_notifications DROP COLUMN readAt; ALTER TABLE memories DROP COLUMN reviewAt; ALTER TABLE memories DROP COLUMN forgottenTurn; PRAGMA user_version=25;')
+    db.exec('DROP TABLE attachment_upload; DROP TABLE attachments; DROP TABLE tracking_continues; ALTER TABLE turns DROP COLUMN activity; DROP TABLE task_runs; ALTER TABLE turns DROP COLUMN stopped; ALTER TABLE turns DROP COLUMN suggestions; ALTER TABLE turns DROP COLUMN failure; ALTER TABLE turns DROP COLUMN memories; DROP TRIGGER progress_inbox_read; ALTER TABLE inbox_notifications DROP COLUMN readAt; ALTER TABLE memories DROP COLUMN reviewAt; ALTER TABLE memories DROP COLUMN forgottenTurn; PRAGMA user_version=25;')
     db.close()
 
     const saved = spawnSync(
@@ -156,7 +156,7 @@ test('备份恢复会从旧 schema 迁移，并实际执行备份与恢复 CLI �
       { encoding: 'utf8' },
     )
     expect(restoredRun.status, restoredRun.stderr).toBe(0)
-    expect(restoredRun.stdout).toContain('"databaseVersion": 38')
+    expect(restoredRun.stdout).toContain('"databaseVersion": 39')
 
     const migrated = openDatabase(restored)
     try {
@@ -166,7 +166,7 @@ test('备份恢复会从旧 schema 迁移，并实际执行备份与恢复 CLI �
           .pluck()
           .get(),
       ).toBe('tracking_continues')
-      expect(migrated.pragma('user_version', { simple: true })).toBe(38)
+      expect(migrated.pragma('user_version', { simple: true })).toBe(39)
     } finally {
       migrated.close()
     }

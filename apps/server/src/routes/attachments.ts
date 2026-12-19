@@ -28,6 +28,7 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
     if (result === 'size') return c.body(null, 400)
     if (result === 'full') return c.body(null, 413)
     if (result === 'busy') return c.body(null, 409)
+    if (result === 'unavailable') return c.body(null, 503)
     return c.json(result, 201)
   })
   api.get('/:id', async (c) => {

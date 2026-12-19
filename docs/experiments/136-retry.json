@@ -1,0 +1,28 @@
+{
+  "node": "v22.23.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "intervalMs": 2,
+  "summary": [
+    {"sizeMiB": 8, "peakRssMiB": {"min": 253.984375, "median": 254.578125, "max": 255.0625}, "rssIncreaseMiB": {"min": 3.796875, "median": 4.21875, "max": 4.71875}, "bufferIncreaseMiB": {"min": 8.133662223815918, "median": 8.133662223815918, "max": 8.149435997009277}},
+    {"sizeMiB": 100, "peakRssMiB": {"min": 276.078125, "median": 288.03125, "max": 288.453125}, "rssIncreaseMiB": {"min": 36.84375, "median": 38.375, "max": 42.984375}, "bufferIncreaseMiB": {"min": 31.35146141052246, "median": 33.21817493438721, "max": 33.529836654663086}},
+    {"sizeMiB": 128, "peakRssMiB": {"min": 269.59375, "median": 288.609375, "max": 290.4375}, "rssIncreaseMiB": {"min": 19.453125, "median": 38.40625, "max": 40.515625}, "bufferIncreaseMiB": {"min": 31.713597297668457, "median": 33.40624713897705, "max": 33.914350509643555}}
+  ],
+  "trials": [
+    {"sizeMiB": 8, "rss": 262012928, "arrayBuffers": 93191, "peakRss": 266321920, "peakBuffers": 8621954, "samples": 12, "priorMaxKiB": 255872, "maxKiB": 260688, "status": 201, "digestMatch": true},
+    {"sizeMiB": 100, "rss": 262127616, "arrayBuffers": 160606, "peakRss": 302448640, "peakBuffers": 35319188, "samples": 65, "priorMaxKiB": 256000, "maxKiB": 295360, "status": 201, "digestMatch": true},
+    {"sizeMiB": 128, "rss": 262291456, "arrayBuffers": 93191, "peakRss": 282689536, "peakBuffers": 35187916, "samples": 113, "priorMaxKiB": 256144, "maxKiB": 276752, "status": 201, "digestMatch": true},
+    {"sizeMiB": 100, "rss": 244416512, "arrayBuffers": 144038, "peakRss": 289488896, "peakBuffers": 33018428, "samples": 80, "priorMaxKiB": 247552, "maxKiB": 282704, "status": 201, "digestMatch": true},
+    {"sizeMiB": 128, "rss": 262062080, "arrayBuffers": 93191, "peakRss": 304545792, "peakBuffers": 34530756, "samples": 102, "priorMaxKiB": 255920, "maxKiB": 297408, "status": 201, "digestMatch": true},
+    {"sizeMiB": 8, "rss": 263471104, "arrayBuffers": 118473, "peakRss": 267452416, "peakBuffers": 8647236, "samples": 11, "priorMaxKiB": 257296, "maxKiB": 261184, "status": 201, "digestMatch": true},
+    {"sizeMiB": 128, "rss": 262144000, "arrayBuffers": 152230, "peakRss": 302415872, "peakBuffers": 35714004, "samples": 64, "priorMaxKiB": 256016, "maxKiB": 295328, "status": 201, "digestMatch": true},
+    {"sizeMiB": 8, "rss": 261996544, "arrayBuffers": 93191, "peakRss": 266944512, "peakBuffers": 8638494, "samples": 10, "priorMaxKiB": 255872, "maxKiB": 260688, "status": 201, "digestMatch": true},
+    {"sizeMiB": 100, "rss": 263389184, "arrayBuffers": 93191, "peakRss": 302022656, "peakBuffers": 35122180, "samples": 52, "priorMaxKiB": 257216, "maxKiB": 294944, "status": 201, "digestMatch": true},
+    {"sizeMiB": 8, "rss": 262488064, "arrayBuffers": 118473, "peakRss": 267108352, "peakBuffers": 8663568, "samples": 9, "priorMaxKiB": 256336, "maxKiB": 260848, "status": 201, "digestMatch": true},
+    {"sizeMiB": 100, "rss": 261701632, "arrayBuffers": 93191, "peakRss": 301940736, "peakBuffers": 34924972, "samples": 51, "priorMaxKiB": 255568, "maxKiB": 294864, "status": 201, "digestMatch": true},
+    {"sizeMiB": 128, "rss": 261947392, "arrayBuffers": 93191, "peakRss": 302628864, "peakBuffers": 33347308, "samples": 66, "priorMaxKiB": 255824, "maxKiB": 295536, "status": 201, "digestMatch": true},
+    {"sizeMiB": 100, "rss": 262373376, "arrayBuffers": 93191, "peakRss": 302465024, "peakBuffers": 33150100, "samples": 52, "priorMaxKiB": 256240, "maxKiB": 295376, "status": 201, "digestMatch": true},
+    {"sizeMiB": 128, "rss": 262782976, "arrayBuffers": 93191, "peakRss": 302940160, "peakBuffers": 35122180, "samples": 69, "priorMaxKiB": 256640, "maxKiB": 295840, "status": 201, "digestMatch": true},
+    {"sizeMiB": 8, "rss": 262488064, "arrayBuffers": 93191, "peakRss": 266911744, "peakBuffers": 8621954, "samples": 10, "priorMaxKiB": 256352, "maxKiB": 260656, "status": 201, "digestMatch": true}
+  ]
+}

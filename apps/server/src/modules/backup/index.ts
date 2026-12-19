@@ -129,6 +129,7 @@ export function createBackup(db: Database.Database, home: string, target: string
   }
   const snapshot = new Database(database, { fileMustExist: true })
   try {
+    snapshot.prepare('DELETE FROM attachment_upload').run()
     for (const file of attachments(snapshot)) {
       const path = join('attachments', file.id)
       const info = lstatSync(join(home, path))

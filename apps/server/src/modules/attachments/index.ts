@@ -6,11 +6,51 @@ import { join } from 'node:path'
 import { Attachment, type AttachmentInput } from '@aide/contracts'
 
 const capacity = 512 * 1024 * 1024
+const localUploads = new Set<string>()
 
 export function openAttachments(db: Database.Database, home: string) {
   const root = join(home, 'attachments')
   mkdirSync(root, { recursive: true, mode: 0o700 })
-  let uploading = false
+  const release = db.prepare('DELETE FROM attachment_upload WHERE id=?')
+
+  function recover(): 'busy' | 'unavailable' | null {
+    const row = db.prepare('SELECT id,pid FROM attachment_upload WHERE slot=1').get() as
+      { id: string; pid: number } | undefined
+    if (!row) return null
+    const parsed = Attachment.shape.id.safeParse(row.id)
+    if (!parsed.success || !Number.isSafeInteger(row.pid) || row.pid <= 0) return 'unavailable'
+    const id = parsed.data
+    if (row.pid === process.pid) {
+      if (localUploads.has(id)) return 'busy'
+    } else {
+      try {
+        process.kill(row.pid, 0)
+        return 'busy'
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) return 'unavailable'
+      }
+    }
+    if (!db.prepare('SELECT 1 FROM attachments WHERE id=?').get(id)) {
+      try {
+        rmSync(join(home, `${id}.part`), { force: true })
+        rmSync(join(root, id), { force: true })
+      } catch {
+        return 'unavailable'
+      }
+    }
+    release.run(id)
+    return null
+  }
+  db.transaction(recover).immediate()
+
+  const reserve = db.transaction((id: string, bytes: number) => {
+    const blocked = recover()
+    if (blocked) return blocked
+    const { used, count } = db.prepare('SELECT COALESCE(SUM(bytes),0) AS used, COUNT(*) AS count FROM attachments').get() as { used: number; count: number }
+    if (used + bytes > capacity || count >= 200) return 'full' as const
+    db.prepare('INSERT INTO attachment_upload(slot,id,pid) VALUES(1,?,?)').run(id, process.pid)
+    return null
+  })
 
   function list() {
     return Attachment.array().parse(db.prepare('SELECT * FROM attachments ORDER BY rowid DESC').all())
@@ -25,20 +65,20 @@ export function openAttachments(db: Database.Database, home: string) {
     input: typeof AttachmentInput._output,
     chunks: AsyncIterable<Uint8Array>,
     valid: () => boolean,
-  ): Promise<typeof Attachment._output | 'busy' | 'full' | 'size' | 'expired'> {
-    if (uploading) return 'busy'
-    const { used, count } = db.prepare('SELECT COALESCE(SUM(bytes),0) AS used, COUNT(*) AS count FROM attachments').get() as { used: number; count: number }
-    if (used + input.bytes > capacity || count >= 200) return 'full'
+  ): Promise<typeof Attachment._output | 'busy' | 'unavailable' | 'full' | 'size' | 'expired'> {
     const id = randomUUID()
+    const blocked = reserve.immediate(id, input.bytes)
+    if (blocked) return blocked
     const temp = join(home, `${id}.part`)
     const path = join(root, id)
     const hash = createHash('sha256')
     let bytes = 0
-    let staged = false
-    uploading = true
+    let pending: string | null = null
+    let published = false
+    localUploads.add(id)
     try {
       const handle = await open(temp, 'wx', 0o600)
-      staged = true
+      pending = temp
       try {
         for await (const chunk of chunks) {
           if (!valid()) return 'expired'
@@ -55,17 +95,19 @@ export function openAttachments(db: Database.Database, home: string) {
       if (!valid()) return 'expired'
       const file = { ...input, id, digest: hash.digest('hex'), created: Date.now() }
       renameSync(temp, path)
-      staged = false
-      try {
+      pending = path
+      db.transaction(() => {
         db.prepare('INSERT INTO attachments(id,name,type,bytes,digest,created) VALUES(@id,@name,@type,@bytes,@digest,@created)').run(file)
-      } catch (error) {
-        rmSync(path, { force: true })
-        throw error
-      }
+        release.run(id)
+      }).immediate()
+      published = true
       return file
     } finally {
-      uploading = false
-      if (staged) rmSync(temp, { force: true })
+      localUploads.delete(id)
+      if (!published) {
+        if (pending) rmSync(pending, { force: true })
+        release.run(id)
+      }
     }
   }
 

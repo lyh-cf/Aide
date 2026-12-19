@@ -539,7 +539,14 @@ export function openDatabase(home: string): Database.Database {
       );
       PRAGMA user_version=38;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 38)
+    if (db.pragma('user_version', { simple: true }) === 38)
+      db.exec(`
+      CREATE TABLE attachment_upload(
+        slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL, pid INTEGER NOT NULL CHECK(pid>0)
+      );
+      PRAGMA user_version=39;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 39)
       throw Error('不支持的数据版本')
   }).immediate()
   return db
