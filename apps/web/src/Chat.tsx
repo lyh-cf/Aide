@@ -384,12 +384,15 @@ export function Chat({
     if (!far) setUnseen((ids) => (ids.length ? [] : ids))
   }
   // 内容的尺寸一变就重新判断，后出现的卡片、流式写出的回答都算在内；
-  // 只是对话区本身变矮（上方出现简报、输入框长高）不是用户翻走，原本在底部的仍算在底部，也不移动位置
+  // 停在底部时对话区变矮（上方出现简报、输入框长高），把底边留在原处，不算用户翻走；对话区变高时不动
   useEffect(() => {
     const el = thread.current
     if (!el) return
-    const observer = new ResizeObserver((entries) => {
-      if (!away.current && entries.every((entry) => entry.target === el)) return
+    let height = el.clientHeight
+    const observer = new ResizeObserver(() => {
+      const shrunk = height - el.clientHeight
+      height = el.clientHeight
+      if (shrunk > 0 && !away.current) el.scrollTop += shrunk
       measureAway()
     })
     observer.observe(el)

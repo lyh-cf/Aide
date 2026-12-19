@@ -319,13 +319,12 @@ export function openMemory(
       const item = from(id)
       if (!item || item.status === 'active') return null
       const now = Date.now()
+      // 更正过的记忆（不论之后是否又被忘掉）：后面那条又更正过时不能越过；后面那条生效时归档它
       const next = db.prepare('SELECT * FROM memories WHERE supersedes=?').get(id) as any
-      if (item.status === 'superseded') {
-        if (next?.status === 'superseded') return null
-        if (next?.status === 'active') {
-          db.prepare("UPDATE memories SET status='forgotten',validUntil=? WHERE id=?").run(now, next.id)
-          suppress(next.text, 'forgotten', now)
-        }
+      if (next?.status === 'superseded') return null
+      if (next?.status === 'active') {
+        db.prepare("UPDATE memories SET status='forgotten',validUntil=? WHERE id=?").run(now, next.id)
+        suppress(next.text, 'forgotten', now)
       }
       const previous = item.supersedes ? from(item.supersedes) : null
       if (previous?.status === 'active') {

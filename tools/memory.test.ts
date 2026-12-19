@@ -259,6 +259,12 @@ test('忘掉只是归档，可以恢复；恢复一次更正前后的任意一�
     expect(memory.restore(city.id)).toBeNull()
     expect(active()).toEqual(['我住在深圳'])
     expect(status(again.id)).toBe('active')
+
+    // 被取代的旧记忆又被忘掉后再恢复：更正后的那条归档，仍只有一条生效
+    expect(memory.forget(moved.id)).toBe(true)
+    expect(memory.restore(moved.id)).toMatchObject({ status: 'active' })
+    expect(status(again.id)).toBe('forgotten')
+    expect(active()).toEqual(['我住在上海'])
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })

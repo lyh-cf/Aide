@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Delegations,
@@ -54,6 +54,13 @@ export function Memories() {
   // 留空表示长期记忆；选了委托则只用于那项委托
   const [delegationId, setDelegationId] = useState('')
   const [note, setNote] = useState('')
+  // 底部提示：遗忘后可以当场撤销，恢复后告诉用户恢复了哪条；8 秒后收起
+  const [toast, setToast] = useState<{ text: string; undo?: string } | null>(null)
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(null), 8000)
+    return () => clearTimeout(timer)
+  }, [toast])
   const [editing, setEditing] = useState<string | null>(null)
   const [impact, setImpact] = useState<
     ReturnType<typeof MemoryDeletionImpact.parse> | undefined
@@ -62,6 +69,29 @@ export function Memories() {
 
   async function refresh() {
     await client.invalidateQueries({ queryKey: ['memories-all'] })
+  }
+
+  // 遗忘与恢复只在底部提示里反馈，顶部那行上一次操作的结果清掉
+  async function forget(item: { id: string; text: string }) {
+    setNote('')
+    const response = await fetch('/api/private/memories/' + item.id + '/forget', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).catch(() => null)
+    setToast(response?.ok ? { text: `已遗忘「${item.text}」`, undo: item.id } : { text: '遗忘失败，请刷新后重试' })
+    await refresh()
+  }
+
+  async function restore(item: { id: string; text: string }) {
+    setNote('')
+    const response = await fetch('/api/private/memories/' + item.id + '/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).catch(() => null)
+    setToast({ text: response?.ok ? `已恢复「${item.text}」` : '没有恢复，请刷新后重试' })
+    await refresh()
   }
 
   async function openDelete(
@@ -110,6 +140,8 @@ export function Memories() {
       ? data.data?.find((m) => m.id === item.supersedes)
       : undefined
     const next = data.data?.find((m) => m.supersedes === item.id)
+    // 更正链往后又更正过时，不能越过中间那条恢复
+    const restorable = item.status !== 'active' && next?.status !== 'superseded'
     const delegation =
       item.scope === 'delegation'
         ? delegations.data?.find((d) => d.id === item.scopeRef)
@@ -215,40 +247,24 @@ export function Memories() {
         </form>
       ) : (
         <div className="controls">
+          {item.status === 'active' && (
+            <button
+              type="button"
+              className="quiet btn-sm"
+              onClick={() => setEditing(item.id)}
+            >
+              纠正
+            </button>
+          )}
+          {restorable && (
+            <button type="button" className="quiet btn-sm" onClick={() => void restore(item)}>
+              {item.status === 'superseded' ? '改回这条' : '恢复'}
+            </button>
+          )}
           {item.status !== 'forgotten' && (
-            <>
-              {item.status === 'active' && (
-                <button
-                  type="button"
-                  className="quiet btn-sm"
-                  onClick={() => setEditing(item.id)}
-                >
-                  纠正
-                </button>
-              )}
-              <button
-                type="button"
-                className="quiet btn-sm"
-                onClick={async () => {
-                  const res = await fetch(
-                    '/api/private/memories/' + item.id + '/forget',
-                    {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: '{}',
-                    },
-                  )
-                  setNote(
-                    res.ok
-                      ? '已遗忘，不再用于后续上下文'
-                      : '遗忘失败',
-                  )
-                  await refresh()
-                }}
-              >
-                遗忘
-              </button>
-            </>
+            <button type="button" className="quiet btn-sm" onClick={() => void forget(item)}>
+              遗忘
+            </button>
           )}
           <button
             type="button"
@@ -352,6 +368,25 @@ export function Memories() {
           <summary>历史：{history.length} 条已取代或已遗忘</summary>
           {history.map(memoryCard)}
         </details>
+      )}
+
+      {toast && (
+        <div className="undo-toast" role="status" aria-label="操作提示">
+          <span>{toast.text}</span>
+          {toast.undo && (
+            <button
+              type="button"
+              className="quiet btn-sm"
+              onClick={() => {
+                const id = toast.undo!
+                const text = data.data?.find((m) => m.id === id)?.text ?? ''
+                void restore({ id, text })
+              }}
+            >
+              撤销
+            </button>
+          )}
+        </div>
       )}
 
       <dialog

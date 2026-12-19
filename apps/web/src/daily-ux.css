@@ -640,6 +640,30 @@
   box-sizing: border-box;
 }
 
+/* 设置页底部的操作提示：遗忘后可以撤销，几秒后自动收起 */
+.undo-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  max-width: calc(100vw - 32px);
+  padding: 0.55rem 0.6rem 0.55rem 1rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-md);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+.undo-toast button {
+  flex: none;
+}
+
 /* 后台交付下方的评价：选中的评价用强调色，说明输入框占满一行 */
 .delivery-rating {
   margin-top: 10px;
