@@ -17,6 +17,8 @@ test('图片信息区分单帧估算、无法识别和原件不可用', async ({
       buffer.writeUInt16BE(width, 9)
       const name = `头部-${width}.jpg`
       await picker.setInputFiles({ name, mimeType: 'image/jpeg', buffer })
+      await expect(page.getByRole('region', { name: '本条消息的图片' })).toContainText(name)
+      await page.getByRole('button', { name: '附件', exact: true }).click()
       await expect(tray.getByText(name)).toBeVisible()
       await tray.getByRole('button', { name: '查看图片信息' }).first().click()
       const result = tray.getByRole('status')
@@ -65,6 +67,8 @@ test('图片头按需查看，上传类型不符时说明差异，草稿和对�
       const name = `仅本机-${format}.jpg`
       const mimeType = format === 'png' ? 'image/jpeg' : `image/${format}`
       await tray.getByLabel('选择图片或视频').setInputFiles({ name, mimeType, buffer })
+      await expect(page.getByRole('region', { name: '本条消息的图片' })).toContainText(name)
+      await page.getByRole('button', { name: '附件', exact: true }).click()
       await expect(tray.getByText(name)).toBeVisible()
       const [file] = await (await page.request.get(api)).json()
       const endpoint = `${api}/${file.id}/image-header`

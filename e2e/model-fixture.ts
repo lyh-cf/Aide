@@ -6,6 +6,7 @@ export async function scriptedServer(
 ) {
   const requests: string[] = []
   const server = createServer(async (req, res) => {
+    req.setEncoding('utf8')
     let raw = ''
     for await (const part of req) raw += part
     const input = JSON.parse(raw)

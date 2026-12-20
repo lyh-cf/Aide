@@ -38,7 +38,7 @@ function seed(home, mode) {
         add.run(randomUUID(), '合成提案', '', 'done', 1, 'proposal', Date.now())
       }
     }).immediate()
-    if (mode === 'upgrade') db.exec('DROP INDEX turns_topic_window; DROP INDEX turns_topic_time; PRAGMA user_version=41;')
+    if (mode === 'upgrade') db.exec('ALTER TABLE turns DROP COLUMN image; DROP INDEX turns_topic_window; DROP INDEX turns_topic_time; PRAGMA user_version=41;')
     return target
   } finally {
     db.close()
@@ -53,7 +53,7 @@ async function measure(home, mode, id) {
       const db = openDatabase(home)
       try {
         times.push(performance.now() - start)
-        assert.equal(db.pragma('user_version', { simple: true }), 42)
+        assert.equal(db.pragma('user_version', { simple: true }), 43)
         assert.equal(db.prepare("SELECT COUNT(*) FROM turns WHERE kind='chat' OR kind='task'").pluck().get(), size)
       } finally {
         db.close()

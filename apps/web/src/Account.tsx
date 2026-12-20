@@ -384,6 +384,8 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
             origin={origin}
             profile={profile}
             modelConnected={Boolean(modelSummary.data?.model)}
+            modelName={modelSummary.data?.model ?? undefined}
+            modelBase={modelSummary.data?.base}
             onOpenSettings={(target) => switchView('设置', target)}
             onOpenDelegations={() => switchView('我的委托')}
             draft={draft}

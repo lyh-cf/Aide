@@ -378,6 +378,73 @@
   font-size: 0.84rem;
 }
 
+.workspace-shell .chat-composer:has(.attachment-tray) { max-height: 60dvh; }
+.attachment-library {
+  max-height: min(16rem, 24dvh);
+  overflow-y: auto;
+  min-width: 0;
+}
+.attachment-row {
+  border-top: 1px solid var(--border);
+  padding-block: .55rem;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem .7rem;
+}
+.attachment-name { min-width: 0; flex: 1 1 11rem; display: grid; gap: .15rem; }
+.attachment-name strong, .attached-title strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: .88rem;
+}
+.attachment-row small, .attached-body small { font-size: .76rem; color: var(--text-muted); overflow-wrap: anywhere; }
+.attachment-actions, .attached-modes, .attached-title {
+  display: flex;
+  align-items: center;
+  gap: .2rem;
+  flex-wrap: wrap;
+}
+.attachment-actions button, .attachment-actions a, .attached-modes button {
+  padding: .32rem .45rem;
+  min-height: 30px;
+  font-size: .8rem;
+}
+.attachment-actions a { color: var(--quiet-fg); text-decoration: none; }
+.attachment-actions a:hover { text-decoration: underline; }
+.attached-image {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .4rem .75rem;
+  border: 1px solid var(--border);
+  border-radius: .85rem;
+  background: var(--surface-subtle);
+  padding: .45rem .65rem;
+  min-width: 0;
+}
+.attached-image img {
+  width: clamp(3rem, 14vw, 5.5rem);
+  height: 4rem;
+  object-fit: contain;
+  border-radius: .45rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.attached-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .1rem;
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+.attached-title { justify-content: space-between; flex-wrap: nowrap; }
+.attached-title strong { min-width: 0; }
+.attached-title button { flex: none; padding: 0; min-width: 28px; min-height: 28px; font-size: 1.15rem; }
+.attached-modes select { width: auto; min-height: 30px; font-size: .8rem; padding: .15rem .35rem; }
+.attached-text { flex-basis: 100%; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; max-height: 8rem; overflow: auto; }
+
 .workspace-shell .composer-bar {
   flex: none;
   display: flex;

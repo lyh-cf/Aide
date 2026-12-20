@@ -52,6 +52,49 @@ test('每块写完再读下一块，上传期间不发布半份文件，原件�
   expect(readdirSync(join(home, 'attachments'))).toEqual([])
 }))
 
+test('同名同内容复用已校验的原件，同名异内容和已损坏文件不合并', () => isolated(async (store, home) => {
+  const photo = { name: '样本.png', type: 'image/png' as const, bytes: 8 }
+  const first = await store.save(photo, chunks(), valid)
+  if (typeof first === 'string') throw Error(first)
+  expect(await store.save(photo, chunks(), valid)).toEqual(first)
+  expect(store.list()).toHaveLength(1)
+  expect(readdirSync(home).filter((name) => name.endsWith('.part'))).toEqual([])
+  expect(readdirSync(join(home, 'attachments'))).toEqual([first.id])
+  async function* different() { yield Buffer.from('87654321') }
+  expect(await store.save(photo, different(), valid)).not.toEqual(first)
+  writeFileSync(join(home, 'attachments', first.id), '00000000')
+  expect(await store.save(photo, chunks(), valid)).not.toEqual(first)
+  expect(store.list()).toHaveLength(3)
+}))
+
+test('升级版本 42 后旧消息无图片，图片编号与发送方式随备份恢复', () => isolated(async (store, home, db) => {
+  const oldId = crypto.randomUUID()
+  db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'已有对话','done')").run(oldId)
+  db.exec('ALTER TABLE turns DROP COLUMN image; PRAGMA user_version=42')
+  const upgraded = openDatabase(home)
+  try {
+    expect(upgraded.pragma('user_version', { simple: true })).toBe(43)
+    expect(upgraded.prepare('SELECT image FROM turns WHERE id=?').pluck().get(oldId)).toBeNull()
+    const file = await store.save({ name: '截图.png', type: 'image/png', bytes: 8 }, chunks(), valid)
+    if (typeof file === 'string') throw Error(file)
+    const image = JSON.stringify({ id: file.id, mode: 'text', model: 'sample', base: 'http://127.0.0.1:1/v1' })
+    const id = crypto.randomUUID()
+    upgraded.prepare("INSERT INTO turns(id,question,state,image) VALUES(?,'这是什么','done',?)").run(id, image)
+    const backup = join(home, 'backup')
+    const restored = join(home, 'restored')
+    createBackup(upgraded, home, backup)
+    expect(restoreBackup(backup, restored).missingAttachments).toEqual([])
+    const copy = openDatabase(restored)
+    try {
+      expect(copy.prepare('SELECT image FROM turns WHERE id=?').pluck().get(id)).toBe(image)
+    } finally {
+      copy.close()
+    }
+  } finally {
+    upgraded.close()
+  }
+}))
+
 test('100 MiB 流每写完 1 MiB 再继续，途中断流不占用下一次的额度', () => isolated(async (store, home) => {
   const chunk = Buffer.alloc(1024 * 1024, 42)
   const large = { ...input, bytes: 100 * chunk.length }

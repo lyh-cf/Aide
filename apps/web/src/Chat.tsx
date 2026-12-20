@@ -18,7 +18,8 @@ import { formatClock, formatDayTime, formatTime } from './time.js'
 import { flash } from './locate.js'
 import { useTimeline, useTimelineSearch } from './useTimeline.js'
 import { materialTextError } from './materialText.js'
-import { Attachments } from './Attachments.js'
+import { Attachments, useUpload } from './Attachments.js'
+import { AttachedImage, type DraftImage } from './AttachedImage.js'
 import { GetToKnow } from './GetToKnow.js'
 import { MemoryReview } from './MemoryReview.js'
 import { AwayBrief } from './AwayBrief.js'
@@ -139,6 +140,7 @@ const STARTER_PROMPTS = [
 
 export function useDraft(signedIn: boolean) {
   const [question, setQuestion] = useState('')
+  const [image, setImage] = useState<DraftImage | null>(null)
   const [id, setId] = useState(() => crypto.randomUUID())
   const [sending, setSending] = useState(false)
   const [temporary, setTemporary] = useState(false)
@@ -147,6 +149,7 @@ export function useDraft(signedIn: boolean) {
   const [temporal, setTemporal] = useState<'then' | 'now' | 'compare'>('now')
   useEffect(() => {
     if (signedIn) return
+    setImage(null)
     setQuestion('')
     setId(crypto.randomUUID())
     setTemporary(false)
@@ -157,6 +160,8 @@ export function useDraft(signedIn: boolean) {
   return {
     question,
     setQuestion,
+    image,
+    setImage,
     id,
     setId,
     sending,
@@ -176,6 +181,8 @@ export function Chat({
   origin,
   profile,
   modelConnected = true,
+  modelName,
+  modelBase,
   onOpenSettings,
   onOpenDelegations,
   draft,
@@ -183,6 +190,8 @@ export function Chat({
   origin: { id: string } | null
   profile?: typeof Profile._output
   modelConnected?: boolean
+  modelName?: string
+  modelBase?: string
   onOpenSettings?: (target?: string) => void
   onOpenDelegations?: () => void
   draft: ReturnType<typeof useDraft>
@@ -190,6 +199,8 @@ export function Chat({
   const {
     question,
     setQuestion,
+    image,
+    setImage,
     id,
     setId,
     sending,
@@ -375,6 +386,17 @@ export function Chat({
     setReferenceKey('')
     setTemporal('now')
   }
+  function attach(next: DraftImage | null) {
+    setImage(next)
+    setId(crypto.randomUUID())
+    setNote('')
+    if (next) {
+      exitHistory()
+      setTray(null)
+      textarea.current?.focus()
+    }
+  }
+  const transfer = useUpload(attach)
   const trimmedQuestion = question.trim()
   const maxQuestionLength = historyMode ? 8000 : 16000
   const overLimit = trimmedQuestion.length > maxQuestionLength
@@ -757,6 +779,10 @@ export function Chat({
                     {t.memoryDisabled && (
                       <small className="turn-tag muted">临时交流</small>
                     )}
+                    {t.image && <button type="button" className="quiet btn-sm" disabled={sending || transfer.busy}
+                      title="把这张图片重新附到输入框" onClick={() => attach({ ...t.image!, name: '对话中的图片' })}>
+                      {t.image.mode === 'text' ? '截图文字' : '图片'} · 再次附上
+                    </button>}
                     {t.created > 0 && (
                       <small className="turn-time">
                         {formatClock(t.created)}
@@ -795,7 +821,7 @@ export function Chat({
                         <AnswerMarkdown text={t.answer} />
                       ) : null}
                       {t.state === 'writing' && (
-                        <small className="writing-pill">正在思考与撰写…</small>
+                        <small className="writing-pill">{t.image && !t.answer ? '正在处理图片并回答…' : '正在思考与撰写…'}</small>
                       )}
                       {t.history && (
                         <HistoryAnswer
@@ -957,6 +983,10 @@ export function Chat({
                           return notifyExpiredSession()
                         if (!response)
                           return setNote('重试失败，请检查连接后重试')
+                        if (response.status === 412) {
+                          await client.invalidateQueries({ queryKey: ['model'] })
+                          return setNote('接收模型已变化，请点「再次附上」确认后重新提问。')
+                        }
                         if (!response.ok) {
                           setNote(
                             response.status === 422
@@ -1008,7 +1038,14 @@ export function Chat({
           }
           onSubmit={async (e) => {
             e.preventDefault()
-            if (sending) return
+            if (sending || transfer.busy || (!trimmedQuestion && !image)) return
+            if (image && tray) {
+              setTray(null)
+              textarea.current?.focus()
+              return
+            }
+            if (image && historyMode) return setNote('历史提问只查已有记录。请先移除图片，或退出历史提问。')
+            if (image && (!modelName || !modelBase)) return setNote('请先在设置中连接模型。')
             if (overLimit)
               return setNote(`消息不能超过 ${maxQuestionLength} 个字符`)
             setNote('')
@@ -1018,7 +1055,8 @@ export function Chat({
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 id,
-                question,
+                question: trimmedQuestion || (image?.mode === 'text' ? '请读出并解释这张图里的文字。' : '请描述这张图片。'),
+                image: image ? { id: image.id, mode: image.mode, model: modelName, base: modelBase } : undefined,
                 memoryDisabled: temporary,
                 ...(historyMode
                   ? {
@@ -1038,6 +1076,10 @@ export function Chat({
             }
             if (response.status === 401) return notifyExpiredSession()
             setId(crypto.randomUUID())
+            if (response.status === 412) {
+              await client.invalidateQueries({ queryKey: ['model'] })
+              return setNote('接收模型已变化，图片未发送。请确认后再发送。')
+            }
             if (!response.ok) {
               setNote(
                 response.status === 422
@@ -1049,6 +1091,8 @@ export function Chat({
               return
             }
             setQuestion('')
+            setImage(null)
+            setTray(null)
             setTemporary(false)
             exitHistory()
             setNote('')
@@ -1082,7 +1126,8 @@ export function Chat({
 
           <div className="composer-scroll-area">
             {tray === 'attachments' && (
-              <Attachments onQuote={(text) => {
+              <Attachments transfer={transfer} selected={image?.id} sending={sending} onImage={attach} onQuote={(text) => {
+                attach(null)
                 setQuestion((prev) => (prev ? prev + '\n' : '') + text)
                 setTray(null)
                 textarea.current?.focus()
@@ -1213,9 +1258,18 @@ export function Chat({
               </section>
             )}
 
+            {image && !tray && <AttachedImage key={image.id} image={image} model={modelName} onChange={attach} disabled={sending || transfer.busy} />}
             <textarea
               ref={textarea}
               aria-label="输入消息"
+              onPaste={(event) => {
+                const file = event.clipboardData.files[0]
+                if (!file?.type.startsWith('image/')) return
+                event.preventDefault()
+                if (sending || transfer.busy) return
+                setTray('attachments')
+                void transfer.upload(file)
+              }}
               value={question}
               disabled={sending}
               rows={1}
@@ -1234,7 +1288,7 @@ export function Chat({
                   !e.nativeEvent.isComposing
                 ) {
                   e.preventDefault()
-                  if (!sending && !writing && trimmedQuestion && !overLimit) {
+                  if (!sending && !writing && (trimmedQuestion || image) && !overLimit) {
                     e.currentTarget.form?.requestSubmit()
                   }
                 }
@@ -1242,6 +1296,7 @@ export function Chat({
               placeholder={
                 historyMode
                   ? '针对所引对象或历史决定提问…'
+                  : image ? (image.mode === 'text' ? '问问截图里的文字，或直接发送…' : '想了解这张图片的什么内容？')
                   : temporary
                     ? '无痕交流：不会记入个人记忆…'
                     : '发消息，或交代一件要在后台完成的事…'
@@ -1273,6 +1328,7 @@ export function Chat({
                 className={
                   'quiet composer-pill' + (tray === 'materials' ? ' active' : '')
                 }
+                disabled={sending || transfer.busy}
                 onClick={() => setTray(tray === 'materials' ? null : 'materials')}
                 title="上传资料"
               >
@@ -1295,7 +1351,12 @@ export function Chat({
                 type="button"
                 className={'quiet composer-pill' + (tray === 'attachments' ? ' active' : '')}
                 aria-expanded={tray === 'attachments'}
-                onClick={() => setTray(tray === 'attachments' ? null : 'attachments')}
+                disabled={sending}
+                onClick={() => {
+                  if (tray === 'attachments') transfer.cancel()
+                  transfer.setError('')
+                  setTray(tray === 'attachments' ? null : 'attachments')
+                }}
               >
                 附件
               </button>
@@ -1398,11 +1459,12 @@ export function Chat({
                 disabled={
                   sending ||
                   !!writing ||
-                  !trimmedQuestion ||
+                  transfer.busy ||
+                  (!trimmedQuestion && !image) ||
                   overLimit
                 }
               >
-                {sending ? '发送中…' : '发送'}
+                {sending ? '发送中…' : image && tray ? '查看附图' : '发送'}
               </button>
             </div>
           </div>

@@ -171,8 +171,16 @@ export const HistoryRebuild = z.object({
   indexed: z.literal(0),
   note: z.string(),
 })
+export const ChatImage = z.object({
+  id: z.uuid(),
+  mode: z.enum(['text', 'vision']),
+  model: ModelConfig.shape.model,
+  base: z.string().min(1).max(2048),
+})
+export const ImageText = z.object({ text: z.string().min(1).max(12000), truncated: z.boolean() })
 export const Ask = z.object({
   id: z.uuid(),
+  image: ChatImage.optional(),
   question: z.string().trim().min(1).max(16000),
   memoryDisabled: z.boolean().optional(),
   history: HistoryQuery.optional(),

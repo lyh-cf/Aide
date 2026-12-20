@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import type { DraftImage } from './AttachedImage.js'
 import { Attachment, AttachmentInput, AttachmentType, ImageHeader, VideoHeader } from '@aide/contracts'
 
 const api = '/api/private/attachments'
@@ -38,25 +39,20 @@ function MediaDetails({ file }: { file: typeof Attachment._output }) {
   )
 }
 
-export function Attachments({ onQuote }: { onQuote: (text: string) => void }) {
+export function useUpload(onImage: (image: DraftImage | null) => void) {
+  const client = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [confirm, setConfirm] = useState('')
-  const [inspecting, setInspecting] = useState('')
   const controller = useRef<AbortController | null>(null)
   useEffect(() => () => controller.current?.abort(), [])
-  const files = useQuery({
-    queryKey: ['attachments'],
-    gcTime: 0,
-    queryFn: async () => Attachment.array().parse(await (await fetch(api)).json()),
-  })
 
   async function upload(file: File) {
+    if (controller.current) return
+    onImage(null)
     const input = AttachmentInput.safeParse({ name: file.name, bytes: file.size, type: file.type })
     if (!input.success) return setError('请选择非空的 JPEG、PNG、WebP、MP4 或 WebM 文件，文件名最多 255 个字符，单件最多 128 MiB。')
     setBusy(true)
     setError('')
-    setConfirm('')
     const abort = new AbortController()
     controller.current = abort
     try {
@@ -69,17 +65,48 @@ export function Attachments({ onQuote }: { onQuote: (text: string) => void }) {
       if (response.status === 413) setError('本机附件最多 200 件、合计 512 MiB。请先清理不需要的附件。')
       else if (response.status === 409) setError('另一个附件正在上传，请稍后重试。')
       else if (!response.ok) setError('上传失败，请重试。')
+      else {
+        const saved = Attachment.parse(await response.json())
+        if (!abort.signal.aborted && saved.type.startsWith('image/')) onImage({ id: saved.id, name: saved.name, mode: 'text' })
+      }
     } catch {
       setError(abort.signal.aborted ? '已停止上传，请核对附件列表。' : '连接中断，请核对附件列表。')
     } finally {
       controller.current = null
       setBusy(false)
-      await files.refetch()
+      await client.invalidateQueries({ queryKey: ['attachments'] })
     }
   }
+  return { busy, error, setError, upload, cancel: () => controller.current?.abort() }
+}
+
+export function Attachments({ transfer, selected, sending, onImage, onQuote }: {
+  transfer: ReturnType<typeof useUpload>
+  sending: boolean
+  selected?: string
+  onImage: (image: DraftImage | null) => void
+  onQuote: (text: string) => void
+}) {
+  const { busy, error, setError, upload, cancel } = transfer
+  const [confirm, setConfirm] = useState('')
+  const [inspecting, setInspecting] = useState('')
+  const [showCopies, setShowCopies] = useState(false)
+  const files = useQuery({
+    queryKey: ['attachments'],
+    gcTime: 0,
+    queryFn: async () => Attachment.array().parse(await (await fetch(api)).json()),
+  })
+
+  const originals = new Map<string, typeof Attachment._output>()
+  for (const file of files.data ?? []) {
+    const key = `${file.digest}/${file.type}/${file.name}`
+    if (!originals.has(key) || file.id === selected) originals.set(key, file)
+  }
+  const copies = (files.data?.length ?? 0) - originals.size
 
   async function remove(id: string) {
     setConfirm('')
+    if (selected === id) onImage(null)
     const response = await fetch(`${api}/${id}/delete`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
     }).catch(() => null)
@@ -88,15 +115,15 @@ export function Attachments({ onQuote }: { onQuote: (text: string) => void }) {
   }
 
   return (
-    <section className="composer-tray" aria-label="本机附件">
+    <section className="composer-tray attachment-tray" aria-label="本机附件">
       <div className="composer-tray-head">
         <strong>本机附件</strong>
         {busy ? (
-          <button type="button" className="quiet btn-sm" onClick={() => controller.current?.abort()}>停止上传</button>
+          <button type="button" className="quiet btn-sm" onClick={cancel}>停止上传</button>
         ) : (
           <label className="quiet btn-sm file-import-btn">
             选择图片或视频
-            <input type="file" hidden accept={AttachmentType.options.join(',')} onChange={(event) => {
+            <input type="file" hidden disabled={sending} accept={AttachmentType.options.join(',')} onChange={(event) => {
               const file = event.target.files?.[0]
               event.target.value = ''
               if (file) void upload(file)
@@ -104,13 +131,20 @@ export function Attachments({ onQuote }: { onQuote: (text: string) => void }) {
           </label>
         )}
       </div>
-      <small>选中即保存到服务主机，单件最多 128 MiB。引用只填入编号、类型和大小，模型看不到原件。</small>
+      <small>图片自动附到下一条消息，可预览文字。看图限 12 MiB，文件保存限 128 MiB。视频仅存本机。</small>
       {busy && <span role="status">正在上传…</span>}
       {(error || files.isError) && <span role="alert" className="inline-feedback error">{error || '附件列表加载失败'}</span>}
-      {files.data?.map((file) => (
-        <div className="controls" key={file.id}>
-          <strong style={{ overflowWrap: 'anywhere' }}>{file.name}</strong>
-          <small>{file.bytes < 1048576 ? `${file.bytes.toLocaleString()} 字节` : `${(file.bytes / 1048576).toFixed(2)} MiB`} · {file.id.slice(0, 8)}</small>
+      {copies > 0 && <button type="button" className="ghost btn-sm" onClick={() => setShowCopies(!showCopies)}>
+        {showCopies ? '收起重复附件' : `显示另外 ${copies} 份重复附件`}
+      </button>}
+      <div className="attachment-library">
+      {(showCopies ? files.data ?? [] : [...originals.values()]).map((file) => (
+        <div className="attachment-row" key={file.id}>
+          <div className="attachment-name">
+            <strong title={file.name}>{file.name}</strong>
+            <small>{formats[file.type]} · {file.bytes < 1048576 ? `${file.bytes.toLocaleString()} 字节` : `${(file.bytes / 1048576).toFixed(2)} MiB`}</small>
+          </div>
+          <div className="attachment-actions">
           {confirm === file.id ? (
             <>
               <span>只删除主机原件，已发送的引用和已有备份会保留。</span>
@@ -119,20 +153,26 @@ export function Attachments({ onQuote }: { onQuote: (text: string) => void }) {
             </>
           ) : (
             <>
-              <button type="button" className="quiet btn-sm" aria-expanded={inspecting === file.id}
+              {file.type.startsWith('image/') && <button type="button" className="btn-sm" disabled={busy || sending}
+                onClick={() => onImage({ id: file.id, name: file.name, mode: 'text' })}>
+                {selected === file.id ? '已附上' : '附到消息'}
+              </button>}
+              <button type="button" className="ghost btn-sm" aria-expanded={inspecting === file.id}
                 onClick={() => setInspecting(inspecting === file.id ? '' : file.id)}>
                 {inspecting === file.id ? '收起' : '查看'}{file.type.startsWith('video/') ? '视频' : '图片'}信息
               </button>
-              <button type="button" className="quiet btn-sm" onClick={() => onQuote(
+              <button type="button" className="ghost btn-sm" disabled={busy || sending} title="仅引用编号、上传类型与大小，不发图片内容" onClick={() => onQuote(
                 `【本机附件 ${file.id}，${file.type}，${file.bytes} 字节。仅提供文件信息，未提供原件内容。】`,
-              )}>引用信息</button>
+              )}>只引用信息</button>
               <a href={`${api}/${file.id}`} download>下载原件</a>
-              <button type="button" className="quiet btn-sm" onClick={() => { setInspecting(''); setConfirm(file.id) }}>删除原件</button>
-              {inspecting === file.id && <MediaDetails file={file} />}
+              <button type="button" className="ghost btn-sm" onClick={() => { setInspecting(''); setConfirm(file.id) }}>删除原件</button>
             </>
           )}
+          </div>
+          {inspecting === file.id && <MediaDetails file={file} />}
         </div>
       ))}
+      </div>
     </section>
   )
 }

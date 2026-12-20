@@ -2,7 +2,7 @@ import { stream } from 'hono/streaming'
 import type { HttpBindings } from '@hono/node-server'
 import { Hono } from 'hono'
 import { getCookie } from 'hono/cookie'
-import { AttachmentInput } from '@aide/contracts'
+import { AttachmentInput, ImageText } from '@aide/contracts'
 import type { AttachmentService } from '../modules/attachments/index.js'
 
 export function attachmentRoutes(store: AttachmentService, valid: (token: string) => boolean) {
@@ -40,6 +40,20 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
       return c.json(header)
     })
   }
+  api.get('/:id/thumbnail', async (c) => {
+    const picture = await store.picture(c.req.param('id'), 'thumbnail', c.req.raw.signal)
+    if (!valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
+    if (typeof picture === 'string' || picture.mode !== 'vision') return c.body(null, 404)
+    c.header('Content-Type', 'image/jpeg')
+    c.header('X-Content-Type-Options', 'nosniff')
+    return c.body(new Uint8Array(Buffer.from(picture.jpeg, 'base64')))
+  })
+  api.post('/:id/text', async (c) => {
+    const picture = await store.picture(c.req.param('id'), 'text', c.req.raw.signal)
+    if (!valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
+    if (typeof picture === 'string') return c.json({ message: picture }, 422)
+    return c.json(ImageText.parse(picture))
+  })
   api.get('/:id', async (c) => {
     const item = await store.download(c.req.param('id'))
     if (!item) return c.body(null, 404)

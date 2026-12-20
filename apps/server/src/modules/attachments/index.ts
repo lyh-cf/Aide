@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { Attachment, type AttachmentInput } from '@aide/contracts'
 import { readImageHeader } from './image-header.js'
 import { readVideoHeader } from './video-header.js'
+import { prepareImage, type Picture } from './image-input.js'
+export type { Picture } from './image-input.js'
 
 const capacity = 512 * 1024 * 1024
 const localUploads = new Set<string>()
@@ -96,6 +98,16 @@ export function openAttachments(db: Database.Database, home: string) {
       }
       if (!valid()) return 'expired'
       const file = { ...input, id, digest: hash.digest('hex'), created: Date.now() }
+      const existing = db.prepare('SELECT * FROM attachments WHERE name=? AND type=? AND digest=? ORDER BY rowid DESC LIMIT 1')
+        .get(file.name, file.type, file.digest)
+      if (existing) {
+        const prior = Attachment.parse(existing)
+        const verified = await download(prior.id)
+        if (verified) {
+          verified.stream.destroy()
+          return valid() ? prior : 'expired'
+        }
+      }
       renameSync(temp, path)
       pending = path
       db.transaction(() => {
@@ -130,6 +142,31 @@ export function openAttachments(db: Database.Database, home: string) {
     return find(id) ? header : null
   }
 
+  const processing = new Map<string, Promise<void>>()
+  const waiting = new Set<string>()
+  async function picture(id: string, mode: Picture['mode'] | 'thumbnail', signal: AbortSignal) {
+    const slot = mode === 'thumbnail' ? 'thumbnail' : 'content'
+    const previous = processing.get(slot)
+    if (previous) {
+      if (waiting.has(slot)) return '正在处理其他图片，请稍后重试。'
+      waiting.add(slot)
+      await previous
+      waiting.delete(slot)
+    }
+    const file = find(id)
+    if (!file?.type.startsWith('image/')) return '图片已删除或不可用，请重新选择。'
+    if (signal.aborted) return '已停止处理图片。'
+    const task = mediaHeader(id, 'image', (handle) => prepareImage(handle, file, mode, signal))
+    processing.set(slot, task.then(() => {}, () => {}))
+    try {
+      return (await task) ?? '图片已删除或不可用，请重新选择。'
+    } catch {
+      return '图片读取失败，请重新选择或重试。'
+    } finally {
+      processing.delete(slot)
+    }
+  }
+
   async function download(id: string) {
     const file = find(id)
     if (!file) return null
@@ -160,7 +197,7 @@ export function openAttachments(db: Database.Database, home: string) {
   }
 
   return {
-    list, save, download, remove,
+    list, save, download, remove, picture,
     imageHeader: (id: string) => mediaHeader(id, 'image', readImageHeader),
     videoHeader: (id: string) => mediaHeader(id, 'video', readVideoHeader),
   }

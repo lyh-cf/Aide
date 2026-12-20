@@ -564,7 +564,12 @@ export function openDatabase(home: string): Database.Database {
       CREATE INDEX turns_topic_window ON turns(topic) WHERE kind IN ('chat','task') AND state!='writing';
       PRAGMA user_version=42;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 42)
+    if (db.pragma('user_version', { simple: true }) === 42)
+      db.exec(`
+      ALTER TABLE turns ADD COLUMN image TEXT;
+      PRAGMA user_version=43;
+    `)
+    if (db.pragma('user_version', { simple: true }) !== 43)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

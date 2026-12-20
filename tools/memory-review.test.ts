@@ -187,7 +187,7 @@ test('升级版本 39 只从活跃记忆迁移期限，旧归档的截止时间�
     const active = memory.consider({ ...base, text: '短期', quote: '短期', validUntil: until }).memory!
     const archived = memory.consider({ ...base, text: '已归档', quote: '已归档' }).memory!
     memory.forget(archived.id)
-    db.exec('DROP INDEX turns_topic_window; DROP INDEX turns_topic_time; DROP INDEX observation_live; ALTER TABLE memories DROP COLUMN expiresAt; PRAGMA user_version=39;')
+    db.exec('ALTER TABLE turns DROP COLUMN image; DROP INDEX turns_topic_window; DROP INDEX turns_topic_time; DROP INDEX observation_live; ALTER TABLE memories DROP COLUMN expiresAt; PRAGMA user_version=39;')
     db.close()
     db = openDatabase(home)
     const migrated = openMemory(db)

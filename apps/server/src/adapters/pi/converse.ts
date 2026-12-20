@@ -106,6 +106,7 @@ export type ConverseTask = {
   system: string
   history: { role: 'user' | 'assistant'; content: string }[]
   prompt: string
+  jpeg?: string
   tools: ConverseTool[]
   config: { model: string; key: string; base: string }
   signal: AbortSignal
@@ -177,7 +178,7 @@ export async function converse(task: ConverseTask) {
     id: task.config.model,
     name: task.config.model,
     reasoning: false,
-    input: ['text'],
+    input: task.jpeg ? ['text', 'image'] : ['text'],
     contextWindow: CONTEXT_WINDOW,
     maxTokens: MAX_OUTPUT_TOKENS,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -221,7 +222,13 @@ export async function converse(task: ConverseTask) {
   const traced = traceEvents(task.trace)
   try {
     await runAgentLoop(
-      [{ role: 'user', timestamp: Date.now(), content: task.prompt }],
+      [{
+        role: 'user', timestamp: Date.now(),
+        content: task.jpeg ? [
+          { type: 'text', text: task.prompt },
+          { type: 'image', mimeType: 'image/jpeg', data: task.jpeg },
+        ] : task.prompt,
+      }],
       {
         messages: [{ role: 'system', content: task.system, timestamp: 0 }, ...history],
         tools: tools.map((tool) => ({

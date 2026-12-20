@@ -168,7 +168,8 @@ const tracking = openTracking(db, {
   configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
 })
 app.route('/api/private/materials', materialRoutes(materials))
-app.route('/api/private/attachments', attachmentRoutes(openAttachments(db, home), account.valid))
+const attachments = openAttachments(db, home)
+app.route('/api/private/attachments', attachmentRoutes(attachments, account.valid))
 app.route('/api/private/memories', memoryRoutes(memory))
 app.route('/api/private/history', historyRoutes(history))
 app.route('/api/private/schedules', scheduleRoutes(scheduler))
@@ -194,6 +195,7 @@ const chat = openChat(
   () => account.profile(),
   {
     search,
+    picture: attachments.picture,
     fetchPage: (url, signal) => fetchPublicPage(url, { signal }),
     control: (delegation, action) => research.control(delegation, action),
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
