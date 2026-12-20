@@ -13,6 +13,7 @@ import { converse, describeModelFailure, TOOL_RESULT_BUDGET, type ConverseTool }
 import type { Observer, RunTrace } from '../../adapters/langfuse/index.js'
 import { htmlToText } from './page.js'
 import { memoryContext } from './memory-context.js'
+import { recentContext } from './recent-context.js'
 import { nextRunFor } from '../scheduler/index.js'
 
 type ActivityItem = {
@@ -144,18 +145,6 @@ const controlLabels: Record<string, string> = {
 }
 
 const PAGE_CHARS = 8000
-
-/** 历史消息前标注的时间，例如“2026/12/17 12:49”，按 Asia/Shanghai 显示。 */
-const clock = (ms: number) =>
-  new Date(ms).toLocaleString('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
 
 /** 对话要尽快答复；后台委托无人等待，允许更多检索轮数与更长时间。 */
 const LIMITS = {
@@ -1149,44 +1138,15 @@ export function openChat(
     return tools
   }
 
+  const recent = db.transaction((topic: number, id: string) => recentContext(db, topic, id))
+
   async function produce(input: typeof Ask._output) {
     const current = db.prepare('SELECT topic,memoryDisabled FROM turns WHERE id=?').get(input.id) as
       | { topic: number; memoryDisabled: number }
       | undefined
     if (!current) return
     const temporary = Boolean(current.memoryDisabled)
-    const messages = db
-      .prepare(`SELECT id,question,answer,kind,topic,created,state,stopped,suggestions FROM turns
-        WHERE topic=? AND rowid < (SELECT rowid FROM turns WHERE id=?)
-          AND kind IN ('chat','task') AND state!='writing'
-          AND (history IS NULL OR (json_valid(history) AND json_extract(history,'$.request') IS NULL))
-        ORDER BY rowid DESC LIMIT 20`)
-      .all(current.topic, input.id)
-      .reverse()
-      .map(parseTurn)
-      .flatMap((t) => [
-        {
-          role: 'user' as const,
-          // 标出每轮的时间与后台交付，模型才能分清哪些编号是很久以前提的、哪条不是用户发来的
-          content:
-            t.kind === 'task'
-              ? `（${clock(t.created)}，后台委托到点执行，这不是用户发来的消息）${t.question}`
-              : `（${clock(t.created)}）${t.question}`,
-        },
-        {
-          role: 'assistant' as const,
-          content:
-            t.state === 'done'
-              ? t.answer +
-                t.suggestions
-                  .filter((s) => s.state === 'pending')
-                  .map((s) => `\n（回答下方有一条待用户确认的记忆建议：「${s.text}」；由用户自己点选，回答里不要再提这条建议）`)
-                  .join('')
-              : t.answer.trim()
-                ? `${t.answer.trim()}\n（${t.stopped ? '这次回答被用户停止，以上是停止前写出的部分' : '这次回答没有完成，以上是中断前写出的部分'}）`
-                : '（这次回答没有完成）',
-        },
-      ])
+    const messages = recent(current.topic, input.id)
     const stop = new AbortController()
     answering.set(input.id, stop)
     const trace = options.observer?.start({

@@ -24,6 +24,7 @@ type Request = { tools: string[]; messages: { role: string; content: unknown }[]
 async function fixture(script: (question: string) => Step[]) {
   const requests: Request[] = []
   const server = createServer(async (req, res) => {
+    req.setEncoding('utf8')
     let raw = ''
     for await (const part of req) raw += part
     const input = JSON.parse(raw)
@@ -104,6 +105,147 @@ test('发给模型的历史标出每轮时间与后台交付，系统提示要�
     ])
   } finally {
     app.close()
+  }
+})
+
+test('多轮长回答保留约束、待确认建议、后台来源和中断状态，历史工具能找回省略段', async () => {
+  const app = await fixture(() => [
+    { tool: 'search_history', args: { query: '松塔验收编号' } },
+    { answer: (results) => results[0]! },
+  ])
+  try {
+    const insert = app.db.prepare(`INSERT INTO turns(id,question,answer,state,kind,created,suggestions,stopped)
+      VALUES(?,?,?,?,?,?,?,?)`)
+    const pending = JSON.stringify([{ text: '用户偏好短文', quote: '短文', state: 'pending', memory: null }])
+    const source = randomUUID()
+    for (let i = 0; i < 20; i++) {
+      const body = i === 19 ? '最新回答必须完整保留' : `开头${i} ` + '🌊'.repeat(6000) +
+        (i === 0 ? '松塔验收编号 QP740' : '') + '丙'.repeat(12000) + ` 结束${i}`
+      insert.run(i === 0 ? source : randomUUID(), `约束${i}只给草稿`, body, i === 1 ? 'interrupted' : 'done',
+        i === 2 ? 'task' : 'chat', Date.now(), i === 0 ? pending : '[]', i === 1 ? 1 : 0)
+    }
+    const result = await app.say('请核实早期的松塔验收编号')
+    const recent = app.requests[0]!.messages.slice(1, -1)
+    expect(recent).toHaveLength(40)
+    expect(recent.reduce((sum, m) => sum + String(m.content).length, 0)).toBeLessThanOrEqual(96000)
+    for (let i = 0; i < 20; i++) {
+      expect(recent[i * 2]!.content).toContain(`约束${i}只给草稿`)
+      const text = String(recent[i * 2 + 1]!.content)
+      expect(text.includes('�')).toBe(false)
+      if (i === 19) expect(text).toBe('最新回答必须完整保留')
+      else expect(text.startsWith(`开头${i} `) && text.includes(` 结束${i}`)).toBe(true)
+    }
+    expect(recent[1]!.content).toContain('待用户确认的记忆建议：「用户偏好短文」')
+    expect(recent[3]!.content).toContain('这次回答被用户停止')
+    expect(recent[4]!.content).toContain('后台委托到点执行')
+    expect(JSON.stringify(recent).includes('QP740')).toBe(false)
+    expect(result.answer).toContain('QP740')
+    expect(result.history?.evidence[0]?.objectId).toBe(source)
+    expect(app.requests[1]!.messages.slice(1, 41)).toEqual(recent)
+  } finally {
+    app.close()
+  }
+})
+
+test('历史恰好装满时逐字保留，超一字符保留两端和中间省略提示', async () => {
+  const app = await fixture(() => [])
+  try {
+    const at = Date.UTC(2026, 0, 2, 1)
+    const prefix = '（2026/01/02 09:00）原约束'
+    const answer = '开头\0' + '界'.repeat(96000 - prefix.length - 5) + '结尾'
+    const original = randomUUID()
+    const target = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,answer,state,created) VALUES(?,'原约束',?,'done',?)").run(original, answer, at)
+    app.db.prepare("INSERT INTO turns(id,question,state,created) VALUES(?,'重试','interrupted',?)").run(target, at)
+    for (const extra of ['', '甲']) {
+      app.db.prepare('UPDATE turns SET answer=? WHERE id=?').run(answer + extra, original)
+      app.db.prepare("UPDATE turns SET state='interrupted' WHERE id=?").run(target)
+      expect(app.chat.retry(target)).toBe(202)
+      await expect.poll(() => app.chat.get(target)?.state).toBe('done')
+      const [user, assistant, current] = app.requests.at(-1)!.messages.slice(1)
+      expect(user?.content).toBe(prefix)
+      expect(current?.content).toBe('重试')
+      const body = String(assistant?.content)
+      expect(body.length + prefix.length).toBe(96000)
+      if (!extra) expect(body === answer).toBe(true)
+      else expect(body.startsWith('开头\0') && body.includes('中段已省略') && body.endsWith('结尾甲')).toBe(true)
+    }
+  } finally {
+    app.close()
+  }
+})
+
+test('长中断回答沿用去空白和未完成标记，无痕重试不读取后文和本地历史', async () => {
+  const app = await fixture(() => [])
+  try {
+    const add = app.db.prepare(`INSERT INTO turns(id,question,answer,state,created,history,memoryDisabled) VALUES(?,?,?,?,?,?,?)`)
+    const partial = '片段'.repeat(1200)
+    add.run(randomUUID(), '前文', `  ${partial}  `, 'interrupted', 1, null, 0)
+    add.run(randomUUID(), '本地回查', '仅本地', 'done', 2, JSON.stringify({ request: { auto: true } }), 0)
+    const target = randomUUID()
+    add.run(target, '重试问题', '', 'interrupted', 3, null, 1)
+    add.run(randomUUID(), '之后', '未来'.repeat(60000), 'done', 4, null, 0)
+    expect(app.chat.retry(target)).toBe(202)
+    await expect.poll(() => app.chat.get(target)?.state).toBe('done')
+    const request = app.requests.at(-1)!
+    expect(request.tools).not.toContain('search_history')
+    expect(request.messages.slice(1).map((m) => m.content)).toEqual([
+      expect.stringMatching(/前文$/), `${partial}\n（这次回答没有完成，以上是中断前写出的部分）`, '重试问题',
+    ])
+  } finally {
+    app.close()
+  }
+})
+
+test('超长混合文字在无痕重试中保留完整首尾字符，不带入未来和本地查阅', async () => {
+  const app = await fixture(() => [])
+  try {
+    const add = app.db.prepare(`INSERT INTO turns(id,question,answer,state,created,history,memoryDisabled) VALUES(?,?,?,?,?,?,?)`)
+    const original = '开始🚲' + '甲🌊乙'.repeat(80000) + '🌳结束'
+    add.run(randomUUID(), '首个约束', original, 'done', 1, null, 0)
+    add.run(randomUUID(), '本地回查', '仅本地内容', 'done', 2, JSON.stringify({ request: { auto: true } }), 0)
+    const target = randomUUID()
+    add.run(target, '重试问题', '', 'interrupted', 3, null, 1)
+    add.run(randomUUID(), '之后', '未来回答', 'done', 4, null, 0)
+    expect(app.chat.retry(target)).toBe(202)
+    await expect.poll(() => app.chat.get(target)?.state).toBe('done')
+    const request = app.requests.at(-1)!
+    expect(request.tools).not.toContain('search_history')
+    const recent = request.messages.slice(1)
+    expect(recent).toHaveLength(3)
+    const answer = String(recent[1]!.content)
+    const parts = answer.split(/\n（回答中段已省略[^）]+）\n/)
+    expect(parts).toHaveLength(2)
+    expect(parts.every((s) => s.length > 47000 && !s.includes('�'))).toBe(true)
+    expect(original.startsWith(parts[0]!) && original.endsWith(parts[1]!)).toBe(true)
+    expect(String(recent[0]!.content).length + answer.length).toBeLessThanOrEqual(96000)
+    expect(recent[2]!.content).toBe('重试问题')
+  } finally {
+    app.close()
+  }
+})
+
+test('历史问题过长时优先保留完整约束，必须移除时从最早整轮移除', async () => {
+  for (const width of [4400, 16000]) {
+    const app = await fixture(() => [])
+    try {
+      const add = app.db.prepare("INSERT INTO turns(id,question,answer,state,created) VALUES(?,?,?,'done',?)")
+      const questions = Array.from({ length: 20 }, (_, i) => `要求${i}|`.padEnd(width, '甲'))
+      for (const question of questions) add.run(randomUUID(), question, '🌊'.repeat(1500), Date.now())
+      await app.say('沿用最近的约束')
+      const recent = app.requests[0]!.messages.slice(1, -1)
+      const count = width === 4400 ? 20 : 5
+      expect(recent).toHaveLength(count * 2)
+      expect(recent.reduce((sum, m) => sum + String(m.content).length, 0)).toBeLessThanOrEqual(96000)
+      expect(JSON.stringify(recent).includes('更早的问答已省略')).toBe(count < 20)
+      expect(JSON.stringify(recent).includes('�')).toBe(false)
+      for (const [i, question] of questions.slice(-count).entries()) {
+        expect(String(recent[2 * i]!.content).endsWith(question)).toBe(true)
+        expect(recent[2 * i + 1]!.role).toBe('assistant')
+      }
+    } finally {
+      app.close()
+    }
   }
 })
 

@@ -26,6 +26,7 @@ async function chat(
   const calls: { role: string; content: string }[][] = []
   const rawCalls: { role: string; content: string }[][] = []
   const provider = createServer(async (req, res) => {
+    req.setEncoding('utf8')
     let body = ''
     for await (const part of req) body += part
     const input = JSON.parse(body)
@@ -217,6 +218,37 @@ test('对话页没有「新话题」按钮，第一轮上方写日期与时刻�
     await page.getByLabel('搜索记录').fill('松鼠')
     await page.getByRole('button', { name: '定位消息' }).click()
     await expect(page.locator('article:focus')).toContainText('老话题的松鼠')
+  } finally {
+    await app.close()
+  }
+})
+
+test('超长回答只在后续模型窗口保留首尾，网页仍能定位中间原文', async ({ page }) => {
+  const original = '开头依据' + '甲'.repeat(55000) + '中间凭证松塔七号' + '乙'.repeat(55000) + '结尾限制'
+  const app = await chat(page, (res, n) => chunk(res, n === 1 ? original : '已核对近期内容', true))
+  try {
+    const first = '只整理资料，未经确认不要发送'
+    await app.ask(first)
+    await expect(page.getByRole('article').last()).toContainText('结尾限制')
+    const current = '保留原来的限制，再核对一次'
+    await app.ask(current)
+    await expect(page.getByText('已核对近期内容')).toBeVisible()
+    const messages = app.calls[1]!
+    expect(messages).toHaveLength(3)
+    expect(messages[0]!.content).toMatch(/只整理资料，未经确认不要发送$/)
+    expect(messages[0]!.content.length + messages[1]!.content.length).toBeLessThanOrEqual(96000)
+    expect(messages[1]!.content.startsWith('开头依据')).toBe(true)
+    expect(messages[1]!.content.endsWith('结尾限制')).toBe(true)
+    expect(messages[1]!.content).toContain('中段已省略')
+    expect(messages[1]!.content.includes('中间凭证松塔七号')).toBe(false)
+    expect(messages[1]!.content.includes('�')).toBe(false)
+    expect(messages[2]).toEqual({ role: 'user', content: current })
+    await page.reload()
+    await page.getByLabel('搜索记录').fill('中间凭证松塔七号')
+    await page.getByRole('button', { name: '定位消息' }).click()
+    await expect(page.locator('article:focus')).toContainText('中间凭证松塔七号')
+    const timeline = await (await page.request.get(app.address + '/api/private/chat/page')).json()
+    expect(timeline.entries[0].turn.answer === original).toBe(true)
   } finally {
     await app.close()
   }

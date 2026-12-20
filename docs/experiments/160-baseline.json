@@ -1,0 +1,12 @@
+{
+  "commit": "46b520d",
+  "budget": 96000,
+  "perChunk": {
+    "single": 110052,
+    "mixed": 456805
+  },
+  "utf8Stream": {
+    "single": 110048,
+    "mixed": 456795
+  }
+}
