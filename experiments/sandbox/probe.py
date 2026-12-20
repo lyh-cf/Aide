@@ -60,6 +60,11 @@ report = {
     'swap': int(read('memory.swap.max')),
     'pids': int(read('pids.max')),
 }
+if sys.argv[1] == 'stalled':
+    import signal
+    (work / 'pid').write_text(str(os.getpid()))
+    os.kill(os.getpid(), signal.SIGSTOP)
+    sys.exit(1)
 if sys.argv[1] == 'hold':
     print(json.dumps(report), flush=True)
     time.sleep(30)

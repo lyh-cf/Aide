@@ -1,0 +1,346 @@
+{
+  "runId": "9fed356f-bc2b-4a8d-aa27-d807d591c39c",
+  "node": "v22.23.2",
+  "host": "darwin/arm64",
+  "trials": [
+    {
+      "pair": [
+        {
+          "action": "bounded",
+          "signal": "SIGKILL",
+          "stopped": false,
+          "before": "running 0",
+          "observed": "removed",
+          "timing": {
+            "events": [
+              {
+                "action": "start",
+                "atMs": 1797731020839
+              },
+              {
+                "action": "die",
+                "atMs": 1797731022959,
+                "code": "124"
+              },
+              {
+                "action": "destroy",
+                "atMs": 1797731022970
+              }
+            ],
+            "runMs": 2120,
+            "removedMs": 2131
+          },
+          "remaining": 0,
+          "first": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": false
+          },
+          "repeat": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": true
+          }
+        },
+        {
+          "action": "stalled",
+          "signal": "SIGKILL",
+          "stopped": true,
+          "before": "running 0",
+          "observed": "removed",
+          "timing": {
+            "events": [
+              {
+                "action": "start",
+                "atMs": 1797731023622
+              },
+              {
+                "action": "die",
+                "atMs": 1797731025739,
+                "code": "124"
+              },
+              {
+                "action": "destroy",
+                "atMs": 1797731025752
+              }
+            ],
+            "runMs": 2117,
+            "removedMs": 2130
+          },
+          "remaining": 0,
+          "first": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": false
+          },
+          "repeat": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": true
+          }
+        }
+      ],
+      "after": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc"
+    },
+    {
+      "pair": [
+        {
+          "action": "bounded",
+          "signal": "SIGKILL",
+          "stopped": false,
+          "before": "running 0",
+          "observed": "removed",
+          "timing": {
+            "events": [
+              {
+                "action": "start",
+                "atMs": 1797731027233
+              },
+              {
+                "action": "die",
+                "atMs": 1797731029465,
+                "code": "124"
+              },
+              {
+                "action": "destroy",
+                "atMs": 1797731029479
+              }
+            ],
+            "runMs": 2232,
+            "removedMs": 2246
+          },
+          "remaining": 0,
+          "first": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": false
+          },
+          "repeat": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": true
+          }
+        },
+        {
+          "action": "stalled",
+          "signal": "SIGKILL",
+          "stopped": true,
+          "before": "running 0",
+          "observed": "removed",
+          "timing": {
+            "events": [
+              {
+                "action": "start",
+                "atMs": 1797731030133
+              },
+              {
+                "action": "die",
+                "atMs": 1797731032291,
+                "code": "124"
+              },
+              {
+                "action": "destroy",
+                "atMs": 1797731032300
+              }
+            ],
+            "runMs": 2158,
+            "removedMs": 2167
+          },
+          "remaining": 0,
+          "first": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": false
+          },
+          "repeat": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": true
+          }
+        }
+      ],
+      "after": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc"
+    },
+    {
+      "pair": [
+        {
+          "action": "bounded",
+          "signal": "SIGKILL",
+          "stopped": false,
+          "before": "running 0",
+          "observed": "removed",
+          "timing": {
+            "events": [
+              {
+                "action": "start",
+                "atMs": 1797731033615
+              },
+              {
+                "action": "die",
+                "atMs": 1797731035737,
+                "code": "124"
+              },
+              {
+                "action": "destroy",
+                "atMs": 1797731035747
+              }
+            ],
+            "runMs": 2122,
+            "removedMs": 2132
+          },
+          "remaining": 0,
+          "first": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": false
+          },
+          "repeat": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": true
+          }
+        },
+        {
+          "action": "stalled",
+          "signal": "SIGKILL",
+          "stopped": true,
+          "before": "running 0",
+          "observed": "removed",
+          "timing": {
+            "events": [
+              {
+                "action": "start",
+                "atMs": 1797731036313
+              },
+              {
+                "action": "die",
+                "atMs": 1797731038466,
+                "code": "124"
+              },
+              {
+                "action": "destroy",
+                "atMs": 1797731038478
+              }
+            ],
+            "runMs": 2153,
+            "removedMs": 2165
+          },
+          "remaining": 0,
+          "first": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": false
+          },
+          "repeat": {
+            "status": "retired",
+            "removed": 0,
+            "previouslyRetired": true
+          }
+        }
+      ],
+      "after": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc"
+    }
+  ],
+  "controls": [
+    {
+      "action": "running",
+      "signal": "SIGKILL",
+      "before": "running 0",
+      "observed": "running 0",
+      "timing": null,
+      "remaining": 1,
+      "first": {
+        "status": "retired",
+        "removed": 1,
+        "previouslyRetired": false
+      },
+      "repeat": {
+        "status": "retired",
+        "removed": 0,
+        "previouslyRetired": true
+      }
+    },
+    {
+      "action": "auto",
+      "signal": "SIGKILL",
+      "stopped": false,
+      "before": "running 0",
+      "observed": "running 0",
+      "timing": null,
+      "remaining": 1,
+      "first": {
+        "status": "retired",
+        "removed": 1,
+        "previouslyRetired": false
+      },
+      "repeat": {
+        "status": "retired",
+        "removed": 0,
+        "previouslyRetired": true
+      }
+    },
+    {
+      "action": "timer",
+      "signal": "SIGKILL",
+      "stopped": false,
+      "before": "running 0",
+      "observed": "exited 124",
+      "timing": null,
+      "remaining": 1,
+      "first": {
+        "status": "retired",
+        "removed": 1,
+        "previouslyRetired": false
+      },
+      "repeat": {
+        "status": "retired",
+        "removed": 0,
+        "previouslyRetired": true
+      }
+    },
+    {
+      "action": "unstarted",
+      "signal": "SIGKILL",
+      "before": "created 0",
+      "observed": "created 0",
+      "timing": null,
+      "remaining": 1,
+      "first": {
+        "status": "retired",
+        "removed": 1,
+        "previouslyRetired": false
+      },
+      "repeat": {
+        "status": "retired",
+        "removed": 0,
+        "previouslyRetired": true
+      }
+    }
+  ],
+  "normal": {
+    "digest": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
+    "events": [
+      {
+        "action": "start",
+        "atMs": 1797731019170
+      },
+      {
+        "action": "die",
+        "atMs": 1797731019858,
+        "code": "0"
+      },
+      {
+        "action": "destroy",
+        "atMs": 1797731019866
+      }
+    ],
+    "runMs": 688,
+    "removedMs": 696
+  },
+  "engine": {
+    "version": "29.4.3",
+    "platform": "linux/arm64",
+    "image": "python@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111"
+  },
+  "cleaned": true
+}

@@ -1,0 +1,6 @@
+{
+  "signal": "SIGKILL",
+  "afterMs": 3000,
+  "count": 1,
+  "state": "running 0"
+}

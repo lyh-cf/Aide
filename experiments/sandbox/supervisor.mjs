@@ -16,7 +16,8 @@ async function run() {
   const { engine, record, release } = supervise(home)
   try {
     if (action === 'registered') return await waitForCrash(action)
-    const id = engine.create('hold')
+    const policy = { auto: 'auto', timer: 'timer', bounded: 'bounded', stalled: 'bounded', unstarted: 'bounded' }[action] ?? 'manual'
+    const id = engine.create(action === 'stalled' ? 'stalled' : 'hold', policy)
     if (action === 'created') return await waitForCrash(action)
     record(id)
     if (action === 'deadline') {
@@ -27,9 +28,17 @@ async function run() {
       if (outcome === 'timeout') engine.remove(id, 'hold')
       return { before, outcome, clientExit: await waiting.closed, remaining: engine.owned().length }
     }
-    assert.equal(action, 'running')
+    if (action === 'unstarted') return await waitForCrash(action)
+    assert.ok(['running', 'auto', 'timer', 'bounded', 'stalled'].includes(action))
     engine.start(id)
     assert.equal(engine.state(id), 'running 0')
+    if (policy !== 'manual') {
+      const digest = engine.readResult(id)
+      const stopped = action === 'stalled' && engine.stopped(id)
+      process.send({ stage: action, digest, stopped })
+      await once(process, 'message', { signal: AbortSignal.timeout(10000) })
+      return
+    }
     await waitForCrash(action)
     engine.remove(id)
   } finally {
