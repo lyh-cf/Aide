@@ -940,9 +940,27 @@ async function driveChatAndHistory(page, meta) {
   await page.screenshot({
     path: join(meta.evidenceDir, 'chat-and-history.png'),
   })
+  const firstId = await firstTurn.getAttribute('id')
+  await page.getByLabel('启用历史提问').check()
+  const relatedQuestion = '架构选型建议的采购金额是多少？'
+  await input.fill(relatedQuestion)
+  await input.press('Enter')
+  const related = page.getByRole('article').filter({ hasText: relatedQuestion })
+  const hint = related.getByText(/相关记录未必包含你问的细节/)
+  await hint.scrollIntoViewIfNeeded()
+  const hintBox = await assertInViewport(hint, viewport, '历史记录的依据提示')
+  const recent = await (await page.request.get(meta.url + '/api/private/chat/page')).json()
+  const history = recent.entries.find((e) => e.turn.question === relatedQuestion)?.turn.history
+  const source = history?.evidence.find((e) => e.objectId === firstId)
+  if (history?.status !== 'related' || source?.decision !== 'rejected' || history.gap !== await hint.innerText())
+    throw Error('自动回查的提示、来源或原决定不匹配')
+  await page.screenshot({ path: join(meta.evidenceDir, 'history-related.png') })
+  await related.getByRole('button', { name: '定位原消息' }).first().click()
+  await page.waitForFunction((id) => document.activeElement?.id === id, firstId)
   const timelineWindow = await checkTimelineWindow(page, meta, viewport)
   return {
     feature: 'chat-and-history',
+    relatedHistory: { status: history.status, decision: source.decision, hint: history.gap, hintBox, located: true },
     timelineWindow,
     coverageBox,
     coverageText,

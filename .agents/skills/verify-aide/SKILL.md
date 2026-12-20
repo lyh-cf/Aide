@@ -69,6 +69,8 @@ npm run build
 
 每行输出一个轮数的 `apiMedianMs`（五次近期页接口耗时中位数）、`apiBytes`（一次近期页响应文本的 UTF-8 字节数）、`apiMB`（按 MiB 换算）、`chatViewMs`（从设置切回对话页到最后一轮进入滚动区视口）、`keyMedianMs`（按键到下一帧后回调的耗时，排序取中间偏上项）和 DOM 节点数。旧版脚本曾用字符串长度表示响应大小，不能直接与字节数比较。
 
+`chat-and-history` 自动回查一条相关记录，核对依据提示、原决定与「定位原消息」焦点。保存 `history-related.png` 与 `relatedHistory` 回执。
+
 `chat-and-history` 在隔离库临时加入 240 轮合成历史，检查初始轮数、展开位置和搜索定位。保留 `timeline-window.png` 和 `timelineWindow` 回执，随后按合成编号清理。`timelineWindow.requests` 核对近期页、早期页、搜索及按编号定位均有请求，未请求全量对话或引用列表。
 
 关键句柄约定：
