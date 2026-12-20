@@ -1442,11 +1442,33 @@ async function driveMaterialsAndMemory(page, meta) {
   const learned = '我平时主要做：做 TypeScript 后端，业余写 Agent'
   const backgroundQuestion = '结合我的背景，推荐一个周末项目'
   await page.getByRole('button', { name: '助手', exact: true }).click()
+  const submitted = []
+  const recordChat = (response) => {
+    if (response.url() === meta.url + '/api/private/chat' && response.request().method() === 'POST')
+      submitted.push(response.status())
+  }
+  page.on('response', recordChat)
   await page.getByLabel('输入消息').fill(backgroundQuestion)
   await page.getByLabel('输入消息').press('Enter')
   const citedTurn = page.getByRole('article').filter({ hasText: backgroundQuestion }).last()
   const cited = citedTurn.getByRole('group', { name: '这一轮的记忆' })
-  await cited.locator('summary').click()
+  try {
+    await cited.locator('summary').click()
+  } catch (error) {
+    const { entries } = await (await page.request.get(meta.url + '/api/private/chat/page')).json()
+    const turn = entries.find(({ turn }) => turn.question === backgroundQuestion)?.turn
+    const diagnostic = {
+      submitted, draftRetained: (await composer.inputValue()) === backgroundQuestion,
+      articles: await citedTurn.count(), state: turn?.state, kind: turn?.kind,
+      citations: turn?.memories.length, expectedReply: turn?.answer.includes('正好用上你的 TypeScript 经验'),
+      writing: entries.filter(({ turn }) => turn.state === 'writing').length,
+    }
+    writeFileSync(join(meta.evidenceDir, 'citation-failure.json'), JSON.stringify(diagnostic, null, 2))
+    await page.screenshot({ path: join(meta.evidenceDir, 'citation-failure.png') })
+    throw error
+  } finally {
+    page.off('response', recordChat)
+  }
   const usedMemory = cited.getByRole('listitem').filter({ hasText: learned })
   await usedMemory.scrollIntoViewIfNeeded()
   await assertInViewport(usedMemory, viewport, 'used memory item')

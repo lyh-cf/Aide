@@ -98,6 +98,8 @@ npm run build
 
 ## Evidence
 
+资料与记忆旅程中，若合成背景问题下的「这一轮的记忆」摘要无法点击，保留 `citation-failure.json` 和 `citation-failure.png`。先检查是否收到发送响应，再核对近期页返回的回答状态、引用条数和页面是否已挂载。失败仍然终止该次验收。
+
 所有证据统一写入 `--evidence-dir`（默认 `/tmp/aide-verify-evidence-<run-id>`），独立于运行临时目录，**必须在 `cleanup` 后完整保留**：
 
 - `<feature>.png`：包含应用顶栏身份与操作结果状态的真实浏览器截图；
