@@ -1,0 +1,264 @@
+{
+  "node": "v22.23.2",
+  "pairs": [
+    {
+      "first": {
+        "python": "3.12.14",
+        "digest": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
+        "scratchInitiallyEmpty": true,
+        "scratchReadBack": true,
+        "uid": 65534,
+        "gid": 65534,
+        "noNewPrivileges": 1,
+        "effectiveCaps": 0,
+        "interfaces": [
+          "erspan0",
+          "gre0",
+          "gretap0",
+          "ip6_vti0",
+          "ip6gre0",
+          "ip6tnl0",
+          "ip_vti0",
+          "lo",
+          "sit0",
+          "tunl0"
+        ],
+        "active": [
+          "lo"
+        ],
+        "externalRoutes": 0,
+        "rootReadOnly": true,
+        "inputReadOnly": true,
+        "neighborVisible": false,
+        "scratchBytes": 1048576,
+        "scratchRestricted": true,
+        "cpu": "50000 100000",
+        "memory": 67108864,
+        "swap": 0,
+        "pids": 16
+      },
+      "second": {
+        "python": "3.12.14",
+        "digest": "1161a1f49bd8bf20c69f54ad0014339cc14f1aac5047362cc5d04cc5346bef06",
+        "scratchInitiallyEmpty": true,
+        "scratchReadBack": true,
+        "uid": 65534,
+        "gid": 65534,
+        "noNewPrivileges": 1,
+        "effectiveCaps": 0,
+        "interfaces": [
+          "erspan0",
+          "gre0",
+          "gretap0",
+          "ip6_vti0",
+          "ip6gre0",
+          "ip6tnl0",
+          "ip_vti0",
+          "lo",
+          "sit0",
+          "tunl0"
+        ],
+        "active": [
+          "lo"
+        ],
+        "externalRoutes": 0,
+        "rootReadOnly": true,
+        "inputReadOnly": true,
+        "neighborVisible": false,
+        "scratchBytes": 1048576,
+        "scratchRestricted": true,
+        "cpu": "50000 100000",
+        "memory": 67108864,
+        "swap": 0,
+        "pids": 16,
+        "full": true,
+        "throttledPeriods": 4
+      },
+      "states": [
+        "running 0",
+        "exited 0"
+      ],
+      "afterPeer": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
+      "cancelled": 137,
+      "remaining": 0
+    },
+    {
+      "first": {
+        "python": "3.12.14",
+        "digest": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
+        "scratchInitiallyEmpty": true,
+        "scratchReadBack": true,
+        "uid": 65534,
+        "gid": 65534,
+        "noNewPrivileges": 1,
+        "effectiveCaps": 0,
+        "interfaces": [
+          "erspan0",
+          "gre0",
+          "gretap0",
+          "ip6_vti0",
+          "ip6gre0",
+          "ip6tnl0",
+          "ip_vti0",
+          "lo",
+          "sit0",
+          "tunl0"
+        ],
+        "active": [
+          "lo"
+        ],
+        "externalRoutes": 0,
+        "rootReadOnly": true,
+        "inputReadOnly": true,
+        "neighborVisible": false,
+        "scratchBytes": 1048576,
+        "scratchRestricted": true,
+        "cpu": "50000 100000",
+        "memory": 67108864,
+        "swap": 0,
+        "pids": 16
+      },
+      "second": {
+        "python": "3.12.14",
+        "digest": "1161a1f49bd8bf20c69f54ad0014339cc14f1aac5047362cc5d04cc5346bef06",
+        "scratchInitiallyEmpty": true,
+        "scratchReadBack": true,
+        "uid": 65534,
+        "gid": 65534,
+        "noNewPrivileges": 1,
+        "effectiveCaps": 0,
+        "interfaces": [
+          "erspan0",
+          "gre0",
+          "gretap0",
+          "ip6_vti0",
+          "ip6gre0",
+          "ip6tnl0",
+          "ip_vti0",
+          "lo",
+          "sit0",
+          "tunl0"
+        ],
+        "active": [
+          "lo"
+        ],
+        "externalRoutes": 0,
+        "rootReadOnly": true,
+        "inputReadOnly": true,
+        "neighborVisible": false,
+        "scratchBytes": 1048576,
+        "scratchRestricted": true,
+        "cpu": "50000 100000",
+        "memory": 67108864,
+        "swap": 0,
+        "pids": 16,
+        "full": true,
+        "throttledPeriods": 4
+      },
+      "states": [
+        "running 0",
+        "exited 0"
+      ],
+      "afterPeer": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
+      "cancelled": 137,
+      "remaining": 0
+    },
+    {
+      "first": {
+        "python": "3.12.14",
+        "digest": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
+        "scratchInitiallyEmpty": true,
+        "scratchReadBack": true,
+        "uid": 65534,
+        "gid": 65534,
+        "noNewPrivileges": 1,
+        "effectiveCaps": 0,
+        "interfaces": [
+          "erspan0",
+          "gre0",
+          "gretap0",
+          "ip6_vti0",
+          "ip6gre0",
+          "ip6tnl0",
+          "ip_vti0",
+          "lo",
+          "sit0",
+          "tunl0"
+        ],
+        "active": [
+          "lo"
+        ],
+        "externalRoutes": 0,
+        "rootReadOnly": true,
+        "inputReadOnly": true,
+        "neighborVisible": false,
+        "scratchBytes": 1048576,
+        "scratchRestricted": true,
+        "cpu": "50000 100000",
+        "memory": 67108864,
+        "swap": 0,
+        "pids": 16
+      },
+      "second": {
+        "python": "3.12.14",
+        "digest": "1161a1f49bd8bf20c69f54ad0014339cc14f1aac5047362cc5d04cc5346bef06",
+        "scratchInitiallyEmpty": true,
+        "scratchReadBack": true,
+        "uid": 65534,
+        "gid": 65534,
+        "noNewPrivileges": 1,
+        "effectiveCaps": 0,
+        "interfaces": [
+          "erspan0",
+          "gre0",
+          "gretap0",
+          "ip6_vti0",
+          "ip6gre0",
+          "ip6tnl0",
+          "ip_vti0",
+          "lo",
+          "sit0",
+          "tunl0"
+        ],
+        "active": [
+          "lo"
+        ],
+        "externalRoutes": 0,
+        "rootReadOnly": true,
+        "inputReadOnly": true,
+        "neighborVisible": false,
+        "scratchBytes": 1048576,
+        "scratchRestricted": true,
+        "cpu": "50000 100000",
+        "memory": 67108864,
+        "swap": 0,
+        "pids": 16,
+        "full": true,
+        "throttledPeriods": 4
+      },
+      "states": [
+        "running 0",
+        "exited 0"
+      ],
+      "afterPeer": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
+      "cancelled": 137,
+      "remaining": 0
+    }
+  ],
+  "control": {
+    "input": 715,
+    "neighbor": true
+  },
+  "runId": "42003e7a-02c9-45d7-bc6d-a9c638c335a3",
+  "host": "darwin/arm64",
+  "engine": {
+    "version": "29.4.3",
+    "platform": "linux/arm64",
+    "image": "python@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111"
+  },
+  "ownership": {
+    "cancelled": 137,
+    "otherState": "created 0"
+  },
+  "removed": true
+}

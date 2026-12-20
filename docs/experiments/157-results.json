@@ -78,6 +78,7 @@
         "running 0",
         "exited 0"
       ],
+      "afterPeer": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
       "cancelled": 137,
       "remaining": 0
     },
@@ -158,6 +159,7 @@
         "running 0",
         "exited 0"
       ],
+      "afterPeer": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
       "cancelled": 137,
       "remaining": 0
     },
@@ -238,6 +240,7 @@
         "running 0",
         "exited 0"
       ],
+      "afterPeer": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
       "cancelled": 137,
       "remaining": 0
     }
@@ -246,6 +249,8 @@
     "input": 715,
     "neighbor": true
   },
+  "runId": "c53d9ee8-ef00-49ad-9131-251b33758239",
+  "host": "darwin/arm64",
   "engine": {
     "version": "29.4.3",
     "platform": "linux/arm64",

@@ -88,8 +88,14 @@ export function localEngine(home) {
   }
 
   return {
-    image, version, platform, create, hold, remove, owned,
+    owner, image, version, platform, create, hold, remove, owned,
     check: (id) => docker('start', '-a', id),
+    readResult(id) {
+      assert.ok(owned().includes(id))
+      return docker('exec', '--user=65534:65534', id, '/usr/local/bin/python3', '-I', '-B', '-S', '-c',
+        `from pathlib import Path
+print(Path('/work/result').read_text())`)
+    },
     state: (id) => docker('inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', id),
   }
 }

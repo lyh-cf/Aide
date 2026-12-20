@@ -8,12 +8,25 @@ type Probe = {
   digest: string
   throttledPeriods?: number
 }
-const report = JSON.parse(readFileSync(new URL('../../docs/experiments/157-results.json', import.meta.url), 'utf8')) as {
+type Report = {
+  runId: string
+  host: string
   control: { input: number; neighbor: boolean }
   ownership: { cancelled: number; otherState: string }
-  pairs: { first: Probe; second: Probe; states: string[]; cancelled: number; remaining: number }[]
+  pairs: { first: Probe; second: Probe; states: string[]; afterPeer: string; cancelled: number; remaining: number }[]
   removed: boolean
 }
+const load = (name: string): Report => JSON.parse(readFileSync(new URL(`../../docs/experiments/157-${name}.json`, import.meta.url), 'utf8'))
+const report = load('results')
+
+test('两个独立批次在同一平台取得一致的隔离结果', () => {
+  const repeat = load('repeat')
+  expect(report.host).toBe('darwin/arm64')
+  expect(report.runId).toBeTruthy()
+  expect(repeat.runId).toBeTruthy()
+  expect(repeat.runId).not.toBe(report.runId)
+  expect({ ...repeat, runId: report.runId }).toEqual(report)
+})
 
 function sample(name: string) {
   const bytes = readFileSync(new URL(`../attachments/${name}`, import.meta.url))
@@ -27,6 +40,7 @@ test('从容器回执核对单件输入、临时工作区、网络状态及进�
   expect(report.pairs).toHaveLength(3)
   for (const pair of report.pairs) {
     expect(pair.first.digest).toBe(first.digest)
+    expect(pair.afterPeer).toBe(first.digest)
     expect(pair.second.digest).toBe(second.digest)
     for (const task of [pair.first, pair.second]) {
       expect(task.interfaces).toContain('lo')

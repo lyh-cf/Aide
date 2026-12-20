@@ -48,13 +48,15 @@ async function pair(engine, hashes) {
   assert.ok(second.full && second.throttledPeriods > 0)
   const states = [engine.state(a), engine.state(b)]
   assert.deepEqual(states, ['running 0', 'exited 0'])
+  const afterPeer = engine.readResult(a)
+  assert.equal(afterPeer, hashes.hold)
   engine.remove(b)
   engine.remove(a)
   const cancelled = await waiting.closed
   assert.equal(cancelled, 137)
   const remaining = engine.owned().length
   assert.equal(remaining, 0)
-  return { first, second, states, cancelled, remaining }
+  return { first, second, states, afterPeer, cancelled, remaining }
 }
 
 async function interrupted(engine, home, hashes) {
@@ -98,6 +100,8 @@ try {
   report.control = control(home)
   assert.deepEqual(report.control, { input: 715, neighbor: true })
   const engine = localEngine(home)
+  report.runId = engine.owner
+  report.host = `${process.platform}/${process.arch}`
   report.engine = { version: engine.version, platform: engine.platform, image: engine.image }
   try {
     report.ownership = await interrupted(engine, home, hashes)
