@@ -22,6 +22,55 @@ async function askHistory(page: Page, question: string) {
   await page.getByRole('button', { name: '发送', exact: true }).click()
 }
 
+test('自动命中的通勤记忆只作为相关记录，缩短查询的模型仍须核对原问题', async ({ page }) => {
+  const mock = await scriptedServer((results) => results.length ? undefined : { name: 'search_history', args: { query: '自行车' } })
+  mock.answer = '脚本已收到候选'
+  const server = await start('0', { AIDE_MODEL_BASE: mock.base })
+  try {
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('test')
+    await page.getByLabel('API 密钥').fill('test-secret')
+    await page.getByText('验证并保存').click()
+    await expect(page.getByText('已验证 · test')).toBeVisible()
+    const text = '我的通勤工具是自行车'
+    const stored = await page.request.post(server.address + '/api/private/memories/consider', {
+      headers: { origin: server.address }, data: { text, quote: text, source: 'user', scope: 'global' },
+    })
+    const memory = (await stored.json()).memory
+    expect(memory.id).toBeTruthy()
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByLabel('启用历史提问').check()
+    await askHistory(page, '我的自行车在哪里买的？')
+    const local = page.getByRole('article').filter({ hasText: '我的自行车在哪里买的？' })
+    await expect(local.getByRole('region', { name: '历史回答' })).toContainText(text)
+    await expect(local).toContainText('相关记录未必包含你问的细节')
+    expect((await local.innerText()).split(text)).toHaveLength(2)
+    await expect(local.getByText('找到 1 条相关记录', { exact: true })).toBeVisible()
+    expect(mock.requests).toHaveLength(0)
+    await askHistory(page, '请查一下我在哪家店买的自行车')
+    await expect(page.getByText(mock.answer, { exact: true })).toBeVisible()
+    expect(mock.requests).toHaveLength(2)
+    const tool = JSON.parse(mock.requests[1]!).messages.find((m: { role: string }) => m.role === 'tool')
+    expect(tool.content).toContain('对照用户原问题')
+    expect(tool.content).toContain('没有直接依据')
+    expect(tool.content).toContain(text)
+    const timeline = await (await page.request.get(server.address + '/api/private/chat')).json()
+    expect(timeline).toHaveLength(2)
+    expect(timeline[0].answer.split(text)).toHaveLength(2)
+    expect(timeline[1].answer).toBe(mock.answer)
+    for (const turn of timeline) {
+      expect(turn.history.status).toBe('related')
+      expect(turn.history.evidence.map((e: { objectId: string }) => e.objectId)).toEqual([memory.id])
+    }
+    await page.reload()
+    await expect(page.getByRole('region', { name: '历史回答' })).toHaveCount(2)
+    await expect(local).toContainText('相关记录未必包含你问的细节')
+  } finally {
+    await server.stop()
+    mock.close()
+  }
+})
+
 test('历史工具只提供允许模型处理的当前资料，个人仍可在本地查旧版', async ({ page }) => {
   const mock = await scriptedServer((results) => results.length ? undefined : { name: 'search_history', args: { query: '松林公告' } })
   mock.answer = '已核对当前范围'

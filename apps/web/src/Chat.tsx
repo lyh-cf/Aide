@@ -783,6 +783,8 @@ export function Chat({
                         ))}
                       {t.state === 'writing' ? (
                         <div className="streaming-text">{t.answer}</div>
+                      ) : t.history?.status === 'related' && t.history.answer ? (
+                        <strong>找到 {t.history.evidence.length} 条相关记录</strong>
                       ) : t.answer ? (
                         <AnswerMarkdown text={t.answer} />
                       ) : null}
@@ -2011,11 +2013,13 @@ function HistoryAnswer({
 }) {
   return (
     <section className="history-answer" aria-label="历史回答">
-      {result.gap && (
+      {result.gap && (result.status === 'related' ? (
+        <small className="muted-hint">{result.gap}</small>
+      ) : (
         <div role="alert" className="inline-feedback warn">
           {result.gap}
         </div>
-      )}
+      ))}
       {result.choices.length > 0 && (
         <div className="controls" role="group" aria-label="选择引用对象">
           {result.choices.map((choice) => (

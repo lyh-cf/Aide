@@ -143,7 +143,7 @@ export const HistoryChoice = z.object({
   detail: z.string(),
 })
 export const HistoryResult = z.object({
-  status: z.enum(['resolved', 'ambiguous', 'unavailable', 'insufficient']),
+  status: z.enum(['resolved', 'related', 'ambiguous', 'unavailable', 'insufficient']),
   answer: z.string(),
   gap: z.string().nullable(),
   temporal: z.enum(['then', 'now', 'compare']),

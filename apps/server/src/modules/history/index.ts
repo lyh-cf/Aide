@@ -50,6 +50,7 @@ type Candidate = {
   delegation: string | null
   label: string
   text: string
+  excerpt?: string
   at: number
   available: boolean
   decision: 'accepted' | 'rejected' | null
@@ -690,6 +691,7 @@ export function openHistory(
         delegation: item.scope === 'delegation' ? item.scopeRef : null,
         label: `个人记忆 · ${scopeNames[item.scope]} · ${formatTime(item.validFrom)}`,
         text: `${item.text}\n${item.quote}`,
+        excerpt: item.text === item.quote ? item.text : undefined,
         at: item.validFrom,
         available: true,
         decision: null,
@@ -756,7 +758,7 @@ export function openHistory(
       version: item.version,
       delegation: item.delegation,
       label: item.label,
-      snippet: truncate(item.text, question, 700),
+      snippet: truncate(item.excerpt ?? item.text, question, 700),
       at: item.at,
       available: item.available,
       decision: item.decision,
@@ -874,18 +876,14 @@ export function openHistory(
       })
     }
     const top = hits[0]!
-    const decisionText =
-      top.decision === 'rejected'
-        ? '（现行状态：已否决）'
-        : top.decision === 'accepted'
-          ? top.kind === 'delegation'
-            ? '（现行状态：已确认约定）'
-            : '（现行状态：已采纳）'
-          : ''
+    let decision = ''
+    if (top.decision === 'rejected') decision = '（已否决）'
+    if (top.decision === 'accepted') decision = top.kind === 'delegation' ? '（已确认约定）' : '（已采纳）'
+    const source = top.kind === 'memory' ? top.label : `${top.label}（${formatTime(top.at)}）`
     return HistoryResult.parse({
-      status: 'resolved',
-      answer: `找到 ${hits.length} 条可核对记录，最相关的是${top.label}（${formatTime(top.at)}）${decisionText}：${top.snippet}`,
-      gap: null,
+      status: 'related',
+      answer: `找到 ${hits.length} 条相关记录。首条是${source}${decision}。${quoted(top.snippet).trimEnd()}`,
+      gap: '相关记录未必包含你问的细节。采纳或否决只适用于标注的那条记录。',
       temporal,
       evidence: hits,
       choices: [],

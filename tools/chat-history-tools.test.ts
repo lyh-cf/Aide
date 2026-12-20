@@ -258,6 +258,55 @@ test('询问过去讨论过什么：交给模型调用 search_history 作答，�
   }
 })
 
+test('检索只找到讨论，工具与当前时间线均保留没有最终决定的缺口', async () => {
+  const app = await fixture(() => [
+    { tool: 'search_history', args: { query: '北岸改造方案决定' } },
+    { answer: () => '收到记录' },
+  ])
+  try {
+    const id = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,answer,state,created) VALUES(?,?,?,'done',?)")
+      .run(id, '北岸改造方案', '仅供讨论', Date.now())
+    const turn = await app.say('北岸改造方案定了吗？')
+    expect(turn.history).toMatchObject({
+      status: 'insufficient', gap: expect.stringContaining('没有可核验的最终决定'),
+      evidence: [{ objectId: id, decision: null }],
+    })
+    const tool = app.requests.at(-1)!.messages.find((m) => m.role === 'tool')!
+    expect(tool.content).toContain('没有可核验的最终决定')
+    expect(tool.content).toContain('仅供讨论')
+  } finally {
+    app.close()
+  }
+})
+
+test('同一轮先查未决提案再查另一条决定，保留两次的证据与各自边界', async () => {
+  const app = await fixture(() => [
+    { tool: 'search_history', args: { query: '海岛接驳确认了吗' } },
+    { tool: 'search_history', args: { query: '森林营地' } },
+    { answer: () => '两组记录' },
+  ])
+  try {
+    const first = randomUUID(), second = randomUUID()
+    const add = app.db.prepare("INSERT INTO turns(id,question,answer,state,created) VALUES(?,?,?,'done',?)")
+    add.run(first, '海岛接驳', '还在讨论', Date.now())
+    add.run(second, '森林营地', '可以预约', Date.now())
+    app.history.recordDecision({ subjectKind: 'message', subjectId: second, decision: 'accepted', note: '同意' })
+    const turn = await app.say('帮我分别查两件事')
+    const tools = app.requests.at(-1)!.messages.filter((m) => m.role === 'tool')
+    expect(tools).toHaveLength(2)
+    expect(tools[0]!.content).toContain('没有可核验的最终决定')
+    expect(tools[1]!.content).toContain('已采纳')
+    expect(tools[1]!.content).not.toContain('没有可核验的最终决定')
+    expect(turn.history).toMatchObject({ status: 'related', evidence: [
+      { objectId: first, decision: null }, { objectId: second, decision: 'accepted' },
+    ] })
+    expect(turn.history?.gap).not.toContain('没有可核验的最终决定')
+  } finally {
+    app.close()
+  }
+})
+
 test('询问过去的决定：工具结果标出已采纳与说明，回答附可定位的证据，且不把本轮提问当作证据', async () => {
   const app = await fixture((q) =>
     q.includes('做过什么决定')

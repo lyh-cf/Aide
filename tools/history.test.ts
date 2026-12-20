@@ -295,7 +295,8 @@ test('撤权资料和遗忘记忆在搜索、引用与重建索引后都不再�
       temporal: 'now',
       auto: true,
     })
-    expect(found.status).toBe('resolved')
+    expect(found.status).toBe('related')
+    expect(found.evidence).toMatchObject([{ kind: 'memory', objectId: remembered.id }])
     expect(JSON.stringify(found)).toContain('TOKEN_FORGOTTEN_MEMORY')
 
     expect(app.memory.forget(remembered.id)).toBe(true)
@@ -406,6 +407,32 @@ test('报告引用绑定确切版本并对比后来修订，撤权后不再泄�
   }
 })
 
+test('自动查找可复制的回答保留来源片段与决定归属，不将另一条的决定套给首条', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-history-related-'))
+  const db = openDatabase(home)
+  try {
+    const app = services(home, db)
+    const first = randomUUID(), second = randomUUID()
+    const add = db.prepare(`INSERT INTO turns(id,question,answer,state,created) VALUES(?,?,?,'done',?)`)
+    add.run(first, '石桥施工方案', '暂时只讨论过工期', 2000)
+    add.run(second, '石桥施工方案的展板', '改用蓝色', 1000)
+    app.history.recordDecision({ subjectKind: 'message', subjectId: second, decision: 'accepted', note: '仅展板' })
+    const result = app.history.ask({ question: '石桥施工方案', auto: true })
+    expect(result.status).toBe('related')
+    expect(result.evidence).toMatchObject([{ objectId: first, decision: null }, { objectId: second, decision: 'accepted' }])
+    expect(result.answer).toContain('暂时只讨论过工期')
+    expect(result.answer).not.toContain('已采纳')
+    expect(result.gap).toContain('相关记录未必包含你问的细节')
+    const direct = app.history.ask({ question: '这条建议采纳了吗', reference: { kind: 'message', id: second } })
+    expect(direct.status).toBe('resolved')
+    expect(direct.answer).toContain('已被采纳')
+    expect(direct.answer).toContain('仅展板')
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('只有泛词重合时不返回无关记忆，明确说明依据不足', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-history-gap-'))
   const db = openDatabase(home)
@@ -505,7 +532,7 @@ test('自动历史检索排除临时交流与派生历史回答，遗忘和撤�
         temporal: 'now',
         auto: true,
       }).status,
-    ).toBe('resolved')
+    ).toBe('related')
     expect(
       app.chat.ask({
         id: randomUUID(),
@@ -535,7 +562,7 @@ test('自动历史检索排除临时交流与派生历史回答，遗忘和撤�
         temporal: 'now',
         auto: true,
       }).status,
-    ).toBe('resolved')
+    ).toBe('related')
     expect(
       app.chat.ask({
         id: randomUUID(),
