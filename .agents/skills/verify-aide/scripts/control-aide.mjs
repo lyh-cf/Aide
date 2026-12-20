@@ -242,6 +242,7 @@ const server = createServer(async (req, res) => {
     res.end('invalid key')
     return
   }
+  req.setEncoding('utf8')
   let raw = ''
   for await (const part of req) raw += part
   const body = JSON.parse(raw || '{}')
@@ -273,6 +274,16 @@ const server = createServer(async (req, res) => {
   const lastUser = String(
     [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content ?? '',
   )
+  if (lastUser === '核对合成历史文本预算') {
+    const previous = body.messages.filter((m) => m.role !== 'system').slice(0, -1)
+    const chars = previous.reduce((sum, m) => sum + m.content.length, 0)
+    const answer = previous.at(-1)?.content ?? ''
+    const valid = previous.length === 40 && previous.at(-2).content.endsWith('合成问题 239') &&
+      answer.startsWith('长文开头') && answer.endsWith('长文结尾') && answer.includes('中段已省略') &&
+      !answer.includes('松塔凭证') && !answer.includes('�') && chars <= 96000
+    sseReply(res, valid ? '历史文本核对通过，合计 ' + chars + ' 码元。' : '历史文本超限或片段不符。')
+    return
+  }
   if (lastUser === '核对超限搜索反馈') {
     const result = body.messages.find((m) => m.role === 'tool')
     if (!result) {
@@ -771,7 +782,19 @@ async function checkTimelineWindow(page, meta, viewport) {
     await page.screenshot({ path: join(meta.evidenceDir, 'timeline-window.png') })
     if (!requests.recent || !requests.earlier || !requests.around || !requests.search || requests.full || requests.references)
       throw Error('时间线请求范围不符 ' + JSON.stringify(requests))
-    return { initial, expanded, shift, located, targetBox, requests }
+    page.off('request', record)
+    const original = '长文开头' + '甲'.repeat(55000) + '松塔凭证' + '乙'.repeat(55000) + '长文结尾'
+    db.prepare('UPDATE turns SET answer=? WHERE id=?').run(original, ids[239])
+    const input = page.getByLabel('输入消息')
+    await input.fill('核对合成历史文本预算')
+    await input.press('Enter')
+    const reply = page.getByRole('article').filter({ hasText: '核对合成历史文本预算' }).last()
+    await reply.getByText(/历史文本核对通过，合计 \d+ 码元/).waitFor()
+    ids.push(await reply.getAttribute('id'))
+    const chars = Number((await reply.innerText()).match(/合计 (\d+) 码元/)[1])
+    const retained = db.prepare('SELECT answer FROM turns WHERE id=?').pluck().get(ids[239]) === original
+    if (!retained || chars !== 96000) throw Error('长回答原文或近期预算不符')
+    return { initial, expanded, shift, located, targetBox, requests, recentBudget: { chars, retained } }
   } finally {
     page.off('request', record)
     const remove = db.prepare('DELETE FROM turns WHERE id=?')

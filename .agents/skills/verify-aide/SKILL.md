@@ -71,7 +71,7 @@ npm run build
 
 `chat-and-history` 自动回查一条相关记录，核对依据提示、原决定与「定位原消息」焦点。保存 `history-related.png` 与 `relatedHistory` 回执。
 
-`chat-and-history` 在隔离库临时加入 240 轮合成历史，检查初始轮数、展开位置和搜索定位。保留 `timeline-window.png` 和 `timelineWindow` 回执，随后按合成编号清理。`timelineWindow.requests` 核对近期页、早期页、搜索及按编号定位均有请求，未请求全量对话或引用列表。
+`chat-and-history` 在隔离库临时加入 240 轮合成历史，检查初始轮数、展开位置和搜索定位。保留 `timeline-window.png` 和 `timelineWindow` 回执，随后按合成编号清理。`timelineWindow.requests` 核对近期页、早期页、搜索及按编号定位均有请求，未请求全量对话或引用列表。随后用长回答核对回环模型实际收到的近期问答尺寸、首尾和省略提示。`timelineWindow.recentBudget` 保存文本码元数和库内原文是否完整。
 
 关键句柄约定：
 - 主导航 `navigation "主导航"`：`button` `"助手"`、`"我的委托"`、`"设置"`（用 `exact: true`）；外观切换：`button` `/^外观：/`；消息中心：`summary` `"站内通知"`（抽屉标题是「最近通知」，没有待送达时副标题「打开即算已读」）。
