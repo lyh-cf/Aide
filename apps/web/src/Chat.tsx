@@ -316,6 +316,12 @@ export function Chat({
     return () => sources.forEach((events) => events.close())
   }, [streaming, refetch, client])
 
+  async function refreshAfterSend() {
+    if (client.getQueryData(['chat']) === undefined)
+      await client.cancelQueries({ queryKey: ['chat'], exact: true })
+    await Promise.all([refetch(), client.invalidateQueries({ queryKey: ['history-references'] })])
+  }
+
   async function sendHistory(
     text: string,
     reference: HistoryRef | undefined,
@@ -342,7 +348,7 @@ export function Chat({
     if (response?.status === 401) return notifyExpiredSession()
     if (!response?.ok) return setNote('历史查询失败，请刷新后重试')
     setNote('')
-    await Promise.all([refetch(), client.invalidateQueries({ queryKey: ['history-references'] })])
+    await refreshAfterSend()
   }
 
   const fallbackReference = (() => {
@@ -1046,11 +1052,7 @@ export function Chat({
             setTemporary(false)
             exitHistory()
             setNote('')
-            await Promise.all([
-              refetch(),
-              agreements.refetch(),
-              client.invalidateQueries({ queryKey: ['history-references'] }),
-            ])
+            await Promise.all([refreshAfterSend(), agreements.refetch()])
           }}
         >
           {historyMode && (

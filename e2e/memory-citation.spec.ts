@@ -47,6 +47,52 @@ async function noOverflow(page: Page) {
   expect(overflow).toBeLessThanOrEqual(1)
 }
 
+test('切回助手后立即发言，发送前的首屏响应迟到也能看到新回答和记忆引用', async ({ page }) => {
+  const provider = await scriptedServer(() => undefined)
+  const server = await start('0', { AIDE_MODEL_BASE: provider.base })
+  let release!: () => void
+  let ready!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const captured = new Promise<void>((resolve) => { ready = resolve })
+  try {
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('cite')
+    await page.getByLabel('API 密钥').fill('fixture')
+    await page.getByText('验证并保存').click()
+    await expect(page.getByText('已验证 · cite')).toBeVisible()
+    const text = '我平时做合成材料研究'
+    await page.getByLabel('记忆内容').fill(text)
+    await page.getByRole('button', { name: '记住', exact: true }).click()
+    await expect(page.getByRole('region', { name: '记忆 ' + text })).toBeVisible()
+    const api = server.address + '/api/private/chat/page'
+    const [memory] = await (await page.request.get(server.address + '/api/private/memories/all')).json()
+    provider.answer = `收到这条偏好。\n⟦记忆：${memory.id}⟧`
+    await page.route(api, async (route) => {
+      const response = await route.fetch()
+      expect((await response.json()).total).toBe(0)
+      ready()
+      await gate
+      await route.fulfill({ response })
+    }, { times: 1 })
+    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await captured
+    const question = '结合我的背景，推荐一个周末项目'
+    await page.getByLabel('输入消息').fill(question)
+    await page.getByLabel('输入消息').press('Enter')
+    await expect(page.getByLabel('输入消息')).toHaveValue('')
+    await expect.poll(async () => (await (await page.request.get(api)).json()).entries[0]?.turn.memories).toEqual([memory.id])
+    release()
+    const article = page.getByRole('article').filter({ hasText: question })
+    await expect(article).toContainText('收到这条偏好。', { timeout: 3000 })
+    await expect(article.getByRole('group', { name: '这一轮的记忆' })).toContainText('用到 1')
+    expect(provider.requests).toHaveLength(1)
+  } finally {
+    release()
+    await server.stop()
+    provider.close()
+  }
+})
+
 test('回答下方列出模型标注用到的记忆，可以当场更正或忘掉，设置页同步；标注不进正文和复制内容', async ({
   page,
   context,
