@@ -21,6 +21,7 @@
     "bench:sqlite": "tsx experiments/sqlite/bench.ts",
     "bench:attachments": "node experiments/attachments/bench.mjs",
     "bench:frames": "node experiments/frames/bench.mjs",
+    "bench:sandbox": "node experiments/sandbox/bench.mjs",
     "bench:browser": "node experiments/browser/bench.mjs",
     "bench:browser-faults": "node experiments/browser/faults.mjs",
     "bench:pi": "tsx experiments/pi/report.ts",
