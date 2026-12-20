@@ -34,6 +34,7 @@ async function scriptedModel(script: (prompt: string) => Step[]) {
   const requests: { tools: string[]; toolChoice?: unknown; messages: { role: string; content: unknown }[] }[] = []
   const control = { failures: 0, gate: Promise.resolve() as Promise<unknown> }
   const model = await listen(async (req, res) => {
+    req.setEncoding('utf8')
     let raw = ''
     for await (const part of req) raw += part
     const input = JSON.parse(raw)
@@ -681,6 +682,39 @@ test('二十条长链接和摘要不会让整批搜索证据从下一次模型�
     }
     expect(lengths.size).toBe(1)
     expect(48000 - tool.length).toBeLessThan(20)
+  } finally {
+    app.close()
+  }
+})
+
+test('后台委托两批长搜索和收尾确认共用工具预算，保留最新来源及提醒结果', async () => {
+  const app = await fixture(() => [
+    { tool: 'web_search', args: { query: '合成第一批', max_results: 20 } },
+    { tool: 'web_search', args: { query: '合成第二批', max_results: 20 } },
+    { tool: 'notify_user', args: { worth_notifying: true, headline: '合成核对完成' } },
+    { answer: () => '合成核对完成' },
+  ])
+  try {
+    app.results.length = 0
+    for (let i = 0; i < 20; i++) app.results.push({
+      title: `公告${i}`.padEnd(300, '甲'), url: `https://news.example/${i}/`.padEnd(2000, 'a'),
+      content: `依据${i} ` + '合成'.repeat(720), published_date: '日'.repeat(64),
+    })
+    const task = oneShot(app, '逐批核对')
+    expect(await app.chat.runDelegation(task.id, task.nextRun)).toBe(true)
+    expect(app.model.requests).toHaveLength(4)
+    for (const request of app.model.requests) {
+      const results = request.messages.filter((m) => m.role === 'tool')
+      expect(results.reduce((sum, m) => sum + String(m.content).length, 0)).toBeLessThanOrEqual(48000)
+    }
+    const results = app.model.requests.at(-1)!.messages.filter((m) => m.role === 'tool')
+    expect(results[0]?.content).toContain('已移出上下文')
+    for (const [index, hit] of app.results.entries()) {
+      expect(String(results[1]?.content).includes(hit.url)).toBe(true)
+      expect(String(results[1]?.content).includes(`依据${index} `)).toBe(true)
+    }
+    expect(results[2]?.content).toContain('已记录：会提醒用户')
+    expect(taskNotices(app)).toHaveLength(1)
   } finally {
     app.close()
   }

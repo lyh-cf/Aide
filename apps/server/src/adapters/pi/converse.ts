@@ -91,13 +91,15 @@ export function traceEvents(trace: ConverseTrace | undefined) {
   }
 }
 
-/** 应用侧声明的对话工具：参数为 JSON Schema，执行结果是交给模型的纯文本。 */
+type FitResult = (limit: number) => string | null
+
+/** 工具可直接返回文本，或提供按剩余额度排版的函数。 */
 export type ConverseTool = {
   name: string
   label: string
   description: string
   parameters: Record<string, unknown>
-  execute: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string>
+  execute: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string | FitResult>
 }
 
 export type ConverseTask = {
@@ -122,27 +124,37 @@ const CONTEXT_WINDOW = 128000
 /** 工具结果在上下文中保留的总字数；超出时从最早的结果开始替换为占位说明。 */
 export const TOOL_RESULT_BUDGET = 48000
 
-/** 保留最近的工具结果，较早的替换为占位说明；工具调用与结果的配对不变。 */
-export function clearOldToolResults(messages: AgentMessage[], budget = TOOL_RESULT_BUDGET): AgentMessage[] {
-  let kept = 0
+/** 先预留工具结果占位，再按从新到旧的顺序分配正文额度。 */
+export function clearOldToolResults(messages: AgentMessage[], budget = TOOL_RESULT_BUDGET, formats?: WeakMap<object, FitResult>): AgentMessage[] {
+  const results = messages.flatMap((message, index) => {
+    if (message.role !== 'toolResult') return []
+    const body = message.content.flatMap((c) => c.type === 'text' ? [c.text] : []).join('\n')
+    const text = body.trim() ? body : '（工具没有返回正文）'
+    const omitted = `[${message.toolName} 结果已移出上下文（原 ${text.length} 字）。缺少依据时请说明，不要重复执行写入操作。]`
+    return [{ message, index, text, omitted, reserved: Math.min(text.length, omitted.length) }]
+  })
   const out = [...messages]
-  for (let i = out.length - 1; i >= 0; i--) {
-    const message = out[i]!
-    if (message.role !== 'toolResult') continue
-    const chars = message.content.reduce((n, c) => n + (c.type === 'text' ? c.text.length : 0), 0)
-    if (kept + chars <= budget) {
-      kept += chars
-      continue
+  let free = budget - results.reduce((sum, row) => sum + row.reserved, 0)
+  if (free < 0) throw Error('工具结果过多，无法保留完整调用记录，请缩小本次任务范围。')
+  let hasLongResult = false
+  for (const row of results.reverse()) {
+    const limit = free + row.reserved
+    let text = row.text
+    if (text.length > limit) {
+      const note = '\n（尾部已省略，末条信息可能不完整，请核对后使用。）'
+      const fit = formats?.get(row.message.content)
+      if (hasLongResult) text = row.omitted
+      else if (fit) {
+        const formatted = fit(limit)
+        text = formatted && formatted.length <= limit ? formatted : row.omitted
+      } else {
+        text = limit > note.length ? text.slice(0, limit - note.length).replace(/[\uD800-\uDBFF]$/, '') + note : row.omitted
+      }
     }
-    out[i] = {
-      ...message,
-      content: [
-        {
-          type: 'text',
-          text: `[这条较早的 ${message.toolName} 结果已移出上下文以控制长度（原 ${chars} 字）。如仍需要，重新调用该工具获取。]`,
-        },
-      ],
-    }
+    if (text.length > row.reserved) hasLongResult = true
+    free = limit - text.length
+    if (text !== textOf(row.message.content))
+      out[row.index] = { ...row.message, content: [{ type: 'text', text }] }
   }
   return out
 }
@@ -170,14 +182,18 @@ export async function converse(task: ConverseTask) {
     maxTokens: MAX_OUTPUT_TOKENS,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }
+  const formats = new WeakMap<object, FitResult>()
   const tools: AgentTool<any>[] = task.tools.map((tool) => ({
     name: tool.name,
     label: tool.label,
     description: tool.description,
     parameters: tool.parameters as any,
     async execute(_id: string, params: unknown) {
-      const text = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
-      return { content: [{ type: 'text' as const, text }], details: {} }
+      const result = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
+      const text = typeof result === 'string' ? result : result(TOOL_RESULT_BUDGET) ?? '工具结果过长，请缩小范围。'
+      const content = [{ type: 'text' as const, text }]
+      if (typeof result === 'function') formats.set(content, result)
+      return { content, details: {} }
     },
   }))
   const history: AgentMessage[] = task.history.map((item) =>
@@ -219,7 +235,7 @@ export async function converse(task: ConverseTask) {
       {
         model,
         convertToLlm: (messages) => messages,
-        transformContext: async (messages) => clearOldToolResults(messages),
+        transformContext: async (messages) => clearOldToolResults(messages, TOOL_RESULT_BUDGET, formats),
         toolExecution: 'sequential',
         getSteeringMessages: async () => {
           if (wrapUp !== 'pending') return []

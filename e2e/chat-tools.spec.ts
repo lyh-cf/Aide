@@ -5,7 +5,7 @@ import { start, setup } from './fixture.js'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-type Message = { role: string; content: unknown; tool_calls?: unknown }
+type Message = { role: string; content: unknown; tool_calls?: { id: string }[]; tool_call_id?: string }
 
 async function listen(server: Server) {
   server.listen(0, '127.0.0.1')
@@ -23,6 +23,7 @@ function sse(chunk: object) {
 async function scriptedModel() {
   const requests: { tools: string[]; messages: Message[] }[] = []
   const server = createServer(async (req, res) => {
+    req.setEncoding('utf8')
     let raw = ''
     for await (const part of req) raw += part
     const input = JSON.parse(raw)
@@ -39,7 +40,10 @@ async function scriptedModel() {
     const results = messages.filter((m) => m.role === 'tool').map((m) => String(m.content))
     let call: { name: string; args: object } | null = null
     let answer = '普通答复'
-    if (question.includes('Java') && tools.includes('web_search')) {
+    if (question === '核对两批长搜索') {
+      if (results.length < 2) call = { name: 'web_search', args: { query: `长结果${results.length}`, max_results: 20 } }
+      else answer = '两批搜索已完成'
+    } else if (question.includes('Java') && tools.includes('web_search')) {
       if (!results.length)
         call = { name: 'web_search', args: { query: 'Java 开发工程师 服务端 招聘', max_results: 10 } }
       else answer = '找到这些在招岗位：\n' + (results[0]!.match(/https:\/\/jobs\.example\/\S+/g) ?? []).join('\n')
@@ -139,7 +143,15 @@ async function fakeTavily() {
       res.end('{}')
       return
     }
-    queries.push(JSON.parse(raw).query)
+    const query = JSON.parse(raw).query
+    queries.push(query)
+    if (query.startsWith('长结果')) {
+      const results = Array.from({ length: 20 }, (_, i) => ({
+        title: `${query}公告${i}`, url: `https://news.example/${i}/` + 'a'.repeat(1350), content: `依据${i} ` + '合成'.repeat(720),
+      }))
+      res.end(JSON.stringify({ results }))
+      return
+    }
     if (control.slow) {
       res.on('close', () => { control.closed = true })
       res.write('{"results":[')
@@ -228,6 +240,33 @@ test('停止慢搜索释放连接并保留上一次状态，超限响应在工�
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(card).toContainText('搜索响应超过 2 MiB')
     await expect(card.getByText('最近一次搜索失败', { exact: true })).toBeVisible()
+  } finally {
+    await app.close()
+  }
+})
+
+test('两次长搜索的工具正文和占位合计不超限，保留调用配对与最新来源', async ({ page }) => {
+  const app = await boot(page)
+  try {
+    const card = page.locator('#settings-search')
+    await card.getByLabel('Tavily 搜索密钥').fill('tvly-test-key')
+    await card.getByRole('button', { name: '保存搜索密钥' }).click()
+    await expect(card.getByText('已启用 · Tavily')).toBeVisible()
+    await app.ask('核对两批长搜索')
+    await expect(page.getByText('两批搜索已完成')).toBeVisible()
+    expect(app.model.requests).toHaveLength(3)
+    const messages = app.model.requests[2]!.messages
+    const results = messages.filter((m) => m.role === 'tool')
+    expect(results.map((m) => m.tool_call_id)).toEqual(['call_0', 'call_1'])
+    expect(messages.flatMap((m) => m.tool_calls?.map((c) => c.id) ?? [])).toEqual(['call_0', 'call_1'])
+    expect(results.reduce((sum, m) => sum + String(m.content).length, 0)).toBeLessThanOrEqual(48000)
+    expect(results[0]!.content).toContain('已移出上下文')
+    expect(app.tavily.queries.filter((query) => query.startsWith('长结果'))).toEqual(['长结果0', '长结果1'])
+    for (let i = 0; i < 20; i++) {
+      expect(results[1]!.content).toContain(`长结果1公告${i}\n`)
+      expect(results[1]!.content).toContain(`https://news.example/${i}/` + 'a'.repeat(1350))
+      expect(results[1]!.content).toContain(`依据${i} `)
+    }
   } finally {
     await app.close()
   }

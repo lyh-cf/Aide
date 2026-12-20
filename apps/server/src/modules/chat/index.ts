@@ -9,7 +9,7 @@ import {
 import type { Account } from '../account/index.js'
 import type { MemoryService } from '../memory/index.js'
 import type { SearchService } from '../search/index.js'
-import { converse, describeModelFailure, TOOL_RESULT_BUDGET, type ConverseTool } from '../../adapters/pi/index.js'
+import { converse, describeModelFailure, type ConverseTool } from '../../adapters/pi/index.js'
 import type { Observer, RunTrace } from '../../adapters/langfuse/index.js'
 import { htmlToText } from './page.js'
 import { memoryContext } from './memory-context.js'
@@ -280,14 +280,18 @@ function webSearchTool(search: SearchService): ConverseTool {
       const labels = hits.map((hit, i) =>
         `\n\n${i + 1}. ${hit.title}\n链接：${hit.url}${hit.published ? `\n发布：${hit.published}` : ''}\n摘要：`,
       )
-      const available = TOOL_RESULT_BUDGET - intro.length - labels.join('').length
-      const shortened = hits.reduce((sum, hit) => sum + hit.content.length, 0) > available
-      const note = shortened ? '\n本批摘要已缩短，需要时请读取来源原文。' : ''
-      const share = Math.floor((available - note.length) / hits.length)
-      return intro + note + hits.map((hit, i) => {
-        const content = shortened ? hit.content.slice(0, Math.max(0, share)).replace(/[\uD800-\uDBFF]$/, '') : hit.content
-        return labels[i] + content
-      }).join('')
+      const fixed = intro.length + labels.join('').length
+      const body = hits.reduce((sum, hit) => sum + hit.content.length, 0)
+      return (limit: number) => {
+        const shortened = fixed + body > limit
+        const note = shortened ? '\n本批摘要已缩短，需要时请读取来源原文。' : ''
+        const share = Math.floor((limit - fixed - note.length) / hits.length)
+        if (share < 0) return null
+        return intro + note + hits.map((hit, i) => {
+          const content = shortened ? hit.content.slice(0, share).replace(/[\uD800-\uDBFF]$/, '') : hit.content
+          return labels[i] + content
+        }).join('')
+      }
     },
   }
 }
