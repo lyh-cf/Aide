@@ -1,0 +1,327 @@
+{
+  "node": "v22.23.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "frames": [
+    {
+      "key": "360p",
+      "bytes": 129600,
+      "colors": "RGB"
+    },
+    {
+      "key": "1080p",
+      "bytes": 129600,
+      "colors": "RGB"
+    },
+    {
+      "key": "blue.mp4",
+      "bytes": 86400,
+      "colors": "BB"
+    },
+    {
+      "key": "green.webm",
+      "bytes": 86400,
+      "colors": "GG"
+    },
+    {
+      "key": "short",
+      "bytes": 43200,
+      "colors": "R"
+    }
+  ],
+  "memory": [
+    {
+      "key": "360p",
+      "peakBytes": 27312128,
+      "bytes": 129600
+    },
+    {
+      "key": "1080p",
+      "peakBytes": 39976960,
+      "bytes": 129600
+    },
+    {
+      "key": "1080p",
+      "peakBytes": 40091648,
+      "bytes": 129600
+    },
+    {
+      "key": "360p",
+      "peakBytes": 27328512,
+      "bytes": 129600
+    },
+    {
+      "key": "360p",
+      "peakBytes": 27312128,
+      "bytes": 129600
+    },
+    {
+      "key": "1080p",
+      "peakBytes": 39993344,
+      "bytes": 129600
+    },
+    {
+      "key": "1080p",
+      "peakBytes": 40075264,
+      "bytes": 129600
+    },
+    {
+      "key": "360p",
+      "peakBytes": 27279360,
+      "bytes": 129600
+    },
+    {
+      "key": "360p",
+      "peakBytes": 27312128,
+      "bytes": 129600
+    },
+    {
+      "key": "1080p",
+      "peakBytes": 40058880,
+      "bytes": 129600
+    }
+  ],
+  "faults": [
+    {
+      "mode": "cancel",
+      "reason": "AbortError",
+      "releaseMs": 1.523,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "timeout",
+      "reason": "TimeoutError",
+      "releaseMs": 2.025,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "timeout",
+      "reason": "TimeoutError",
+      "releaseMs": 2.614,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "cancel",
+      "reason": "AbortError",
+      "releaseMs": 1.269,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "cancel",
+      "reason": "AbortError",
+      "releaseMs": 1.181,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "timeout",
+      "reason": "TimeoutError",
+      "releaseMs": 2.34,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "timeout",
+      "reason": "TimeoutError",
+      "releaseMs": 3.07,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "cancel",
+      "reason": "AbortError",
+      "releaseMs": 1.218,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "cancel",
+      "reason": "AbortError",
+      "releaseMs": 1.189,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    },
+    {
+      "mode": "timeout",
+      "reason": "TimeoutError",
+      "releaseMs": 2.716,
+      "emitted": 43200,
+      "started": [
+        "1080p",
+        "green.webm",
+        "blue.mp4"
+      ],
+      "exits": [
+        "SIGKILL",
+        0,
+        0
+      ],
+      "queuedCancel": "AbortError",
+      "queuedTimeout": "TimeoutError",
+      "overflow": "等待队列已满",
+      "deliveredWhilePeerPaused": true,
+      "retired": 3
+    }
+  ],
+  "ffmpeg": "ffmpeg version 7.1.1 Copyright (c) 2000-2025 the FFmpeg developers",
+  "baseline": {
+    "bytes": 2073600,
+    "colors": "RRR"
+  },
+  "pixelControl": [
+    {
+      "maxPixels": 2304000,
+      "rejected": true,
+      "bytes": 0,
+      "exit": 234
+    },
+    {
+      "maxPixels": 9000000,
+      "rejected": false,
+      "bytes": 43200,
+      "exit": 0
+    }
+  ],
+  "rejected": [
+    "unregistered",
+    "preAborted",
+    "4k",
+    "invalid",
+    "overLimit",
+    "empty",
+    "incomplete",
+    "oversized"
+  ],
+  "unchanged": 7,
+  "removed": true
+}
