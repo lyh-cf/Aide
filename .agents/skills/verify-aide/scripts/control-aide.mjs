@@ -208,7 +208,16 @@ const server = createServer(async (req, res) => {
     res.setHeader('content-type', 'application/json')
     let payload = ''
     for await (const part of req) payload += part
-    if (JSON.parse(payload).query === '合成超限新闻') {
+    const query = JSON.parse(payload).query
+    if (query.startsWith('合成预算搜索')) {
+      const results = Array.from({ length: 20 }, (_, i) => ({
+        title: query + '条目' + i, url: 'https://news.example/' + i + '/' + 'a'.repeat(1350),
+        content: '依据' + i + ' ' + '合成'.repeat(720),
+      }))
+      res.end(JSON.stringify({ results }))
+      return
+    }
+    if (query === '合成超限新闻') {
       res.end(JSON.stringify({ results: [], padding: 'x'.repeat(2 * 1024 * 1024) }))
       return
     }
@@ -282,6 +291,22 @@ const server = createServer(async (req, res) => {
       answer.startsWith('长文开头') && answer.endsWith('长文结尾') && answer.includes('中段已省略') &&
       !answer.includes('松塔凭证') && !answer.includes('�') && chars <= 96000
     sseReply(res, valid ? '历史文本核对通过，合计 ' + chars + ' 码元。' : '历史文本超限或片段不符。')
+    return
+  }
+  if (lastUser === '核对工具结果总量') {
+    const results = body.messages.filter((m) => m.role === 'tool')
+    if (results.length < 2) {
+      sseReply(res, '', { name: 'web_search', args: { query: '合成预算搜索' + results.length, max_results: 20 } })
+      return
+    }
+    const calls = body.messages.flatMap((m) => m.tool_calls || [])
+    const chars = results.reduce((sum, m) => sum + m.content.length, 0)
+    const matched = calls.length === 2 && results.length === 2 && calls.every((call, i) => call.id === results[i].tool_call_id)
+    const sources = Array.from({ length: 20 }, (_, i) => 'https://news.example/' + i + '/' + 'a'.repeat(1350))
+    const valid = matched && chars <= 48000 && results[0].content.includes('已移出上下文') &&
+      results[1].content.includes('摘要已缩短') && sources.every((url, i) =>
+        results[1].content.includes(url) && results[1].content.includes('依据' + i + ' '))
+    sseReply(res, valid ? '两次搜索配对正确，保留最新二十个来源，合计 ' + chars + ' 码元。' : '工具预算或配对错误。')
     return
   }
   if (lastUser === '核对超限搜索反馈') {
@@ -966,6 +991,11 @@ async function driveChatAndHistory(page, meta) {
     await page.getByText('已启用 · Tavily').waitFor()
     await chat.click()
   }
+  await input.fill('核对工具结果总量')
+  await input.press('Enter')
+  const budgetReply = page.getByText(/两次搜索配对正确，保留最新二十个来源，合计 \d+ 码元。/)
+  await assertInViewport(budgetReply, viewport, '多轮工具结果预算')
+  const toolBudget = await budgetReply.innerText()
   await input.fill('核对超限搜索反馈')
   await input.press('Enter')
   await page.getByText('本次搜索响应过大，无法核实新闻。', { exact: true }).waitFor()
@@ -1011,6 +1041,7 @@ async function driveChatAndHistory(page, meta) {
     coverageText,
     searchLimitBox,
     searchLimit,
+    toolBudget,
     attachmentBox,
     attachment: {
       imageHeader,

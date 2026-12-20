@@ -78,7 +78,7 @@ npm run build
 - 设置页左侧 `complementary "设置目录"`：连接模型、联网搜索、助手身份、个人资料、记忆、诊断。
 - 助手资料：`"助手名称"`、`"头像"`、`"如何称呼我"`、`"回答要求"`、`button "保存资料"`、`button "退出登录"`。
 - 模型服务：预设按钮（`"OpenAI"`、`"DeepSeek"`、`"OpenRouter"`、`"SiliconFlow"`、`"Ollama 本地"`）、`"服务地址"`、`"模型名称"`、`button "获取模型"`、`"筛选模型"`、`"API 密钥"`、`"单次调用费用上界（美元）"`、`button "验证并保存"`。
-- 联网搜索 `#settings-search`：`"Tavily 搜索密钥"`、`button "保存搜索密钥"`。`chat-and-history` 用合成超限响应核对失败说明，保存 `search-limit.png`，回执包含 `searchLimit` 和 `searchLimitBox`。
+- 联网搜索 `#settings-search`：`"Tavily 搜索密钥"`、`button "保存搜索密钥"`。`chat-and-history` 先用两批长搜索核对工具配对和 48000 码元总量，回执为 `toolBudget`。再用合成超限响应核对失败说明，保存 `search-limit.png`，回执包含 `searchLimit` 和 `searchLimitBox`。
 - 助手页：`searchbox "搜索记录"`、`textbox "输入消息"`（`Enter` 发送、`Shift+Enter` 换行）、隐藏的 `checkbox "启用历史提问"`（页面文字「引用」）与 `checkbox "临时交流（禁止写入记忆）"`（页面文字「无痕」）、`button "发送"`。
 - `chat-and-history` 用本地合成大网页核对模型收到的截断说明与证据范围，截图 `page-coverage.png`，回执保存 `coverageText` 和 `coverageBox`。不要将脚本替身的答复视为真实模型质量评测。
 - 对话页 `button "附件"` 展开 `region "本机附件"`，用「选择图片或视频」上传。`chat-and-history` 点「查看图片信息」，核对文件头尺寸、草稿未变、下载原件、引用信息和确认删除，保存 `attachment-390.png`。`chat-and-history.proof.json` 的 `attachment` 记录 `imageHeader`、`imageHeaderBox`、上传和下载字节数、逐字节比对结果、引用是否包含编号和文件名、删除后下载和图片信息状态码。再用合成 WebM 点「查看视频信息」，核对时长、尺寸和保留的草稿，保存 `video-390.png`，回执在 `attachment.videoHeader` 和 `attachment.videoHeaderBox`。只用隔离实例的合成文件。
