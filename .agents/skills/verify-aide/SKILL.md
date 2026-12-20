@@ -102,6 +102,8 @@ npm run build
 
 `image-chat.json` 保存随机种子、合成输入和逐题结果。失败时检查最后一个 `passed: false` 的样本。`image-draft-*.png`、`image-reply-*.png` 核对不同视口下的附图和回答。`imageChat` 在非 macOS 上记录 `verified-unreachable`。另跑 `npx playwright test e2e/image-chat.spec.ts e2e/image-modes.spec.ts e2e/image-invalid.spec.ts`，覆盖无字、随机二进制、截断、撤下图片、删除后重试、预览时发送和视觉载荷解码。均不接触用户实例或真实外部模型。
 
+另生成一张 1440 × 960 的三列清单，28 行使用 14 像素文字。按种子挑两行，先读一行，刷新后输入追问，再点原消息的「再次附上」。替身只从当前识字内容中查找所问代号，返回该行的唯一六位数。第三次不附清单，检查请求里没有重发识字正文。`image-rows.json` 记录目标、预览与答案，`image-rows-preview.png`、`image-rows-dark-320.png`、`image-rows-followup.png` 记录预览、深色窄屏滚到底部的末行和追问。回执 `imageChat.rows` 核对答案数、两条消息的图片引用和无图发送。另跑 `npx playwright test e2e/image-rows.spec.ts` 逐行核对八行固定回归样本。
+
 ## Evidence
 
 资料与记忆旅程中，若合成背景问题下的「这一轮的记忆」摘要无法点击，保留 `citation-failure.json` 和 `citation-failure.png`。先检查是否收到发送响应，再核对近期页返回的回答状态、引用条数和页面是否已挂载。失败仍然终止该次验收。

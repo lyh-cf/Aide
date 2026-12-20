@@ -122,5 +122,96 @@ export async function verifyImageChat(page, meta, assertInViewport, assertNoHori
     row.passed = true
     save()
   }
-  return { seed, count: results.length, passed: results.filter((r) => r.passed).length }
+  const rows = await verifyRows(page, meta, draw, upload, assertInViewport, assertNoHorizontalOverflow)
+  return { seed, count: results.length, passed: results.filter((r) => r.passed).length, rows }
+}
+
+async function verifyRows(page, meta, draw, upload, assertInViewport, assertNoHorizontalOverflow) {
+  const viewport = { width: 390, height: 844 }
+  await page.setViewportSize(viewport)
+  const theme = page.getByRole('button', { name: /^外观：/ })
+  await theme.click()
+  await theme.click()
+  await page.getByRole('button', { name: '外观：深色' }).waitFor()
+  const codes = new Set()
+  while (codes.size < 28) codes.add(String(100000 + draw(900000)))
+  const rows = [...codes].map((code, i) => [`R${101 + i}`, i % 2 ? '已确认' : '待确认', code])
+  const targets = [rows[1 + draw(12)], rows[15 + draw(13)]]
+  const proof = { targets, answers: [] }
+  const save = () => writeFileSync(join(meta.evidenceDir, 'image-rows.json'), JSON.stringify(proof, null, 2))
+  save()
+  const image = await page.evaluate((rows) => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 1440
+    canvas.height = 960
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = '#fff'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.fillStyle = '#122f27'
+    ctx.font = '14px sans-serif'
+    const table = [['项目代号', '处理状态', '核对编号'], ...rows]
+    table.forEach((row, i) => row.forEach((cell, col) => ctx.fillText(cell, [40, 475, 1008][col], 31 * (i + 1))))
+    return canvas.toDataURL()
+  }, rows)
+  const file = { name: '不传文件名-清单.png', mimeType: 'image/png', buffer: Buffer.from(image.split(',')[1], 'base64') }
+  await upload(file)
+  const chip = page.getByRole('region', { name: '本条消息的图片' })
+  const input = page.getByLabel('输入消息')
+  await chip.getByRole('button', { name: '预览文字' }).click()
+  await chip.getByText(/核对编号/).waitFor({ timeout: 18000 })
+  const preview = await chip.locator('.attached-text').innerText()
+  proof.preview = preview.split('\n')
+  save()
+  for (const [label, status, code] of targets) {
+    const lines = proof.preview.filter((line) => line.includes(label))
+    assert.deepEqual(lines.map((line) => line.replace(/\s/g, '')), [label + status + code])
+  }
+  await assertInViewport(input, viewport, '清单输入框')
+  await assertNoHorizontalOverflow(page, '清单预览')
+  await page.screenshot({ path: join(meta.evidenceDir, 'image-rows-preview.png') })
+  const small = { width: 320, height: 568 }
+  await page.setViewportSize(small)
+  proof.darkPreview = await chip.locator('.attached-text').evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+    const box = el.getBoundingClientRect()
+    const hit = document.elementFromPoint(box.left + 8, box.bottom - 8)
+    return { top: box.top, bottom: box.bottom, moved: el.scrollTop, visible: el.contains(hit) }
+  })
+  save()
+  await page.screenshot({ path: join(meta.evidenceDir, 'image-rows-dark-320.png') })
+  assert.ok(proof.darkPreview.moved > 0 && proof.darkPreview.visible, '窄屏预览末行被遮挡')
+  const inputBox = await assertInViewport(input, small, '窄屏预览期间的输入框')
+  assert.ok(await input.evaluate((el, y) => el === document.elementFromPoint(el.getBoundingClientRect().left + 12, y), inputBox.y + inputBox.height - 4), '预览遮挡输入框')
+  await assertNoHorizontalOverflow(page, '窄屏清单预览')
+  await theme.click()
+  await page.setViewportSize(viewport)
+  await chip.getByRole('button', { name: '收起文字' }).click()
+  const question = `请读出清单中 ${targets[0][0]} 的编号`
+  for (const [i, [label, , code]] of targets.entries()) {
+    const text = i ? `那 ${label} 呢？` : question
+    if (i) await page.reload()
+    await input.fill(text)
+    if (i) {
+      const first = page.getByRole('article').filter({ hasText: question })
+      await first.getByRole('button', { name: /再次附上/ }).click()
+    }
+    assert.equal(await input.inputValue(), text)
+    assert.equal(await chip.getByLabel('图片发送方式').inputValue(), 'text')
+    await input.press('Enter')
+    const reply = page.getByRole('article').filter({ hasText: text }).getByText(`截图里的编号是 ${code}。`, { exact: true })
+    await reply.waitFor({ timeout: 18000 })
+    await assertInViewport(reply, viewport, '指定行回答')
+    proof.answers.push(await reply.innerText())
+    save()
+  }
+  await page.screenshot({ path: join(meta.evidenceDir, 'image-rows-followup.png') })
+  await input.fill('这次不附清单')
+  await input.press('Enter')
+  await assertInViewport(page.getByText('本次没有清单。', { exact: true }), viewport, '无图回答')
+  const history = await (await page.request.get(meta.url + '/api/private/chat/page')).json()
+  const [first, second, last] = history.entries.slice(-3).map((entry) => entry.turn)
+  assert.ok(first.image?.id)
+  assert.deepEqual(second.image, first.image)
+  assert.equal(last.image, undefined)
+  return { answered: proof.answers.length, sameImage: true, plain: true }
 }

@@ -285,10 +285,16 @@ const server = createServer(async (req, res) => {
     [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content ?? '',
   )
   if (lastUser.startsWith('图片识别文字')) {
-    const bodyText = lastUser.split('用户问题：')[0]
-    const match = bodyText.match(/[0-9]{6}/)
+    const [bodyText, question] = lastUser.split('\\n\\n用户问题：')
     const clean = !body.tools?.length && !bodyText.includes('data:image/') && !bodyText.includes('不传文件名')
-    sseReply(res, match && clean ? '截图里的编号是 ' + match[0] + '。' : '没有收到可核验的截图文字。')
+    const label = question?.match(/R[0-9]{3}/)?.[0]
+    const lines = JSON.parse(bodyText.slice(bodyText.indexOf('\\n') + 1)).split('\\n')
+    const matches = lines.filter((line) => !label || line.includes(label)).flatMap((line) => line.match(/[0-9]{6}/g) ?? [])
+    sseReply(res, clean && matches.length === 1 ? '截图里的编号是 ' + matches[0] + '。' : '没有收到可核验的截图文字。')
+    return
+  }
+  if (lastUser === '这次不附清单') {
+    sseReply(res, raw.includes('图片识别文字') || raw.includes('核对编号') ? '清单被重发。' : '本次没有清单。')
     return
   }
   if (lastUser === '核对合成历史文本预算') {
