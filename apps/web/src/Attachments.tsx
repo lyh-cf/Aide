@@ -1,13 +1,43 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Attachment, AttachmentInput, AttachmentType } from '@aide/contracts'
+import { Attachment, AttachmentInput, AttachmentType, ImageHeader } from '@aide/contracts'
 
 const api = '/api/private/attachments'
+
+const formats = { 'image/png': 'PNG', 'image/jpeg': 'JPEG', 'image/webp': 'WebP' }
+
+function ImageDetails({ file }: { file: typeof Attachment._output }) {
+  const header = useQuery({
+    queryKey: ['image-header', file.id],
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal }) => {
+      const response = await fetch(`${api}/${file.id}/image-header`, { signal })
+      if (response.status === 422) return null
+      if (!response.ok) throw Error('图片信息读取失败')
+      return ImageHeader.parse(await response.json())
+    },
+  })
+  if (header.isPending) return <small role="status">正在读取图片头…</small>
+  if (header.isError) return <small role="alert">无法读取图片，请检查登录状态和原件。</small>
+  if (!header.data) return <small role="status">在文件前 64 KiB 内未识别出图片尺寸。</small>
+  const { type, width, height } = header.data
+  const pixels = BigInt(width) * BigInt(height)
+  return (
+    <small role="status" style={{ flexBasis: '100%', overflowWrap: 'anywhere' }}>
+      文件头显示 {formats[type]} · {width} × {height} · {String(pixels)} 像素。未解码，仅本机查看。
+      {type !== file.type && `与上传声明 ${file.type} 不符，引用仍使用上传声明。`}
+      {pixels * 4n > 64n * 1024n * 1024n && '按每像素 4 字节估算，单帧占用超过 64 MiB。'}
+    </small>
+  )
+}
 
 export function Attachments({ onQuote }: { onQuote: (text: string) => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState('')
+  const [inspecting, setInspecting] = useState('')
   const controller = useRef<AbortController | null>(null)
   useEffect(() => () => controller.current?.abort(), [])
   const files = useQuery({
@@ -84,11 +114,18 @@ export function Attachments({ onQuote }: { onQuote: (text: string) => void }) {
             </>
           ) : (
             <>
+              {file.type.startsWith('image/') && (
+                <button type="button" className="quiet btn-sm" aria-expanded={inspecting === file.id}
+                  onClick={() => setInspecting(inspecting === file.id ? '' : file.id)}>
+                  {inspecting === file.id ? '收起图片信息' : '查看图片信息'}
+                </button>
+              )}
               <button type="button" className="quiet btn-sm" onClick={() => onQuote(
                 `【本机附件 ${file.id}，${file.type}，${file.bytes} 字节。仅提供文件信息，未提供原件内容。】`,
               )}>引用信息</button>
               <a href={`${api}/${file.id}`} download>下载原件</a>
-              <button type="button" className="quiet btn-sm" onClick={() => setConfirm(file.id)}>删除原件</button>
+              <button type="button" className="quiet btn-sm" onClick={() => { setInspecting(''); setConfirm(file.id) }}>删除原件</button>
+              {inspecting === file.id && <ImageDetails file={file} />}
             </>
           )}
         </div>

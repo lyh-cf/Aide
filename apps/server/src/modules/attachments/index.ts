@@ -4,6 +4,7 @@ import { constants, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Attachment, type AttachmentInput } from '@aide/contracts'
+import { readImageHeader } from './image-header.js'
 
 const capacity = 512 * 1024 * 1024
 const localUploads = new Set<string>()
@@ -111,6 +112,23 @@ export function openAttachments(db: Database.Database, home: string) {
     }
   }
 
+  async function imageHeader(id: string) {
+    const file = find(id)
+    if (!file?.type.startsWith('image/')) return null
+    const handle = await open(join(root, file.id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null)
+    if (!handle) return null
+    let header
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.size !== file.bytes) return null
+      header = await readImageHeader(handle, file.bytes)
+      if ((await handle.stat()).size !== file.bytes) return null
+    } finally {
+      await handle.close()
+    }
+    return find(id) ? header : null
+  }
+
   async function download(id: string) {
     const file = find(id)
     if (!file) return null
@@ -140,6 +158,6 @@ export function openAttachments(db: Database.Database, home: string) {
     return true
   }
 
-  return { list, save, download, remove }
+  return { list, save, imageHeader, download, remove }
 }
 export type AttachmentService = ReturnType<typeof openAttachments>

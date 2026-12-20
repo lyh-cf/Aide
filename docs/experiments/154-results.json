@@ -1,0 +1,119 @@
+{
+  "node": "v22.23.2",
+  "rows": [
+    {
+      "bytes": 68,
+      "maxRead": 65536,
+      "calls": 1,
+      "total": 33,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 68,
+      "maxRead": 17,
+      "calls": 2,
+      "total": 33,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 104857600,
+      "maxRead": 65536,
+      "calls": 1,
+      "total": 33,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 104857600,
+      "maxRead": 17,
+      "calls": 2,
+      "total": 33,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 134217728,
+      "maxRead": 65536,
+      "calls": 1,
+      "total": 33,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 134217728,
+      "maxRead": 17,
+      "calls": 2,
+      "total": 33,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 104857600,
+      "maxRead": 65536,
+      "calls": 2,
+      "total": 65536,
+      "header": {
+        "type": "image/jpeg",
+        "width": 317,
+        "height": 29
+      }
+    },
+    {
+      "bytes": 104857600,
+      "maxRead": 17,
+      "calls": 3856,
+      "total": 65536,
+      "header": {
+        "type": "image/jpeg",
+        "width": 317,
+        "height": 29
+      }
+    }
+  ],
+  "deletions": [
+    {
+      "bytes": 68,
+      "type": "image/png",
+      "removedAfterBytes": 33,
+      "result": null
+    },
+    {
+      "bytes": 104857600,
+      "type": "image/png",
+      "removedAfterBytes": 33,
+      "result": null
+    },
+    {
+      "bytes": 134217728,
+      "type": "image/png",
+      "removedAfterBytes": 33,
+      "result": null
+    },
+    {
+      "bytes": 104857600,
+      "type": "image/jpeg",
+      "removedAfterBytes": 33,
+      "result": null
+    }
+  ]
+}

@@ -75,6 +75,8 @@ test('100 MiB 视频原件可取回，发送前只把文件信息插入草稿', 
     const [file] = await (await page.request.get(api)).json()
     expect(file).toMatchObject({ name, bytes: 104857600, digest: await digest(source) })
     expect((await fetch(`${api}/${file.id}`)).status).toBe(401)
+    await expect(tray.getByRole('button', { name: '查看图片信息' })).toHaveCount(0)
+    expect((await page.request.get(`${api}/${file.id}/image-header`)).status()).toBe(404)
     await page.reload()
     await toggle.click()
     const pending = page.waitForEvent('download')

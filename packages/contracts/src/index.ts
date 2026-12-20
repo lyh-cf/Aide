@@ -709,6 +709,12 @@ export const Attachment = AttachmentInput.extend({
   created: z.number().int(),
 })
 
+export const ImageHeader = z.object({
+  type: z.enum(['image/jpeg', 'image/png', 'image/webp']),
+  width: z.number().int().positive().max(0x7fffffff),
+  height: z.number().int().positive().max(0x7fffffff),
+})
+
 export const MaterialInput = z.object({
   name: z.string().trim().min(1).max(120),
   text: z.string().min(1).max(524288),

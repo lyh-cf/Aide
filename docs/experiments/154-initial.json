@@ -1,0 +1,71 @@
+{
+  "node": "v22.23.2",
+  "rows": [
+    {
+      "bytes": 68,
+      "maxRead": 65536,
+      "calls": 1,
+      "total": 68,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 68,
+      "maxRead": 17,
+      "calls": 4,
+      "total": 68,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 104857600,
+      "maxRead": 65536,
+      "calls": 1,
+      "total": 65536,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 104857600,
+      "maxRead": 17,
+      "calls": 3856,
+      "total": 65536,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 134217728,
+      "maxRead": 65536,
+      "calls": 1,
+      "total": 65536,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    },
+    {
+      "bytes": 134217728,
+      "maxRead": 17,
+      "calls": 3856,
+      "total": 65536,
+      "header": {
+        "type": "image/png",
+        "width": 1,
+        "height": 1
+      }
+    }
+  ]
+}
