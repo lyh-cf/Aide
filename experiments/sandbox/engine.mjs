@@ -7,10 +7,10 @@ import { join } from 'node:path'
 const image = 'python@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111'
 const probe = readFileSync(new URL('./probe.py', import.meta.url), 'utf8')
 
-export function localEngine(home) {
+export function localEngine(home, owner = randomUUID()) {
+  assert.match(owner, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)
   const env = { PATH: process.env.PATH, HOME: home, LC_ALL: 'C' }
   const prefix = ['--config', home, '--host', 'unix:///var/run/docker.sock']
-  const owner = randomUUID()
   const label = `aide.experiment=${owner}`
   function docker(...args) {
     return execFileSync('docker', [...prefix, ...args], {
@@ -36,7 +36,13 @@ export function localEngine(home) {
       '--tmpfs', '/work:rw,noexec,nosuid,nodev,size=1m,uid=65534,gid=65534,mode=0700', '--workdir=/work',
       '--mount', `type=bind,src=${join(home, mode, 'input')},dst=/input,readonly`,
       '--entrypoint=/usr/local/bin/python3', image, '-I', '-B', '-S', '-c', probe, mode)
-    assert.ok(owned().includes(id))
+    verify(id, mode)
+    return id
+  }
+
+  function verify(id, mode) {
+    if (!owned().includes(id)) throw Error('容器不属于本批实验')
+    assert.equal(docker('inspect', '--format', '{{.Config.Image}}', id), image)
     const config = JSON.parse(docker('inspect', '--format', '{{json .HostConfig}}', id))
     assert.equal(config.NetworkMode, 'none')
     assert.equal(config.ReadonlyRootfs, true)
@@ -45,10 +51,10 @@ export function localEngine(home) {
     assert.equal(config.Mounts.length, 1)
     const [input] = config.Mounts
     assert.equal(input.Type, 'bind')
-    assert.equal(input.Source, join(home, mode, 'input'))
+    const modes = mode ? [mode] : ['hold', 'check']
+    if (!modes.some((key) => input.Source === join(home, key, 'input'))) throw Error('挂载来源与登记不符')
     assert.equal(input.Target, '/input')
     assert.equal(input.ReadOnly, true)
-    return id
   }
 
   function hold(id) {
@@ -81,14 +87,18 @@ export function localEngine(home) {
     return { ready, closed }
   }
 
-  function remove(id) {
-    if (!owned().includes(id)) throw Error('容器不属于本批实验')
+  function remove(id, mode) {
+    verify(id, mode)
     docker('container', 'rm', '--force', '--volumes', id)
     assert.ok(!owned().includes(id))
   }
 
   return {
     owner, image, version, platform, create, hold, remove, owned,
+    start(id) {
+      verify(id, 'hold')
+      docker('start', id)
+    },
     check: (id) => docker('start', '-a', id),
     readResult(id) {
       assert.ok(owned().includes(id))

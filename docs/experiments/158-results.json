@@ -1,0 +1,122 @@
+{
+  "runId": "7ba873aa-8be8-4b7a-a8a7-1a82c28953b4",
+  "node": "v22.23.2",
+  "host": "darwin/arm64",
+  "sqliteDriver": "12.11.1",
+  "replacement": {
+    "sameLabel": true,
+    "state": "created 0"
+  },
+  "engine": {
+    "version": "29.4.3",
+    "image": "python@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111",
+    "platform": "linux/arm64"
+  },
+  "active": {
+    "status": "busy",
+    "removed": 0
+  },
+  "trials": [
+    {
+      "stage": "registered",
+      "before": [],
+      "reopened": 0,
+      "first": {
+        "status": "retired",
+        "removed": 0,
+        "previouslyRetired": false
+      },
+      "repeat": {
+        "status": "retired",
+        "removed": 0,
+        "previouslyRetired": true
+      }
+    },
+    {
+      "stage": "created",
+      "before": [
+        "created 0"
+      ],
+      "reopened": 0,
+      "first": {
+        "status": "retired",
+        "removed": 1,
+        "previouslyRetired": false
+      },
+      "repeat": {
+        "status": "retired",
+        "removed": 0,
+        "previouslyRetired": true
+      }
+    },
+    {
+      "stage": "running",
+      "before": [
+        "running 0"
+      ],
+      "reopened": 0,
+      "first": {
+        "status": "retired",
+        "removed": 1,
+        "previouslyRetired": false
+      },
+      "repeat": {
+        "status": "retired",
+        "removed": 0,
+        "previouslyRetired": true
+      }
+    }
+  ],
+  "after": "712214099610a912adc7116cd86f8b08caec980e501c49b69cd49fc79be7ebdc",
+  "discovery": {
+    "live": {
+      "status": "busy",
+      "removed": 0
+    },
+    "lost": {
+      "status": "retired",
+      "removed": 1,
+      "previouslyRetired": false
+    },
+    "broken": {
+      "status": "unconfirmed"
+    },
+    "unknown": {
+      "status": "unconfirmed"
+    }
+  },
+  "competition": [
+    {
+      "status": "busy",
+      "removed": 0
+    },
+    {
+      "status": "retired",
+      "removed": 1,
+      "previouslyRetired": false
+    }
+  ],
+  "interrupted": {
+    "status": "retired",
+    "removed": 0,
+    "previouslyRetired": false
+  },
+  "mismatch": {
+    "unregisteredRejected": true,
+    "foreignPreserved": true,
+    "unrecordedState": "running 0",
+    "duplicatePreserved": 2,
+    "late": {
+      "status": "retired",
+      "removed": 1,
+      "previouslyRetired": true
+    }
+  },
+  "deadline": {
+    "before": "running 0",
+    "outcome": "timeout",
+    "clientExit": 137,
+    "remaining": 0
+  },
+  "cleaned": true
+}

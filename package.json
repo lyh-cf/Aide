@@ -22,6 +22,7 @@
     "bench:attachments": "node experiments/attachments/bench.mjs",
     "bench:frames": "node experiments/frames/bench.mjs",
     "bench:sandbox": "node experiments/sandbox/bench.mjs",
+    "bench:sandbox-recovery": "node experiments/sandbox/restart.mjs",
     "bench:browser": "node experiments/browser/bench.mjs",
     "bench:browser-faults": "node experiments/browser/faults.mjs",
     "bench:pi": "tsx experiments/pi/report.ts",

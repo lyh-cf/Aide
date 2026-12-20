@@ -8,6 +8,8 @@
 
 阶段 3 · [开发索引](../../../docs/Aide-Tickets.md) · [产品规格](../../../docs/Aide-Spec.md) · [实验与交付要求](../../../docs/Aide-Spec-Sharpened.md)
 
+2026-12-20 · [ADR 158](../../../docs/adr/158.md) 仅离线实验，按登记恢复监督进程退出后留下的容器，核对删除后中断、迟到创建和重复回收。`npm run bench:sandbox-recovery`。[回执](../../../docs/experiments/158-results.json)
+
 ## 验收条件
 
 - [x] 将 E01 故障脚本接入真实应用命令，按事件中止子进程。B 已返回而 A 被撤权时，恢复后不再读 A，B 按当前权限重新校验。
