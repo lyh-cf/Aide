@@ -715,6 +715,11 @@ export const ImageHeader = z.object({
   height: z.number().int().positive().max(0x7fffffff),
 })
 
+export const VideoHeader = ImageHeader.extend({
+  type: z.enum(['video/mp4', 'video/webm']),
+  durationMs: z.number().int().positive().nullable(),
+})
+
 export const MaterialInput = z.object({
   name: z.string().trim().min(1).max(120),
   text: z.string().min(1).max(524288),

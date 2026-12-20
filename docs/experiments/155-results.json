@@ -1,0 +1,158 @@
+{
+  "node": "v22.23.2",
+  "rows": [
+    {
+      "bytes": 2001,
+      "maxRead": 128,
+      "movieAt": 1129,
+      "calls": 13,
+      "total": 726,
+      "header": {
+        "type": "video/mp4",
+        "width": 320,
+        "height": 180,
+        "durationMs": 1250
+      }
+    },
+    {
+      "bytes": 2001,
+      "maxRead": 23,
+      "movieAt": 1129,
+      "calls": 38,
+      "total": 726,
+      "header": {
+        "type": "video/mp4",
+        "width": 320,
+        "height": 180,
+        "durationMs": 1250
+      }
+    },
+    {
+      "bytes": 104859601,
+      "maxRead": 128,
+      "movieAt": 104858729,
+      "calls": 13,
+      "total": 726,
+      "header": {
+        "type": "video/mp4",
+        "width": 320,
+        "height": 180,
+        "durationMs": 1250
+      }
+    },
+    {
+      "bytes": 104859601,
+      "maxRead": 23,
+      "movieAt": 104858729,
+      "calls": 38,
+      "total": 726,
+      "header": {
+        "type": "video/mp4",
+        "width": 320,
+        "height": 180,
+        "durationMs": 1250
+      }
+    },
+    {
+      "bytes": 134217728,
+      "maxRead": 128,
+      "movieAt": 134216856,
+      "calls": 13,
+      "total": 726,
+      "header": {
+        "type": "video/mp4",
+        "width": 320,
+        "height": 180,
+        "durationMs": 1250
+      }
+    },
+    {
+      "bytes": 134217728,
+      "maxRead": 23,
+      "movieAt": 134216856,
+      "calls": 38,
+      "total": 726,
+      "header": {
+        "type": "video/mp4",
+        "width": 320,
+        "height": 180,
+        "durationMs": 1250
+      }
+    },
+    {
+      "bytes": 715,
+      "maxRead": 128,
+      "movieAt": null,
+      "calls": 6,
+      "total": 390,
+      "header": {
+        "type": "video/webm",
+        "width": 192,
+        "height": 108,
+        "durationMs": 1600
+      }
+    },
+    {
+      "bytes": 715,
+      "maxRead": 23,
+      "movieAt": null,
+      "calls": 20,
+      "total": 390,
+      "header": {
+        "type": "video/webm",
+        "width": 192,
+        "height": 108,
+        "durationMs": 1600
+      }
+    },
+    {
+      "bytes": 3300,
+      "maxRead": 128,
+      "movieAt": null,
+      "calls": 256,
+      "total": 2188,
+      "header": "unknown"
+    },
+    {
+      "bytes": 3300,
+      "maxRead": 23,
+      "movieAt": null,
+      "calls": 256,
+      "total": 2140,
+      "header": "unknown"
+    },
+    {
+      "bytes": 39400,
+      "maxRead": 128,
+      "movieAt": null,
+      "calls": 256,
+      "total": 32768,
+      "header": "unknown"
+    },
+    {
+      "bytes": 39400,
+      "maxRead": 23,
+      "movieAt": null,
+      "calls": 256,
+      "total": 5468,
+      "header": "unknown"
+    }
+  ],
+  "deletions": [
+    {
+      "bytes": 2001,
+      "deletedAt": 1129,
+      "afterDelete": null
+    },
+    {
+      "bytes": 104859601,
+      "deletedAt": 104858729,
+      "afterDelete": null
+    },
+    {
+      "bytes": 134217728,
+      "deletedAt": 134216856,
+      "afterDelete": null
+    }
+  ]
+}

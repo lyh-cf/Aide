@@ -1,10 +1,11 @@
 import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, mkdirSync, renameSync, rmSync } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { open, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Attachment, type AttachmentInput } from '@aide/contracts'
 import { readImageHeader } from './image-header.js'
+import { readVideoHeader } from './video-header.js'
 
 const capacity = 512 * 1024 * 1024
 const localUploads = new Set<string>()
@@ -112,16 +113,16 @@ export function openAttachments(db: Database.Database, home: string) {
     }
   }
 
-  async function imageHeader(id: string) {
+  async function mediaHeader<T>(id: string, kind: 'image' | 'video', read: (handle: FileHandle, bytes: number) => Promise<T>) {
     const file = find(id)
-    if (!file?.type.startsWith('image/')) return null
+    if (!file?.type.startsWith(`${kind}/`)) return null
     const handle = await open(join(root, file.id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null)
     if (!handle) return null
     let header
     try {
       const stat = await handle.stat()
       if (!stat.isFile() || stat.size !== file.bytes) return null
-      header = await readImageHeader(handle, file.bytes)
+      header = await read(handle, file.bytes)
       if ((await handle.stat()).size !== file.bytes) return null
     } finally {
       await handle.close()
@@ -158,6 +159,10 @@ export function openAttachments(db: Database.Database, home: string) {
     return true
   }
 
-  return { list, save, imageHeader, download, remove }
+  return {
+    list, save, download, remove,
+    imageHeader: (id: string) => mediaHeader(id, 'image', readImageHeader),
+    videoHeader: (id: string) => mediaHeader(id, 'video', readVideoHeader),
+  }
 }
 export type AttachmentService = ReturnType<typeof openAttachments>

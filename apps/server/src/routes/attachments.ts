@@ -31,13 +31,15 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
     if (result === 'unavailable') return c.body(null, 503)
     return c.json(result, 201)
   })
-  api.get('/:id/image-header', async (c) => {
-    const header = await store.imageHeader(c.req.param('id'))
-    if (!valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
-    if (!header) return c.body(null, 404)
-    if (header === 'unknown') return c.body(null, 422)
-    return c.json(header)
-  })
+  for (const kind of ['image', 'video'] as const) {
+    api.get(`/:id/${kind}-header`, async (c) => {
+      const header = await store[`${kind}Header`](c.req.param('id'))
+      if (!valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
+      if (!header) return c.body(null, 404)
+      if (header === 'unknown') return c.body(null, 422)
+      return c.json(header)
+    })
+  }
   api.get('/:id', async (c) => {
     const item = await store.download(c.req.param('id'))
     if (!item) return c.body(null, 404)
