@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { auditLayout } from './layout-audit.mjs'
+import { verifyImageChat } from './image-chat.mjs'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -283,6 +284,13 @@ const server = createServer(async (req, res) => {
   const lastUser = String(
     [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content ?? '',
   )
+  if (lastUser.startsWith('图片识别文字')) {
+    const bodyText = lastUser.split('用户问题：')[0]
+    const match = bodyText.match(/[0-9]{6}/)
+    const clean = !body.tools?.length && !bodyText.includes('data:image/') && !bodyText.includes('不传文件名')
+    sseReply(res, match && clean ? '截图里的编号是 ' + match[0] + '。' : '没有收到可核验的截图文字。')
+    return
+  }
   if (lastUser === '核对合成历史文本预算') {
     const previous = body.messages.filter((m) => m.role !== 'system').slice(0, -1)
     const chars = previous.reduce((sum, m) => sum + m.content.length, 0)
@@ -841,6 +849,9 @@ async function driveChatAndHistory(page, meta) {
   await toggle.click()
   const sample = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
   await tray.getByLabel('选择图片或视频').setInputFiles({ name: '合成图片.png', mimeType: 'image/png', buffer: sample })
+  const attached = page.getByRole('region', { name: '本条消息的图片' })
+  await attached.getByText('合成图片.png', { exact: true }).waitFor()
+  await toggle.click()
   const uploaded = tray.getByText('合成图片.png', { exact: true })
   const attachmentBox = await assertInViewport(uploaded, viewport, '已保存的附件')
   const api = meta.url + '/api/private/attachments'
@@ -1033,8 +1044,11 @@ async function driveChatAndHistory(page, meta) {
   await related.getByRole('button', { name: '定位原消息' }).first().click()
   await page.waitForFunction((id) => document.activeElement?.id === id, firstId)
   const timelineWindow = await checkTimelineWindow(page, meta, viewport)
+  const imageChat = await verifyImageChat(page, meta, assertInViewport, assertNoHorizontalOverflow)
+  await page.setViewportSize(viewport)
   return {
     feature: 'chat-and-history',
+    imageChat,
     relatedHistory: { status: history.status, decision: source.decision, hint: history.gap, hintBox, located: true },
     timelineWindow,
     coverageBox,

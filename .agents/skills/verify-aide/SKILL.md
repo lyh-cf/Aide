@@ -81,7 +81,7 @@ npm run build
 - 联网搜索 `#settings-search`：`"Tavily 搜索密钥"`、`button "保存搜索密钥"`。`chat-and-history` 先用两批长搜索核对工具配对和 48000 码元总量，回执为 `toolBudget`。再用合成超限响应核对失败说明，保存 `search-limit.png`，回执包含 `searchLimit` 和 `searchLimitBox`。
 - 助手页：`searchbox "搜索记录"`、`textbox "输入消息"`（`Enter` 发送、`Shift+Enter` 换行）、隐藏的 `checkbox "启用历史提问"`（页面文字「引用」）与 `checkbox "临时交流（禁止写入记忆）"`（页面文字「无痕」）、`button "发送"`。
 - `chat-and-history` 用本地合成大网页核对模型收到的截断说明与证据范围，截图 `page-coverage.png`，回执保存 `coverageText` 和 `coverageBox`。不要将脚本替身的答复视为真实模型质量评测。
-- 对话页 `button "附件"` 展开 `region "本机附件"`，用「选择图片或视频」上传。`chat-and-history` 点「查看图片信息」，核对文件头尺寸、草稿未变、下载原件、引用信息和确认删除，保存 `attachment-390.png`。`chat-and-history.proof.json` 的 `attachment` 记录 `imageHeader`、`imageHeaderBox`、上传和下载字节数、逐字节比对结果、引用是否包含编号和文件名、删除后下载和图片信息状态码。再用合成 WebM 点「查看视频信息」，核对时长、尺寸和保留的草稿，保存 `video-390.png`，回执在 `attachment.videoHeader` 和 `attachment.videoHeaderBox`。只用隔离实例的合成文件。
+- 对话页 `button "附件"` 展开 `region "本机附件"`，用「选择图片或视频」上传。图片会自动附入草稿。在 `chat-and-history` 重新打开附件，点「查看图片信息」，核对文件头尺寸、草稿文字未变、下载原件、只引用信息和确认删除，保存 `attachment-390.png`。`chat-and-history.proof.json` 的 `attachment` 记录 `imageHeader`、`imageHeaderBox`、上传和下载字节数、逐字节比对结果、引用是否包含编号和文件名、删除后下载和图片信息状态码。再用合成 WebM 点「查看视频信息」，核对时长、尺寸和保留的草稿，保存 `video-390.png`，回执在 `attachment.videoHeader` 和 `attachment.videoHeaderBox`。只用隔离实例的合成文件。
 - 对话页「了解你」卡片：`region "了解你"`，内含 `button "开始"`、`"以后再说"`、`"保存并继续"`、`"跳过"`、`"好的"`。
 - 设置页「有效至（可选，含当天）」选当地日期。「资料与记忆」旅程截图 `memory-deadline.png`，回执里的 `selectedDeadline` 和 `restoredDeadline` 必须相等。已过有效期的记忆在「记忆历史」中显示。
 - 对话页「核对一条记忆」卡片（只在有到复查时间且仍有效的长期记忆时出现）：`region "核对一条记忆"`，内含 `button "还是这样"`、`"有变化"`（`aria-expanded`）、`"不再适用"`，展开后 `textbox "现在的情况"`、`button "保存"`（用 `exact: true`）；操作结果在卡片里的 `status`。设置页记忆卡片说明行里的「复查：YYYY/MM/DD」「该复查了」。
@@ -95,6 +95,12 @@ npm run build
 - 设置页资料卡片 `region "资料 <资料名称>"`，记忆卡片 `region "记忆 <记忆内容>"`，折叠的 `group "记忆历史"`，`dialog "删除记忆范围确认"`。
 
 特性映射目录见 [`features/README.md`](features/README.md)。
+
+## 随机截图提问
+
+`chat-and-history` 在 macOS 上用真实 Chromium 生成 12 张带随机六位会议编号的截图，调用服务主机的真实 Vision 识字和本地替身。替身只从当前请求的图片识别文字找编号。必须核对网页实际显示的编号，不能以「已上传」、文件头或固定答复代替。使用 `AIDE_VERIFY_IMAGE_SEED=整数` 加在 `drive` 命令前回放同一批，整数范围 1 至 2147483647。不同轮次使用全新实例。
+
+`image-chat.json` 保存随机种子、合成输入和逐题结果。失败时检查最后一个 `passed: false` 的样本。`image-draft-*.png`、`image-reply-*.png` 核对不同视口下的附图和回答。`imageChat` 在非 macOS 上记录 `verified-unreachable`。另跑 `npx playwright test e2e/image-chat.spec.ts e2e/image-modes.spec.ts e2e/image-invalid.spec.ts`，覆盖无字、随机二进制、截断、撤下图片、删除后重试、预览时发送和视觉载荷解码。均不接触用户实例或真实外部模型。
 
 ## Evidence
 
