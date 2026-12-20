@@ -81,7 +81,7 @@ npm run build
 - 联网搜索 `#settings-search`：`"Tavily 搜索密钥"`、`button "保存搜索密钥"`。`chat-and-history` 用合成超限响应核对失败说明，保存 `search-limit.png`，回执包含 `searchLimit` 和 `searchLimitBox`。
 - 助手页：`searchbox "搜索记录"`、`textbox "输入消息"`（`Enter` 发送、`Shift+Enter` 换行）、隐藏的 `checkbox "启用历史提问"`（页面文字「引用」）与 `checkbox "临时交流（禁止写入记忆）"`（页面文字「无痕」）、`button "发送"`。
 - `chat-and-history` 用本地合成大网页核对模型收到的截断说明与证据范围，截图 `page-coverage.png`，回执保存 `coverageText` 和 `coverageBox`。不要将脚本替身的答复视为真实模型质量评测。
-- 对话页 `button "附件"` 展开 `region "本机附件"`，用「选择图片或视频」上传。`chat-and-history` 点「查看图片信息」，核对文件头尺寸、草稿未变、下载原件、引用信息和确认删除，保存 `attachment-390.png`。`chat-and-history.proof.json` 的 `attachment` 记录 `imageHeader`、`imageHeaderBox`、上传和下载字节数、逐字节比对结果、引用是否包含编号和文件名、删除后下载和图片信息状态码。只用隔离实例的合成文件。
+- 对话页 `button "附件"` 展开 `region "本机附件"`，用「选择图片或视频」上传。`chat-and-history` 点「查看图片信息」，核对文件头尺寸、草稿未变、下载原件、引用信息和确认删除，保存 `attachment-390.png`。`chat-and-history.proof.json` 的 `attachment` 记录 `imageHeader`、`imageHeaderBox`、上传和下载字节数、逐字节比对结果、引用是否包含编号和文件名、删除后下载和图片信息状态码。再用合成 WebM 点「查看视频信息」，核对时长、尺寸和保留的草稿，保存 `video-390.png`，回执在 `attachment.videoHeader` 和 `attachment.videoHeaderBox`。只用隔离实例的合成文件。
 - 对话页「了解你」卡片：`region "了解你"`，内含 `button "开始"`、`"以后再说"`、`"保存并继续"`、`"跳过"`、`"好的"`。
 - 设置页「有效至（可选，含当天）」选当地日期。「资料与记忆」旅程截图 `memory-deadline.png`，回执里的 `selectedDeadline` 和 `restoredDeadline` 必须相等。已过有效期的记忆在「记忆历史」中显示。
 - 对话页「核对一条记忆」卡片（只在有到复查时间且仍有效的长期记忆时出现）：`region "核对一条记忆"`，内含 `button "还是这样"`、`"有变化"`（`aria-expanded`）、`"不再适用"`，展开后 `textbox "现在的情况"`、`button "保存"`（用 `exact: true`）；操作结果在卡片里的 `status`。设置页记忆卡片说明行里的「复查：YYYY/MM/DD」「该复查了」。

@@ -825,6 +825,21 @@ async function driveChatAndHistory(page, meta) {
   const statusAfterDelete = (await page.request.get(`${api}/${file.id}`)).status()
   const headerAfterDelete = (await page.request.get(`${api}/${file.id}/image-header`)).status()
   if (statusAfterDelete !== 404 || headerAfterDelete !== 404) throw Error('附件删除后仍可读取')
+
+  const clip = readFileSync(join(repoRoot, 'experiments/attachments/green.webm'))
+  await tray.getByLabel('选择图片或视频').setInputFiles({ name: '合成视频.webm', mimeType: 'video/webm', buffer: clip })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await tray.getByRole('button', { name: '查看视频信息' }).click()
+  const videoDetails = tray.getByRole('status').filter({ hasText: 'WebM · 192 × 108 · 1.6 秒' })
+  const videoHeaderBox = await assertInViewport(videoDetails, { height: 844 }, '视频轨尺寸和时长')
+  const videoHeader = await videoDetails.innerText()
+  if (!videoHeader.includes('未解码') || (await input.inputValue()) !== quote) throw Error('查看视频信息时说明或草稿不符')
+  await assertNoHorizontalOverflow(page, '窄屏视频信息')
+  await page.screenshot({ path: join(meta.evidenceDir, 'video-390.png') })
+  await page.setViewportSize(viewport)
+  await tray.getByRole('button', { name: '删除原件' }).click()
+  await tray.getByRole('button', { name: '确认删除' }).click()
+  await tray.getByText('合成视频.webm', { exact: true }).waitFor({ state: 'detached' })
   await toggle.click()
   await input.fill('架构选型建议第一行')
   await input.press('Shift+Enter')
@@ -977,6 +992,8 @@ async function driveChatAndHistory(page, meta) {
     attachment: {
       imageHeader,
       imageHeaderBox,
+      videoHeader,
+      videoHeaderBox,
       headerAfterDelete,
       uploadedBytes: file.bytes,
       downloadedBytes: downloaded.length,
