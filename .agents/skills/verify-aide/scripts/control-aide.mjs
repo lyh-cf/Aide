@@ -801,6 +801,12 @@ async function driveChatAndHistory(page, meta) {
   await page.setViewportSize({ width: 390, height: 844 })
   await assertNoHorizontalOverflow(page, '本机附件')
   await assertInViewport(uploaded, { height: 844 }, '窄屏附件')
+  await tray.getByRole('button', { name: '查看图片信息' }).click()
+  const details = tray.getByRole('status').filter({ hasText: 'PNG · 1 × 1 · 1 像素' })
+  const imageHeaderBox = await assertInViewport(details, { height: 844 }, '图片头尺寸')
+  const imageHeader = await details.innerText()
+  if (!imageHeader.includes('未解码') || await input.inputValue()) throw Error('图片信息说明或草稿不符')
+  await assertNoHorizontalOverflow(page, '窄屏图片信息')
   await page.screenshot({ path: join(meta.evidenceDir, 'attachment-390.png') })
   await page.setViewportSize(viewport)
   const download = page.waitForEvent('download')
@@ -810,14 +816,15 @@ async function driveChatAndHistory(page, meta) {
   if (!matchesSample) throw Error('下载的原件与样本不符')
   await tray.getByRole('button', { name: '引用信息' }).click()
   const quote = await input.inputValue()
-  if (!quote.includes(file.id) || !quote.includes('image/png') || !quote.includes(`${sample.length} 字节`) || quote.includes(file.name))
+  if (quote !== `【本机附件 ${file.id}，image/png，${sample.length} 字节。仅提供文件信息，未提供原件内容。】`)
     throw Error('附件引用内容不符')
   await toggle.click()
   await tray.getByRole('button', { name: '删除原件' }).click()
   await tray.getByRole('button', { name: '确认删除' }).click()
   await uploaded.waitFor({ state: 'detached' })
   const statusAfterDelete = (await page.request.get(`${api}/${file.id}`)).status()
-  if (statusAfterDelete !== 404) throw Error('附件删除后仍可下载')
+  const headerAfterDelete = (await page.request.get(`${api}/${file.id}/image-header`)).status()
+  if (statusAfterDelete !== 404 || headerAfterDelete !== 404) throw Error('附件删除后仍可读取')
   await toggle.click()
   await input.fill('架构选型建议第一行')
   await input.press('Shift+Enter')
@@ -968,6 +975,9 @@ async function driveChatAndHistory(page, meta) {
     searchLimit,
     attachmentBox,
     attachment: {
+      imageHeader,
+      imageHeaderBox,
+      headerAfterDelete,
       uploadedBytes: file.bytes,
       downloadedBytes: downloaded.length,
       matchesSample,
