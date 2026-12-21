@@ -8,14 +8,19 @@ export async function auditLayout(page, evidenceDir) {
     const width = [1280, 320, 390, 900, 901][i] ?? 320 + random(1200)
     const height = i === 0 ? 850 : 568 + random(500)
     await page.setViewportSize({ width, height })
-    for (const name of ['助手', '我的委托', '设置']) {
+    const closeArtifact = page.getByRole('button', { name: '关闭产物预览' })
+    if (await closeArtifact.isVisible().catch(() => false)) {
+      await closeArtifact.click()
+    }
+    for (const name of ['主对话', '委托与产物', '资料与记忆', '设置']) {
       await page.getByRole('button', { name, exact: true }).click()
       if (name === '设置') await page.getByLabel('模型名称').waitFor()
-      if (name === '我的委托') await page.getByLabel('委托筛选').waitFor()
-      if (name === '助手') {
-        await page.getByRole('article').first().waitFor()
+      if (name === '委托与产物') await page.getByRole('region', { name: '产物库' }).waitFor()
+      if (name === '资料与记忆') await page.getByLabel('记忆内容', { exact: true }).waitFor()
+      if (name === '主对话') {
+        await page.getByLabel('输入消息').waitFor()
         await page
-          .getByLabel('上传文本文件')
+          .getByLabel('添加文件')
           .first()
           .waitFor({ state: 'attached' })
       }
@@ -30,7 +35,7 @@ export async function auditLayout(page, evidenceDir) {
       )
       if (overflow > 0)
         throw Error(name + ' ' + width + ' overflow ' + overflow)
-      if (name === '助手') {
+      if (name === '主对话') {
         const box = await page.getByLabel('输入消息').boundingBox()
         if (!box || box.x < 0 || box.x + box.width > width || box.y < 0 || box.y + box.height > height)
           throw Error('输入框超出视口 ' + width)

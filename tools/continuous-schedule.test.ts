@@ -23,18 +23,20 @@ test('计划日期输入按所选 IANA 时区双向换算并拒绝非法时区',
   expect(fromLocalInput('', 'America/New_York')).toBeNull()
 })
 
-test('计划表单提供观察、岗位与追踪用途选择', () => {
+test('计划表单默认归属后台委托，不暴露已退役的运行用途枚举', () => {
+  const plan = defaultSchedule()
+  expect(plan.purpose).toBe('agent')
   const html = renderToStaticMarkup(
     React.createElement(ScheduleFields, {
-      value: defaultSchedule(),
+      value: plan,
       onChange: () => undefined,
     }),
   )
-  expect(html).toContain('运行用途')
-  expect(html).toContain('value="research"')
-  expect(html).toContain('value="observe"')
-  expect(html).toContain('value="jobs"')
-  expect(html).toContain('value="track"')
+  expect(html).not.toContain('运行用途')
+  expect(html).not.toContain('value="research"')
+  expect(html).not.toContain('value="observe"')
+  expect(html).not.toContain('value="jobs"')
+  expect(html).not.toContain('value="track"')
 })
 
 

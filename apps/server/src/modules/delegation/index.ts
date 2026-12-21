@@ -2,10 +2,27 @@ import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { Ask, Delegation, DeletionImpact, SchedulePlan, ScheduleState, Terms } from '@aide/contracts'
+import { z } from 'zod'
+import { ArtifactRef, Delegation, Delegations, DeletionImpact, SchedulePlan, ScheduleState, TaskTermsInput, Terms } from '@aide/contracts'
 import { nextRunFor } from '../scheduler/index.js'
 
-export type DraftKind = 'research' | 'jobs' | 'tracking'
+export type DraftKind = 'research'
+
+// 研究执行记录的中间状态只在本模块读取，不进入 Web 或模型的委托列表。
+const PendingRevision = z.object({
+  id: z.uuid(),
+  baseRevision: z.number().int(),
+  terms: Terms,
+  created: z.number().int(),
+  requiresConfirmation: z.boolean(),
+  confirmed: z.boolean(),
+  changes: z.array(z.string()),
+})
+const DelegationRecords = Delegation.extend({
+  state: Delegation.shape.state.or(z.literal('Draft')),
+  schedule: ScheduleState.nullable(),
+  pending: PendingRevision.nullable(),
+}).array()
 
 const fieldLabels: Record<keyof typeof Terms._output, string> = {
   goal: '研究目标',
@@ -28,10 +45,12 @@ function changes(
 }
 
 export function openDelegations(db: Database.Database) {
-  const list = () =>
+  const readRows = (scheduledOnly: boolean) =>
     db
       .prepare(
-        `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,r.control AS control,
+        `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,
+          d.lastCheckAt,d.lastCheckOutcome,d.silentChecksCount,
+          r.control AS control,
           COALESCE(r.state,(SELECT r2.state FROM runs r2 WHERE r2.delegation=d.id AND r2.revision=d.revision ORDER BY r2.rowid DESC LIMIT 1),
             (SELECT CASE t.state WHEN 'retry' THEN 'retry_scheduled' ELSE t.state END FROM task_runs t WHERE t.delegation=d.id ORDER BY t.rowid DESC LIMIT 1)) AS runState,
           CASE WHEN s.status='future_stopped' THEN 1 ELSE 0 END AS futureStopped,
@@ -40,15 +59,19 @@ export function openDelegations(db: Database.Database) {
          FROM delegations d LEFT JOIN runs r ON r.delegation=d.id AND r.revision=d.revision
           AND r.state NOT IN ('succeeded','cancelled','failed')
          LEFT JOIN schedules s ON s.delegation=d.id
+         WHERE ? = 0 OR (d.state <> 'Draft' AND s.plan IS NOT NULL)
          ORDER BY CASE WHEN r.control IN ('pause','cancel') THEN 0
           WHEN r.state='waiting_for_input' THEN 0
           WHEN r.state IN ('running','queued') THEN 1 ELSE 2 END, d.rowid DESC`,
       )
-      .all()
+      .all(Number(scheduledOnly))
       .map((raw) => {
         const row = raw as {
           id: string
           terms: string
+          lastCheckAt: number | null
+          lastCheckOutcome: string | null
+          silentChecksCount: number | null
           futureStopped: number
           scheduleStatus: string | null
           schedulePlan: string | null
@@ -62,7 +85,7 @@ export function openDelegations(db: Database.Database) {
             'SELECT revision,terms,created FROM agreements WHERE delegation=? ORDER BY revision',
           )
           .all(row.id) as { revision: number; terms: string; created: number }[]
-        const pendingRaw = db
+        const pendingRaw = scheduledOnly ? undefined : db
           .prepare(
             'SELECT * FROM revisions WHERE delegation=? AND appliedAt IS NULL AND abandonedAt IS NULL ORDER BY rowid DESC LIMIT 1',
           )
@@ -105,9 +128,32 @@ export function openDelegations(db: Database.Database) {
           .prepare("SELECT turn FROM task_runs WHERE delegation=? AND state='succeeded' AND turn IS NOT NULL ORDER BY rowid DESC LIMIT 1")
           .pluck()
           .get(row.id) as string | undefined
-        return Delegation.parse({
+        const latestArtifactRow = db
+          .prepare(
+            `SELECT a.id, a.kind, a.title, v.version, v.mimeType, v.size, v.summary, v.attachmentId
+             FROM artifacts a
+             JOIN artifact_versions v ON v.artifactId = a.id AND v.version = a.currentVersion
+             WHERE a.delegationId = ?
+             ORDER BY a.updatedAt DESC, a.rowid DESC
+             LIMIT 1`,
+          )
+          .get(row.id) as
+          | {
+              id: string
+              kind: 'markdown' | 'image' | 'data' | 'file'
+              title: string
+              version: number
+              mimeType: string
+              size: number
+              summary: string
+              attachmentId: string | null
+            }
+          | undefined
+        return {
           latestTurn: latestTurn ?? null,
           ...row,
+          silentChecksCount: row.silentChecksCount ?? 0,
+          latestArtifact: latestArtifactRow ? ArtifactRef.parse(latestArtifactRow) : null,
           terms: current,
           futureStopped: !!row.futureStopped,
           schedule,
@@ -125,125 +171,19 @@ export function openDelegations(db: Database.Database) {
             terms: JSON.parse(item.terms),
           })),
           pending,
-        })
+        }
       })
-  /** 三类专用委托的草稿约定：目标与对象来自用户，交付物、验收与终止条件按类型固定。 */
-  function draftTerms(kind: DraftKind, goal: string, source: string) {
-    const fixed = {
-      research: {
-        deliverable: 'Markdown 研究报告',
-        acceptance: '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
-        stop: '完成验收、预算耗尽或授权撤销时停止。',
-      },
-      jobs: {
-        deliverable: '持续岗位匹配清单（附原始岗位链接、匹配依据与能力缺口）',
-        acceptance: '先按公开城市与方向条件过滤，再依据有效简历版本本地匹配，区分采集异常与无新增。',
-        stop: '主动暂停、取消或到达计划终止条件时停止。',
-      },
-      tracking: {
-        deliverable: '设计影响追踪提醒（列出受影响报告版本、旧结论、新发布证据与待核实处）',
-        acceptance: '绑定确切报告版本与原结论，无关常规更新保持安静，仅在命中关键设计变化时通知并支持一键继续研究。',
-        stop: '主动停止追踪、取消委托或计划到期时停止。',
-      },
-    }[kind]
-    return Terms.parse({ goal, source, budget: 0, ...fixed })
+  function draftTerms(_kind: DraftKind, goal: string, source: string) {
+    return Terms.parse({
+      goal,
+      source,
+      budget: 0,
+      deliverable: 'Markdown 研究报告',
+      acceptance: '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
+      stop: '完成验收、预算耗尽或授权撤销时停止。',
+    })
   }
-  function inferProposalTerms(question: string): {
-    kind: DraftKind
-    reply: string
-    terms: typeof Terms._output
-  } | null {
-    const isResearch =
-      /(请|帮我|交给你|委托|明早|睡前)/.test(question) &&
-      /(读|研究|分析|梳理|调研).{0,24}(源码|源代码|代码库|仓库|开源项目)/s.test(
-        question,
-      )
-    if (isResearch) {
-      return {
-        kind: 'research',
-        reply: '请指定要研究的项目与版本。确认前不会执行。',
-        terms: draftTerms('research', question, ''),
-      }
-    }
-    const isJobs =
-      (/(请|帮我|替我|委托|持续|长期|以后|结合.{0,10}简历)/.test(question) &&
-        /(关注|追踪|筛选|盯着|留意|监控|推荐|匹配).{0,24}(岗位|职位|招聘|机会)/s.test(
-          question,
-        )) ||
-      (/简历/.test(question) &&
-        /(筛选|关注|追踪|推荐|匹配).{0,20}(岗位|职位|招聘)/s.test(question))
-    if (isJobs) {
-      const knownCompany =
-        /\b(stripe|anthropic|cloudflare|vercel|figma|linear)\b/i.exec(
-          question,
-        )?.[1]?.toLowerCase() ?? ''
-      return {
-        kind: 'jobs',
-        reply:
-          '已为你起草持续岗位筛选约定。确认目标来源后即可绑定简历版本并在本地匹配在招岗位；确认前不会后台运行。',
-        terms: draftTerms('jobs', question, knownCompany),
-      }
-    }
-    const isTracking =
-      /(以后|后续|持续|长期|接下来).{0,20}(帮我|替我)?(关注|盯着|追踪|留意|监控)(它|这个|该|此|项目|仓库|版本|发布|设计|报告)/.test(
-        question,
-      ) ||
-      /影响.{0,16}(设计|结论|报告|架构).{0,16}(更新|变化|发布)?.{0,12}(再)?告诉我/.test(
-        question,
-      )
-    if (isTracking) {
-      const latestSource =
-        list().find((d) => d.state === 'Active' && d.terms.source)?.terms
-          .source ?? ''
-      return {
-        kind: 'tracking',
-        reply:
-          '已起草基于研究结论的持续追踪约定。确认追踪对象并绑定报告版本与原结论后生效；确认前不会后台轮询。',
-        terms: draftTerms('tracking', question, latestSource),
-      }
-    }
-    return null
-  }
-  function reference(id: string) {
-    const question = db
-      .prepare('SELECT question FROM turns WHERE id=?')
-      .pluck()
-      .get(id)
-    if (typeof question !== 'string') return false
-    const inferred = inferProposalTerms(question)
-    const terms =
-      inferred?.terms ??
-      Terms.parse({
-        goal: question,
-        source: '',
-        budget: 0,
-        deliverable: 'Markdown 研究报告',
-        acceptance: '逐条引用固定版本源码，区分 SDK 与应用实现，标注证据缺口。',
-        stop: '完成验收、预算耗尽或授权撤销时停止。',
-      })
-    db.prepare(
-      "INSERT OR IGNORE INTO delegations(id,origin,state,terms) VALUES(?,?,'Draft',?)",
-    ).run(randomUUID(), id, JSON.stringify(terms))
-    return true
-  }
-  function discard(id: string) {
-    return (
-      db.prepare("DELETE FROM delegations WHERE id=? AND state='Draft'").run(id)
-        .changes === 1
-    )
-  }
-  const propose = db.transaction((input: typeof Ask._output) => {
-    const inferred = inferProposalTerms(input.question)
-    if (!inferred) return false
-    db.prepare(
-      "INSERT INTO turns(id,question,answer,state,kind,topic,created) SELECT ?,?,?,'done','proposal',topic,? FROM current_topic",
-    ).run(input.id, input.question, inferred.reply, Date.now())
-    db.prepare(
-      "INSERT OR IGNORE INTO delegations(id,origin,state,terms) VALUES(?,?,'Draft',?)",
-    ).run(randomUUID(), input.id, JSON.stringify(inferred.terms))
-    return true
-  })
-  const confirm = db.transaction((id: string, terms: typeof Terms._output, plan?: typeof SchedulePlan._output) => {
+  const confirm = db.transaction((id: string, terms: typeof Terms._output, plan?: typeof SchedulePlan._input) => {
     if (!terms.source) return 400
     const body = JSON.stringify(terms)
     const changed = db
@@ -302,7 +242,12 @@ export function openDelegations(db: Database.Database) {
   })
   /** 对话中直接生效的定时委托：约定、计划一并提交，不创建研究 Run，用户可随时取消。 */
   const createScheduled = db.transaction(
-    (origin: string, terms: typeof Terms._output, plan: typeof SchedulePlan._output, at: number) => {
+    (origin: string, terms: typeof Terms._output, rawPlan: typeof SchedulePlan._input, at: number) => {
+      const plan = SchedulePlan.parse({
+        purpose: 'agent',
+        firstBehavior: 'notify',
+        ...rawPlan,
+      })
       const nextRun = nextRunFor(plan, at, false)
       if (nextRun === null) return null
       const id = randomUUID()
@@ -320,11 +265,33 @@ export function openDelegations(db: Database.Database) {
       return { id, nextRun }
     },
   )
+  const findTask = db.prepare<[string, 'agent' | 'research'], { state: string; revision: number; terms: string }>(
+    `SELECT d.state, d.revision, d.terms FROM delegations d
+     JOIN schedules s ON s.delegation=d.id
+     WHERE d.id=? AND json_extract(s.plan, '$.purpose')=?`,
+  )
+
+  const reviseTask = db.transaction((id: string, input: typeof TaskTermsInput._input) => {
+    const changes = TaskTermsInput.safeParse(input)
+    if (!changes.success) return 400
+    const task = findTask.get(id, 'agent')
+    if (!task) return 404
+    if (task.state !== 'Active' && task.state !== 'Paused') return 409
+    const current = Terms.parse(JSON.parse(task.terms))
+    const updated = JSON.stringify({ ...current, ...changes.data })
+    if (updated === JSON.stringify(current)) return 204
+
+    const revision = task.revision + 1
+    db.prepare('INSERT INTO agreements(delegation,revision,terms,created) VALUES(?,?,?,?)')
+      .run(id, revision, updated, Date.now())
+    db.prepare('UPDATE delegations SET revision=?,terms=? WHERE id=?').run(revision, updated, id)
+    db.prepare('UPDATE schedules SET revision=? WHERE delegation=?').run(revision, id)
+    return 204
+  })
+
   function proposeRevision(id: string, terms: typeof Terms._output) {
     return db.transaction(() => {
-      const task = db
-        .prepare('SELECT state,revision,terms FROM delegations WHERE id=?')
-        .get(id) as { state: string; revision: number; terms: string } | undefined
+      const task = findTask.get(id, 'research')
       if (!task || !['Active', 'Paused'].includes(task.state)) return 409
       if (JSON.stringify(terms) === task.terms) return 204
       if (
@@ -389,9 +356,7 @@ export function openDelegations(db: Database.Database) {
   }
   function applyRevision(id: string) {
     return db.transaction(() => {
-      const task = db
-        .prepare('SELECT state,revision FROM delegations WHERE id=?')
-        .get(id) as { state: string; revision: number } | undefined
+      const task = findTask.get(id, 'research')
       if (!task || task.state === 'Cancelled') return false
       const pending = db
         .prepare(
@@ -418,12 +383,6 @@ export function openDelegations(db: Database.Database) {
         pending.terms,
         id,
       )
-      const plan = db.prepare('SELECT plan FROM schedules WHERE delegation=?').pluck().get(id)
-      if (typeof plan === 'string' && SchedulePlan.parse(JSON.parse(plan)).purpose === 'agent') {
-        db.prepare('UPDATE schedules SET revision=? WHERE delegation=?').run(newRevision, id)
-        db.prepare('UPDATE revisions SET appliedAt=? WHERE id=?').run(created, pending.id)
-        return true
-      }
       const latest = db
         .prepare('SELECT * FROM runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1')
         .get(id) as
@@ -564,27 +523,6 @@ export function openDelegations(db: Database.Database) {
     const observationSources = Number(
       db.prepare('SELECT COUNT(*) FROM observation_sources WHERE delegation=?').pluck().get(id),
     )
-    const jobProfiles = Number(
-      db.prepare('SELECT COUNT(*) FROM job_profiles WHERE delegation=?').pluck().get(id),
-    )
-    const jobMatches = Number(
-      db.prepare('SELECT COUNT(*) FROM job_matches WHERE delegation=?').pluck().get(id),
-    )
-    const tracks = Number(
-      db
-        .prepare('SELECT COUNT(*) FROM report_tracks WHERE delegation=? OR reportDelegation=?')
-        .pluck()
-        .get(id, id),
-    )
-    const continues = Number(
-      db
-        .prepare(
-          `SELECT COUNT(*) FROM tracking_continues
-           WHERE delegation=? OR notification IN (SELECT id FROM inbox_notifications WHERE delegation=?)`,
-        )
-        .pluck()
-        .get(id, id),
-    )
     return DeletionImpact.parse({
       id,
       canDelete: !live,
@@ -601,7 +539,7 @@ export function openDelegations(db: Database.Database) {
         `引用：删除 ${citations} 条引用定位与 ${evidence} 条执行证据，旧引用链接将失效。`,
         `索引：当前无独立检索索引；删除 ${resources} 项授权及 ${files} 个资料快照。`,
         `资料引用：删除 ${materialReferences} 条委托引用与 ${materialSnapshots} 条运行快照；上传原件和版本保留。`,
-        `持续工作：删除 ${observationSources} 个观察来源及其检查、对象和变化记录，${jobProfiles} 条岗位配置、${jobMatches} 条岗位评估、${tracks} 条报告追踪和 ${continues} 条续研记录。`,
+        `持续工作：删除 ${observationSources} 个观察来源及其检查、对象和变化记录。`,
         ...(taskRuns ? [`后台执行：删除 ${taskRuns} 条后台执行记录；已写进对话的执行结果保留。`] : []),
         '备份：不修改已导出的外部备份，其中副本按原备份保留策略处理。',
         '对话：保留原消息，仅删除委托及其资料和成果。',
@@ -660,6 +598,8 @@ export function openDelegations(db: Database.Database) {
         'DELETE FROM sources WHERE grantId IN (SELECT id FROM grants WHERE delegation=?)',
       ).run(id)
       db.prepare('DELETE FROM grants WHERE delegation=?').run(id)
+      db.prepare('UPDATE artifacts SET delegationId=NULL WHERE delegationId=?').run(id)
+      db.prepare('UPDATE artifact_versions SET delegationId=NULL WHERE delegationId=?').run(id)
       db.prepare('DELETE FROM agreements WHERE delegation=?').run(id)
       db.prepare('DELETE FROM delegations WHERE id=?').run(id)
       return { grants, reports }
@@ -673,7 +613,9 @@ export function openDelegations(db: Database.Database) {
     return 204
   }
   return {
-    list,
+    list: () => DelegationRecords.parse(readRows(false)),
+    listScheduled: () => Delegations.parse(readRows(true)),
+    reviseTask: (id: string, input: typeof TaskTermsInput._input) => reviseTask.immediate(id, input),
     proposeRevision,
     confirmRevision,
     discardRevision,
@@ -690,16 +632,12 @@ export function openDelegations(db: Database.Database) {
           .run(JSON.stringify(terms), id).changes === 1
       )
     },
-    reference,
-    discard,
     confirm: (
       id: string,
       terms: typeof Terms._output,
-      plan?: typeof SchedulePlan._output,
+      plan?: typeof SchedulePlan._input,
     ) => confirm.immediate(id, terms, plan),
-    propose: (input: typeof Ask._output) => propose.immediate(input),
-    /** 模型起草的专用委托：每个对话轮次最多一项，确认前不执行。 */
-    draft(origin: string, kind: DraftKind, goal: string, source: string) {
+    draft(origin: string, kind: DraftKind, goal: string, source = '') {
       const terms = draftTerms(kind, goal, source)
       return (
         db
@@ -710,7 +648,7 @@ export function openDelegations(db: Database.Database) {
     createScheduled: (
       origin: string,
       terms: typeof Terms._output,
-      plan: typeof SchedulePlan._output,
+      plan: typeof SchedulePlan._input,
       at = Date.now(),
     ) => createScheduled.immediate(origin, terms, plan, at),
   }

@@ -77,3 +77,20 @@
   color: var(--err-fg);
   border-color: transparent;
 }
+.delegation-health-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+.delegation-deliverables-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.delegation-artifact-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}

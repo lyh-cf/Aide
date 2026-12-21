@@ -1,3 +1,4 @@
+import { embeddingAccess } from './embedding.js'
 import { modelAccess, type FetchLike } from './model.js'
 import Database from 'better-sqlite3'
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
@@ -30,9 +31,12 @@ export function openAccount(
     return token
   }
   const valid = (token: string) => (sessions.get(token) ?? 0) > Date.now()
+  const model = modelAccess(home, customFetch)
+  const embedding = embeddingAccess(home, () => model.connection(), customFetch)
   return {
     valid,
-    model: modelAccess(home, customFetch),
+    model,
+    embedding,
     profile() {
       const raw = db.prepare('SELECT profile FROM account').pluck().get()
       return typeof raw === 'string' ? Profile.parse(JSON.parse(raw)) : null

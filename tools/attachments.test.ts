@@ -73,7 +73,7 @@ test('升级版本 42 后旧消息无图片，图片编号与发送方式随备�
   db.exec('ALTER TABLE turns DROP COLUMN image; PRAGMA user_version=42')
   const upgraded = openDatabase(home)
   try {
-    expect(upgraded.pragma('user_version', { simple: true })).toBe(43)
+    expect(upgraded.pragma('user_version', { simple: true })).toBe(51)
     expect(upgraded.prepare('SELECT image FROM turns WHERE id=?').pluck().get(oldId)).toBeNull()
     const file = await store.save({ name: '截图.png', type: 'image/png', bytes: 8 }, chunks(), valid)
     if (typeof file === 'string') throw Error(file)

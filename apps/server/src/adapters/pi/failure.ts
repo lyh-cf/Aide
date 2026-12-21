@@ -2,6 +2,16 @@ import type { ModelFailure } from '@aide/contracts'
 
 const SETTINGS = '「设置 → 模型服务」'
 
+export function isVisionUnsupportedError(cause: unknown): boolean {
+  const text = cause instanceof Error ? cause.message : String(cause)
+  const status = Number(/^(?:.*?\()?(\d{3})\b/.exec(text)?.[1] ?? 0)
+  if (![400, 404, 415, 422].includes(status)) return false
+  if (status === 415) return true
+  return /image_url|input_image|image[s _-]*(?:input|content|block|part|type|not|unsupported)|(?:unsupported|invalid|not support|doesn't support|does not support|cannot|can't)[^.\n]{0,60}(?:image|vision|multimodal|visual|picture|media)|(?:vision|multimodal)[^.\n]{0,40}(?:not|unsupported|disabled)|expected\s+string|content\s+must\s+be\s+a?\s*string/i.test(
+    text,
+  )
+}
+
 /** 把模型请求的异常（Pi 的格式是“状态码: 响应体”）翻译成用户能看懂、知道下一步怎么做的说明。 */
 export function describeModelFailure(cause: unknown, model: string): ModelFailure {
   const text = cause instanceof Error ? cause.message : String(cause)

@@ -86,7 +86,6 @@ export function AwayBrief({
                   </p>
                   <span>{item.body}</span>
                 </div>
-                {/* 追踪提醒的动作是继续研究，在站内通知里处理 */}
                 {item.action && !item.action.startsWith('continue:') && (
                   <button
                     type="button"
@@ -96,7 +95,7 @@ export function AwayBrief({
                       await client.invalidateQueries({ queryKey: ['chat'] })
                       window.dispatchEvent(
                         new CustomEvent('aide:view', {
-                          detail: { view: '助手', origin: item.action },
+                          detail: { view: '主对话', origin: item.action },
                         }),
                       )
                     }}

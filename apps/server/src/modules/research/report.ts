@@ -96,8 +96,7 @@ export function prepareReport(
       ? [
           '**修订依据**\n原报告版本：' +
             rework.sourceVersion +
-            '\n选区：' +
-            literal(rework.selection) +
+            (rework.selection.trim() ? '\n选区：' + literal(rework.selection) : '') +
             '\n用户要求：' +
             literal(rework.instruction),
         ]

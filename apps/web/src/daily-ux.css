@@ -13,6 +13,7 @@
   font-size: 0.7rem;
   font-weight: 600;
   line-height: 1;
+  margin-left: auto;
 }
 
 .primary-nav .nav-tab.active .nav-count-badge {
@@ -20,15 +21,51 @@
   color: var(--accent-fg);
 }
 
-@media (min-width: 901px) {
-  .primary-nav .nav-tab {
-    position: relative;
-  }
-  .primary-nav .nav-count-badge {
-    position: absolute;
-    top: 6px;
-    right: 10px;
-  }
+.chat-utility-left {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.topic-context-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  background: var(--surface-tint);
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.topic-context-pill strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topic-context-pill small {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.verified-toast-pill {
+  gap: 0.35rem;
+}
+
+.btn-xs {
+  padding: 0.05rem 0.35rem;
+  min-height: 1.25rem;
+  font-size: 0.85rem;
+  line-height: 1;
+}
+
+.topbar-incognito-pill {
+  flex-shrink: 0;
 }
 
 /* Sticky Top Utility Strip inside Chat (Replaces floating checkbox header!) */
@@ -378,7 +415,11 @@
   font-size: 0.84rem;
 }
 
-.workspace-shell .chat-composer:has(.attachment-tray, .attached-text) { max-height: 60dvh; }
+.workspace-shell .chat-composer:has(.attachment-tray) { max-height: 60dvh; }
+.chat-workspace.dragging {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+}
 .attachment-library {
   max-height: min(16rem, 24dvh);
   overflow-y: auto;
@@ -400,13 +441,13 @@
   font-size: .88rem;
 }
 .attachment-row small, .attached-body small { font-size: .76rem; color: var(--text-muted); overflow-wrap: anywhere; }
-.attachment-actions, .attached-modes, .attached-title {
+.attachment-actions, .attached-title {
   display: flex;
   align-items: center;
   gap: .2rem;
   flex-wrap: wrap;
 }
-.attachment-actions button, .attachment-actions a, .attached-modes button {
+.attachment-actions button, .attachment-actions a {
   padding: .32rem .45rem;
   min-height: 30px;
   font-size: .8rem;
@@ -416,18 +457,18 @@
 .attached-image {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: .4rem .75rem;
+  gap: .6rem;
   border: 1px solid var(--border);
-  border-radius: .85rem;
+  border-radius: .75rem;
   background: var(--surface-subtle);
-  padding: .45rem .65rem;
+  padding: .38rem .55rem;
   min-width: 0;
 }
 .attached-image img {
-  width: clamp(3rem, 14vw, 5.5rem);
-  height: 4rem;
-  object-fit: contain;
+  width: 3rem;
+  height: 3rem;
+  flex: none;
+  object-fit: cover;
   border-radius: .45rem;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -435,15 +476,12 @@
 .attached-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: .1rem;
-  flex: 1 1 10rem;
+  flex: 1 1 8rem;
   min-width: 0;
 }
 .attached-title { justify-content: space-between; flex-wrap: nowrap; }
 .attached-title strong { min-width: 0; }
 .attached-title button { flex: none; padding: 0; min-width: 28px; min-height: 28px; font-size: 1.15rem; }
-.attached-modes select { width: auto; min-height: 30px; font-size: .8rem; padding: .15rem .35rem; }
-.attached-text { flex-basis: 100%; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; max-height: min(8rem, 14dvh); overflow: auto; }
 
 .workspace-shell .composer-bar {
   flex: none;
@@ -500,6 +538,11 @@
   background: var(--warn-bg);
   color: var(--warn-fg);
   border-color: var(--warn-border);
+}
+
+.composer-pill.is-disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
 }
 
 .composer-pill:focus-within {
@@ -618,7 +661,7 @@
   .composer-pills .composer-pill {
     padding-inline: 0.42rem;
   }
-  .composer-pills .composer-pill svg {
+  .composer-pills .composer-pill:not(.composer-upload-pill) svg {
     display: none;
   }
 }

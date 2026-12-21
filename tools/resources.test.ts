@@ -13,7 +13,8 @@ function fixture() {
   const tasks = openDelegations(db)
   function create() {
     const id = randomUUID()
-    tasks.propose({ id, question: '请研究源码' })
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(id, '请研究源码', Date.now())
+    tasks.draft(id, 'research', '请研究源码', '')
     const item = tasks.list().find((task) => task.origin === id)!
     tasks.confirm(item.id, { ...item.terms, source: 'sample@v1' })
     return item.id

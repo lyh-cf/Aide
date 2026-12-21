@@ -71,7 +71,7 @@ async function boot(page: Page) {
     data: { timezone: 'Asia/Shanghai', dndStart: '00:00', dndEnd: '00:00', digestMinutes: 0 },
   })
   expect(off.status()).toBe(204)
-  await page.getByRole('button', { name: '助手', exact: true }).click()
+  await page.getByRole('button', { name: '主对话', exact: true }).click()
   return { model, server }
 }
 
@@ -97,7 +97,7 @@ test('后台委托执行期间主对话仍可用：可以继续发消息并得�
   }
 })
 
-test('通知抽屉打开期间新到的通知：显示为新通知并计为已读，关闭后与刷新后不再显示未读', async ({ page }) => {
+test('通知抽屉打开期间新到的通知保留未读状态，点击全部标为已读后关闭与刷新不再显示未读', async ({ page }) => {
   const app = await boot(page)
   try {
     await send(page, '睡前把今天的要点交给你整理')
@@ -110,12 +110,16 @@ test('通知抽屉打开期间新到的通知：显示为新通知并计为已�
     await expect(notice.getByText('新', { exact: true })).toBeVisible()
     await expect
       .poll(async () => ((await (await page.request.get(app.server.address + '/api/private/notifications')).json()) as { unread: number }).unread)
+      .toBe(1)
+    await page.getByRole('button', { name: '全部标为已读' }).click()
+    await expect
+      .poll(async () => ((await (await page.request.get(app.server.address + '/api/private/notifications')).json()) as { unread: number }).unread)
       .toBe(0)
     await page.getByRole('button', { name: '收起' }).click()
     await expect(page.locator('.notif-badge')).toBeHidden()
     await page.reload()
     await expect(page.getByText('站内通知', { exact: true })).toBeVisible()
-    await page.waitForTimeout(2500)
+    await page.waitForTimeout(1000)
     await expect(page.locator('.notif-badge')).toBeHidden()
   } finally {
     app.model.releaseTask()

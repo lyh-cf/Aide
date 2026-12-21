@@ -2,7 +2,9 @@ import { Hono } from 'hono'
 import {
   DeleteMemoryScope,
   MemoryDeletionImpact,
+  MemoryInlineUpdate,
   MemoryInput,
+  MemoryPromoteInput,
   MemoryScopeTarget,
   MemorySupersede,
 } from '@aide/contracts'
@@ -36,12 +38,34 @@ export function memoryRoutes(memory: MemoryService) {
   api.post('/consider', async (c) => {
     const body = MemoryInput.safeParse(await c.req.json().catch(() => null))
     if (!body.success) return c.body(null, 400)
-    return c.json(memory.consider(body.data, { fresh: true }))
+    await memory.prepareTextEmbedding(body.data.text, body.data.triggers)
+    return c.json(memory.consider(body.data, { fresh: true, origin: 'owner' }))
+  })
+  api.patch('/:id', async (c) => {
+    const body = MemoryInlineUpdate.safeParse(await c.req.json().catch(() => null))
+    if (!body.success) return c.body(null, 400)
+    await memory.prepareTextEmbedding(body.data.text, body.data.triggers)
+    const item = memory.updateInline(c.req.param('id'), body.data)
+    return item ? c.json(item) : c.body(null, 404)
+  })
+  api.post('/:id/promote', async (c) => {
+    const raw = await c.req.json().catch(() => ({}))
+    const body = MemoryPromoteInput.safeParse(raw ?? {})
+    if (!body.success) return c.body(null, 400)
+    if (body.data.text) {
+      await memory.prepareTextEmbedding(body.data.text)
+    }
+    const item = memory.promote(c.req.param('id'), body.data)
+    return item ? c.json(item) : c.body(null, 404)
   })
   api.post('/:id/supersede', async (c) => {
     const body = MemorySupersede.safeParse(await c.req.json().catch(() => null))
     if (!body.success) return c.body(null, 400)
-    const item = memory.supersede(c.req.param('id'), body.data.text, body.data.quote)
+    await memory.prepareTextEmbedding(body.data.text, body.data.triggers)
+    const item = memory.supersede(c.req.param('id'), body.data.text, body.data.quote, {
+      topicKey: body.data.topicKey,
+      triggers: body.data.triggers,
+    })
     return item ? c.json(item) : c.body(null, 404)
   })
   api.post('/:id/review', (c) => {
@@ -50,6 +74,9 @@ export function memoryRoutes(memory: MemoryService) {
   })
   api.post('/:id/forget', (c) =>
     c.body(null, memory.forget(c.req.param('id')) ? 204 : 404),
+  )
+  api.post('/:id/delete', (c) =>
+    c.body(null, memory.removeOne(c.req.param('id')) ? 204 : 404),
   )
   api.post('/:id/restore', (c) => {
     const item = memory.restore(c.req.param('id'))

@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { expect } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { scriptedServer } from './model-fixture.js'
 
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 export async function start(port = '0', env: NodeJS.ProcessEnv = {}) {
@@ -36,7 +37,37 @@ export async function start(port = '0', env: NodeJS.ProcessEnv = {}) {
   }
 }
 
-import type { Page } from '@playwright/test'
+export async function startWithDelegationModel(port = '0', env: NodeJS.ProcessEnv = {}) {
+  const provider = await scriptedServer((results, _raw, question) => {
+    if (results.length) return
+    return {
+      name: 'create_delegation',
+      args: {
+        title: question.slice(0, 48),
+        instruction: question,
+        acceptance: '按要求整理结论并附来源或产物',
+        schedule: 'daily',
+        time_of_day: '09:00',
+      },
+    }
+  })
+  provider.answer = '已为你准备好。'
+  const { base } = provider
+  const server = await start(port, { AIDE_MODEL_BASE: base, ...env })
+  writeFileSync(
+    join(server.dir, 'model.secret'),
+    JSON.stringify({ base, model: 'sample', key: 'sk-test' }),
+    { mode: 0o600 },
+  )
+  return {
+    ...server,
+    async stop() {
+      await server.stop()
+      provider.close()
+    },
+  }
+}
+
 export const password = 'test-only-passphrase'
 export async function setup(page: Page, address: string) {
   await page.goto(address)

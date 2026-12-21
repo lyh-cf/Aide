@@ -31,7 +31,7 @@ export function openResources(
         .all(delegation),
     )
   }
-  async function grant(input: typeof GrantInput._output) {
+  async function grant(input: typeof GrantInput._input) {
     if (!active(input.delegation)) return false
     const info = modelInfo()
     if (

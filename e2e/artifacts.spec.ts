@@ -1,0 +1,256 @@
+import { readFileSync } from 'node:fs'
+import { expect, test, type Page } from '@playwright/test'
+import { setup, start } from './fixture.js'
+import { scriptedServer } from './model-fixture.js'
+
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4z8DAwMAAAhEBAf6L9sQAAAAASUVORK5CYII=',
+  'base64',
+)
+
+async function assertNoHorizontalOverflow(page: Page) {
+  const docOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  )
+  expect(docOverflow).toBeLessThanOrEqual(1)
+  const drawer = page.locator('.artifact-drawer')
+  if (await drawer.isVisible().catch(() => false)) {
+    const drawerOverflow = await drawer.evaluate((el) => el.scrollWidth - el.clientWidth)
+    expect(drawerOverflow).toBeLessThanOrEqual(1)
+  }
+}
+
+async function configureModel(page: Page) {
+  await page.getByLabel('模型名称').fill('test')
+  await page.getByLabel('API 密钥').fill('test-secret')
+  await page.getByRole('button', { name: '验证并保存' }).click()
+  await expect(page.getByText('已验证 · test')).toBeVisible()
+}
+
+test('对话生成 Artifact 卡片与右侧分栏阅读器：动态标题目录、图片渲染、免划词多轮追问与 v1/v2 修订切换、产物库预览下载及双宽无横向溢出', async ({
+  page,
+}) => {
+  let chartAttachmentId = ''
+
+  const mock = await scriptedServer((results, raw): { name: string; args: Record<string, string | number> } | undefined => {
+    const parsed = JSON.parse(raw) as { messages?: { role: string; content: unknown }[] }
+    const lastUser = String([...(parsed.messages ?? [])].reverse().find((m) => m.role === 'user')?.content ?? '')
+    if (
+      lastUser.includes('围绕产物《') ||
+      lastUser.includes('按用户要求修订并输出完整的新版正文')
+    ) {
+      return undefined
+    }
+    if (lastUser.includes('规划莫干山周末攻略') && results.length === 0) {
+      return {
+        name: 'create_artifact',
+        args: {
+          title: '莫干山周末徒步攻略',
+          summary: '含路线海拔图、首日行程与预算表的周末方案',
+          content: [
+            '# 莫干山周末徒步攻略',
+            '',
+            '## 第一天行程',
+            '',
+            '上午从杭州出发抵达庾村文化市集。',
+            '',
+            '### 剑池竹海环线',
+            '',
+            `![海拔示意图](/api/private/attachments/${chartAttachmentId})`,
+            '',
+            '```python',
+            '# 代码块内的注释不应进入目录',
+            'distance_km = 8.4',
+            '```',
+            '',
+            '## 装备与预算表',
+            '',
+            '| 项目 | 预算 |',
+            '|---|---|',
+            '| 交通往返 | 160 元 |',
+            '| 民宿露营 | 380 元 |',
+          ].join('\n'),
+        },
+      }
+    }
+    if (lastUser.includes('统计月度开销表格') && results.length === 0) {
+      return {
+        name: 'create_artifact',
+        args: {
+          title: '月度开销汇总.csv',
+          kind: 'data',
+          mimeType: 'text/csv',
+          content: '类别,金额,占比\n餐饮,1850,42%\n出行,620,14%\n住宿,1930,44%\n',
+        },
+      }
+    }
+    return undefined
+  })
+
+  mock.answerFor = (raw) => {
+    const parsed = JSON.parse(raw) as { messages?: { role: string; content: unknown }[] }
+    const lastUser = String([...(parsed.messages ?? [])].reverse().find((m) => m.role === 'user')?.content ?? '')
+    if (lastUser.includes('围绕产物《')) {
+      return '推荐携带 **防滑徒步鞋** 与轻便雨衣：\n\n- 全程竹林石阶约 `8.4 km`\n- 补给点位于剑池入口'
+    }
+    if (lastUser.includes('按用户要求修订并输出完整的新版正文')) {
+      return [
+        '# 莫干山周末徒步攻略',
+        '',
+        '## 第一天行程',
+        '',
+        '上午从杭州出发抵达庾村文化市集。',
+        '',
+        '### 剑池竹海环线',
+        '',
+        `![海拔示意图](/api/private/attachments/${chartAttachmentId})`,
+        '',
+        '## 第二天雨天备选',
+        '',
+        '若遇降雨改逛庾村钟楼书店与手作烘焙坊。',
+        '',
+        '## 装备与预算表',
+        '',
+        '| 项目 | 预算 |',
+        '|---|---|',
+        '| 交通往返 | 160 元 |',
+        '| 民宿露营 | 520 元 |',
+      ].join('\n')
+    }
+    if (lastUser.includes('统计月度开销表格')) {
+      return '已整理好月度开销 CSV 表格。'
+    }
+    if (lastUser.includes('抽屉打开时继续对话')) {
+      return '收到，抽屉开启期间主对话依然实时响应。'
+    }
+    return '已为你整理好《莫干山周末徒步攻略》，点击下方卡片即可在右侧阅读和修订。'
+  }
+
+  const server = await start('0', { AIDE_MODEL_BASE: mock.base })
+  try {
+    await page.setViewportSize({ width: 1280, height: 820 })
+    await setup(page, server.address)
+    await configureModel(page)
+
+    const uploadRes = await page.request.post(server.address + '/api/private/attachments', {
+      headers: {
+        origin: server.address,
+        'content-type': 'image/png',
+        'x-aide-filename': encodeURIComponent('elevation.png'),
+        'content-length': String(TINY_PNG.byteLength),
+      },
+      data: TINY_PNG,
+    })
+    expect(uploadRes.status()).toBe(201)
+    chartAttachmentId = ((await uploadRes.json()) as { id: string }).id
+
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+    await page.getByLabel('输入消息').fill('帮我规划莫干山周末攻略')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+
+    const openCardBtn = page.getByRole('button', { name: '打开产物 莫干山周末徒步攻略' })
+    await expect(openCardBtn).toBeVisible({ timeout: 10000 })
+    await openCardBtn.click()
+
+    const drawer = page.getByRole('complementary', { name: '产物预览' })
+    await expect(drawer).toBeVisible()
+    await expect(page.getByLabel('输入消息')).toBeVisible()
+    await assertNoHorizontalOverflow(page)
+
+    const toc = drawer.getByRole('navigation', { name: '目录' })
+    await expect(toc).toBeVisible()
+    await expect(toc.getByRole('button', { name: '第一天行程' })).toBeVisible()
+    await expect(toc.getByRole('button', { name: '剑池竹海环线' })).toBeVisible()
+    await expect(toc.getByRole('button', { name: '装备与预算表' })).toBeVisible()
+    await expect(toc.getByRole('button', { name: /代码块内的注释/ })).toHaveCount(0)
+    await expect(toc.getByRole('button', { name: '来源事实' })).toHaveCount(0)
+
+    await toc.getByRole('button', { name: '装备与预算表' }).click()
+    await expect(drawer.getByRole('heading', { name: '装备与预算表' })).toBeFocused()
+
+    const embeddedImg = drawer.locator('img[alt="海拔示意图"]')
+    await expect(embeddedImg).toBeVisible()
+    await expect
+      .poll(() =>
+        embeddedImg.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0),
+      )
+      .toBe(true)
+
+    await page.getByLabel('输入消息').fill('抽屉打开时继续对话')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await expect(page.getByText('收到，抽屉开启期间主对话依然实时响应。')).toBeVisible()
+    await expect(drawer).toBeVisible()
+
+    const followupPanel = drawer.getByRole('region', { name: '产物追问与修订' })
+    const askBtn = followupPanel.getByRole('button', { name: '追问', exact: true })
+    const reviseBtn = followupPanel.getByRole('button', { name: '修订生成新版', exact: true })
+    await followupPanel.getByLabel('追问或修订要求').fill('需要准备什么鞋子？')
+    await expect(askBtn).toBeEnabled()
+    await expect(reviseBtn).toBeEnabled()
+    await askBtn.click()
+
+    const answerRegion = drawer.getByRole('region', { name: '追问回答' })
+    await expect(answerRegion).toBeVisible()
+    await expect(answerRegion.locator('strong')).toHaveText('防滑徒步鞋')
+    await expect(answerRegion.locator('li')).toHaveCount(2)
+    expect(await answerRegion.evaluate((el) => el.tagName)).not.toBe('PRE')
+    await expect(drawer.locator('.artifact-drawer-footer')).not.toContainText('SHA-256')
+
+    await followupPanel.getByLabel('追问或修订要求').fill('增加第二天雨天备选方案')
+    await reviseBtn.click()
+    await expect(followupPanel.getByRole('status')).toContainText('已生成 v2')
+    await expect(drawer.getByRole('heading', { name: '第二天雨天备选' })).toBeVisible()
+
+    const versionGroup = drawer.getByRole('group', { name: '产物版本' })
+    await expect(versionGroup.getByRole('button')).toHaveText(['v1', 'v2 · 最新'])
+    await expect(versionGroup.getByRole('button', { name: 'v2 · 最新' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+
+    await versionGroup.getByRole('button', { name: 'v1' }).click()
+    await expect(drawer.getByRole('heading', { name: '第二天雨天备选' })).toHaveCount(0)
+    await versionGroup.getByRole('button', { name: 'v2 · 最新' }).click()
+    await expect(drawer.getByRole('heading', { name: '第二天雨天备选' })).toBeVisible()
+
+    await drawer.getByRole('button', { name: '关闭产物预览' }).click()
+    await expect(drawer).toHaveCount(0)
+
+    await page.getByLabel('输入消息').fill('帮我统计月度开销表格')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    const openCsvBtn = page.getByRole('button', { name: '打开产物 月度开销汇总.csv' })
+    await expect(openCsvBtn).toBeVisible({ timeout: 10000 })
+    await openCsvBtn.click()
+    await expect(drawer.getByRole('table', { name: '数据表格预览' })).toContainText('1850')
+    await drawer.getByRole('button', { name: '关闭产物预览' }).click()
+
+    await page.getByRole('button', { name: '委托与产物', exact: true }).click()
+    const library = page.getByRole('region', { name: '产物库' })
+    await expect(library).toBeVisible()
+    await expect(library).toContainText('莫干山周末徒步攻略')
+    await expect(library).toContainText('v2 · 最新')
+    await assertNoHorizontalOverflow(page)
+
+    const guideCard = library.locator('.artifact-library-card').filter({ hasText: '莫干山周末徒步攻略' })
+    const downloadPromise = page.waitForEvent('download')
+    await guideCard.getByRole('link', { name: '下载' }).click()
+    const downloaded = await downloadPromise
+    const downloadedText = readFileSync(await downloaded.path(), 'utf8')
+    expect(downloadedText).toContain('## 第二天雨天备选')
+
+    await guideCard.getByRole('button', { name: '预览 莫干山周末徒步攻略' }).click()
+    await expect(drawer).toBeVisible()
+    await assertNoHorizontalOverflow(page)
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(drawer).toBeVisible()
+    await assertNoHorizontalOverflow(page)
+    await drawer.getByRole('button', { name: '关闭产物预览' }).click()
+    await assertNoHorizontalOverflow(page)
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+    await assertNoHorizontalOverflow(page)
+  } finally {
+    await server.stop()
+    mock.close()
+  }
+})

@@ -23,7 +23,7 @@ test('记忆很多时仍能引用较早的偏好，回答下只展示本轮提�
     const omitted = await remember('编辑器配色选浅色' + '示例'.repeat(320))
     for (let i = 0; i < 12; i++) await remember(`第 ${i} 份笔记${'记录格式'.repeat(145)}`)
     provider.answerFor = () => `可以去步道散步。\n⟦记忆：${target},${omitted}⟧`
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const input = page.getByLabel('输入消息')
     await input.fill('按我的周末偏好安排一天')
     await input.press('Enter')
@@ -60,6 +60,7 @@ test('切回助手后立即发言，发送前的首屏响应迟到也能看到�
     await page.getByLabel('API 密钥').fill('fixture')
     await page.getByText('验证并保存').click()
     await expect(page.getByText('已验证 · cite')).toBeVisible()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     const text = '我平时做合成材料研究'
     await page.getByLabel('记忆内容').fill(text)
     await page.getByRole('button', { name: '记住', exact: true }).click()
@@ -74,7 +75,7 @@ test('切回助手后立即发言，发送前的首屏响应迟到也能看到�
       await gate
       await route.fulfill({ response })
     }, { times: 1 })
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await captured
     const question = '结合我的背景，推荐一个周末项目'
     await page.getByLabel('输入消息').fill(question)
@@ -117,13 +118,14 @@ test('回答下方列出模型标注用到的记忆，可以当场更正或忘�
     await page.getByLabel('API 密钥').fill('fixture')
     await page.getByText('验证并保存').click()
     await expect(page.getByText('已验证 · cite')).toBeVisible()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     for (const text of ['我养了一只叫团子的猫', '我是后端 Java 工程师', '我喜欢喝美式']) {
       await page.getByLabel('记忆内容').fill(text)
       await page.getByRole('button', { name: '记住', exact: true }).click()
       await expect(page.getByRole('region', { name: '记忆 ' + text })).toBeVisible()
     }
 
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const input = page.getByLabel('输入消息')
     await input.fill('团子能吃什么？')
     await input.press('Enter')
@@ -165,14 +167,14 @@ test('回答下方列出模型标注用到的记忆，可以当场更正或忘�
     await noOverflow(page)
     await page.setViewportSize({ width: 1280, height: 900 })
 
-    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await expect(page.getByRole('region', { name: '记忆 我养了两只猫：团子和年糕' })).toContainText('长期 · 生效中')
     const history = page.getByRole('group', { name: '记忆历史' })
     await expect(history.locator('summary')).toHaveText('历史：2 条已取代或已遗忘')
     await history.locator('summary').click()
     await expect(page.getByRole('region', { name: '记忆 我是后端 Java 工程师' })).toContainText('已遗忘')
 
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(cited.locator('summary')).toHaveText('记忆：用到 2')
     await input.fill('解释一下 HTTP 304')
     await input.press('Enter')
@@ -180,12 +182,15 @@ test('回答下方列出模型标注用到的记忆，可以当场更正或忘�
     await expect(plain.getByRole('button', { name: '复制回答' })).toBeVisible()
     await expect(plain.getByRole('group', { name: '这一轮的记忆' })).toHaveCount(0)
 
-    // 删掉全部长期记忆后，那条回答下方没有可列的记忆，整块不再显示
-    await page.getByRole('button', { name: '设置', exact: true }).click()
-    await page.getByRole('region', { name: '记忆 我喜欢喝美式' }).getByRole('button', { name: '彻底删除此范围' }).click()
-    await page.getByRole('dialog', { name: '删除记忆范围确认' }).getByRole('button', { name: '确认删除范围' }).click()
-    await expect(page.getByRole('status').filter({ hasText: '已永久删除 4 条长期记忆' })).toBeVisible()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
+    const historyAgain = page.getByRole('group', { name: '记忆历史' })
+    await historyAgain.locator('summary').click()
+    await page.getByRole('region', { name: '记忆 我养了一只叫团子的猫' }).getByRole('button', { name: '删除此条' }).click()
+    await expect(page.getByRole('region', { name: '记忆 我养了一只叫团子的猫' })).toHaveCount(0)
+    await expect(page.getByRole('region', { name: '记忆 我喜欢喝美式' })).toBeVisible()
+    await page.getByRole('region', { name: '记忆 我是后端 Java 工程师' }).getByRole('button', { name: '删除此条' }).click()
+    await expect(page.getByRole('region', { name: '记忆 我是后端 Java 工程师' })).toHaveCount(0)
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(page.getByRole('article').first()).toContainText(ANSWER)
     await expect(page.getByRole('group', { name: '这一轮的记忆' })).toHaveCount(0)
   } finally {

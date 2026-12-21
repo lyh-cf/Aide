@@ -5,12 +5,11 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
-import { openJobs } from '../apps/server/src/modules/jobs/index.js'
 import { openMaterials } from '../apps/server/src/modules/materials/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openObservations } from '../apps/server/src/modules/observations/index.js'
 
-test('删除委托会清理观察、岗位、追踪、通知与其他外键关联，但保留上传资料', async () => {
+test('删除委托会清理观察、通知与外键关联（含旧表残留数据），但保留上传资料与对话原消息', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-delegation-cleanup-'))
   const db = openDatabase(home)
   try {
@@ -19,11 +18,11 @@ test('删除委托会清理观察、岗位、追踪、通知与其他外键关�
     const notifications = openNotifications(db)
     notifications.configure({ ...notifications.preferences(), dndStart: '00:00', dndEnd: '00:00' })
     const observations = openObservations(db, { notifications })
-    const jobs = openJobs(db, { materials, observations, notifications })
 
     const makeDelegation = (question: string) => {
       const origin = randomUUID()
-      tasks.propose({ id: origin, question })
+      db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, question, Date.now())
+      tasks.draft(origin, 'research', question, '')
       const draft = tasks.list().find((item) => item.origin === origin)!
       tasks.confirm(draft.id, { ...draft.terms, source: 'cleanup@1' })
       return draft.id
@@ -71,18 +70,9 @@ test('删除委托会清理观察、岗位、追踪、通知与其他外键关�
     expect(
       observations.overview(target).changes.length,
     ).toBeGreaterThan(0)
-    expect(
-      jobs.configure({
-        delegation: target,
-        source,
-        material,
-        materialVersion: null,
-        cities: ['上海'],
-        directions: ['Engineer'],
-      }),
-    ).toBe(true)
-    jobs.evaluate(target, at + 2)
-    jobs.reject({ delegation: target, jobId: 'job-1', feedback: 'rejected', note: '合成反馈' })
+    db.prepare(
+      'INSERT INTO job_profiles(delegation,source,material,materialVersion,cities,directions,created) VALUES(?,?,?,NULL,?,?,?)',
+    ).run(target, source, material, '[]', '[]', at)
 
     for (const [title, key] of [
       ['清理通知一', 'cleanup:notification:1'],
@@ -145,8 +135,6 @@ test('删除委托会清理观察、岗位、追踪、通知与其他外键关�
     expect(impact.canDelete).toBe(true)
     expect(impact.notices).toBe(5)
     expect(impact.effects.join('\n')).toContain('1 个观察来源')
-    expect(impact.effects.join('\n')).toContain('1 条岗位配置')
-    expect(impact.effects.join('\n')).toContain('2 条报告追踪')
 
     expect(tasks.remove(target, true)).toBe(204)
     expect(

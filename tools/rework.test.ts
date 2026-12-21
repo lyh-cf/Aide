@@ -31,7 +31,9 @@ test('报告追问绑定版本不返工，返工保留原版并可打开两版�
   const db = openDatabase(home)
   const account = openAccount(home, db)
   const tasks = openDelegations(db)
-  tasks.propose({ id: randomUUID(), question: '请研究源码，区分 SDK 与应用' })
+  const origin = randomUUID()
+  db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究源码，区分 SDK 与应用', Date.now())
+  tasks.draft(origin, 'research', '请研究源码，区分 SDK 与应用', '')
   const draft = tasks.list()[0]!
   tasks.confirm(draft.id, { ...draft.terms, source: 'rework@1', budget: 2 })
   await account.model.verify({ key: 'sample', model: 'test' }, () => true)
@@ -78,29 +80,15 @@ test('报告追问绑定版本不返工，返工保留原版并可打开两版�
       db.prepare('SELECT COUNT(*) FROM runs WHERE delegation=?').pluck().get(draft.id),
     ).toBe(1)
 
-    const fork = worker.rework(
-      draft.id,
-      v1.id,
-      '[SDK] sdk.ts:1 runAgentLoop',
-      '换一个独立委托继续跟踪',
-      'new',
-    )
-    expect(fork).toMatchObject({ status: 202 })
-    if ('delegation' in fork) {
-      const child = tasks.list().find((item) => item.id === fork.delegation)!
-      expect(child.state).toBe('Draft')
-      expect(child.terms.goal).toContain('基于报告修订')
-    }
-    expect(worker.status(draft.id)?.versions).toHaveLength(1)
-
     const rework = worker.rework(
       draft.id,
       v1.id,
       '[SDK] sdk.ts:1 runAgentLoop',
       '补充关键调用说明',
-      'original',
     )
     expect(rework).toMatchObject({ status: 202 })
+    expect(tasks.list()).toHaveLength(1)
+    expect(worker.status(draft.id)?.versions).toHaveLength(1)
     expect(worker.report(draft.id, v1.id)?.markdown).toBe(v1Bytes)
     await worker.scan()
     const v2 = worker.report(draft.id)!
@@ -126,7 +114,6 @@ test('报告追问绑定版本不返工，返工保留原版并可打开两版�
       v2.id,
       '选区片段',
       '第三次返工失败',
-      'original',
     )
     expect(failed).toMatchObject({ status: 202 })
     await worker.scan()

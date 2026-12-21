@@ -1,10 +1,13 @@
 import { test, expect } from '@playwright/test'
+import Database from 'better-sqlite3'
+import { join } from 'node:path'
 import { start, setup } from './fixture.js'
 
-test('在设置里只填一句话就能记住，默认长期；可纠正、遗忘并按范围删除', async ({ page }) => {
+test('在设置里只填一句话就能记住，默认长期；可纠正、遗忘并单条删除而不影响同范围其他记忆', async ({ page }) => {
   const server = await start()
   try {
     await setup(page, server.address)
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await expect(page.getByLabel('用户原话')).toHaveCount(0)
     await expect(page.getByLabel('作用范围')).toHaveCount(0)
     await page.getByLabel('记忆内容').fill('偏好上海的 Agent 岗位')
@@ -35,24 +38,22 @@ test('在设置里只填一句话就能记住，默认长期；可纠正、遗�
       expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|global|superseded|active|来源 user/)
     }
 
+    await page.getByLabel('记忆内容').fill('周末不安排面试')
+    await page.getByRole('button', { name: '记住', exact: true }).click()
+    const sibling = page.getByRole('region', { name: '记忆 周末不安排面试' })
+    await expect(sibling).toContainText('长期 · 生效中')
+
     await corrected.getByRole('button', { name: '遗忘' }).click()
     await expect(history.locator('summary')).toHaveText('历史：2 条已取代或已遗忘')
     await expect(corrected).toContainText('已遗忘')
-    await corrected.getByRole('button', { name: '彻底删除此范围' }).click()
-    const dialog = page.getByRole('dialog', { name: '删除记忆范围确认' })
-    await expect(dialog).toContainText('永久删除 2 条长期记忆')
-    await expect(dialog).toContainText('原话')
-    await expect(dialog).toContainText('备份')
-    await expect(dialog).toContainText('对话')
-    await dialog.getByRole('button', { name: '保留' }).click()
-    await expect(dialog).not.toBeVisible()
-    await expect(corrected).toBeVisible()
+    await expect(corrected.getByRole('button', { name: '彻底删除此范围' })).toHaveCount(0)
 
-    await corrected.getByRole('button', { name: '彻底删除此范围' }).click()
-    await dialog.getByRole('button', { name: '确认删除范围' }).click()
-    await expect(page.getByRole('status').filter({ hasText: '已永久删除 2 条长期记忆' })).toBeVisible()
+    await corrected.getByRole('button', { name: '删除此条' }).click()
+    await expect(page.getByRole('status', { name: '操作提示' })).toContainText('已删除「偏好上海和杭州的 Agent 岗位」')
     await expect(page.getByRole('region', { name: '记忆 偏好上海和杭州的 Agent 岗位' })).toHaveCount(0)
-    await expect(card).toHaveCount(0)
+    await expect(sibling).toContainText('长期 · 生效中')
+    await expect(card).toBeVisible()
+
     await page.getByLabel('记忆内容').fill('偏好上海和杭州的 Agent 岗位')
     await page.getByRole('button', { name: '记住', exact: true }).click()
     await expect(page.getByRole('region', { name: '记忆 偏好上海和杭州的 Agent 岗位' })).toContainText('长期 · 生效中')
@@ -69,6 +70,7 @@ test('在设置里遗忘后底部提示可以撤销；记忆历史里已遗忘�
     )?.status
   try {
     await setup(page, server.address)
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await page.getByLabel('记忆内容').fill('我住在杭州')
     await page.getByRole('button', { name: '记住', exact: true }).click()
     const hangzhou = page.getByRole('region', { name: '记忆 我住在杭州' })
@@ -121,6 +123,78 @@ test('在设置里遗忘后底部提示可以撤销；记忆历史里已遗忘�
     await expect(page.getByRole('region', { name: '记忆 我住在深圳' })).toContainText('长期 · 生效中')
     await expect(shanghai.getByRole('button', { name: '改回这条' })).toBeVisible()
     await expect(hangzhou.getByRole('button', { name: /改回这条|恢复/ })).toHaveCount(0)
+  } finally {
+    await server.stop()
+  }
+})
+
+test('双层记忆界面分组展示核心画像与情景外部线索，支持原位编辑与手动提升为核心画像', async ({ page }) => {
+  const server = await start()
+  try {
+    await setup(page, server.address)
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
+
+    await page.getByLabel('记忆内容').fill('我吃面条时不放香菜')
+    await page.getByRole('button', { name: '记住', exact: true }).click()
+    const coreRegion = page.getByRole('region', { name: '核心画像' })
+    await expect(coreRegion).toContainText('核心画像（长期身份与偏好）')
+    const coreCard = coreRegion.getByRole('region', { name: '记忆 我吃面条时不放香菜' })
+    await expect(coreCard).toBeVisible()
+
+    await coreCard.getByRole('button', { name: '编辑' }).click()
+    await coreCard.getByLabel('编辑记忆内容').fill('我吃面条和火锅都不放香菜')
+    await coreCard.getByRole('button', { name: '保存编辑' }).click()
+    await expect(page.getByRole('status').filter({ hasText: '已保存修改' })).toBeVisible()
+    await expect(coreRegion.getByRole('region', { name: '记忆 我吃面条和火锅都不放香菜' })).toBeVisible()
+    await expect(page.getByRole('group', { name: '记忆历史' })).toHaveCount(0)
+
+    await page.getByLabel('记忆层级').selectOption('episodic')
+    await page.getByLabel('记忆内容').fill('下个月打算去千岛湖徒步露营')
+    await page.getByRole('button', { name: '记住', exact: true }).click()
+
+    const episodicRegion = page.getByRole('region', { name: '情景与外部线索' })
+    await expect(episodicRegion).toBeVisible()
+    const epCard = episodicRegion.getByRole('region', { name: '记忆 下个月打算去千岛湖徒步露营' })
+    await expect(epCard).toContainText('30天自然衰减')
+    await expect(epCard).toContainText('情景记录')
+
+    const db = new Database(join(server.dir, 'aide.sqlite'))
+    let externalId = ''
+    try {
+      const epRow = db
+        .prepare('SELECT id FROM memories WHERE text = ?')
+        .get('下个月打算去千岛湖徒步露营') as { id: string }
+      externalId = epRow.id
+      db.prepare("UPDATE memories SET origin = 'external_untrusted', source = 'model' WHERE id = ?").run(
+        externalId,
+      )
+    } finally {
+      db.close()
+    }
+
+    await page.reload()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
+    const reloadedEpisodic = page.getByRole('region', { name: '情景与外部线索' })
+    const extCard = reloadedEpisodic.getByRole('region', { name: '记忆 下个月打算去千岛湖徒步露营' })
+    await expect(extCard).toContainText('外部线索')
+    await expect(extCard).toContainText('来自外部网页或搜索线索（隔离存储）')
+
+    await extCard.getByRole('button', { name: '提升为核心画像' }).click()
+    await expect(page.getByRole('status', { name: '操作提示' })).toContainText(
+      '已提升为核心画像「下个月打算去千岛湖徒步露营」',
+    )
+    await expect(page.getByRole('region', { name: '情景与外部线索' })).toHaveCount(0)
+    const promotedCard = page
+      .getByRole('region', { name: '核心画像' })
+      .getByRole('region', { name: '记忆 下个月打算去千岛湖徒步露营' })
+    await expect(promotedCard).toBeVisible()
+    await expect(promotedCard).not.toContainText('外部线索')
+
+    const all = (await (
+      await page.request.get(server.address + '/api/private/memories/all')
+    ).json()) as { id: string; tier: string; origin: string }[]
+    const promotedRecord = all.find((m) => m.id === externalId)!
+    expect(promotedRecord).toMatchObject({ tier: 'core', origin: 'owner' })
   } finally {
     await server.stop()
   }

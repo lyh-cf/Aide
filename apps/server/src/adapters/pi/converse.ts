@@ -93,29 +93,55 @@ export function traceEvents(trace: ConverseTrace | undefined) {
 
 type FitResult = (limit: number) => string | null
 
-/** 工具可直接返回文本，或提供按剩余额度排版的函数。 */
+export type ConverseImage = {
+  data: string
+  mimeType?: 'image/jpeg' | 'image/png' | 'image/webp'
+}
+
+export type ConverseToolResult = {
+  text: string
+  image?: ConverseImage
+}
+
 export type ConverseTool = {
   name: string
   label: string
   description: string
   parameters: Record<string, unknown>
-  execute: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string | FitResult>
+  execute: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string | FitResult | ConverseToolResult>
+}
+
+export type ConverseHistoryMessage = {
+  role: 'user' | 'assistant'
+  content: string
+  image?: ConverseImage
+}
+
+export type ConverseUsage = {
+  input: number
+  output: number
+  cache: number
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
 }
 
 export type ConverseTask = {
   system: string
-  history: { role: 'user' | 'assistant'; content: string }[]
+  sessionId?: string
+  history: ConverseHistoryMessage[]
   prompt: string
   jpeg?: string
+  image?: ConverseImage
+  disableVision?: boolean
+  onVisionToolResult?: () => void
   tools: ConverseTool[]
   config: { model: string; key: string; base: string }
   signal: AbortSignal
-  /** 工具轮数与软时限：任一用完后，最后一次请求禁用工具，让模型基于已有结果收尾。 */
   limits?: { maxTurns: number; softMs: number }
   onText: (delta: string) => void
   onTool: (event: { id: string; tool: string; args: unknown; status: 'running' | 'done' | 'error' }) => void
-  /** 每次模型响应结束时回报用量；请求本身失败（没有拿到响应）时不回报。 */
-  onUsage?: (usage: { input: number; output: number; cache: number }) => void
+  onUsage?: (usage: ConverseUsage) => void
   trace?: ConverseTrace
 }
 
@@ -169,8 +195,11 @@ const emptyUsage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 }
 
-/** 运行一次带工具的对话：Pi 负责模型与工具循环，返回最终回答文本。 */
 export async function converse(task: ConverseTask) {
+  const currentImage = task.disableVision
+    ? undefined
+    : (task.image ?? (task.jpeg ? { data: task.jpeg, mimeType: 'image/jpeg' as const } : undefined))
+  const allowImages = !task.disableVision
   const model: Model<'openai-completions'> = {
     api: 'openai-completions',
     provider: 'aide',
@@ -178,7 +207,7 @@ export async function converse(task: ConverseTask) {
     id: task.config.model,
     name: task.config.model,
     reasoning: false,
-    input: task.jpeg ? ['text', 'image'] : ['text'],
+    input: allowImages ? ['text', 'image'] : ['text'],
     contextWindow: CONTEXT_WINDOW,
     maxTokens: MAX_OUTPUT_TOKENS,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -191,6 +220,23 @@ export async function converse(task: ConverseTask) {
     parameters: tool.parameters as any,
     async execute(_id: string, params: unknown) {
       const result = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
+      if (typeof result === 'object' && result !== null && 'text' in result) {
+        if (allowImages && result.image) {
+          task.onVisionToolResult?.()
+          return {
+            content: [
+              { type: 'text' as const, text: result.text },
+              {
+                type: 'image' as const,
+                data: result.image.data,
+                mimeType: result.image.mimeType ?? 'image/jpeg',
+              },
+            ],
+            details: {},
+          }
+        }
+        return { content: [{ type: 'text' as const, text: result.text }], details: {} }
+      }
       const text = typeof result === 'string' ? result : result(TOOL_RESULT_BUDGET) ?? '工具结果过长，请缩小范围。'
       const content = [{ type: 'text' as const, text }]
       if (typeof result === 'function') formats.set(content, result)
@@ -199,7 +245,16 @@ export async function converse(task: ConverseTask) {
   }))
   const history: AgentMessage[] = task.history.map((item) =>
     item.role === 'user'
-      ? { role: 'user', content: item.content, timestamp: 0 }
+      ? {
+          role: 'user',
+          content: item.image
+            ? [
+                { type: 'text', text: item.content },
+                { type: 'image', mimeType: item.image.mimeType ?? 'image/jpeg', data: item.image.data },
+              ]
+            : item.content,
+          timestamp: 0,
+        }
       : ({
           role: 'assistant',
           content: [{ type: 'text', text: item.content }],
@@ -224,9 +279,9 @@ export async function converse(task: ConverseTask) {
     await runAgentLoop(
       [{
         role: 'user', timestamp: Date.now(),
-        content: task.jpeg ? [
+        content: currentImage ? [
           { type: 'text', text: task.prompt },
-          { type: 'image', mimeType: 'image/jpeg', data: task.jpeg },
+          { type: 'image', mimeType: currentImage.mimeType ?? 'image/jpeg', data: currentImage.data },
         ] : task.prompt,
       }],
       {
@@ -283,12 +338,22 @@ export async function converse(task: ConverseTask) {
           })
         if (event.type === 'message_end' && event.message.role === 'assistant') {
           const message = event.message
-          if (message.stopReason !== 'error')
+          if (message.stopReason !== 'error') {
+            const input = message.usage.input ?? 0
+            const output = message.usage.output ?? 0
+            const cache = (message.usage.cacheRead ?? 0) + (message.usage.cacheWrite ?? 0)
+            const promptTokens = input + cache
+            const completionTokens = output
+            const totalTokens = message.usage.totalTokens || promptTokens + completionTokens
             task.onUsage?.({
-              input: message.usage.input,
-              output: message.usage.output,
-              cache: message.usage.cacheRead + message.usage.cacheWrite,
+              input,
+              output,
+              cache,
+              promptTokens,
+              completionTokens,
+              totalTokens,
             })
+          }
           if (message.stopReason === 'error' || message.stopReason === 'aborted')
             failure = message.errorMessage || message.stopReason
           if (message.stopReason === 'stop' || message.stopReason === 'length')
@@ -308,6 +373,7 @@ export async function converse(task: ConverseTask) {
         traced.begin(model.id, context)
         return streamSimple(model, context, {
           ...options,
+          ...(task.sessionId ? { sessionId: task.sessionId } : {}),
           apiKey: task.config.key,
           maxRetries: 0,
           maxTokens: MAX_OUTPUT_TOKENS,

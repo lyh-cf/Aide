@@ -2,7 +2,7 @@ import { stream } from 'hono/streaming'
 import type { HttpBindings } from '@hono/node-server'
 import { Hono } from 'hono'
 import { getCookie } from 'hono/cookie'
-import { AttachmentInput, ImageText } from '@aide/contracts'
+import { AttachmentInput, ImageText, inferAttachmentType } from '@aide/contracts'
 import type { AttachmentService } from '../modules/attachments/index.js'
 
 export function attachmentRoutes(store: AttachmentService, valid: (token: string) => boolean) {
@@ -15,9 +15,10 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
     } catch {
       return c.body(null, 400)
     }
+    const resolvedType = inferAttachmentType(name, c.req.header('content-type'))
     const input = AttachmentInput.safeParse({
       name,
-      type: c.req.header('content-type'),
+      type: resolvedType ?? c.req.header('content-type'),
       bytes: Number(c.req.header('content-length')),
     })
     if (!input.success) return c.body(null, 400)
@@ -44,7 +45,7 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
     const picture = await store.picture(c.req.param('id'), 'thumbnail', c.req.raw.signal)
     if (!valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
     if (typeof picture === 'string' || picture.mode !== 'vision') return c.body(null, 404)
-    c.header('Content-Type', 'image/jpeg')
+    c.header('Content-Type', picture.mimeType ?? 'image/jpeg')
     c.header('X-Content-Type-Options', 'nosniff')
     return c.body(new Uint8Array(Buffer.from(picture.jpeg, 'base64')))
   })
@@ -61,9 +62,14 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
       item.stream.destroy()
       return c.body(null, 401)
     }
-    const extension = item.file.type.split('/')[1]
+    const extFromName = /\.([a-zA-Z0-9]{1,10})$/.exec(item.file.name)?.[1]?.toLowerCase()
+    const extension = extFromName || item.file.type.split('/')[1]?.replace(/[^a-z0-9]+/gi, '') || 'bin'
+    const safeImage =
+      item.file.type === 'image/png' ||
+      item.file.type === 'image/jpeg' ||
+      item.file.type === 'image/webp'
     c.header('Content-Disposition', `attachment; filename="aide-${item.file.id}.${extension}"`)
-    c.header('Content-Type', 'application/octet-stream')
+    c.header('Content-Type', safeImage ? item.file.type : 'application/octet-stream')
     c.header('X-Content-Type-Options', 'nosniff')
     c.header('Content-Length', String(item.file.bytes))
     return stream(c, async (output) => {

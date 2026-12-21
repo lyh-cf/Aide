@@ -1,26 +1,21 @@
 import React, { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  Materials as MaterialsSchema,
-  Material,
-  Delegations,
-  Delegation,
-} from '@aide/contracts'
+import { Attachment, Materials as MaterialsSchema, Material } from '@aide/contracts'
 import { formatTime } from './time.js'
 import { materialTextError } from './materialText.js'
 
-type MaterialRefRow = {
-  id: string
-  delegation: string
-  material: string
-  mode: string
-  fixedVersion: string | null
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
-/** 资料引用下拉里的委托名称；研究委托接上项目与版本，后台委托的来源是固定文字，不显示。 */
-function referenceLabel(d: typeof Delegation._output) {
-  const goal = d.terms.goal.length > 40 ? d.terms.goal.slice(0, 40) + '…' : d.terms.goal
-  return d.terms.source && d.schedule?.purpose !== 'agent' ? `${goal} · ${d.terms.source}` : goal
+function notifyExpiredSession() {
+  window.dispatchEvent(
+    new CustomEvent('aide:unauthorized', {
+      detail: '登录已过期，请重新登录',
+    }),
+  )
 }
 
 export function Materials() {
@@ -33,20 +28,12 @@ export function Materials() {
         await (await fetch('/api/private/materials')).json(),
       ),
   })
-  const references = useQuery({
-    queryKey: ['material-references'],
+  const attachments = useQuery({
+    queryKey: ['attachments'],
     gcTime: 0,
     queryFn: async () =>
-      (await (
-        await fetch('/api/private/materials/references')
-      ).json()) as MaterialRefRow[],
-  })
-  const delegations = useQuery({
-    queryKey: ['delegations'],
-    gcTime: 0,
-    queryFn: async () =>
-      Delegations.parse(
-        await (await fetch('/api/private/delegations')).json(),
+      Attachment.array().parse(
+        await (await fetch('/api/private/attachments')).json(),
       ),
   })
 
@@ -54,7 +41,7 @@ export function Materials() {
   const [source, setSource] = useState('')
   const [purpose, setPurpose] = useState('')
   const [text, setText] = useState('')
-  const [allowModel, setAllowModel] = useState(false)
+  const [allowModel, setAllowModel] = useState(true)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{
     kind: 'ok' | 'error'
@@ -62,12 +49,11 @@ export function Materials() {
   } | null>(null)
 
   async function refreshAll() {
-    await client.invalidateQueries({ queryKey: ['materials'] })
-    await client.invalidateQueries({ queryKey: ['material-references'] })
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ['materials'] }),
+      client.invalidateQueries({ queryKey: ['attachments'] }),
+    ])
   }
-
-  const availableDelegations =
-    delegations.data?.filter((d) => d.state !== 'Cancelled') ?? []
 
   return (
     <section className="settings-section">
@@ -76,10 +62,10 @@ export function Materials() {
         onSubmit={async (e) => {
           e.preventDefault()
           if (busy) return
-          if (!name.trim() || !source.trim() || !purpose.trim() || !text.trim()) {
+          if (!name.trim() || !text.trim()) {
             setFeedback({
               kind: 'error',
-              text: '请完整填写资料名称、来源、用途与内容',
+              text: '请填写资料名称与内容',
             })
             return
           }
@@ -99,17 +85,21 @@ export function Materials() {
                 allowModel,
               }),
             }).catch(() => null)
+            if (response?.status === 401) {
+              notifyExpiredSession()
+              return
+            }
             if (response?.ok) {
               setName('')
               setSource('')
               setPurpose('')
               setText('')
-              setAllowModel(false)
+              setAllowModel(true)
               setFeedback({
                 kind: 'ok',
                 text: allowModel
-                  ? '已保存个人资料新版本'
-                  : '已保存个人资料新版本。没有勾选“允许已授权模型处理”，助手在对话和委托里读不到这份资料；需要时在下方资料卡片上点“允许模型处理”。',
+                  ? '已保存个人资料新版本，助手可按需直接读取'
+                  : '已保存个人资料新版本（仅本地，助手不可读取）',
               })
               await refreshAll()
             } else {
@@ -127,7 +117,7 @@ export function Materials() {
           <div>
             <h2>个人资料版本</h2>
             <span className="card-desc">
-              保存你希望助手了解的资料，例如简历、项目背景、笔记或偏好说明。每次更新生成只读版本；只有勾选允许模型处理的资料，助手才能读取，并且只按你填写的用途使用。
+              保存简历、项目背景、笔记或参考文档。默认立即可供助手在对话和后台委托中按需读取，每次更新生成只读版本。
             </span>
           </div>
           <label className="quiet file-import-btn">
@@ -151,7 +141,7 @@ export function Materials() {
                 setText(content)
                 setSource(file.name)
                 if (!name.trim()) {
-                  setName(file.name.replace(/\.[^.]+$/, ''))
+                  setName(file.name.replace(/\.[^.]+$/, '') || file.name)
                 }
                 setFeedback({
                   kind: 'ok',
@@ -179,22 +169,20 @@ export function Materials() {
             来源
             <input
               name="source"
-              required
               maxLength={200}
               value={source}
               onChange={(e) => setSource(e.target.value)}
-              placeholder="粘贴或上传文件名"
+              placeholder="可选，如文件名或链接"
             />
           </label>
           <label>
             用途
             <input
               name="purpose"
-              required
               maxLength={200}
               value={purpose}
               onChange={(e) => setPurpose(e.target.value)}
-              placeholder="如：了解我的技术背景"
+              placeholder="可选，如：了解我的技术背景"
             />
           </label>
         </div>
@@ -242,29 +230,77 @@ export function Materials() {
         <MaterialCard
           key={item.id}
           item={item}
-          delegations={availableDelegations}
-          references={
-            references.data?.filter((r) => r.material === item.id) ?? []
-          }
           onChanged={refreshAll}
         />
       ))}
+
+      {(attachments.data?.length ?? 0) > 0 && (
+        <section className="settings-card" aria-label="已上传媒体与文件">
+          <div className="card-header-row">
+            <div>
+              <h2>已上传图片与媒体文件</h2>
+              <span className="card-desc">
+                对话中上传的图片与视频原件集中保存在本机媒体库中，可随时预览、下载或清理。
+              </span>
+            </div>
+          </div>
+          <div className="attachment-library">
+            {attachments.data!.map((file) => (
+              <div key={file.id} className="attachment-row">
+                {file.type.startsWith('image/') && (
+                  <img
+                    className="library-media-thumb"
+                    src={`/api/private/attachments/${file.id}/thumbnail`}
+                    alt={file.name}
+                    loading="lazy"
+                  />
+                )}
+                <div className="attachment-name">
+                  <strong>{file.name}</strong>
+                  <small>
+                    {file.type} · {formatBytes(file.bytes)} · {formatTime(file.created)}
+                  </small>
+                </div>
+                <div className="attachment-actions">
+                  <a
+                    className="quiet btn-sm"
+                    href={`/api/private/attachments/${file.id}`}
+                    download={file.name}
+                  >
+                    下载
+                  </a>
+                  <button
+                    type="button"
+                    className="quiet danger-quiet btn-sm"
+                    onClick={async () => {
+                      const res = await fetch(`/api/private/attachments/${file.id}/delete`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: '{}',
+                      }).catch(() => null)
+                      if (res?.status === 401) return notifyExpiredSession()
+                      await refreshAll()
+                    }}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </section>
   )
 }
 
 function MaterialCard({
   item,
-  delegations,
-  references,
   onChanged,
 }: {
   item: typeof Material._output
-  delegations: (typeof Delegation._output)[]
-  references: MaterialRefRow[]
   onChanged: () => Promise<void>
 }) {
-  const [refMode, setRefMode] = useState<'dynamic' | 'fixed'>('dynamic')
   const [versionError, setVersionError] = useState<string | null>(null)
   const [cardNote, setCardNote] = useState<{
     kind: 'ok' | 'error'
@@ -277,6 +313,10 @@ function MaterialCard({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }).catch(() => null)
+    if (response?.status === 401) {
+      notifyExpiredSession()
+      return false
+    }
     setCardNote(
       response?.ok
         ? { kind: 'ok', text: okText }
@@ -311,7 +351,7 @@ function MaterialCard({
                 '/' + item.id + '/model-access',
                 { allowModel: allow },
                 allow
-                  ? `已生成 v${next}，助手可以按用途读取这份资料`
+                  ? `已生成 v${next}，助手可以读取这份资料`
                   : `已生成 v${next}，助手不再读取这份资料`,
               )
             }}
@@ -325,9 +365,10 @@ function MaterialCard({
         {item.versions.map((v) => (
           <li key={v.id} className="version-item">
             <div>
-              <strong>v{v.version}</strong> ·{' '}
-              {formatTime(v.created)} · {v.source} · {v.purpose}{' '}
-              · {v.allowModel ? '允许模型处理' : '仅本地'} ·{' '}
+              <strong>v{v.version}</strong> · {formatTime(v.created)}
+              {v.source ? ` · ${v.source}` : ''}
+              {v.purpose ? ` · ${v.purpose}` : ''} ·{' '}
+              {v.allowModel ? '允许模型处理' : '仅本地'} ·{' '}
               {v.revoked ? '已撤权' : '可用'} ·{' '}
               <code>{v.digest.slice(0, 12)}</code>
             </div>
@@ -360,13 +401,15 @@ function MaterialCard({
               setCardNote(null)
               return setVersionError(error)
             }
+            const sourceInput = String(data.get('source') ?? '').trim()
+            const purposeInput = String(data.get('purpose') ?? '').trim()
             const ok = await post(
               '/' + item.id + '/versions',
               {
                 name: item.name,
                 text,
-                source: data.get('source'),
-                purpose: data.get('purpose'),
+                source: sourceInput || item.current?.source || '',
+                purpose: purposeInput || item.current?.purpose || '',
                 allowModel: data.get('allowModel') === 'on',
               },
               '已创建新版本',
@@ -387,15 +430,15 @@ function MaterialCard({
           <div className="form-grid-2">
             <label>
               来源
-              <input name="source" required />
+              <input name="source" maxLength={200} placeholder="可选，留空沿用当前版本" />
             </label>
             <label>
               用途
-              <input name="purpose" required />
+              <input name="purpose" maxLength={200} placeholder="可选，留空沿用当前版本" />
             </label>
           </div>
           <label className="checkbox-inline">
-            <input name="allowModel" type="checkbox" />
+            <input name="allowModel" type="checkbox" defaultChecked />
             <span>允许已授权模型处理</span>
           </label>
           <div className="form-actions">
@@ -404,90 +447,6 @@ function MaterialCard({
           </div>
         </form>
       </details>
-
-      {delegations.length > 0 ? (
-        <form
-          className="compact-form ref-bind-form"
-          onSubmit={(e) => {
-            e.preventDefault()
-            const data = new FormData(e.currentTarget)
-            const mode = String(data.get('mode'))
-            void post(
-              '/references',
-              {
-                delegation: data.get('delegation'),
-                material: item.id,
-                mode,
-                version: mode === 'fixed' ? data.get('version') : undefined,
-              },
-              '已建立资料引用',
-            )
-          }}
-        >
-          <div className={refMode === 'fixed' ? 'form-grid-3' : 'form-grid-2'}>
-            <label>
-              引用到委托
-              <select name="delegation" required>
-                {delegations.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {referenceLabel(d)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              引用方式
-              <select
-                name="mode"
-                value={refMode}
-                onChange={(e) =>
-                  setRefMode(e.target.value as 'dynamic' | 'fixed')
-                }
-              >
-                <option value="dynamic">跟随最新版本</option>
-                <option value="fixed">锁定历史版本</option>
-              </select>
-            </label>
-            {refMode === 'fixed' && (
-              <label>
-                固定版本
-                <select name="version">
-                  {item.versions.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      v{v.version}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-          </div>
-          <div className="form-actions">
-            <button type="submit" className="quiet btn-sm">
-              建立资料引用
-            </button>
-          </div>
-        </form>
-      ) : (
-        <small className="muted-hint">
-          暂无活跃委托可绑定此资料（在「助手」中建立委托后可在此关联）。
-        </small>
-      )}
-
-      {references.length > 0 && (
-        <div className="ref-pill-list">
-          {references.map((r) => {
-            const matched = delegations.find((d) => d.id === r.delegation)
-            const title = matched
-              ? matched.terms.source || matched.terms.goal.slice(0, 24)
-              : r.delegation.slice(0, 8)
-            return (
-              <small key={r.id} className="turn-tag">
-                {r.mode === 'dynamic' ? '动态引用' : '固定引用'} → {title}
-              </small>
-            )
-          })}
-        </div>
-      )}
 
       {cardNote && (
         <div

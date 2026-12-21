@@ -16,7 +16,7 @@ test('回到首页直接对话，跨页保留临时草稿，随机视口检查�
     await temp.check()
     await input.fill('草稿🌱')
     await page.getByRole('button', { name: '设置', exact: true }).click()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(input).toHaveValue('草稿🌱')
     await expect(temp).toBeChecked()
     let seed = 1216
@@ -38,7 +38,7 @@ test('回到首页直接对话，跨页保留临时草稿，随机视口检查�
     await page.getByRole('button', { name: '退出登录' }).click()
     await page.getByLabel('密码').fill(password)
     await page.getByRole('button', { name: '登录' }).click()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(input).toHaveValue('')
     await expect(temp).not.toBeChecked()
     expect(errors).toEqual([])

@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { cjkBigrams } from './keywords.js'
 
 export function openDatabase(home: string): Database.Database {
   mkdirSync(home, { recursive: true, mode: 0o700 })
@@ -546,30 +547,427 @@ export function openDatabase(home: string): Database.Database {
       );
       PRAGMA user_version=39;
     `)
-    if (db.pragma('user_version', { simple: true }) === 39)
+    if (db.pragma('user_version', { simple: true }) === 39) {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name='expiresAt'").get())
+        db.exec('ALTER TABLE memories ADD COLUMN expiresAt INTEGER;')
       db.exec(`
-      ALTER TABLE memories ADD COLUMN expiresAt INTEGER;
       UPDATE memories SET expiresAt=validUntil WHERE status='active' AND validUntil IS NOT NULL;
       PRAGMA user_version=40;
     `)
+    }
     if (db.pragma('user_version', { simple: true }) === 40)
       db.exec(`
-      CREATE INDEX observation_live ON observation_objects(source,objectId)
+      CREATE INDEX IF NOT EXISTS observation_live ON observation_objects(source,objectId)
         WHERE lifecycle='active' OR lifecycle='missing';
       PRAGMA user_version=41;
     `)
     if (db.pragma('user_version', { simple: true }) === 41)
       db.exec(`
-      CREATE INDEX turns_topic_time ON turns(topic,created);
-      CREATE INDEX turns_topic_window ON turns(topic) WHERE kind IN ('chat','task') AND state!='writing';
+      CREATE INDEX IF NOT EXISTS turns_topic_time ON turns(topic,created);
+      CREATE INDEX IF NOT EXISTS turns_topic_window ON turns(topic) WHERE kind IN ('chat','task') AND state!='writing';
       PRAGMA user_version=42;
     `)
-    if (db.pragma('user_version', { simple: true }) === 42)
+    if (db.pragma('user_version', { simple: true }) === 42) {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='image'").get())
+        db.exec('ALTER TABLE turns ADD COLUMN image TEXT;')
+      db.exec('PRAGMA user_version=43;')
+    }
+    if (db.pragma('user_version', { simple: true }) === 43)
       db.exec(`
-      ALTER TABLE turns ADD COLUMN image TEXT;
-      PRAGMA user_version=43;
+      CREATE TABLE IF NOT EXISTS chat_topics(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL CHECK(kind IN ('main','thread')),
+        title TEXT NOT NULL DEFAULT '',
+        customTitle INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL,
+        updated INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS chat_topics_kind_updated ON chat_topics(kind, updated DESC);
+      INSERT OR IGNORE INTO chat_topics(id,kind,title,customTitle,created,updated)
+      VALUES(
+        1,
+        'main',
+        '主对话',
+        1,
+        COALESCE((SELECT MIN(created) FROM turns WHERE topic=1 AND created>0), CAST(strftime('%s','now') AS INTEGER)*1000),
+        COALESCE((SELECT MAX(created) FROM turns WHERE topic=1 AND created>0), CAST(strftime('%s','now') AS INTEGER)*1000)
+      );
+      INSERT OR IGNORE INTO chat_topics(id,kind,title,customTitle,created,updated)
+      SELECT topic,'thread',
+        COALESCE(
+          NULLIF(trim(substr((SELECT t2.question FROM turns t2 WHERE t2.topic=turns.topic ORDER BY t2.rowid ASC LIMIT 1),1,40)),''),
+          '独立话题 ' || topic
+        ),
+        0,
+        COALESCE(MIN(CASE WHEN created>0 THEN created END), CAST(strftime('%s','now') AS INTEGER)*1000),
+        COALESCE(MAX(CASE WHEN created>0 THEN created END), CAST(strftime('%s','now') AS INTEGER)*1000)
+      FROM turns WHERE topic>1 GROUP BY topic ORDER BY topic;
+      UPDATE schedules SET plan=json_set(plan,'$.purpose','observe')
+        WHERE plan IS NOT NULL AND json_valid(plan) AND json_extract(plan,'$.purpose') IN ('jobs','track');
+      PRAGMA user_version=44;
     `)
-    if (db.pragma('user_version', { simple: true }) !== 43)
+    if (db.pragma('user_version', { simple: true }) === 44) {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='files'").get())
+        db.exec("ALTER TABLE turns ADD COLUMN files TEXT NOT NULL DEFAULT '[]';")
+      db.exec(`
+      CREATE TABLE IF NOT EXISTS sandbox_runs(
+        id TEXT PRIMARY KEY,
+        topic INTEGER NOT NULL,
+        containerId TEXT,
+        stagingDir TEXT NOT NULL,
+        pid INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('starting','active','stopped')),
+        created INTEGER NOT NULL,
+        lastUsed INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS sandbox_runs_state ON sandbox_runs(state, lastUsed);
+      PRAGMA user_version=45;
+    `)
+    }
+    if (db.pragma('user_version', { simple: true }) === 45) {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='artifacts'").get())
+        db.exec("ALTER TABLE turns ADD COLUMN artifacts TEXT NOT NULL DEFAULT '[]';")
+      db.exec(`
+      CREATE TABLE IF NOT EXISTS artifacts(
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('markdown','image','data','file')),
+        title TEXT NOT NULL,
+        currentVersion INTEGER NOT NULL,
+        turnId TEXT,
+        delegationId TEXT,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS artifact_versions(
+        id TEXT PRIMARY KEY,
+        artifactId TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        mimeType TEXT NOT NULL,
+        content TEXT,
+        attachmentId TEXT,
+        size INTEGER NOT NULL,
+        digest TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        turnId TEXT,
+        delegationId TEXT,
+        createdAt INTEGER NOT NULL,
+        UNIQUE(artifactId, version)
+      );
+      CREATE TABLE IF NOT EXISTS artifact_followups(
+        id TEXT PRIMARY KEY,
+        artifactId TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        selection TEXT NOT NULL DEFAULT '',
+        question TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS artifacts_updated ON artifacts(updatedAt DESC);
+      CREATE INDEX IF NOT EXISTS artifacts_turn ON artifacts(turnId);
+      CREATE INDEX IF NOT EXISTS artifacts_delegation ON artifacts(delegationId);
+      CREATE INDEX IF NOT EXISTS artifact_versions_artifact ON artifact_versions(artifactId, version);
+      CREATE INDEX IF NOT EXISTS artifact_followups_artifact ON artifact_followups(artifactId, createdAt);
+      CREATE TRIGGER IF NOT EXISTS progress_artifacts_INSERT AFTER INSERT ON artifacts
+        BEGIN UPDATE progress SET version=version+1; END;
+      CREATE TRIGGER IF NOT EXISTS progress_artifacts_UPDATE AFTER UPDATE ON artifacts
+        BEGIN UPDATE progress SET version=version+1; END;
+      CREATE TRIGGER IF NOT EXISTS progress_artifacts_DELETE AFTER DELETE ON artifacts
+        BEGIN UPDATE progress SET version=version+1; END;
+      CREATE TRIGGER IF NOT EXISTS progress_artifact_versions_INSERT AFTER INSERT ON artifact_versions
+        BEGIN UPDATE progress SET version=version+1; END;
+      PRAGMA user_version=46;
+    `)
+    }
+    if (db.pragma('user_version', { simple: true }) === 46) {
+      const hasTopicCol = (name: string) =>
+        Boolean(db.prepare("SELECT 1 FROM pragma_table_info('chat_topics') WHERE name=?").get(name))
+      const hasTurnCol = (name: string) =>
+        Boolean(db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name=?").get(name))
+      if (!hasTopicCol('anchor_turn_id'))
+        db.exec('ALTER TABLE chat_topics ADD COLUMN anchor_turn_id TEXT;')
+      if (!hasTopicCol('anchor_prompt_tokens'))
+        db.exec('ALTER TABLE chat_topics ADD COLUMN anchor_prompt_tokens INTEGER NOT NULL DEFAULT 0;')
+      if (!hasTopicCol('estimated_tokens'))
+        db.exec('ALTER TABLE chat_topics ADD COLUMN estimated_tokens INTEGER NOT NULL DEFAULT 0;')
+      if (!hasTopicCol('checkpoint_summary'))
+        db.exec("ALTER TABLE chat_topics ADD COLUMN checkpoint_summary TEXT NOT NULL DEFAULT '';")
+      if (!hasTopicCol('compacted_through_rowid'))
+        db.exec('ALTER TABLE chat_topics ADD COLUMN compacted_through_rowid INTEGER NOT NULL DEFAULT 0;')
+      if (!hasTopicCol('compaction_count'))
+        db.exec('ALTER TABLE chat_topics ADD COLUMN compaction_count INTEGER NOT NULL DEFAULT 0;')
+      if (!hasTurnCol('compacted'))
+        db.exec('ALTER TABLE turns ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0;')
+      if (!hasTurnCol('prompt_tokens'))
+        db.exec('ALTER TABLE turns ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0;')
+      if (!hasTurnCol('completion_tokens'))
+        db.exec('ALTER TABLE turns ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0;')
+      if (!hasTurnCol('total_tokens'))
+        db.exec('ALTER TABLE turns ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0;')
+      if (!hasTurnCol('estimated_tokens'))
+        db.exec('ALTER TABLE turns ADD COLUMN estimated_tokens INTEGER NOT NULL DEFAULT 0;')
+      db.exec(`
+      CREATE INDEX IF NOT EXISTS turns_compacted_active ON turns(topic, compacted)
+        WHERE kind IN ('chat','task') AND state!='writing';
+      CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+        turn_id UNINDEXED,
+        question,
+        answer,
+        bigrams,
+        tokenize = 'unicode61'
+      );
+      CREATE TRIGGER IF NOT EXISTS turns_fts_insert AFTER INSERT ON turns
+      WHEN NEW.memoryDisabled = 0
+        AND NEW.kind IN ('chat', 'task')
+        AND NEW.state != 'writing'
+        AND (NEW.state = 'done' OR NEW.answer != '')
+      BEGIN
+        DELETE FROM turns_fts WHERE rowid = NEW.rowid;
+        INSERT INTO turns_fts(rowid, turn_id, question, answer, bigrams)
+        VALUES (NEW.rowid, NEW.id, NEW.question, NEW.answer, 'ftspendingbigrams');
+      END;
+      CREATE TRIGGER IF NOT EXISTS turns_fts_update
+      AFTER UPDATE OF question, answer, state, memoryDisabled, kind ON turns
+      WHEN OLD.state != 'writing' OR NEW.state != 'writing'
+      BEGIN
+        DELETE FROM turns_fts WHERE rowid = OLD.rowid;
+        INSERT INTO turns_fts(rowid, turn_id, question, answer, bigrams)
+        SELECT NEW.rowid, NEW.id, NEW.question, NEW.answer, 'ftspendingbigrams'
+        WHERE NEW.memoryDisabled = 0
+          AND NEW.kind IN ('chat', 'task')
+          AND NEW.state != 'writing'
+          AND (NEW.state = 'done' OR NEW.answer != '');
+      END;
+      CREATE TRIGGER IF NOT EXISTS turns_fts_delete AFTER DELETE ON turns
+      BEGIN
+        DELETE FROM turns_fts WHERE rowid = OLD.rowid;
+      END;
+      DELETE FROM turns_fts;
+      `)
+      const insertFts = db.prepare(
+        'INSERT INTO turns_fts(rowid, turn_id, question, answer, bigrams) VALUES (?, ?, ?, ?, ?)',
+      )
+      const existingTurns = db
+        .prepare(
+          `SELECT rowid, id, question, answer FROM turns
+           WHERE memoryDisabled = 0
+             AND kind IN ('chat', 'task')
+             AND state != 'writing'
+             AND (state = 'done' OR answer != '')
+           ORDER BY rowid ASC`,
+        )
+        .all() as { rowid: number; id: string; question: string; answer: string }[]
+      for (const row of existingTurns) {
+        insertFts.run(row.rowid, row.id, row.question, row.answer, cjkBigrams(`${row.question}\n${row.answer}`))
+      }
+      db.exec('PRAGMA user_version=47;')
+    }
+    if (db.pragma('user_version', { simple: true }) === 47) {
+      const hasMemCol = (name: string) =>
+        Boolean(db.prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name=?").get(name))
+      const addingTier = !hasMemCol('tier')
+      if (addingTier) {
+        db.exec("ALTER TABLE memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'core' CHECK(tier IN ('core','episodic'));")
+      }
+      if (!hasMemCol('origin')) {
+        db.exec("ALTER TABLE memories ADD COLUMN origin TEXT NOT NULL DEFAULT 'owner' CHECK(origin IN ('owner','assistant_inferred','external_untrusted'));")
+      }
+      if (!hasMemCol('topicKey')) {
+        db.exec('ALTER TABLE memories ADD COLUMN topicKey TEXT;')
+      }
+      if (!hasMemCol('supersededBy')) {
+        db.exec('ALTER TABLE memories ADD COLUMN supersededBy TEXT;')
+      }
+      if (!hasMemCol('importance')) {
+        db.exec('ALTER TABLE memories ADD COLUMN importance INTEGER NOT NULL DEFAULT 5;')
+      }
+      if (!hasMemCol('triggers')) {
+        db.exec("ALTER TABLE memories ADD COLUMN triggers TEXT NOT NULL DEFAULT '[]';")
+      }
+      if (!hasMemCol('embedding')) {
+        db.exec('ALTER TABLE memories ADD COLUMN embedding BLOB;')
+      }
+      if (!hasMemCol('embeddingModel')) {
+        db.exec('ALTER TABLE memories ADD COLUMN embeddingModel TEXT;')
+      }
+      if (addingTier) {
+        db.exec(`
+          UPDATE memories
+          SET tier = CASE
+            WHEN scope = 'global' AND expiresAt IS NULL THEN 'core'
+            ELSE 'episodic'
+          END;
+        `)
+      }
+      db.exec(`
+        UPDATE memories
+        SET supersededBy = (
+          SELECT m2.id FROM memories m2
+          WHERE m2.supersedes = memories.id
+          ORDER BY m2.rowid DESC LIMIT 1
+        )
+        WHERE status = 'superseded' AND supersededBy IS NULL;
+        CREATE INDEX IF NOT EXISTS memories_tier_status ON memories(tier, status, validFrom DESC);
+        CREATE INDEX IF NOT EXISTS memories_topic_key ON memories(topicKey, status) WHERE topicKey IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS memories_one_active_topic_key
+          ON memories(topicKey)
+          WHERE status = 'active' AND tier = 'core' AND origin = 'owner' AND topicKey IS NOT NULL;
+        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+          memory_id UNINDEXED,
+          text,
+          triggers_text,
+          bigrams,
+          tokenize = 'unicode61'
+        );
+        DELETE FROM memories_fts;
+      `)
+      const insertMemFts = db.prepare(
+        'INSERT INTO memories_fts(rowid, memory_id, text, triggers_text, bigrams) VALUES (?, ?, ?, ?, ?)',
+      )
+      const existingMemories = db
+        .prepare('SELECT rowid, id, text, triggers FROM memories ORDER BY rowid ASC')
+        .all() as { rowid: number; id: string; text: string; triggers: string }[]
+      for (const row of existingMemories) {
+        let trigList: string[] = []
+        try {
+          const parsed = JSON.parse(row.triggers)
+          if (Array.isArray(parsed)) trigList = parsed.filter((x): x is string => typeof x === 'string')
+        } catch {}
+        const trigText = trigList.join(' ')
+        insertMemFts.run(
+          row.rowid,
+          row.id,
+          row.text,
+          trigText,
+          cjkBigrams(trigText ? `${row.text}\n${trigText}` : row.text),
+        )
+      }
+      db.exec('PRAGMA user_version=48;')
+    }
+    if (db.pragma('user_version', { simple: true }) === 48) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS browser_sites(
+          siteKey TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          domain TEXT NOT NULL,
+          url TEXT NOT NULL,
+          preset INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'needs_login' CHECK(status IN ('logged_in','needs_login','verification_required')),
+          pendingReminder INTEGER NOT NULL DEFAULT 0,
+          pendingReason TEXT,
+          cookieCount INTEGER NOT NULL DEFAULT 0,
+          lastCheckedAt INTEGER,
+          updatedAt INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS browser_sites_domain ON browser_sites(domain);
+        CREATE INDEX IF NOT EXISTS browser_sites_pending ON browser_sites(pendingReminder, updatedAt DESC);
+        CREATE TRIGGER IF NOT EXISTS progress_browser_sites_INSERT AFTER INSERT ON browser_sites
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_browser_sites_UPDATE AFTER UPDATE ON browser_sites
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_browser_sites_DELETE AFTER DELETE ON browser_sites
+          BEGIN UPDATE progress SET version=version+1; END;
+      `)
+      const now = Date.now()
+      const seed = db.prepare(
+        `INSERT OR IGNORE INTO browser_sites(siteKey,label,domain,url,preset,status,pendingReminder,pendingReason,cookieCount,lastCheckedAt,updatedAt)
+         VALUES(?,?,?,?,1,'needs_login',0,NULL,0,NULL,?)`,
+      )
+      for (const [siteKey, label, domain, url] of [
+        ['xiaohongshu', '小红书', 'xiaohongshu.com', 'https://www.xiaohongshu.com'],
+        ['bilibili', 'Bilibili', 'bilibili.com', 'https://www.bilibili.com'],
+        ['zhihu', '知乎', 'zhihu.com', 'https://www.zhihu.com'],
+        ['github', 'GitHub', 'github.com', 'https://github.com'],
+      ] as const) {
+        seed.run(siteKey, label, domain, url, now)
+      }
+      db.exec('PRAGMA user_version=49;')
+    }
+    if (db.pragma('user_version', { simple: true }) === 49) {
+      const hasDelegationCol = (name: string) =>
+        Boolean(db.prepare("SELECT 1 FROM pragma_table_info('delegations') WHERE name=?").get(name))
+      const hasTaskRunCol = (name: string) =>
+        Boolean(db.prepare("SELECT 1 FROM pragma_table_info('task_runs') WHERE name=?").get(name))
+      if (!hasDelegationCol('lastCheckAt')) {
+        db.exec('ALTER TABLE delegations ADD COLUMN lastCheckAt INTEGER;')
+      }
+      if (!hasDelegationCol('lastCheckOutcome')) {
+        db.exec(
+          "ALTER TABLE delegations ADD COLUMN lastCheckOutcome TEXT CHECK(lastCheckOutcome IN ('delivered','no_change','failed','cap_paused') OR lastCheckOutcome IS NULL);",
+        )
+      }
+      if (!hasDelegationCol('silentChecksCount')) {
+        db.exec('ALTER TABLE delegations ADD COLUMN silentChecksCount INTEGER NOT NULL DEFAULT 0;')
+      }
+      if (!hasDelegationCol('capResetAt')) {
+        db.exec('ALTER TABLE delegations ADD COLUMN capResetAt INTEGER;')
+      }
+      if (!hasTaskRunCol('outcome')) {
+        db.exec(
+          "ALTER TABLE task_runs ADD COLUMN outcome TEXT CHECK(outcome IN ('delivered','no_change','failed','cap_paused') OR outcome IS NULL);",
+        )
+      }
+      db.exec(`
+        UPDATE task_runs
+        SET outcome = CASE
+          WHEN state = 'succeeded' AND turn IS NOT NULL THEN 'delivered'
+          WHEN state = 'succeeded' AND turn IS NULL THEN 'no_change'
+          WHEN state = 'failed' THEN 'failed'
+          ELSE outcome
+        END
+        WHERE outcome IS NULL;
+        CREATE INDEX IF NOT EXISTS task_runs_delegation_sched ON task_runs(delegation, scheduledAt DESC);
+        PRAGMA user_version=50;
+      `)
+    }
+    if (db.pragma('user_version', { simple: true }) === 50) {
+      const hasTurnCol = (name: string) =>
+        Boolean(db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name=?").get(name))
+      if (!hasTurnCol('sourceChannel')) {
+        db.exec(
+          "ALTER TABLE turns ADD COLUMN sourceChannel TEXT NOT NULL DEFAULT 'web' CHECK(sourceChannel IN ('web','feishu','telegram'));",
+        )
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS channel_inbox(
+          id TEXT PRIMARY KEY,
+          channel TEXT NOT NULL CHECK(channel IN ('feishu','telegram')),
+          externalMessageId TEXT NOT NULL,
+          senderId TEXT NOT NULL,
+          chatId TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','running','done','failed')),
+          turnId TEXT,
+          createdAt INTEGER NOT NULL,
+          UNIQUE(channel, externalMessageId)
+        );
+        CREATE INDEX IF NOT EXISTS channel_inbox_state_created ON channel_inbox(state, createdAt ASC);
+        CREATE TABLE IF NOT EXISTS channel_cursors(
+          channel TEXT PRIMARY KEY,
+          cursor TEXT NOT NULL,
+          updatedAt INTEGER NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS progress_channel_inbox_INSERT AFTER INSERT ON channel_inbox
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_channel_inbox_UPDATE AFTER UPDATE ON channel_inbox
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_channel_inbox_DELETE AFTER DELETE ON channel_inbox
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_channel_cursors_INSERT AFTER INSERT ON channel_cursors
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_channel_cursors_UPDATE AFTER UPDATE ON channel_cursors
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_channel_cursors_DELETE AFTER DELETE ON channel_cursors
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_turns_im_INSERT AFTER INSERT ON turns
+          WHEN NEW.sourceChannel != 'web'
+          BEGIN UPDATE progress SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS progress_turns_im_UPDATE AFTER UPDATE OF state, artifacts ON turns
+          WHEN NEW.sourceChannel != 'web'
+          BEGIN UPDATE progress SET version=version+1; END;
+        PRAGMA user_version=51;
+      `)
+    }
+    if (db.pragma('user_version', { simple: true }) !== 51)
       throw Error('不支持的数据版本')
   }).immediate()
   return db

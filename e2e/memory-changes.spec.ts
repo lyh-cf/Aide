@@ -41,7 +41,7 @@ test('每条回答下方的记忆分用到、新增、删除：新增的可以�
     await page.getByLabel('API 密钥').fill('fixture')
     await page.getByText('验证并保存').click()
     await expect(page.getByText('已验证 · mem')).toBeVisible()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const input = page.getByLabel('输入消息')
     async function ask(text: string) {
       await input.fill(text)

@@ -140,6 +140,7 @@ test('仅主动验证时发送固定文本，认证失败后修正配置，密�
     await page.getByLabel('API 密钥').fill('local-secret')
     await page.getByText('验证并保存').click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
     await page.reload()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
     await expect(page.getByLabel('API 密钥')).toHaveValue('')
@@ -216,21 +217,22 @@ test('用户可在网页自定义和切换模型服务地址，同地址切模�
   const server = await start()
   try {
     await setup(page, server.address)
-    await expect(page.getByLabel('服务地址')).toHaveValue('https://api.openai.com/v1')
+    await expect(page.getByLabel('服务地址', { exact: true })).toHaveValue('https://api.openai.com/v1')
 
-    await page.getByLabel('服务地址').fill('http://external.example.com/v1')
+    await page.getByLabel('服务地址', { exact: true }).fill('http://external.example.com/v1')
     await page.getByLabel('模型名称').fill('model-a1')
     await page.getByLabel('API 密钥').fill('secret-a')
     await page.getByRole('button', { name: '验证并保存' }).click()
     await expect(page.getByText(/服务地址无效/)).toBeVisible()
 
     // 支持用户粘贴完整 /chat/completions 地址并自动规范化
-    await page.getByLabel('服务地址').fill(baseA + '/chat/completions/')
+    await page.getByLabel('服务地址', { exact: true }).fill(baseA + '/chat/completions/')
     await page.getByLabel('模型名称').fill('model-a1')
     await page.getByLabel('API 密钥').fill('secret-a')
     await page.getByRole('button', { name: '验证并保存' }).click()
     await expect(page.getByText('已验证 · model-a1')).toBeVisible()
-    await expect(page.getByLabel('服务地址')).toHaveValue(baseA)
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(page.getByLabel('服务地址', { exact: true })).toHaveValue(baseA)
     await expect(page.getByLabel('API 密钥')).toHaveValue('')
 
     // 同一服务地址下切换模型，无需重复粘贴密钥
@@ -243,7 +245,7 @@ test('用户可在网页自定义和切换模型服务地址，同地址切模�
     ])
 
     // 切换到另一个服务地址后，必须提供新密钥，旧密钥绝不发送到新地址
-    await page.getByLabel('服务地址').fill(baseB)
+    await page.getByLabel('服务地址', { exact: true }).fill(baseB)
     await page.getByLabel('模型名称').fill('model-b1')
     await page.getByLabel('API 密钥').fill('secret-b')
     await page.getByRole('button', { name: '验证并保存' }).click()
@@ -251,7 +253,7 @@ test('用户可在网页自定义和切换模型服务地址，同地址切模�
     expect(seenB).toEqual([{ auth: 'Bearer secret-b', model: 'model-b1' }])
 
     await page.reload()
-    await expect(page.getByLabel('服务地址')).toHaveValue(baseB)
+    await expect(page.getByLabel('服务地址', { exact: true })).toHaveValue(baseB)
     await expect(page.getByText('已验证 · model-b1')).toBeVisible()
   } finally {
     await server.stop()

@@ -84,20 +84,32 @@ guard let source = CGImageSourceCreateWithData(input as CFData, nil),
       let height = properties[kCGImagePropertyPixelHeight] as? Int,
       width > 0, height > 0, width <= 16384, height <= 16384, width * height <= 16777216 else { exit(2) }
 let mode = CommandLine.arguments.last
+let maxEdge = max(width, height)
 let keepLongEdge = mode == "text" && width * height <= 2048 * 2048
-let limit = keepLongEdge ? min(5120, max(width, height)) : 2048
+let limit = mode == "thumbnail"
+    ? min(320, maxEdge)
+    : mode == "text"
+        ? (keepLongEdge ? min(5120, maxEdge) : 2048)
+        : min(1568, maxEdge)
 let options: [CFString: Any] = [
     kCGImageSourceCreateThumbnailFromImageAlways: true,
     kCGImageSourceCreateThumbnailWithTransform: true,
-    kCGImageSourceThumbnailMaxPixelSize: mode == "thumbnail" ? 160 : limit,
+    kCGImageSourceThumbnailMaxPixelSize: limit,
 ]
 guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { exit(2) }
 if mode != "text" {
-    let data = NSMutableData()
-    guard let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { exit(2) }
-    CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
-    guard CGImageDestinationFinalize(destination), data.length <= 2097152 else { exit(3) }
-    FileHandle.standardOutput.write(data as Data)
+    var encoded: Data?
+    for quality in [0.85, 0.7, 0.55] {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { exit(2) }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        if CGImageDestinationFinalize(destination), data.length <= 2097152 {
+            encoded = data as Data
+            break
+        }
+    }
+    guard let out = encoded else { exit(3) }
+    FileHandle.standardOutput.write(out)
 } else {
     var cells: [Cell] = []
     do {

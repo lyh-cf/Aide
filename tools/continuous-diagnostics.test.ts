@@ -13,7 +13,8 @@ test('诊断脱敏 JSON 密钥、Bearer/Token 并排除原始报告正文', () =
   try {
     const tasks = openDelegations(db)
     const origin = randomUUID()
-    tasks.propose({ id: origin, question: '请研究项目 diag 的源码' })
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 diag 的源码', Date.now())
+    tasks.draft(origin, 'research', '请研究项目 diag 的源码', '')
     const draft = tasks.list().find((item) => item.origin === origin)!
     tasks.confirm(draft.id, { ...draft.terms, source: 'diag@1' })
     const run = db

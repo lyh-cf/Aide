@@ -1,13 +1,41 @@
 import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { constants, lstatSync, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
-import { Attachment, type AttachmentInput } from '@aide/contracts'
+import { Attachment, inferAttachmentType, type AttachmentInput } from '@aide/contracts'
 import { readImageHeader } from './image-header.js'
 import { readVideoHeader } from './video-header.js'
-import { prepareImage, type Picture } from './image-input.js'
-export type { Picture } from './image-input.js'
+import { prepareImage, type ImageMime, type Picture } from './image-input.js'
+import { readAttachmentDocument } from './extract.js'
+import {
+  hasFfmpegBinary,
+  inspectMediaAttachment,
+  type MediaInspection,
+  type TranscribeAudioFn,
+} from './inspect.js'
+import {
+  DEFAULT_FILE_READ_LIMIT,
+  MAX_FILE_READ_LIMIT,
+  SPILLOVER_PREVIEW_CHARS,
+  SPILLOVER_THRESHOLD,
+  normalizeSpilloverId,
+  openSpillover,
+  type SpilloverStore,
+} from './spillover.js'
+export { prepareImage, type ImageMime, type Picture } from './image-input.js'
+export {
+  DEFAULT_FILE_READ_LIMIT,
+  MAX_FILE_READ_LIMIT,
+  SPILLOVER_PREVIEW_CHARS,
+  SPILLOVER_THRESHOLD,
+  hasFfmpegBinary,
+  normalizeSpilloverId,
+  openSpillover,
+  type MediaInspection,
+  type SpilloverStore,
+  type TranscribeAudioFn,
+}
 
 const capacity = 512 * 1024 * 1024
 const localUploads = new Set<string>()
@@ -142,29 +170,102 @@ export function openAttachments(db: Database.Database, home: string) {
     return find(id) ? header : null
   }
 
-  const processing = new Map<string, Promise<void>>()
-  const waiting = new Set<string>()
+  const cacheDir = join(home, 'cache', 'images')
+  const extractedCacheDir = join(home, 'cache', 'extracted')
+  const framesCacheDir = join(home, 'cache', 'frames')
+  const spillover = openSpillover(home)
+
+  function verifiedPath(id: string): { file: typeof Attachment._output; path: string } | null {
+    const file = find(id)
+    if (!file) return null
+    const path = join(root, file.id)
+    try {
+      const info = lstatSync(path)
+      if (!info.isFile() || info.isSymbolicLink() || info.size !== file.bytes) return null
+      return { file, path }
+    } catch {
+      return null
+    }
+  }
+
+  async function readDocument(
+    rawId: string,
+    options: { offset?: number | null; limit?: number | null } = {},
+  ): Promise<string> {
+    const trimmed = rawId.trim()
+    if (trimmed.toLowerCase().startsWith('spillover:') || spillover.has(trimmed)) {
+      const spilled = spillover.read(trimmed, options.offset ?? 0, options.limit)
+      if (!spilled) throw Error(`溢出文件 ${trimmed} 不存在或已清理`)
+      return spilled
+    }
+    const located = verifiedPath(trimmed)
+    if (!located) throw Error(`附件 ${trimmed} 不存在或已被删除`)
+    return readAttachmentDocument(located.file, located.path, {
+      offset: options.offset,
+      limit: options.limit,
+      cacheDir: extractedCacheDir,
+    })
+  }
+
+  async function inspectMedia(
+    id: string,
+    signal: AbortSignal,
+    options: {
+      ffmpegPath?: string | null
+      ffprobePath?: string | null
+      transcribeAudio?: TranscribeAudioFn
+    } = {},
+  ): Promise<MediaInspection> {
+    const located = verifiedPath(id.trim())
+    if (!located) throw Error(`媒体附件 ${id} 不存在或已被删除`)
+    return inspectMediaAttachment(located.file, located.path, signal, {
+      cacheDir: framesCacheDir,
+      ...options,
+    })
+  }
+
+  async function saveFromPath(sourcePath: string, name: string, rawType?: string | null) {
+    const info = lstatSync(sourcePath)
+    if (!info.isFile() || info.isSymbolicLink() || info.size <= 0) return null
+    const mime = inferAttachmentType(name, rawType) ?? 'text/plain'
+    const handle = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW)
+    async function* streamFile() {
+      try {
+        for await (const chunk of handle.createReadStream({ autoClose: false })) {
+          yield chunk as Uint8Array
+        }
+      } finally {
+        await handle.close()
+      }
+    }
+    const saved = await save({ name: name.slice(0, 255), type: mime, bytes: info.size }, streamFile(), () => true)
+    return typeof saved === 'string' ? null : saved
+  }
+  const queues = new Map<string, Promise<void>>()
   async function picture(id: string, mode: Picture['mode'] | 'thumbnail', signal: AbortSignal) {
     const slot = mode === 'thumbnail' ? 'thumbnail' : 'content'
-    const previous = processing.get(slot)
-    if (previous) {
-      if (waiting.has(slot)) return '正在处理其他图片，请稍后重试。'
-      waiting.add(slot)
-      await previous
-      waiting.delete(slot)
-    }
-    const file = find(id)
-    if (!file?.type.startsWith('image/')) return '图片已删除或不可用，请重新选择。'
-    if (signal.aborted) return '已停止处理图片。'
-    const task = mediaHeader(id, 'image', (handle) => prepareImage(handle, file, mode, signal))
-    processing.set(slot, task.then(() => {}, () => {}))
+    const previous = queues.get(slot) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const chained = previous.then(() => gate)
+    queues.set(slot, chained)
+    await previous
     try {
-      return (await task) ?? '图片已删除或不可用，请重新选择。'
+      const file = find(id)
+      if (!file?.type.startsWith('image/')) return '图片已删除或不可用，请重新选择。'
+      if (signal.aborted) return '已停止处理图片。'
+      return (await mediaHeader(id, 'image', (handle) => prepareImage(handle, file, mode, signal, { cacheDir })))
+        ?? '图片已删除或不可用，请重新选择。'
     } catch {
       return '图片读取失败，请重新选择或重试。'
     } finally {
-      processing.delete(slot)
+      release()
+      if (queues.get(slot) === chained) queues.delete(slot)
     }
+  }
+
+  function extractImageText(id: string, signal: AbortSignal) {
+    return picture(id, 'text', signal)
   }
 
   async function download(id: string) {
@@ -197,7 +298,18 @@ export function openAttachments(db: Database.Database, home: string) {
   }
 
   return {
-    list, save, download, remove, picture,
+    list,
+    find,
+    verifiedPath,
+    save,
+    saveFromPath,
+    download,
+    remove,
+    picture,
+    extractImageText,
+    readDocument,
+    inspectMedia,
+    spillover,
     imageHeader: (id: string) => mediaHeader(id, 'image', readImageHeader),
     videoHeader: (id: string) => mediaHeader(id, 'video', readVideoHeader),
   }

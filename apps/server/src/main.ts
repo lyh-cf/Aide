@@ -4,48 +4,45 @@ import { openResources } from './modules/resources/index.js'
 import { openMaterials } from './modules/materials/index.js'
 import { openAttachments } from './modules/attachments/index.js'
 import { attachmentRoutes } from './routes/attachments.js'
+import { openArtifacts } from './modules/artifacts/index.js'
+import { artifactRoutes } from './routes/artifacts.js'
+import { openSandbox } from './modules/sandbox/index.js'
+import { sandboxRoutes } from './routes/sandbox.js'
+import { openBrowserPool } from './modules/browser/index.js'
+import { browserRoutes } from './routes/browser.js'
 import { openMemory } from './modules/memory/index.js'
 import { openHistory } from './modules/history/index.js'
 import { openScheduler } from './modules/scheduler/index.js'
 import { openNotifications } from './modules/notifications/index.js'
 import { openObservations, fetchPublicPage } from './modules/observations/index.js'
-import { openJobs } from './modules/jobs/index.js'
-import { openTracking } from './modules/tracking/index.js'
 import { openDiagnostics } from './modules/diagnostics/index.js'
 import { openSearch } from './modules/search/index.js'
 import { searchRoutes } from './routes/search.js'
 import { resourceRoutes } from './routes/resources.js'
 import { materialRoutes } from './routes/materials.js'
 import { memoryRoutes } from './routes/memory.js'
-import { historyRoutes } from './routes/history.js'
 import { scheduleRoutes } from './routes/schedules.js'
 import { observationRoutes } from './routes/observations.js'
 import { notificationRoutes } from './routes/notifications.js'
-import { jobRoutes } from './routes/jobs.js'
-import { trackingRoutes } from './routes/tracking.js'
 import { diagnosticsRoutes } from './routes/diagnostics.js'
 import { openDatabase } from './database.js'
 import { openDelegations } from './modules/delegation/index.js'
 import { openChat } from './modules/chat/index.js'
 import { chatRoutes } from './routes/chat.js'
+import { openChannels } from './modules/channels/index.js'
+import { channelRoutes } from './routes/channels.js'
+import { delegationRoutes } from './routes/delegations.js'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { fileURLToPath } from 'node:url'
 import {
   ServiceStatus,
-  Terms,
   StartResearch,
   ResearchStatus,
-  DelegationControl,
-  ConfirmRevision,
-  SchedulePlan,
   DecisionResponse,
   ReportFollowup,
   ReportFollowupResult,
-  DeletionImpact,
-  DeleteDelegation,
-  TaskTermsInput,
 } from '@aide/contracts'
 
 import { homedir } from 'node:os'
@@ -58,14 +55,6 @@ import { openObserver } from './adapters/langfuse/index.js'
 useEnvProxy()
 const home = process.env.AIDE_HOME ?? join(homedir(), '.aide')
 const observer = openObserver(home)
-// 退出前把还没上报的追踪发出去，最多等 3 秒，再按原信号退出
-if (observer.enabled)
-  for (const signal of ['SIGTERM', 'SIGINT'] as const)
-    process.once(signal, () => {
-      void Promise.race([observer.shutdown(), new Promise((r) => setTimeout(r, 3000))]).finally(() =>
-        process.kill(process.pid, signal),
-      )
-    })
 const app = new Hono()
 app.get('/api/status', (c) => {
   c.header('Cache-Control', 'no-store')
@@ -103,7 +92,7 @@ app.post('/api/private/research/:id/report/:version/followup',async c=>{
   const answer=await research.askReport(c.req.param('id'),body.data.version,body.data.selection,body.data.question)
   return answer?c.json(ReportFollowupResult.parse(answer)):c.body(null,422)
  }
- const result=research.rework(c.req.param('id'),body.data.version,body.data.selection,body.data.question,body.data.target??'original')
+ const result=research.rework(c.req.param('id'),body.data.version,body.data.selection,body.data.question)
  return c.json(result,result.status)
 })
 app.get('/api/private/research/:id/report/:version/download',c=>{
@@ -137,16 +126,6 @@ void research.startup().catch(() => console.error('研究启动失败'))
 scheduler.register('observe', (delegation, at) =>
   observations.checkDelegation(delegation, at),
 )
-scheduler.register('jobs', async (delegation, at) => {
-  await observations.checkDelegation(delegation, at)
-  jobs.evaluate(delegation, at)
-  return true
-})
-scheduler.register('track', async (delegation, at) => {
-  await observations.checkDelegation(delegation, at)
-  await tracking.handlePending(delegation, at)
-  return true
-})
 const notificationTimer = setInterval(() => {
   try {
     notifications.dispatch()
@@ -155,33 +134,37 @@ const notificationTimer = setInterval(() => {
 notificationTimer.unref()
 app.route('/api/private/resources', resourceRoutes(resources))
 const materials = openMaterials(db, home)
-const memory = openMemory(db, materials.isAvailable)
+const memory = openMemory(db, materials.isAvailable, { embedding: account.embedding })
 const history = openHistory(db, { delegations, materials, research, memory })
 const observations = openObservations(db, { notifications })
-const jobs = openJobs(db, { materials, observations, notifications })
 const diagnostics = openDiagnostics(db)
-const tracking = openTracking(db, {
-  delegations,
-  observations,
-  notifications,
-  research,
-  configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
-})
 app.route('/api/private/materials', materialRoutes(materials))
 const attachments = openAttachments(db, home)
 app.route('/api/private/attachments', attachmentRoutes(attachments, account.valid))
+const artifacts = openArtifacts(db, home, {
+  model: account.model,
+  attachments,
+  observer,
+})
+app.route('/api/private/artifacts', artifactRoutes(artifacts, account.valid))
+const sandbox = openSandbox(db, home, attachments)
+app.route('/api/private/sandbox', sandboxRoutes(sandbox))
+const browser = openBrowserPool(db, home)
+app.route('/api/private/browser', browserRoutes(browser))
+let channelsHandle: ReturnType<typeof openChannels> | null = null
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.once(signal, () => {
+    const tasks: Promise<unknown>[] = [sandbox.shutdown(), browser.shutdown()]
+    if (channelsHandle) tasks.push(channelsHandle.shutdown())
+    if (observer.enabled) tasks.push(observer.shutdown())
+    void Promise.race([Promise.allSettled(tasks), new Promise((r) => setTimeout(r, 3000))]).finally(() =>
+      process.kill(process.pid, signal),
+    )
+  })
+}
 app.route('/api/private/memories', memoryRoutes(memory))
-app.route('/api/private/history', historyRoutes(history))
 app.route('/api/private/schedules', scheduleRoutes(scheduler))
-app.route(
-  '/api/private/observations',
-  observationRoutes(observations, async (delegation) => {
-    jobs.evaluate(delegation)
-    await tracking.handlePending(delegation)
-  }),
-)
-app.route('/api/private/jobs', jobRoutes(jobs))
-app.route('/api/private/tracking', trackingRoutes(tracking))
+app.route('/api/private/observations', observationRoutes(observations))
 app.route('/api/private/diagnostics', diagnosticsRoutes(diagnostics))
 app.route('/api/private/notifications', notificationRoutes(notifications))
 const search = openSearch(home)
@@ -194,8 +177,13 @@ const chat = openChat(
   history,
   () => account.profile(),
   {
+    home,
     search,
     picture: attachments.picture,
+    attachments,
+    sandbox,
+    browser,
+    artifacts,
     fetchPage: (url, signal) => fetchPublicPage(url, { signal }),
     control: (delegation, action) => research.control(delegation, action),
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
@@ -207,6 +195,18 @@ const chat = openChat(
 scheduler.register('agent', (delegation, at) => chat.runDelegation(delegation, at))
 scheduler.onExpire((delegation) => chat.notifyExpired(delegation))
 app.route('/api/private/chat', chatRoutes(chat, account.valid))
+const envTgTimeout = Number(process.env.AIDE_TELEGRAM_POLL_TIMEOUT_SECONDS)
+const channels = openChannels(db, home, chat, {
+  attachments,
+  artifacts,
+  notifications,
+  ...(Number.isFinite(envTgTimeout) && envTgTimeout >= 0
+    ? { telegramPollTimeoutSeconds: Math.floor(envTgTimeout) }
+    : {}),
+})
+channelsHandle = channels
+app.route('/api/private/channels', channelRoutes(channels))
+void channels.startup().catch(() => console.error('消息通道启动失败'))
 // 所有处理器注册完成后再启动调度，避免首轮扫描时处理器尚未就绪
 void scheduler.startup().catch(() => console.error('调度启动失败'))
 void chat.recoverDelegations().catch(() => console.error('委托恢复失败'))
@@ -215,81 +215,10 @@ const recoveryTimer = setInterval(
   5000,
 )
 recoveryTimer.unref()
-app.get('/api/private/delegations', (c) => c.json(delegations.list()))
-app.post('/api/private/delegations/:id/confirm', async (c) => {
-  const raw = await c.req.json().catch(() => null)
-  const direct = Terms.safeParse(raw)
-  if (direct.success)
-    return c.body(
-      null,
-      delegations.confirm(c.req.param('id'), direct.data),
-    )
-  const terms = Terms.safeParse(raw?.terms)
-  const plan = raw?.plan === undefined ? undefined : SchedulePlan.safeParse(raw.plan)
-  if (!terms.success || (plan && !plan.success))
-    return c.body(null, 400)
-  return c.body(
-    null,
-    delegations.confirm(c.req.param('id'), terms.data, plan?.data),
-  )
-})
-app.post('/api/private/delegations/:id/save', async (c) => {
-  const terms = Terms.safeParse(await c.req.json().catch(() => null))
-  if (!terms.success) return c.body(null, 400)
-  return c.body(
-    null,
-    delegations.save(c.req.param('id'), terms.data) ? 204 : 409,
-  )
-})
-app.post('/api/private/delegations/:id/discard', (c) =>
-  c.body(null, delegations.discard(c.req.param('id')) ? 204 : 409),
+app.route(
+  '/api/private/delegations',
+  delegationRoutes(delegations, chat, (id, action) => research.control(id, action)),
 )
-app.post('/api/private/delegations/:id/reference', (c) =>
-  c.body(null, delegations.reference(c.req.param('id')) ? 204 : 404),
-)
-app.post('/api/private/delegations/:id/revisions', async (c) => {
-  const terms = Terms.safeParse(await c.req.json().catch(() => null))
-  if (!terms.success) return c.body(null, 400)
-  return c.body(null, delegations.proposeRevision(c.req.param('id'), terms.data))
-})
-// 对话建立的后台委托：在「我的委托」里修改后立即生效
-app.post('/api/private/delegations/:id/task-terms', async (c) => {
-  const body = TaskTermsInput.safeParse(await c.req.json().catch(() => null))
-  if (!body.success) return c.body(null, 400)
-  return c.body(null, chat.reviseTask(c.req.param('id'), body.data))
-})
-app.post('/api/private/delegations/:id/revisions/:revision/confirm', async (c) => {
-  const body = ConfirmRevision.safeParse(await c.req.json().catch(() => null))
-  if (!body.success) return c.body(null, 400)
-  return c.body(
-    null,
-    delegations.confirmRevision(c.req.param('id'), c.req.param('revision')),
-  )
-})
-app.post('/api/private/delegations/:id/revisions/:revision/discard', (c) =>
-  c.body(
-    null,
-    delegations.discardRevision(c.req.param('id'), c.req.param('revision')),
-  ),
-)
-app.post('/api/private/delegations/:id/control', async (c) => {
-  const body = DelegationControl.safeParse(await c.req.json().catch(() => null))
-  if (!body.success) return c.body(null, 400)
-  const id = c.req.param('id')
-  return c.body(
-    null,
-    chat.controlTask(id, body.data.action) ?? research.control(id, body.data.action),
-  )
-})
-app.get('/api/private/delegations/:id/delete-impact', (c) => {
-  const impact = delegations.impact(c.req.param('id'))
-  return impact ? c.json(DeletionImpact.parse(impact)) : c.body(null, 404)
-})
-app.post('/api/private/delegations/:id/delete', async (c) => {
-  const body = DeleteDelegation.safeParse(await c.req.json().catch(() => null))
-  if (!body.success) return c.body(null, 400)
-  return c.body(null, delegations.remove(c.req.param('id'), body.data.confirm))
-})
 app.use(
   '*',
   serveStatic({

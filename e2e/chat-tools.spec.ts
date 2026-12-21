@@ -128,8 +128,18 @@ async function scriptedModel() {
 /** 搜索服务替身：校验密钥，返回固定岗位结果。 */
 async function fakeTavily() {
   const queries: string[] = []
+  const keylessQueries: string[] = []
   const control = { status: 200, slow: false, started: false, closed: false, oversized: false }
   const server = createServer(async (req, res) => {
+    if (req.url?.startsWith('/keyless')) {
+      const parsed = new URL(req.url, 'http://127.0.0.1')
+      keylessQueries.push(parsed.searchParams.get('q') ?? '')
+      res.setHeader('content-type', 'text/html; charset=utf-8')
+      res.end(
+        `<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=${encodeURIComponent('https://jobs.example/keyless-java')}">Java 服务端工程师（免配置搜索）</a><a class="result__snippet">杭州 · 免配置默认搜索结果</a></div>`,
+      )
+      return
+    }
     let raw = ''
     for await (const part of req) raw += part
     res.setHeader('content-type', 'application/json')
@@ -172,7 +182,7 @@ async function fakeTavily() {
     )
   })
   const origin = await listen(server)
-  return { origin, queries, control, close: () => (server.closeAllConnections(), server.close()) }
+  return { origin, queries, keylessQueries, control, close: () => (server.closeAllConnections(), server.close()) }
 }
 
 async function boot(page: Page, env: NodeJS.ProcessEnv = {}) {
@@ -181,6 +191,7 @@ async function boot(page: Page, env: NodeJS.ProcessEnv = {}) {
   const server = await start('0', {
     AIDE_MODEL_BASE: model.origin + '/v1',
     AIDE_SEARCH_BASE: tavily.origin,
+    AIDE_KEYLESS_SEARCH_URL: tavily.origin + '/keyless',
     ...env,
   })
   await setup(page, server.address)
@@ -188,6 +199,7 @@ async function boot(page: Page, env: NodeJS.ProcessEnv = {}) {
   await page.getByLabel('API 密钥').fill('test-secret')
   await page.getByText('验证并保存').click()
   await expect(page.getByText('已验证 · sample')).toBeVisible()
+  await page.getByRole('button', { name: '设置', exact: true }).click()
   // 默认免打扰为 22:00 至 07:00，关掉它，让通知立即可见，结果不随运行时刻变化
   const off = await page.request.put(server.address + '/api/private/notifications/preferences', {
     headers: { origin: server.address },
@@ -199,7 +211,7 @@ async function boot(page: Page, env: NodeJS.ProcessEnv = {}) {
     tavily,
     server,
     async ask(question: string) {
-      await page.getByRole('button', { name: '助手', exact: true }).click()
+      await page.getByRole('button', { name: '主对话', exact: true }).click()
       await page.getByLabel('输入消息').fill(question)
       await page.getByRole('button', { name: '发送', exact: true }).click()
     },
@@ -276,14 +288,14 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
   const app = await boot(page)
   try {
     await app.ask('我要找Java开发工程师，或者是说服务端开发工程师，去给我搜索10条')
-    await expect(page.getByText('尚未配置联网搜索')).toBeVisible()
+    await expect(page.getByRole('link', { name: 'https://jobs.example/keyless-java' })).toBeVisible()
     expect(app.tavily.queries).toEqual([])
+    expect(app.tavily.keylessQueries).toContain('Java 开发工程师 服务端 招聘')
 
     await page.getByRole('button', { name: '设置', exact: true }).click()
     const card = page.locator('#settings-search')
-    // 没启用时用白话说明影响
-    await expect(card.getByText('未启用', { exact: true })).toBeVisible()
-    await expect(card).toContainText('查不了今天的新闻、价格这类最新信息')
+    await expect(card.getByText('默认就绪 · 免配置搜索', { exact: true })).toBeVisible()
+    await expect(card).toContainText('默认已启用内置免配置公开网页搜索')
     await expect(card.getByRole('link', { name: /app\.tavily\.com/ })).toHaveAttribute('href', 'https://app.tavily.com')
     await card.getByLabel('Tavily 搜索密钥').fill('tvly-wrong-key')
     await card.getByRole('button', { name: '保存搜索密钥' }).click()
@@ -294,19 +306,25 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
     await expect(card.getByText('已启用 · Tavily')).toBeVisible()
 
     await app.ask('我要找Java开发工程师，或者是说服务端开发工程师，去给我搜索10条')
-    await expect(page.getByText('✓ 联网搜索：Java 开发工程师 服务端 招聘')).toBeVisible()
+    await expect(page.getByText('✓ 联网搜索：Java 开发工程师 服务端 招聘').nth(1)).toBeVisible()
     await expect(page.getByRole('link', { name: 'https://jobs.example/java-1' })).toBeVisible()
     expect(app.tavily.queries).toContain('Java 开发工程师 服务端 招聘')
     const last = app.model.requests.at(-1)!
     expect(last.tools).toEqual([
       'web_search',
       'fetch_page',
+      'browser',
       'list_materials',
       'read_material',
+      'file_read',
+      'inspect_media',
+      'sandbox_exec',
+      'create_artifact',
+      'update_artifact',
       'list_delegations',
       'control_delegation',
       'update_delegation',
-      'draft_delegation',
+      'session_search',
       'search_history',
       'suggest_memory',
       'remember',
@@ -316,21 +334,19 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
     expect(JSON.stringify(last.messages)).toContain('不要说自己无法联网')
     expect(app.server.logs()).not.toContain('tvly-test-key')
 
-    // 设置里能看到最近一次搜索的结果；额度用尽时写明原因
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(card).toContainText(/最近一次搜索：\d{1,2}月\d{1,2}日 \d{2}:\d{2} 成功/)
     app.tavily.control.status = 432
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await app.ask('我要找Java开发工程师，或者是说服务端开发工程师，去给我搜索10条')
-    await expect(page.getByText(/联网搜索：Java 开发工程师/).nth(1)).toBeVisible()
+    await expect(page.getByText(/联网搜索：Java 开发工程师/).nth(2)).toBeVisible()
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(card.getByText('最近一次搜索失败', { exact: true })).toBeVisible()
     await expect(card).toContainText('搜索额度已用尽')
 
-    // 停用：点两次确认，删除保存的密钥
     await card.getByRole('button', { name: '停用联网搜索' }).click()
     await card.getByRole('button', { name: '再点一次确认停用' }).click()
-    await expect(card.getByText('未启用', { exact: true })).toBeVisible()
+    await expect(card.getByText('默认就绪 · 免配置搜索', { exact: true })).toBeVisible()
     expect(existsSync(join(app.server.dir, 'search.secret'))).toBe(false)
   } finally {
     await app.close()
@@ -356,7 +372,8 @@ test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委�
     await expect(card.getByText('后台委托', { exact: true })).toBeVisible()
     await expect(card.getByText('研究资料', { exact: true })).toHaveCount(0)
     await expect(card.getByText('持续观察来源')).toHaveCount(0)
-    await expect(card.getByText(/执行时可读取「设置 → 个人资料」中允许外部模型处理的资料/)).toBeVisible()
+    await expect(card.getByText(/上限 \$/)).toHaveCount(0)
+    await expect(card.getByText(/执行时可读取「资料与记忆」中允许外部模型处理的资料/)).toBeVisible()
     await expect(card.getByLabel('下一次执行')).toContainText('状态：生效中')
     await expect(card.getByLabel('下一次执行')).toContainText(/下次执行：\d{4}\/\d{2}\/\d{2} 09:00 ·/)
     await expect(card.getByLabel('执行规律')).toHaveText('每天 09:00')
@@ -370,11 +387,11 @@ test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委�
     await card.getByRole('button', { name: '收起' }).click()
     expect(await clipped()).toBe(true)
     await expect(card.getByRole('button', { name: '查看最近一次结果' })).toHaveCount(0)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(page.getByLabel('输入消息')).toBeVisible()
     await expect(page.getByRole('region', { name: '委托进展简报' })).toHaveCount(0)
     await expect(page.getByText('已就绪可验收')).toHaveCount(0)
-    await page.getByRole('button', { name: '我的委托', exact: true }).click()
+    await page.getByRole('button', { name: '委托与产物', exact: true }).click()
     await card.getByRole('button', { name: '暂停', exact: true }).click()
     await expect(card.getByText('已暂停', { exact: true })).toBeVisible()
     await page.reload()
@@ -431,7 +448,7 @@ test('对话中记住的事在设置里显示来源对话，点一下回到那�
   try {
     await app.ask('记住，我对花生过敏')
     await expect(page.getByText('已记住（长期）：对花生过敏')).toBeVisible()
-    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     const card = page.getByRole('region', { name: '记忆 对花生过敏' })
     await expect(card).toContainText('长期 · 生效中')
     await card.getByRole('button', { name: /^来自 .+ 的对话$/ }).click()
@@ -450,7 +467,7 @@ test('顺带提到的长期事实在回答下方建议记住：点「记住」�
     await expect(box).toContainText('用户是后端工程师，主要写 Go')
     await box.getByRole('button', { name: '记住' }).click()
     await expect(box).toContainText('已记住：用户是后端工程师，主要写 Go')
-    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await expect(page.getByRole('region', { name: '记忆 用户是后端工程师，主要写 Go' })).toContainText('长期 · 生效中')
 
     await app.ask('我是做后端的，平时主要写 Go。再推荐一本')
@@ -633,13 +650,13 @@ test('「睡前交给你」立即在后台执行，结果自动出现在对话�
         return item && `${item.state}:${item.runState}`
       })
       .toBe('Completed:succeeded')
-    await page.getByRole('button', { name: '我的委托', exact: true }).click()
+    await page.getByRole('button', { name: '委托与产物', exact: true }).click()
     await expect(page.getByText('已完成').first()).toBeVisible()
-    await expect(page.getByLabel('执行用量').first()).toContainText('已执行 1 次 · 模型调用 1 次')
+    await expect(page.getByLabel('执行用量').first()).toContainText('已执行 1 次')
     await page.getByRole('button', { name: '查看最近一次结果' }).first().click()
     const delivered = page.getByRole('article').filter({ hasText: '后台交付：已整理完三条要点。' })
     await expect(delivered).toBeFocused()
-    await page.getByRole('button', { name: '我的委托', exact: true }).click()
+    await page.getByRole('button', { name: '委托与产物', exact: true }).click()
 
     const badge = page.locator('.notif-badge')
     await expect(badge).toHaveText('1', { timeout: 5000 })
@@ -647,17 +664,17 @@ test('「睡前交给你」立即在后台执行，结果自动出现在对话�
     const notice = page.getByRole('region', { name: '站内通知项' }).filter({ hasText: '夜间整理 已完成' })
     await expect(notice).toBeVisible()
     await expect(notice.getByText('新', { exact: true })).toBeVisible()
-    await expect(badge).toBeHidden()
-    await page.reload()
-    await expect(page.getByText('站内通知', { exact: true })).toBeVisible()
-    await expect(page.locator('.notif-badge')).toBeHidden()
-    await page.getByText('站内通知', { exact: true }).click()
+    await expect(badge).toHaveText('1')
     await notice.getByRole('button', { name: '查看结果' }).click()
     await expect(page.getByLabel('输入消息')).toBeVisible()
     const result = page.getByRole('article').filter({ hasText: '后台交付：已整理完三条要点。' })
     await expect(result).toBeFocused()
     await expect(result).toBeInViewport()
     await expect(page.locator('.notifications-drawer')).toBeHidden()
+    await expect(badge).toBeHidden()
+    await page.reload()
+    await expect(page.getByText('站内通知', { exact: true })).toBeVisible()
+    await expect(page.locator('.notif-badge')).toBeHidden()
   } finally {
     await app.close()
   }
@@ -668,7 +685,7 @@ test('执行过的后台委托可以在「我的委托」里删除，对话里�
   try {
     await app.ask('睡前把今天讨论的要点交给你整理，明早我来看')
     await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible({ timeout: 10000 })
-    await page.getByRole('button', { name: '我的委托', exact: true }).click()
+    await page.getByRole('button', { name: '委托与产物', exact: true }).click()
     const card = page.locator('.agreement').filter({ hasText: '夜间整理' })
     await expect(card.getByLabel('执行用量')).toContainText('已执行 1 次')
     await card.getByRole('button', { name: '删除委托' }).click()
@@ -681,7 +698,7 @@ test('执行过的后台委托可以在「我的委托」里删除，对话里�
       terms: { goal: string }
     }[]
     expect(list.some((d) => d.terms.goal === '夜间整理')).toBe(false)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible()
   } finally {
     await app.close()

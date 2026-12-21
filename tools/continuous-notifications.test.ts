@@ -14,7 +14,8 @@ function setup() {
   const db = openDatabase(home)
   const tasks = openDelegations(db)
   const origin = randomUUID()
-  tasks.propose({ id: origin, question: '请研究项目 notes 的源码' })
+  db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 notes 的源码', Date.now())
+  tasks.draft(origin, 'research', '请研究项目 notes 的源码', '')
   const draft = tasks.list().find((item) => item.origin === origin)!
   tasks.confirm(draft.id, { ...draft.terms, source: 'notes@1' })
   return {

@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 type RequestTool = { name: string; args: Record<string, string | number> }
 export async function scriptedServer(
-  plan?: (results: string[], raw: string) => RequestTool | undefined,
+  plan?: (results: string[], raw: string, question: string) => RequestTool | undefined,
 ) {
   const requests: string[] = []
   const server = createServer(async (req, res) => {
@@ -27,21 +27,34 @@ export async function scriptedServer(
       res.end('temporary failure')
       return
     }
-    const results = input.messages.filter(
+    const toolNames = new Set(
+      Array.isArray(input.tools)
+        ? input.tools
+            .map((t: { function?: { name?: string } }) => t.function?.name)
+            .filter(Boolean)
+        : [],
+    )
+    const lastUserIdx = input.messages.map((m: { role: string }) => m.role).lastIndexOf('user')
+    const results = (lastUserIdx >= 0 ? input.messages.slice(lastUserIdx) : input.messages).filter(
       (m: { role: string }) => m.role === 'tool',
     )
+    const lastQuestion = String(lastUserIdx >= 0 ? input.messages[lastUserIdx]?.content ?? '' : '')
     const last = results.at(-1)?.content ?? ''
     const path =
       results.length === 0
         ? 'package-lock.json'
         : last.match(/ENTRY=([a-z-]+\.ts)/)?.[1]
-    const tool = input.tool_choice === 'none'
-      ? undefined
-      : plan
-      ? plan(results.map((m: { content: string }) => m.content), raw)
-      : path
-        ? { name: 'read_source', args: { path, line: 1 } }
-        : undefined
+    const planned =
+      input.tool_choice === 'none'
+        ? undefined
+        : plan
+          ? plan(results.map((m: { content: string }) => m.content), raw, lastQuestion)
+          : path && toolNames.has('read_source')
+            ? { name: 'read_source', args: { path, line: 1 } }
+            : undefined
+    const validPlanned =
+      planned && (toolNames.size === 0 || toolNames.has(planned.name)) ? planned : undefined
+    const tool = input.tool_choice === 'none' ? undefined : validPlanned
     const delta = tool
       ? {
           role: 'assistant',

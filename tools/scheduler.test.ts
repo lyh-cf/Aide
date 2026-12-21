@@ -21,7 +21,8 @@ test('确认原子保存计划，指定时间只触发一次且重启不重复',
   const scheduler = openScheduler(db)
   try {
     const origin = randomUUID()
-    tasks.propose({ id: origin, question: '请研究项目 alpha 的源码' })
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 alpha 的源码', Date.now())
+    tasks.draft(origin, 'research', '请研究项目 alpha 的源码', '')
     const draft = tasks.list().find((item) => item.origin === origin)!
     const due = Date.now() + 3600000
     const plan = SchedulePlan.parse({
@@ -66,7 +67,8 @@ test('固定间隔跳过积压只触发一次，日历按指定时区计算，�
   const scheduler = openScheduler(db, { clock: () => now })
   try {
     const origin = randomUUID()
-    tasks.propose({ id: origin, question: '请研究项目 beta 的源码' })
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 beta 的源码', Date.now())
+    tasks.draft(origin, 'research', '请研究项目 beta 的源码', '')
     const draft = tasks.list().find((item) => item.origin === origin)!
     tasks.confirm(draft.id, { ...draft.terms, source: 'beta@1' })
     const initial = db.prepare('SELECT id FROM runs WHERE delegation=?').pluck().get(draft.id) as string
@@ -102,7 +104,8 @@ test('固定间隔跳过积压只触发一次，日历按指定时区计算，�
     )
 
     const after = randomUUID()
-    tasks.propose({ id: after, question: '请研究项目 gamma 的源码' })
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(after, '请研究项目 gamma 的源码', Date.now())
+    tasks.draft(after, 'research', '请研究项目 gamma 的源码', '')
     const draftAfter = tasks.list().find((item) => item.origin === after)!
     tasks.confirm(draftAfter.id, { ...draftAfter.terms, source: 'gamma@1' })
     const afterRun = db.prepare('SELECT id FROM runs WHERE delegation=?').pluck().get(draftAfter.id) as string
@@ -137,7 +140,8 @@ test('暂停竞争、只停未来和自然到期不会产生未经许可的运�
   try {
     const due = Date.now() + 3600000
     const origin = randomUUID()
-    tasks.propose({ id: origin, question: '请研究项目 stop 的源码' })
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 stop 的源码', Date.now())
+    tasks.draft(origin, 'research', '请研究项目 stop 的源码', '')
     const draft = tasks.list().find((item) => item.origin === origin)!
     tasks.confirm(draft.id, { ...draft.terms, source: 'stop@1' }, {
       kind: 'at',
@@ -151,7 +155,8 @@ test('暂停竞争、只停未来和自然到期不会产生未经许可的运�
     expect((await scheduler.tick(due)).triggered).toHaveLength(0)
 
     const expiredOrigin = randomUUID()
-    tasks.propose({ id: expiredOrigin, question: '请研究项目 expire 的源码' })
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(expiredOrigin, '请研究项目 expire 的源码', Date.now())
+    tasks.draft(expiredOrigin, 'research', '请研究项目 expire 的源码', '')
     const expiredDraft = tasks.list().find((item) => item.origin === expiredOrigin)!
     tasks.confirm(expiredDraft.id, { ...expiredDraft.terms, source: 'expire@1' }, {
       kind: 'at',
@@ -175,7 +180,9 @@ test('非研究用途按计划只调用用途处理器一次，不创建模型 R
   let now = 100000
   const scheduler = openScheduler(db, { clock: () => now })
   try {
-    tasks.propose({ id: randomUUID(), question: '请研究项目 observe 的源码' })
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 observe 的源码', Date.now())
+    tasks.draft(origin, 'research', '请研究项目 observe 的源码', '')
     const draft = tasks.list()[0]!
     tasks.confirm(draft.id, { ...draft.terms, source: 'observe@1' })
     expect(
@@ -215,7 +222,9 @@ test('非研究用途尊重暂停意图并在恢复后按计划继续', async ()
   let now = Date.now()
   const scheduler = openScheduler(db, { clock: () => now })
   try {
-    tasks.propose({ id: randomUUID(), question: '请研究项目 pause 的源码' })
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 pause 的源码', Date.now())
+    tasks.draft(origin, 'research', '请研究项目 pause 的源码', '')
     const draft = tasks.list()[0]!
     tasks.confirm(draft.id, { ...draft.terms, source: 'pause@1' })
     scheduler.configure(draft.id, {
@@ -256,7 +265,8 @@ test.each(['pause', 'cancel'] as const)(
     try {
       const makeDelegation = (label: string) => {
         const origin = randomUUID()
-        tasks.propose({ id: origin, question: `请研究项目 ${label} 的源码` })
+        db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, `请研究项目 ${label} 的源码`, Date.now())
+        tasks.draft(origin, 'research', `请研究项目 ${label} 的源码`, '')
         const draft = tasks.list().find((item) => item.origin === origin)!
         tasks.confirm(draft.id, { ...draft.terms, source: `${label}@1` })
         return draft.id

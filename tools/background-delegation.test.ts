@@ -14,8 +14,6 @@ import { openNotifications } from '../apps/server/src/modules/notifications/inde
 import { openSearch } from '../apps/server/src/modules/search/index.js'
 import { openMaterials } from '../apps/server/src/modules/materials/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
-import { openResources } from '../apps/server/src/modules/resources/index.js'
-import { openResearch } from '../apps/server/src/modules/research/index.js'
 import { describeCadence } from '@aide/contracts'
 
 type Step = { tool: string; args: object; say?: string } | { answer: (results: string[]) => string }
@@ -70,7 +68,9 @@ async function fixture(script: (prompt: string) => Step[], fetchPage?: (url: str
   const model = await scriptedModel(script)
   const searches: any[] = []
   const slowSearch = { wait: false, closed: false, finish: () => {} }
-  const results = [{ title: '公开结果', url: 'https://news.example/item', content: '摘要' }]
+  const results: { title: string; url: string; content: string; published_date?: string }[] = [
+    { title: '公开结果', url: 'https://news.example/item', content: '摘要' },
+  ]
   const tavily = await listen(async (req, res) => {
     let raw = ''
     for await (const part of req) raw += part
@@ -167,7 +167,7 @@ test('每天执行的委托：到点触发一次，结果写入时间线并只�
     for (const absent of ['list_delegations', 'control_delegation', 'draft_delegation', '临时交流', '理解用户的话'])
       expect(system).not.toContain(absent)
     expect(system).toContain('后台执行')
-    expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_materials', 'read_material', 'notify_user'])
+    expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_materials', 'read_material', 'remember', 'notify_user'])
     expect(app.db.prepare("SELECT title,action FROM notification_queue WHERE kind='task'").all()).toEqual([
       { title: 'AI 圈早报 已完成', action: turn.id },
     ])
@@ -253,7 +253,7 @@ test('周期委托由模型判断是否值得提醒：没有新内容的执行�
   }
 })
 
-test('后台执行使用用户的长期记忆与本委托的记忆，不带某次对话里的临时记忆，也不能写入记忆', async () => {
+test('后台执行使用用户的长期记忆与本委托的记忆，不带某次对话里的临时记忆；仅开放情景线索沉淀（remember），不开放遗忘或核心建议', async () => {
   const app = await fixture(() => [{ answer: () => '已按偏好整理。' }])
   try {
     const created = app.delegations.createScheduled(
@@ -274,11 +274,10 @@ test('后台执行使用用户的长期记忆与本委托的记忆，不带某�
     expect(system).toContain('输出用中文，先给结论')
     expect(system).toContain('早报只看开源模型')
     expect(system).not.toContain('这次不限格式')
-    // 后台交付不标注、也不列出用到的记忆
     expect(system).not.toContain('⟦记忆')
     const turn = app.chat.timeline().find((t) => t.kind === 'task')!
     expect(turn.memories).toEqual([])
-    expect(app.model.requests[0]!.tools).not.toContain('remember')
+    expect(app.model.requests[0]!.tools).toContain('remember')
     expect(app.model.requests[0]!.tools).not.toContain('forget_memory')
     expect(app.model.requests[0]!.tools).not.toContain('suggest_memory')
   } finally {
@@ -568,7 +567,7 @@ test('中间说明只与正文空一行分隔；通知摘要取最终交付，�
   }
 })
 
-test('修改通用委托的约定：确认后立即生效，不会生成研究 Run，下一次执行按新约定进行', async () => {
+test('后台委托修改立即生效，重复保存只产生一个新版本，下次执行使用新约定', async () => {
   const app = await fixture((prompt) => [{ answer: () => '按约定执行：' + (prompt.includes('只看 Anthropic') ? '新' : '旧') }])
   try {
     const created = app.delegations.createScheduled(
@@ -577,11 +576,11 @@ test('修改通用委托的约定：确认后立即生效，不会生成研究 R
       { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
       app.clock.now,
     )!
-    const research = openResearch(app.db, openResources(app.db, app.home), app.account.model, app.delegations)
-    expect(app.delegations.proposeRevision(created.id, terms('岗位周报', '只看 Anthropic 的岗位'))).toBe(202)
-    const pending = app.delegations.list().find((d) => d.id === created.id)!.pending!
-    expect(app.delegations.confirmRevision(created.id, pending.id)).toBe(202)
-    await research.scan()
+    const update = { goal: '岗位周报', deliverable: '只看 Anthropic 的岗位', acceptance: '附原始链接' }
+    expect(app.delegations.reviseTask(created.id, update)).toBe(204)
+    expect(app.delegations.reviseTask(created.id, update)).toBe(204)
+    expect(app.db.prepare('SELECT COUNT(*) FROM revisions').pluck().get()).toBe(0)
+    expect(app.db.prepare('SELECT revision FROM schedules WHERE delegation=?').pluck().get(created.id)).toBe(2)
     const after = app.delegations.list().find((d) => d.id === created.id)!
     expect(after).toMatchObject({ state: 'Active', revision: 2, pending: null })
     expect(after.terms.deliverable).toBe('只看 Anthropic 的岗位')
@@ -589,6 +588,32 @@ test('修改通用委托的约定：确认后立即生效，不会生成研究 R
     app.clock.now = created.nextRun + 1000
     await app.scheduler.tick()
     expect(app.chat.timeline().find((t) => t.kind === 'task')!.answer).toBe('按约定执行：新')
+  } finally {
+    app.close()
+  }
+})
+
+test('修改已暂停的委托遇到调度写入失败时，当前约定、版本历史和计划一起回滚，重试仍可生效', async () => {
+  const app = await fixture(() => [{ answer: () => '本次无需执行' }])
+  try {
+    const { id } = app.delegations.createScheduled(
+      app.origin('每天整理活动'),
+      terms('活动周报', '整理活动'),
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      app.clock.now,
+    )!
+    expect(app.chat.controlTask(id, 'pause')).toBe(202)
+    const update = { goal: '户外活动', deliverable: '整理徒步路线', acceptance: '附里程' }
+    const before = app.delegations.list()
+    app.db.exec(`CREATE TEMP TRIGGER block_schedule BEFORE UPDATE OF revision ON schedules
+      BEGIN SELECT RAISE(ABORT, 'blocked schedule'); END`)
+    expect(() => app.delegations.reviseTask(id, update)).toThrow('blocked schedule')
+    expect(app.delegations.list()).toEqual(before)
+    app.db.exec('DROP TRIGGER block_schedule')
+    expect(app.delegations.reviseTask(id, update)).toBe(204)
+    expect(app.delegations.list()[0]).toMatchObject({
+      state: 'Paused', revision: 2, terms: update, schedule: { status: 'paused' },
+    })
   } finally {
     app.close()
   }
@@ -1115,7 +1140,7 @@ test('周期委托可以带结束时间：到点后计划变为已到期、不�
     // 到期时告诉用户一次，「查看」跳到最后一次交付
     const lastTurn = app.db.prepare('SELECT turn FROM task_runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1').pluck().get(task.id)
     expect(app.db.prepare("SELECT title,body,action FROM notification_queue WHERE kind='task' AND title LIKE '%已结束'").all()).toEqual([
-      { title: '搬家倒计时 已结束', body: '已到结束时间 12月26日 23:59，之后不再执行。还需要的话，在对话里说一声，或在「我的委托」里改计划。', action: lastTurn },
+      { title: '搬家倒计时 已结束', body: '已到结束时间 12月26日 23:59，之后不再执行。还需要的话，在对话里说一声，或在「委托与产物」里改计划。', action: lastTurn },
     ])
   } finally {
     app.close()
@@ -1166,7 +1191,7 @@ test('只改结束时间时保留原来的执行规律，卡片上的执行规�
   }
 })
 
-test('隔了很久的后台交付开启新话题：用户紧接着回复时模型看到这次交付，看不到之前的旧对话', async () => {
+test('隔了很久的后台交付仍汇入置顶主对话（不静默切话题）：用户紧接着在主对话回复时模型同时看到主对话前文与这次交付', async () => {
   const app = await fixture(() => [{ answer: () => '要点：一、二。' }])
   try {
     const created = daily(app, '开源模型简报', '列出过去一天开源大模型的重要动态')
@@ -1174,13 +1199,18 @@ test('隔了很久的后台交付开启新话题：用户紧接着回复时模�
     await runAt(app, '2026-12-17T01:00:01Z')
     const [delivered] = deliveries(app)
     const origin = app.chat.timeline().find((t) => t.id === app.db.prepare('SELECT origin FROM delegations WHERE id=?').pluck().get(created.id))!
-    expect(delivered!.topic).toBeGreaterThan(origin.topic)
+    expect(origin.topic).toBe(1)
+    expect(delivered!.topic).toBe(1)
     const id = randomUUID()
     expect(app.chat.ask({ id, question: '第二条展开说说' })).toBe(202)
     for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
-    expect(app.chat.get(id)!.topic).toBe(delivered!.topic)
+    expect(app.chat.get(id)!.topic).toBe(1)
     const users = app.model.requests.at(-1)!.messages.filter((m) => m.role === 'user').map((m) => String(m.content))
-    expect(users).toEqual([expect.stringContaining('委托「开源模型简报」'), '第二条展开说说'])
+    expect(users).toEqual([
+      expect.stringContaining(origin.question),
+      expect.stringContaining('委托「开源模型简报」'),
+      '第二条展开说说',
+    ])
   } finally {
     app.close()
   }

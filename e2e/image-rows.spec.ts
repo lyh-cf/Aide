@@ -1,33 +1,57 @@
 import { expect, test } from '@playwright/test'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { setup, start } from './fixture.js'
-import { scriptedServer } from './model-fixture.js'
 
-function reply(raw: string) {
-  const message = JSON.parse(raw).messages.at(-1).content as string
-  const [body, question] = message.split('\n\n用户问题：')
-  if (!body || !question) return '本条未附图'
-  const label = question.match(/[A-Z]{4}/)?.[0]
-  const text = JSON.parse(body.slice(body.indexOf('\n') + 1)) as string
-  const row = text.split('\n').find((line) => label && line.includes(label))
-  const matches = row?.match(/\d{6}/g)
-  return matches?.length === 1 ? `对应编号 ${matches[0]}` : '没有找到可确定的对应行'
-}
+test('多列截图多轮追问无需重复附图，上一轮图片在后续轮次中持续可见', async ({ page }) => {
+  test.skip(process.platform !== 'darwin', '本机识字与缩放需要 macOS')
+  const labels = ['BLUE', 'MOON', 'SAND', 'PARK', 'MINT', 'WIND', 'ROSE', 'GOLD']
+  const codes = ['143269', '223251', '356329', '410957', '517498', '681715', '796897', '888951']
+  const rows = labels.map((name, i) => ({ name, value: codes[i]! }))
 
-test('同一张多列截图先问中间一行再问另一行，重新附图前不自动重发', async ({ page }) => {
-  test.skip(process.platform !== 'darwin', '本机识字需要 macOS Vision')
-  const provider = await scriptedServer(() => undefined)
-  const server = await start('0', { AIDE_MODEL_BASE: provider.base })
-  provider.answerFor = reply
+  const requests: any[] = []
+  const provider = createServer(async (req, res) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    const body = JSON.parse(raw)
+    if (!body.stream) {
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }))
+      return
+    }
+    requests.push(body)
+    if (JSON.stringify(body.messages).includes('"image_url"')) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'Unsupported content type: image_url' } }))
+      return
+    }
+    const allUserText = body.messages
+      .filter((m: any) => m.role === 'user')
+      .map((m: any) => String(m.content))
+      .join('\n')
+    const lastQuestion = String(body.messages.at(-1).content)
+    const actualQuestion = lastQuestion.split('\n\n用户问题：').at(-1)!
+    const label = actualQuestion.match(/[A-Z]{4}/)?.[0]
+    const ocrMatch = allUserText.match(/图片识别文字[^：]*：\n("[\s\S]*?")\n\n/)
+    const ocrText = ocrMatch ? (JSON.parse(ocrMatch[1]!) as string) : ''
+    const row = ocrText.split('\n').find((line) => label && line.includes(label))
+    const matches = row?.match(/\d{6}/g)
+    const answer = matches?.length === 1 ? `对应编号 ${matches[0]}` : '没有找到可确定的对应行'
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: answer }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`)
+  })
+  provider.listen(0, '127.0.0.1')
+  await once(provider, 'listening')
+  const port = (provider.address() as { port: number }).port
+  const server = await start('0', { AIDE_MODEL_BASE: `http://127.0.0.1:${port}/v1` })
+
   try {
     await setup(page, server.address)
     await page.getByLabel('模型名称').fill('sample')
     await page.getByLabel('API 密钥').fill('test-only')
     await page.getByText('验证并保存').click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
-    const labels = ['BLUE', 'MOON', 'SAND', 'PARK', 'MINT', 'WIND', 'ROSE', 'GOLD']
-    const codes = ['143269', '223251', '356329', '410957', '517498', '681715', '796897', '888951']
-    const rows = labels.map((name, i) => ({ name, value: codes[i]! }))
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+
     const image = await page.evaluate((rows) => {
       const canvas = document.createElement('canvas')
       canvas.width = 1418
@@ -48,55 +72,85 @@ test('同一张多列截图先问中间一行再问另一行，重新附图前�
       })
       return canvas.toDataURL()
     }, rows)
-    await page.getByRole('button', { name: '附件', exact: true }).click()
-    await page.getByLabel('选择图片或视频').setInputFiles({
-      name: '合成清单.png', mimeType: 'image/png', buffer: Buffer.from(image.split(',')[1]!, 'base64'),
-    })
-    const chip = page.getByRole('region', { name: '本条消息的图片' })
+
     const input = page.getByLabel('输入消息')
+    const chip = page.getByRole('region', { name: '本条消息的图片' })
+
+    await input.evaluate(async (el, dataUrl) => {
+      const blob = await (await fetch(dataUrl)).blob()
+      const dt = new DataTransfer()
+      dt.items.add(new File([blob], '合成清单.png', { type: 'image/png' }))
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+    }, image)
+
     await expect(chip).toBeVisible()
-    await chip.getByRole('button', { name: '预览文字' }).click()
-    await expect(chip).toContainText('PARK', { timeout: 10000 })
-    const preview = await chip.locator('.attached-text').innerText()
-    const lines = preview.split('\n').map((line) => line.replace(/\s/g, ''))
-    expect(lines.slice(1)).toEqual(rows.map(({ name, value }, i) => name + (i % 2 ? '已确认' : '待确认') + value))
-    expect(provider.requests).toHaveLength(0)
-    await page.setViewportSize({ width: 320, height: 568 })
-    const previewBox = chip.locator('.attached-text')
-    await previewBox.evaluate((el) => { el.scrollTop = el.scrollHeight })
-    for (const item of [previewBox, input]) {
-      const visible = await item.evaluate((el) => {
-        const box = el.getBoundingClientRect()
-        return [box.top + 4, box.bottom - 4].every((y) => el.contains(document.elementFromPoint(box.left + 12, y)))
-      })
-      expect(visible, `${item} 的上下边缘须可操作`).toBe(true)
-    }
     await input.fill('图里 PARK 对应的编号是多少？')
     await input.press('Enter')
     await expect(page.getByText(`对应编号 ${rows[3]!.value}`, { exact: true })).toBeVisible({ timeout: 10000 })
+
     await page.reload()
     await input.fill('那 GOLD 呢？')
-    await page.getByRole('button', { name: /再次附上/ }).click()
-    await expect(input).toHaveValue('那 GOLD 呢？')
-    await expect(chip.getByLabel('图片发送方式')).toHaveValue('text')
     await input.press('Enter')
     await expect(page.getByText(`对应编号 ${rows[7]!.value}`, { exact: true })).toBeVisible({ timeout: 10000 })
-    await input.fill('下一条不带图片')
-    await input.press('Enter')
-    await expect(page.getByText('本条未附图', { exact: true })).toBeVisible()
-    expect(provider.requests).toHaveLength(3)
-    for (const raw of provider.requests.slice(0, 2)) {
-      const request = JSON.parse(raw)
-      expect(request.tools ?? []).toEqual([])
-      const message = request.messages.at(-1).content as string
-      expect(message).toContain(JSON.stringify(preview))
-    }
-    const [first, next, last] = await (await page.request.get(server.address + '/api/private/chat')).json()
+
+    const [first, second] = await (await page.request.get(server.address + '/api/private/chat')).json()
     expect(first.image.id).toBeTruthy()
-    expect(next.image).toEqual(first.image)
-    expect(last.image).toBeUndefined()
-    expect(provider.requests[2]).not.toContain(rows[0]!.value)
+    expect(second.image).toBeUndefined()
   } finally {
+    await server.stop()
+    provider.close()
+  }
+})
+
+test('流式 writing 状态实时增量解析渲染 Markdown，不裸露未解析符号', async ({ page }) => {
+  let finishStream!: () => void
+  const hold = new Promise<void>((resolve) => { finishStream = resolve })
+
+  const provider = createServer(async (req, res) => {
+    let raw = ''
+    for await (const part of req) raw += part
+    const body = JSON.parse(raw)
+    if (!body.stream) {
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const partial = '### 流式标题\n\n这是**实时加粗**与 `inline_token`：\n\n- 列表第一项'
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: partial }, finish_reason: null }] })}\n\n`)
+    await hold
+    res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '\n- 列表第二项' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`)
+  })
+  provider.listen(0, '127.0.0.1')
+  await once(provider, 'listening')
+  const port = (provider.address() as { port: number }).port
+  const server = await start('0', { AIDE_MODEL_BASE: `http://127.0.0.1:${port}/v1` })
+
+  try {
+    await setup(page, server.address)
+    await page.getByLabel('模型名称').fill('sample')
+    await page.getByLabel('API 密钥').fill('test-only')
+    await page.getByText('验证并保存').click()
+    await expect(page.getByText('已验证 · sample')).toBeVisible()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+
+    const input = page.getByLabel('输入消息')
+    await input.fill('测试流式 Markdown 渲染')
+    await input.press('Enter')
+
+    const turn = page.getByRole('article').last()
+    await expect(page.getByRole('button', { name: '停止回答' })).toBeVisible()
+    await expect(turn.locator('.streaming-text')).toHaveCount(0)
+    await expect(turn.locator('.answer-markdown h3')).toHaveText('流式标题')
+    await expect(turn.locator('.answer-markdown strong')).toHaveText('实时加粗')
+    await expect(turn.locator('.answer-markdown code')).toHaveText('inline_token')
+    await expect(turn.locator('.answer-markdown li')).toHaveText(['列表第一项'])
+    expect(await turn.locator('.answer-markdown').innerText()).not.toContain('**')
+
+    finishStream()
+    await expect(turn.locator('.answer-markdown li')).toHaveText(['列表第一项', '列表第二项'])
+    await expect(page.getByRole('button', { name: '停止回答' })).toHaveCount(0)
+  } finally {
+    finishStream()
     await server.stop()
     provider.close()
   }

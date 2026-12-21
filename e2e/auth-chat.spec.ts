@@ -66,7 +66,7 @@ async function withMockChat(
     await page.getByLabel('API 密钥').fill('test-secret')
     await page.getByRole('button', { name: '验证并保存' }).click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await page.getByLabel('输入消息').waitFor()
   } catch (error) {
     await close()
@@ -151,7 +151,7 @@ test('聊天中会话失效后回到登录页并明确提示', async ({ page }) 
   try {
     await setup(page, server.address)
     await freezeSession(page, server.address)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await page.getByLabel('输入消息').waitFor()
     const cookie = (await page.context().cookies(server.address)).find(
       (item) => item.name === 'aide',
@@ -208,6 +208,7 @@ test('资料面板会话失效也回到登录页并提示过期', async ({ page 
   const server = await start()
   try {
     await setup(page, server.address)
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await freezeSession(page, server.address)
     const cookie = (await page.context().cookies(server.address)).find(
       (item) => item.name === 'aide',
@@ -238,13 +239,13 @@ test('资料面板会话失效也回到登录页并提示过期', async ({ page 
   }
 })
 
-test('超长消息发送前被阻止并按普通或历史口径说明上限', async ({
+test('超长消息发送前被阻止并提示 16000 字符上限', async ({
   page,
 }) => {
   const server = await start()
   try {
     await setup(page, server.address)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await page.getByLabel('输入消息').waitFor()
     let posts = 0
     page.on('request', (request) => {
@@ -259,11 +260,8 @@ test('超长消息发送前被阻止并按普通或历史口径说明上限', as
       page.getByRole('button', { name: '发送', exact: true }),
     ).toBeDisabled()
     expect(posts).toBe(0)
-    await page.getByLabel('输入消息').fill('x'.repeat(8001))
-    await page.getByLabel('启用历史提问').check()
-    await expect(page.getByRole('alert')).toHaveText(
-      '最多输入 8000 个字符（当前 8001）',
-    )
+    await page.getByLabel('输入消息').fill('x'.repeat(16000))
+    await expect(page.getByRole('alert')).toHaveCount(0)
     expect(posts).toBe(0)
   } finally {
     await server.stop()
@@ -330,7 +328,7 @@ test('模型服务拒绝密钥时，回答下方写明原因，可直接打开�
     await expect(page.locator('#settings-model')).toBeInViewport()
     await expect(page.locator('#settings-model').getByText('最近一次调用失败 · sample')).toBeVisible()
     await expect(page.locator('#settings-model').getByText(/模型服务拒绝了 API 密钥（401）/)).toBeVisible()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await page.getByRole('button', { name: '重试' }).click()
     await expect(page.getByText('修好了', { exact: true })).toBeVisible()
     await expect(page.getByText(/回答未完成/)).toHaveCount(0)

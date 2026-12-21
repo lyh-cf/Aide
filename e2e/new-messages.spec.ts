@@ -55,7 +55,7 @@ async function boot(page: Page) {
   await page.getByLabel('API 密钥').fill('test-secret')
   await page.getByText('验证并保存').click()
   await expect(page.getByText('已验证 · sample')).toBeVisible()
-  await page.getByRole('button', { name: '助手', exact: true }).click()
+  await page.getByRole('button', { name: '主对话', exact: true }).click()
   return {
     async extendHistory(batch: string) {
       const db = new Database(join(server.dir, 'aide.sqlite'))
@@ -168,7 +168,7 @@ test('往上翻看时后台交付不把页面拉走，底部提示有新消息�
       })
       .toBe(true)
     // 交付下面还可能有别的内容，跳过去之后不一定在底部；滚到底，「回到最新」消失
-    await scroller.evaluate((el) => (el.scrollTop = el.scrollHeight))
+    await scroller.evaluate((el) => el.scrollTo({ top: el.scrollHeight, behavior: 'instant' }))
     await expect(backToLatest).toHaveCount(0)
 
     // 停在底部时对话区变矮（上方出现「你不在时」简报就会这样）不算翻走，仍贴着底部

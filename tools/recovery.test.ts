@@ -17,7 +17,9 @@ async function seed(base: string) {
   const db = openDatabase(home)
   const account = openAccount(home, db)
   const tasks = openDelegations(db)
-  tasks.propose({ id: randomUUID(), question: '请研究源码，区分 SDK 与应用' })
+  const origin = randomUUID()
+  db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究源码，区分 SDK 与应用', Date.now())
+  tasks.draft(origin, 'research', '请研究源码，区分 SDK 与应用', '')
   const draft = tasks.list()[0]!
   tasks.confirm(draft.id, {
     ...draft.terms,

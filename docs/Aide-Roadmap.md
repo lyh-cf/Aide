@@ -1,0 +1,95 @@
+# Aide v2.0｜旧包袱清退与产品技术双闭环实施路线图
+
+**基线日期：2026-12-20 · 配套规格：[Aide-Spec.md](./Aide-Spec.md) · 总纲决策：[ADR 165](./adr/165.md)**
+
+本路线图替代已归档的 v1 开发任务书与票据列表（见 [docs/archive/v1/](./archive/v1/README.md)），明确规定：**必须彻底清退哪些早期实验特判与反直觉交互**、**如何将已有离线实测原型转正接入生产**，以及按 **M1–M6 六个可独立验收的闭环阶段**推进重构。
+
+---
+
+## 1. 旧版硬编码特判与反人类交互清退清单（Deletion & Consolidation Matrix）
+
+在叠加新能力前，遵循「先做减法清淤，再在干净底座上建闭环」原则，以下旧模块与 UI 控件明确进入清退/重写范围：
+
+### 1.1 服务端非 LLM 特判与双轨分裂模块清退（`apps/server/src/modules/*`）
+| 现存模块 / 逻辑 | 存在的问题 | v2.0 处置动作 |
+|---|---|---|
+| `modules/jobs/`（岗位匹配） | 0 次 LLM 调用，仅支持 Greenhouse/Lever JSON + 中文双字词组硬重叠匹配 | **彻底删除专用模块**；求职追踪统一收归通用 Agent 委托 + 受控浏览器 + 资料库能力 |
+| `modules/tracking/`（版本追踪） | 0 次 LLM 调用，仅轮询 GitHub Releases JSON + 关注词 `includes` 字符串匹配 | **彻底删除专用模块**；技术动态与项目追踪统一收归周期兴趣巡检委托 |
+| `modules/observations/` 硬编码 Schema | 强绑招聘列表与 GitHub 发布列表两种 JSON 结构，普通网页一律报错 | **降级重构为通用网页/信息源快照指纹辅助库**，供受控浏览器与周期委托做增量变化对比 |
+| `modules/history/` 中 `historyResolver.ask` 与 `history_decisions` | 点气泡 `引用` 进入 `historyMode` 完全不调大模型，硬套「未记录为接受或否决」字符串模板；`rebuild()` 为空桩；`记录决定` 无任何下游消费 | **删除 `historyMode` 非 LLM 回复分支、`history_decisions` 表及 `rebuild` 空桩**；保留并升级同事务全文检索能力服务于 `session_search` 工具 |
+| `modules/research/` 强代码约束壳 + `delegation/` 正则拦截 | `delegations.propose` 正则拦截绕过大模型；`引用为委托` 只读提问忽略回答并强塞 `$0` 源码研究草稿；验收硬卡代码扩展名与 `[SDK]/[应用]` 标签 | **废除正则拦截与独立源码研究壳**；与 `chat.runDelegation` 合并为**单一通用 Agent 委托执行引擎**，报告产出统一走 `Artifact` 模块 |
+| `modules/chat/index.ts` 带图断工具与默认 OCR | 附图轮次写死 `tools: []`、`memoryScope: null`；默认走 macOS Swift Vision 识字并替换系统提示词；下一轮丢弃图片上下文 | **彻底移除工具/记忆封锁与默认 OCR 降级**；改为默认多模态视觉直传 + 多轮保留 + 8 张阶梯批次淘汰 |
+| `modules/materials/` + `resources/` + `attachments/` 三套孤岛 | 纯文本资料（默认 `allowModel=false` 且含无人调用的 `material_references`）、冻结源码目录快照、仅存本机不可读视频三套存储互不相通 | **三合一重构为 `media`（磁盘指针媒体总线 + 统一资料库）**，上传默认立即可供模型按需消费 |
+
+### 1.2 Web 前端反人类交互清退清单（`apps/web/src/*`）
+| 现存前端组件 / 交互 | 存在的问题 | v2.0 处置动作 |
+|---|---|---|
+| 单一无限时间线 + 删掉「新建话题」 + `查看更早的 60 轮` 断层按钮（`Chat.tsx` / `useTimeline.ts`） | 无法手动隔离无关对话，靠 6 小时沉默硬切；翻历史出现手动分页断层按钮 | **重构为左侧栏「置顶主对话（同步 IM）+ `+ 新话题` 独立话题列表」** + 平滑虚拟滚动加载 |
+| 流式输出裸露 Markdown 源码（`Chat.tsx`） | `writing` 态用纯文本 `<div>` 渲染，生成完才解析 Markdown | **改为流式全程增量渲染 Markdown、代码高亮与表格** |
+| 输入框 4 抽屉分裂 + 贴图劫持发送按钮（`Chat.tsx` / `AttachedImage.tsx` / `Attachments.tsx`） | `+ 资料` 内嵌 4 字段数据库表单、`附件` 暴露文件头字节调试信息与 `只引用信息` 陷阱、贴图后发送键变成 `查看附图` 需点两次 | **全部砍掉**；重做为**单一 `+` 号 + 全窗口拖拽 + 粘贴上传**，上方显示清爽缩略图/文件卡片，回车即发 |
+| 气泡下方 4 按钮与顶部历史口径面板（`Chat.tsx`） | 非 LLM `引用`、无视回答的 `引用为委托`、逼用户打卡的 `记录决定`、顶部 `历史引用与时间口径 / 重建历史索引` | **全部移除**；替换为**复制、重新生成、编辑重问、划词引用追问**及可折叠的「工具/记忆溯源胶囊」 |
+| 10 步法务合同式委托面板（`Agreement.tsx` / `Schedule.tsx` / `Resources.tsx` / `Observations.tsx` / `JobPanel.tsx` / `TrackingPanel.tsx`） | 整数美元预算必填、`项目@版本` 必填、手动勾外部模型处理、自我修订二次确认、暴露秒级轮询与 `purpose` 枚举、写死招聘/框架预设 | **整套表单推倒重做**；对话自然语言一句话创建/调整委托（流内极简自然语言约定卡），`委托与产物` 页仅展示清爽任务状态与产物入口 |
+| 僵化报告阅读器（`ReportReader.tsx`） | 写死三节目录名导致点击失效、`img: () => null` 吞掉所有图片、必须先划词才能追问、追问结果裸打 `<pre>` | **重做为右侧分栏 `ArtifactDrawer`**：动态提取真实标题目录、完整渲染图文图表、支持自由多轮追问与版本切换 |
+| 记忆审问气泡与范围清空炸弹（`MemoryReview.tsx` / `Memories.tsx` / `Notifications.tsx`） | 聊天流插入无法关闭的记忆盘问卡；每张记忆卡挂着清空全范围按钮；点开顶栏通知抽屉瞬间吞掉首页简报 | **删除 `MemoryReview.tsx` 与范围清空炸弹按钮**；在 `资料与记忆` 页提供直观单条增删改，统一通知已读逻辑 |
+
+---
+
+## 2. 已有离线实验资产转正映射（`experiments/*` → Production）
+
+仓库前期积累的以下高价值实测原型不再停留在离线脚本，按规格书正式收编进生产内核：
+
+1. **流式分块上传与轻量媒体头跳读**（`experiments/attachments/`，ADR 136/154/155）→ 接入 `modules/media/`，保障 >100MB 视频/大文件上传 RSS 增量 <40MB，秒级提取图片尺寸与视频时长元数据。
+2. **隔离 `ffmpeg` 均匀时间抽帧与快速中止**（`experiments/frames/`，ADR 156）→ 升级并与本地语音转写整合为生产级 `inspect_media` 媒体拆解管线。
+3. **Docker 容器配额、SQLite 写锁归属与孤儿容器自毁看门狗**（`experiments/sandbox/`，ADR 157/158/159）→ 扩展 `/inputs:ro` + `/outputs:rw` 双目录挂载与宿主机受控 HTTP/HTTPS 代理，转正为 `modules/sandbox/`。
+4. **独立进程组 Chromium 超时强杀与并发调度队列**（`experiments/browser/` + `experiments/schedule.mjs`，ADR 140/141）→ 结合持久化 `~/.aide/browser-profile` 与 ARIA Role Snapshot `[ref]` 提取器，转正为 `modules/browser/`。
+5. **`better-sqlite3` 原子租约与并行工具回执崩溃恢复**（`experiments/sqlite/` + `experiments/pi/`，ADR 004/005/020）→ 继续作为统一会话 FIFO 队列与后台委托 `Run/Attempt` 的持久化基石。
+
+---
+
+## 3. 分阶段闭环实施里程碑（M1 – M6）
+
+每个阶段均以**用户可直观体验到的端到端产品闭环**作为出口标准，严禁出现“后端写了半截、前端挂着死按钮”的半成品状态。
+
+### M1 · 历史清淤、新 Web 信息架构与原生多模态对话闭环
+- **核心任务**：
+  1. 下线 `jobs`、`tracking`、`historyMode` 非 LLM 回复、`history_decisions`、正则委托拦截及旧 10 步委托表单与调试按钮。
+  2. 落地全新 Web 左侧导航栏（`主对话`、`+ 新话题` 列表、`委托与产物`、`资料与记忆`、`设置`）、流式实时 Markdown 渲染、消息编辑/重生成/划词追问、多轮生效的顶栏无痕会话。
+  3. 落地 `MediaBlob` 磁盘指针媒体库与统一输入区（单一 `+` 号 + 全屏拖拽 + 粘贴）；图片默认 `<=1568px` 视觉直传、不断工具与记忆、多轮保留与 8 张阶梯批次淘汰（无视觉模型自动回退识字）。
+- **验收出口**：贴入任意图标/界面截图直接回车，助手能看图同时调用联网与记忆回答，连追问 3 轮不断片；切换话题与流式排版丝滑对齐主流成熟产品。
+
+### M2 · 容器 Sandbox、大文件/音视频拆解与统一 Artifact 闭环
+- **核心任务**：
+  1. 将 `experiments/sandbox` 转正为会话级 Docker/OrbStack 容器管理器（`cap-drop=ALL`、资源配额、`/inputs:ro` + `/outputs:rw`、宿主机受控安全代理出网、空闲 15 分钟休眠、无 Docker 优雅降级提示）。
+  2. 接入 `sandbox_exec` 与 `file_read` 工具，打通 PDF、Office（DOCX/XLSX）、CSV 及 >100MB 大文件挂载按需解析，落地 >30K 字符工具输出自动溢出落盘（Spillover）。
+  3. 将 `experiments/frames` 转正并集成语音转写（内置本地语音转写兜底 + 可选云端 STT），打通 MP4/WebM 视频关键帧 + 字幕理解。
+  4. 落地右侧分栏 `ArtifactDrawer` 阅读器与 `Artifact` 版本化存储（动态标题目录、内嵌图片图表渲染、自由多轮追问修订与下载）。
+- **验收出口**：拖入 100MB+ 视频或复杂 PDF/Excel 表格，服务内存不暴涨，助手能准确总结视频画面与语音内容、运行 Python 产出分析图表并在右侧 Artifact 抽屉预览下载。
+
+### M3 · 网关无关无感 `compact` 与双层混合记忆内核闭环
+- **核心任务**：
+  1. 实现真实 `prompt_tokens` 水位锚点、System Prompt / 工具列表会话期字节稳定不变量、以及两级无感压缩（Cache-TTL 旧工具大输出卸载 + 75% 水位/空闲后台预计算结构化检查点摘要 + 压缩前静默 Memory Flush）。
+  2. 实现同会话 ID 原地压缩切换、同事务 SQLite FTS5 + 双字索引归档，以及内置 `session_search` 跨压缩代际检索与上下文展开工具。
+  3. 重构双层记忆系统：常驻冻结 `Core Profile`（支持 `topic_key` 原位取代）+ 带 `TTL`/30 天半衰期的 `Episodic & World Memory`；内置轻量本地多语 ONNX Embedding 模型开箱混合召回（字面 + 向量 + 时间衰减 + MMR）；落地 SQLite `origin` 列外部网页不可信污点隔离。
+- **验收出口**：单主模型 Key 零额外配置下，中文同义改写提问精准召回深层偏好；经历多次自动压缩后用户零打断，追问最早期具体数字/URL/约定仍准确无误；外部恶意网页内容无法改写 `owner` 核心画像。
+
+### M4 · 受控持久化浏览器（含小红书/B站登录态）与免 Key 联网搜索闭环
+- **核心任务**：
+  1. 将 `experiments/browser` 进程组隔离升级为 `~/.aide/browser-profile` 专属持久化浏览器池（并发上限 2、空闲 5 分钟休眠、私网 SSRF 封锁）。
+  2. 实现面向大模型优化的单一 `browser` 语义工具（紧凑 ARIA Role Snapshot + `[ref=e12]` 元素引用 + 动作后内联返回新页面快照 + `<untrusted_web_content>` 隔离包装）。
+  3. 落地内置免 Key 默认联网搜索（Tavily 改为可选加速项）。
+  4. 在 `资料与记忆` 页提供站点登录态管理面板，打通桌面端扫码/验证人工接管流与远程无人值守时的公开渠道自动降级保底逻辑。
+- **验收出口**：扫码登录一次小红书与 B 站后，一句话“结合我平时喜好规划这周末周边去哪玩”，助手能自动跨站检索采集并交付图文并茂的周末方案 Artifact；模拟未登录且无人值守时自动降级公开搜索先给保底方案，绝不死锁。
+
+### M5 · 统一委托引擎、有源主动巡检与飞书/Telegram 双端互通闭环
+- **核心任务**：
+  1. 彻底统一前台异步任务与周期订阅为单一 `Delegation` + `Run/Attempt` 引擎（一句话创建/修改、流内极简自然语言约定卡、后台每日调用次数安全护栏）。
+  2. 打通有源兴趣巡检写 `Episodic & World Memory` 链路与 `NO_REPLY` 零打扰静默协议。
+  3. 实现 `session:main` SQLite 持久化准入队列（Durable Turn FIFO），内置**飞书长连接机器人（WebSocket 免公网 IP）**与 **Telegram Bot（长轮询免公网 IP）**双向通道，支持跨端收发文字、图片、文件及投递 `Artifact` 成果。
+- **验收出口**：手机飞书/Telegram 发图片或交代周末规划/新闻盯盘，Web 主对话实时同步显示并执行，完成后手机端直接收到结构化报告卡片与文件；无新动态的周期巡检保持安静不刷屏。
+
+### M6 · 全链路压测、崩溃恢复回归与一致性备份升级
+- **核心任务**：
+  1. 编写覆盖上述 6 大端到端用户闭环的自动化集成与真实模型冒烟测试套件。
+  2. 验证大文件并发上传、浏览器/容器进程强杀恢复、服务重启后未完委托与 IM 队列幂等接续。
+  3. 升级 `backup` / `restore` 工具覆盖新版 `MediaBlob`、双层记忆向量库与 `Artifact`（默认排除 `*.secret` 与 `browser-profile` 敏感 Cookie）。
+- **验收出口**：`npm run verify` 全绿通过，长稳内存、恢复一致性与备份迁移全部达标，作者本人可全天候在桌面 Web 与手机 IM 上将其作为主力私人助手日常使用。

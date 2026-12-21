@@ -49,10 +49,9 @@ test('两项慢研究互不阻塞，资料预算与成果隔离，重复扫描�
     await account.model.verify({ key: 'sample', model: 'test' }, () => true)
     for (const source of ['isolate-a@1', 'isolate-b@1']) {
       const existing = new Set(tasks.list().map((item) => item.id))
-      tasks.propose({
-        id: randomUUID(),
-        question: '请研究源码，区分 SDK 与应用',
-      })
+      const origin = randomUUID()
+      db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究源码，区分 SDK 与应用', Date.now())
+      tasks.draft(origin, 'research', '请研究源码，区分 SDK 与应用', '')
       const draft = tasks.list().find((item) => !existing.has(item.id))!
       tasks.confirm(draft.id, {
         ...draft.terms,
@@ -87,10 +86,9 @@ test('两项慢研究互不阻塞，资料预算与成果隔离，重复扫描�
       )
     }
     const existing = new Set(tasks.list().map((item) => item.id))
-    tasks.propose({
-      id: randomUUID(),
-      question: '请研究源码，区分 SDK 与应用',
-    })
+    const missingOrigin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(missingOrigin, '请研究源码，区分 SDK 与应用', Date.now())
+    tasks.draft(missingOrigin, 'research', '请研究源码，区分 SDK 与应用', '')
     const missing = tasks.list().find((item) => !existing.has(item.id))!
     tasks.confirm(missing.id, {
       ...missing.terms,

@@ -23,7 +23,9 @@ function fixture(budget = 1, question = '请研究源码，区分 SDK 与应用'
   const db = openDatabase(home)
   const account = openAccount(home, db)
   const tasks = openDelegations(db)
-  tasks.propose({ id: randomUUID(), question })
+  const origin = randomUUID()
+  db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, question, Date.now())
+  tasks.draft(origin, 'research', question, '')
   const draft = tasks.list()[0]!
   const terms = { ...draft.terms, source: 'fixture@1', budget }
   const confirm = () => tasks.confirm(draft.id, terms)
@@ -71,6 +73,36 @@ test('只有确认后才产生一项待办，重复扫描与确认不重建，�
 
 import { scriptedServer } from '../e2e/model-fixture.js'
 import { vi } from 'vitest'
+
+test('研究资料授权绑定接收方，即使模型名相同，换服务地址也不能启动原授权', async () => {
+  const first = await scriptedServer()
+  const second = await scriptedServer()
+  const f = fixture()
+  const connect = (base: string) =>
+    f.account.model.verify({ base, model: 'sample', key: 'test-only' }, () => true)
+  try {
+    f.confirm()
+    expect(await connect(first.base)).toBe(204)
+    expect(await f.resources.grant({
+      delegation: f.id,
+      scope: 'delegation',
+      model: true,
+      recipient: f.account.model.info(),
+      file: { name: 'note.ts', text: 'export const marker = 1' },
+    })).toBe(true)
+    const ids = f.resources.list(f.id).map((grant) => grant.id)
+    expect(ids).toHaveLength(1)
+    expect(await connect(second.base)).toBe(204)
+    expect(f.worker.ready(f.id, ids)).toBe(false)
+    expect(await connect(first.base)).toBe(204)
+    expect(f.worker.ready(f.id, ids)).toBe(true)
+  } finally {
+    f.close()
+    first.close()
+    second.close()
+  }
+})
+
 async function prepared(
   entry: string,
   budget = 1,
@@ -1726,7 +1758,7 @@ test('返工完成的第二版报告，通知标题写明版本，与第一版�
   try {
     await worker.scan()
     const v1 = worker.status(f.id)!.versions[0]!.id
-    expect(worker.rework(f.id, v1, '', '补充工具调用说明', 'original')).toMatchObject({ status: 202 })
+    expect(worker.rework(f.id, v1, '', '补充工具调用说明')).toMatchObject({ status: 202 })
     await worker.scan()
     inbox.dispatch()
     // 第一版完成时还只有一版，标题不带版本号；之后的版本带上

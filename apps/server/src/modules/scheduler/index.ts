@@ -169,7 +169,7 @@ export function openScheduler(
       .prepare('SELECT state FROM delegations WHERE id=?')
       .pluck()
       .get(delegation) as string | undefined
-    if (!state) return false
+    if (!state || state === 'Draft') return false
     try {
       nextRunFor(plan, at, false)
     } catch {
@@ -182,9 +182,7 @@ export function openScheduler(
         ? 'cancelled'
         : state === 'Paused'
           ? 'paused'
-          : state === 'Draft'
-            ? 'awaiting_access'
-            : 'active'
+          : 'active'
     db.prepare(
       `INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed)
        VALUES(?,COALESCE((SELECT revision FROM delegations WHERE id=?),0),?,?,?,NULL,0)

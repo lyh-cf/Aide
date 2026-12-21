@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { start, setup } from './fixture.js'
+import { startWithDelegationModel, setup } from './fixture.js'
 
 async function noOverflow(page: Page) {
   const overflow = await page.evaluate(
@@ -8,12 +8,14 @@ async function noOverflow(page: Page) {
   expect(overflow).toBeLessThanOrEqual(1)
 }
 
-test('移动宽度在深色与浅色主题下覆盖对话、控制、待办和设置且无横向溢出', async ({
+test('移动宽度在深色与浅色主题下覆盖主对话、独立话题、委托与产物、资料与记忆和设置且无横向溢出', async ({
   page,
 }) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', (err) => pageErrors.push(err.message))
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark' })
-  const server = await start()
+  const server = await startWithDelegationModel()
   try {
     await setup(page, server.address)
     const darkBackground = await page.evaluate(
@@ -21,46 +23,41 @@ test('移动宽度在深色与浅色主题下覆盖对话、控制、待办和�
     )
     expect(darkBackground).not.toBe('rgb(246, 247, 243)')
     await noOverflow(page)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(page.getByLabel('输入消息')).toBeVisible()
-    await expect(page.getByLabel('启用历史提问')).toBeVisible()
+    await expect(page.locator('.composer-upload-pill')).toBeVisible()
+    await expect(page.getByLabel('临时交流（禁止写入记忆）')).toBeVisible()
     await noOverflow(page)
 
-    const origin = crypto.randomUUID()
-    await page.request.post(server.address + '/api/private/chat', {
-      headers: { origin: server.address },
-      data: { id: origin, question: '请研究项目 mobile 的源码' },
-    })
-    const list = await (await page.request.get(server.address + '/api/private/delegations')).json()
-    const draft = list.find((item: any) => item.origin === origin)
-    await page.request.post(
-      server.address + '/api/private/delegations/' + draft.id + '/confirm',
-      {
-        headers: { origin: server.address },
-        data: { ...draft.terms, source: 'mobile@1', budget: 1 },
-      },
-    )
-    await expect
-      .poll(
-        async () => {
-          const status = await (
-            await page.request.get(server.address + '/api/private/research/' + draft.id)
-          ).json()
-          return status.decision?.reason ?? null
-        },
-        { timeout: 5000 },
-      )
-      .not.toBeNull()
+    await page.getByRole('button', { name: '+ 新话题', exact: true }).click()
+    await expect(page.locator('.topic-context-pill')).toContainText('独立话题')
+    await noOverflow(page)
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+    await noOverflow(page)
 
-    await page.getByRole('button', { name: '我的委托', exact: true }).click()
-    await expect(page.getByRole('region', { name: '待决定' })).toBeVisible()
-    await expect(page.getByRole('button', { name: '取消委托' })).toBeVisible()
-    await expect(page.getByRole('button', { name: '删除委托' })).toBeVisible()
+    const request = '每天早上九点整理本周末的徒步路线'
+    const input = page.getByLabel('输入消息')
+    await input.fill(request)
+    await input.press('Enter')
+    await expect(page.getByText('约定已生效', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: '委托与产物', exact: true }).click()
+    const card = page.locator('.agreement').filter({ hasText: request })
+    const pause = card.getByRole('button', { name: '暂停', exact: true })
+    await pause.click()
+    await expect(card.getByText('已暂停', { exact: true })).toBeVisible()
+    await noOverflow(page)
+    await card.getByRole('button', { name: '恢复', exact: true }).click()
+    await expect(pause).toBeVisible()
+    await expect(card.getByRole('button', { name: '取消委托' })).toBeVisible()
+    await expect(card.getByRole('button', { name: '删除委托' })).toBeVisible()
+    await noOverflow(page)
+
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
+    await expect(page.getByLabel('记忆内容')).toBeVisible()
     await noOverflow(page)
 
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(page.getByLabel('模型名称')).toBeVisible()
-    await expect(page.getByLabel('记忆内容')).toBeVisible()
     await noOverflow(page)
 
     await page.emulateMedia({ colorScheme: 'light' })
@@ -70,10 +67,12 @@ test('移动宽度在深色与浅色主题下覆盖对话、控制、待办和�
     expect(lightBackground).toBe('rgb(246, 247, 243)')
     await noOverflow(page)
 
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(page.getByLabel('输入消息')).toBeVisible()
-    await expect(page.getByLabel('启用历史提问')).toBeVisible()
+    await expect(page.locator('.composer-upload-pill')).toBeVisible()
+    await expect(page.getByLabel('临时交流（禁止写入记忆）')).toBeVisible()
     await noOverflow(page)
+    expect(pageErrors).toEqual([])
   } finally {
     await server.stop()
   }

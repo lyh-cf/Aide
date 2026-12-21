@@ -18,7 +18,8 @@ import {
 function delegation(db: ReturnType<typeof openDatabase>) {
   const tasks = openDelegations(db)
   const origin = randomUUID()
-  tasks.propose({ id: origin, question: '请研究项目 observe 的源码' })
+  db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 observe 的源码', Date.now())
+  tasks.draft(origin, 'research', '请研究项目 observe 的源码', '')
   const draft = tasks.list().find((item) => item.origin === origin)!
   tasks.confirm(draft.id, { ...draft.terms, source: 'observe@1' })
   return draft.id
@@ -367,7 +368,7 @@ test('版本 40 的已移除、暂缺与活跃对象升级后仍能区分重现�
     await old.checkDelegation(id, 3000, async () => ({ state: 'complete', items: [c] }))
     db.close()
     db = openDatabase(home)
-    expect(db.pragma('user_version', { simple: true })).toBe(43)
+    expect(db.pragma('user_version', { simple: true })).toBe(51)
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='observation_live'").pluck().get()).toBe('observation_live')
     const service = openObservations(db)
     await service.checkDelegation(id, 4000, async () => ({ state: 'complete', items: [a, c] }))

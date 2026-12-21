@@ -33,7 +33,7 @@ for (const n of sizes) {
     const db = new Database(join(home, 'aide.sqlite'))
     const insert = db.prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created,activity) VALUES(?,?,?,'done',?,?,?,?)")
     const start = Date.now() - n * 3600_000
-    db.transaction(() => { for (let i = 0; i < n; i++) insert.run(randomUUID(), `第 ${i} 个问题：帮我看看这个`, answer(i), Math.floor(i / 10) + 1, i % 3 === 0 ? 'task' : 'chat', start + i * 3600_000, activity) })()
+    db.transaction(() => { for (let i = 0; i < n; i++) insert.run(randomUUID(), `第 ${i} 个问题：帮我看看这个`, answer(i), 1, i % 3 === 0 ? 'task' : 'chat', start + i * 3600_000, activity) })()
     db.close()
     const times = []
     let bytes = 0
@@ -56,7 +56,7 @@ for (const n of sizes) {
     await page.getByRole('button', { name: '设置', exact: true }).waitFor()
     await page.getByRole('button', { name: '设置', exact: true }).click()
     const t0 = performance.now()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await page.waitForFunction((question) => {
       const turn = document.querySelector('.chat-turn.latest')
       const area = document.querySelector('.conversation-scroll')?.getBoundingClientRect()

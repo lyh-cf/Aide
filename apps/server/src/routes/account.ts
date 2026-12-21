@@ -3,10 +3,12 @@ import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import {
   AttachmentType,
   Credentials,
+  EmbeddingConfig,
   Profile,
   ModelConfig,
   ModelListRequest,
   ModelList,
+  inferAttachmentType,
   normalizeModelBase,
 } from '@aide/contracts'
 import type { Account } from '../modules/account/index.js'
@@ -24,10 +26,19 @@ export function accountRoutes(account: Account) {
       ?.trim()
       .toLowerCase()
     const upload = c.req.method === 'POST' && url.pathname === '/api/private/attachments'
+    const validUploadType = () => {
+      if (AttachmentType.safeParse(contentType).success) return true
+      try {
+        const fileName = decodeURIComponent(c.req.header('x-aide-filename') ?? '')
+        return Boolean(contentType && inferAttachmentType(fileName, contentType))
+      } catch {
+        return false
+      }
+    }
     if (
       c.req.method !== 'GET' &&
       (c.req.header('origin') !== url.origin ||
-        (upload ? !AttachmentType.safeParse(contentType).success : contentType !== 'application/json'))
+        (upload ? !validUploadType() : contentType !== 'application/json'))
     )
       return c.body(null, 403)
     await next()
@@ -109,6 +120,30 @@ export function accountRoutes(account: Account) {
       account.valid(getCookie(c, 'aide') ?? ''),
     )
     return c.body(null, status)
+  })
+  routes.get('/private/embedding', (c) => c.json(account.embedding.info()))
+  routes.post('/private/embedding', async (c) => {
+    const raw = await c.req.json().catch(() => null)
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      !(raw as { reuseMainProvider?: unknown }).reuseMainProvider &&
+      'embeddingBase' in raw &&
+      typeof (raw as { embeddingBase?: unknown }).embeddingBase === 'string' &&
+      (raw as { embeddingBase: string }).embeddingBase.trim() !== '' &&
+      !normalizeModelBase((raw as { embeddingBase: string }).embeddingBase)
+    )
+      return c.body(null, 422)
+    const data = EmbeddingConfig.safeParse(raw)
+    if (!data.success) return c.body(null, 400)
+    const status = await account.embedding.verify(data.data, () =>
+      account.valid(getCookie(c, 'aide') ?? ''),
+    )
+    return c.body(null, status)
+  })
+  routes.delete('/private/embedding', (c) => {
+    account.embedding.clear()
+    return c.body(null, 204)
   })
   return routes
 }

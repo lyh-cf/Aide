@@ -37,7 +37,7 @@ test('获取模型只读、可筛选、显式验证；同址复用与换址隔�
   const base = 'http://127.0.0.1:' + addr.port
   try {
     await setup(page, server.address)
-    const url = page.getByLabel('服务地址')
+    const url = page.getByLabel('服务地址', { exact: true })
     const key = page.getByLabel('API 密钥')
     const get = page.getByRole('button', { name: '获取模型', exact: true })
     await url.fill(base + '/v1/chat/completions/')
@@ -56,6 +56,7 @@ test('获取模型只读、可筛选、显式验证；同址复用与换址隔�
     expect((await info()).model).toBeNull()
     await page.getByRole('button', { name: '验证并保存' }).click()
     await expect(page.getByText('已验证 · org/chat:1')).toBeVisible()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(key).toHaveValue('')
     await page.reload()
     await get.click()
@@ -112,14 +113,14 @@ test('首次配置在手机首屏可找到，诊断按需加载，设置目录�
       ratio: 1,
       timeout: 1500,
     })
-    await page.getByRole('button', { name: '记忆', exact: true }).click()
-    await expect(page.getByLabel('记忆内容')).toBeInViewport()
+    await page.getByRole('button', { name: '联网搜索', exact: true }).click()
+    await expect(page.getByLabel('Tavily 搜索密钥')).toBeInViewport()
     expect(calls).toHaveLength(0)
     await page.getByRole('button', { name: '诊断', exact: true }).click()
     await expect(page.getByText('执行尝试与用量')).toBeVisible()
     expect(calls).toHaveLength(1)
     await page.getByRole('button', { name: '连接模型', exact: true }).click()
-    await expect(page.getByLabel('服务地址')).toBeInViewport({ ratio: 1 })
+    await expect(page.getByLabel('服务地址', { exact: true })).toBeInViewport({ ratio: 1 })
   } finally {
     await server.stop()
   }
@@ -165,7 +166,7 @@ test('列表为空、格式异常、重定向和迟到答复不覆盖新地址�
     await setup(page, server.address)
     const load = async (path: string) => {
       await page
-        .getByLabel('服务地址')
+        .getByLabel('服务地址', { exact: true })
         .fill('http://127.0.0.1:' + addr.port + '/' + path)
       await page.getByLabel('API 密钥').fill('fixture-secret')
       await page.getByRole('button', { name: '获取模型', exact: true }).click()

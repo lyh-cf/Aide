@@ -29,7 +29,9 @@ async function prepared(budget = 1, question = '请研究源码，区分 SDK 与
   const db = openDatabase(home)
   const account = openAccount(home, db)
   const tasks = openDelegations(db)
-  tasks.propose({ id: randomUUID(), question })
+  const origin = randomUUID()
+  db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, question, Date.now())
+  tasks.draft(origin, 'research', question, '')
   const draft = tasks.list()[0]!
   tasks.confirm(draft.id, { ...draft.terms, source: 'fixture@1', budget })
   await account.model.verify({ key: 'sample', model: 'test' }, () => true)
@@ -223,7 +225,6 @@ test('删除包含追问和返工的委托会清理关联记录而不是触发�
       v1.id,
       '[SDK] sdk.ts:1 runAgentLoop',
       '补充职责边界',
-      'original',
     )
     expect(rework).toMatchObject({ status: 202 })
     await f.worker.scan()
@@ -246,41 +247,37 @@ test('删除包含追问和返工的委托会清理关联记录而不是触发�
   }
 })
 
-test('另建委托的重复请求幂等，不同要求仍可新建，且重复修订确认保持幂等', async () => {
+test('对同一报告发起跟踪时按原消息去重，不同消息可以独立建立委托', async () => {
   const f = await prepared(2)
   try {
     await f.worker.scan()
-    const v1 = f.worker.report(f.id)!
-    const first = f.worker.rework(
-      f.id,
-      v1.id,
-      '[SDK] sdk.ts:1 runAgentLoop',
-      '另建一个跟踪委托',
-      'new',
-    )
-    const repeat = f.worker.rework(
-      f.id,
-      v1.id,
-      '[SDK] sdk.ts:1 runAgentLoop',
-      '另建一个跟踪委托',
-      'new',
-    )
-    expect(first).toMatchObject({ status: 202 })
-    expect(repeat).toEqual(first)
-    expect(f.tasks.list().filter((item) => item.state === 'Draft')).toHaveLength(1)
-    const different = f.worker.rework(
-      f.id,
-      v1.id,
-      '[SDK] sdk.ts:1 runAgentLoop',
-      '换一个不同的跟踪要求',
-      'new',
-    )
-    expect(different.status).toBe(202)
-    expect(
-      f.tasks.list().filter((item) => item.state === 'Draft'),
-    ).toHaveLength(2)
-    expect(f.tasks.list()).toHaveLength(3)
+    const report = f.worker.report(f.id)!
+    const start = (origin: string, goal: string) => {
+      f.db.prepare("INSERT OR IGNORE INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)")
+        .run(origin, goal, Date.now())
+      return f.tasks.createScheduled(
+        origin,
+        { goal, source: report.id, budget: 0, deliverable: goal, acceptance: '附来源', stop: '取消时停止' },
+        { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00' },
+      )
+    }
+    const origin = randomUUID()
+    expect(start(origin, '每天跟踪报告中的变化')).not.toBeNull()
+    expect(start(origin, '每天跟踪报告中的变化')).toBeNull()
+    expect(start(randomUUID(), '每天汇总报告中的新进展')).not.toBeNull()
+    const created = f.tasks.listScheduled().filter((item) => item.terms.source === report.id)
+    expect(created).toHaveLength(2)
+    expect(created.every((item) => item.state === 'Active')).toBe(true)
+    expect(f.worker.status(f.id)?.versions).toHaveLength(1)
+  } finally {
+    f.close()
+  }
+})
 
+test('研究执行记录的重复修订确认与放弃保持幂等', async () => {
+  const f = await prepared(2)
+  try {
+    await f.worker.scan()
     const terms = { ...f.tasks.list().find((item) => item.id === f.id)!.terms }
     expect(
       f.tasks.proposeRevision(f.id, { ...terms, goal: '修订后的目标' }),
@@ -314,7 +311,9 @@ test('删除取消后的委托会清理委托资料引用与运行快照，但�
     const resources = openResources(db, home, account.model.info)
     const worker = openResearch(db, resources, account.model, tasks)
     const materials = openMaterials(db, home)
-    tasks.propose({ id: randomUUID(), question: '请研究源码，引用资料' })
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究源码，引用资料', Date.now())
+    tasks.draft(origin, 'research', '请研究源码，引用资料', '')
     const draft = tasks.list()[0]!
     tasks.confirm(draft.id, { ...draft.terms, source: 'ref@1', budget: 0 })
     const material = materials.create({
@@ -368,7 +367,8 @@ test('确认时计划用途不是研究，不创建研究 Run，也不产生“�
       ['请研究源码里的上下文压缩，区分 SDK 与应用', 'observe'],
     ] as const) {
       const origin = randomUUID()
-      tasks.propose({ id: origin, question })
+      db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, question, Date.now())
+      tasks.draft(origin, 'research', question, '')
       const draft = tasks.list().find((item) => item.origin === origin)!
       const plan = {
         purpose,

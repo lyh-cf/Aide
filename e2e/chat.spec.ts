@@ -62,7 +62,7 @@ async function chat(
     await page.getByText('验证并保存').click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
     await page
-      .getByRole('button', { name: '助手', exact: true })
+      .getByRole('button', { name: '主对话', exact: true })
       .click({ timeout: 2000 })
   } catch (error) {
     await close()
@@ -98,21 +98,38 @@ test('临时交流禁止写入记忆，说明历史和附件保留且后续模�
     await expect(page.getByText('普通答复')).toHaveCount(1)
     expect(JSON.stringify(app.rawCalls[0])).toContain('长期偏好：只看上海岗位')
 
-    await page.getByLabel('临时交流（禁止写入记忆）').check()
+    const toggle = page.getByLabel('临时交流（禁止写入记忆）')
+    await toggle.check()
     await expect(
-      page.getByText('本次对话仍保存在历史记录中，附件也保留；不会形成个人记忆。'),
+      page.getByText('无痕模式开启中：对话仍保存在历史记录中，不会读取也不会写入个人记忆。'),
     ).toBeVisible()
     await app.ask('临时问题')
     await expect(page.getByText('普通答复')).toHaveCount(2)
     expect(JSON.stringify(app.rawCalls[1])).not.toContain('长期偏好：只看上海岗位')
+    await expect(toggle).toBeChecked()
+
+    await app.ask('连续第二条临时问题')
+    await expect(page.getByText('普通答复')).toHaveCount(3)
+    expect(JSON.stringify(app.rawCalls[2])).not.toContain('长期偏好：只看上海岗位')
+    await expect(toggle).toBeChecked()
+
+    await toggle.uncheck()
+    await app.ask('退出无痕后的问题')
+    await expect(page.getByText('普通答复')).toHaveCount(4)
+    expect(JSON.stringify(app.rawCalls[3])).toContain('长期偏好：只看上海岗位')
 
     await page.reload()
-    await expect(page.getByText('临时问题')).toBeVisible()
+    await expect(page.getByText('临时问题', { exact: true })).toBeVisible()
+    await expect(page.getByText('连续第二条临时问题', { exact: true })).toBeVisible()
     const timeline = (await (
       await page.request.get(app.address + '/api/private/chat')
     ).json()) as { id: string; question: string; memoryDisabled: boolean }[]
     const temporary = timeline.find((turn) => turn.question === '临时问题')!
+    const secondTemporary = timeline.find((turn) => turn.question === '连续第二条临时问题')!
+    const normalAgain = timeline.find((turn) => turn.question === '退出无痕后的问题')!
     expect(temporary.memoryDisabled).toBe(true)
+    expect(secondTemporary.memoryDisabled).toBe(true)
+    expect(normalAgain.memoryDisabled).toBe(false)
     const late = await page.request.post(memories + '/consider', {
       headers: { origin: app.address },
       data: {
@@ -200,7 +217,7 @@ test('模型断流后刷新保留未完成片段，手动重试不重复用户�
   }
 })
 
-test('对话页没有「新话题」按钮，第一轮上方写日期与时刻，同一段对话带上文，搜索可回到原消息', async ({ page }) => {
+test('侧栏提供「+ 新话题」按钮，第一轮上方写日期与时刻，同一段对话带上文，搜索可回到原消息', async ({ page }) => {
   const app = await chat(page, (res, n) => chunk(res, '回答' + n, true))
   try {
     await app.ask('老话题的松鼠')
@@ -212,7 +229,7 @@ test('对话页没有「新话题」按钮，第一轮上方写日期与时刻�
       '回答1',
       '请继续',
     ])
-    await expect(page.getByRole('button', { name: '新话题' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '+ 新话题', exact: true })).toBeVisible()
     await expect(page.locator('.topic-divider')).toHaveCount(1)
     await expect(page.locator('.topic-divider')).toHaveText(/^\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/)
     await page.getByLabel('搜索记录').fill('松鼠')
@@ -365,8 +382,41 @@ test('回答下方的操作是浅色小按钮：最新一轮一直显示，更�
     await expect.poll(() => opacity(older)).toBe(0)
     await older.hover()
     await expect.poll(() => opacity(older)).toBe(1)
-    await older.getByRole('button', { name: '引用此消息' }).click()
-    await expect(page.getByRole('combobox', { name: '引用对象' })).toBeVisible()
+    await older.getByRole('button', { name: '重新生成' }).click()
+    await expect(older.getByText('第3轮的回答')).toBeVisible()
+    await expect(page.getByText('第一个问题')).toHaveCount(1)
+  } finally {
+    await app.close()
+  }
+})
+
+test('已完成轮次支持重新生成与编辑提问重发，原地更新回答而不产生重复轮次', async ({ page }) => {
+  const app = await chat(page, (res, n) => chunk(res, `生成结果#${n}`, true))
+  try {
+    await app.ask('初始提问：解释事件循环')
+    const turn = page.getByRole('article').first()
+    await expect(turn.getByText('生成结果#1')).toBeVisible()
+
+    await turn.getByRole('button', { name: '重新生成' }).click()
+    await expect(turn.getByText('生成结果#2')).toBeVisible()
+    await expect(page.getByRole('article')).toHaveCount(1)
+    expect(app.calls[1]).toEqual([{ role: 'user', content: '初始提问：解释事件循环' }])
+
+    await turn.getByRole('button', { name: '编辑提问' }).click()
+    const editor = turn.getByLabel('编辑提问内容')
+    await expect(editor).toHaveValue('初始提问：解释事件循环')
+    await editor.fill('修改后提问：解释微任务队列')
+    await turn.getByRole('button', { name: '发送修改' }).click()
+
+    await expect(turn.getByText('修改后提问：解释微任务队列')).toBeVisible()
+    await expect(turn.getByText('生成结果#3')).toBeVisible()
+    await expect(page.getByRole('article')).toHaveCount(1)
+    expect(app.calls[2]).toEqual([{ role: 'user', content: '修改后提问：解释微任务队列' }])
+
+    await page.reload()
+    await expect(page.getByRole('article')).toHaveCount(1)
+    await expect(page.getByText('修改后提问：解释微任务队列')).toBeVisible()
+    await expect(page.getByText('生成结果#3')).toBeVisible()
   } finally {
     await app.close()
   }
@@ -438,6 +488,99 @@ test('搜索对话：最新的排在前面并显示时间，点开后滚到匹�
         }),
       )
       .toEqual({ text: '松鼠', visible: true })
+  } finally {
+    await app.close()
+  }
+})
+
+test('左侧导航栏五入口切换、独立话题上下文隔离与长期记忆共享、重命名删除及 390px 零横向溢出', async ({
+  page,
+}) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', (err) => pageErrors.push(err.message))
+  await page.setViewportSize({ width: 1280, height: 900 })
+  const app = await chat(page, (res, n) => chunk(res, `回复#${n}`, true))
+  try {
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
+    await page.getByLabel('记忆内容').fill('偏好无糖热美式')
+    await page.getByRole('button', { name: '记住', exact: true }).click()
+    await expect(page.getByRole('region', { name: '记忆 偏好无糖热美式' })).toBeVisible()
+
+    await page.getByRole('button', { name: '委托与产物', exact: true }).click()
+    await expect(page.getByText('还没有委托。在主对话里说说想交给我的事。')).toBeVisible()
+
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(page.getByLabel('服务地址', { exact: true })).toBeVisible()
+
+    await page.getByRole('button', { name: '折叠侧边栏' }).click()
+    await expect(page.locator('.workspace-shell.sidebar-collapsed')).toBeVisible()
+    await page.getByRole('button', { name: '展开侧边栏' }).click()
+    await expect(page.locator('.workspace-shell.sidebar-collapsed')).toHaveCount(0)
+
+    await page.getByRole('button', { name: '全局搜索历史' }).click()
+    await expect(page.getByLabel('搜索记录')).toBeFocused()
+
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+    await app.ask('主对话第一条：周末去西湖散步')
+    await expect(page.getByText('回复#1')).toBeVisible()
+
+    await page.getByRole('button', { name: '+ 新话题', exact: true }).click()
+    await expect(page.locator('.topic-context-pill')).toContainText('新话题')
+    await expect(page.getByText('主对话第一条：周末去西湖散步')).toHaveCount(0)
+
+    await app.ask('支线话题：讨论 SQLite WAL 锁机制')
+    await expect(page.getByText('回复#2')).toBeVisible()
+    expect(JSON.stringify(app.rawCalls[1]?.[0])).toContain('偏好无糖热美式')
+    expect(app.calls[1]).toEqual([
+      { role: 'user', content: '支线话题：讨论 SQLite WAL 锁机制' },
+    ])
+
+    const threadList = page.getByRole('region', { name: '独立话题列表' })
+    await expect(threadList).toContainText('支线话题：讨论 SQLite WAL 锁机制')
+    await threadList
+      .getByRole('button', { name: /重命名话题 支线话题/ })
+      .click()
+    await threadList.getByLabel('重命名话题输入').fill('SQLite 并发专项')
+    await threadList.getByRole('button', { name: '保存' }).click()
+    await expect(threadList).toContainText('SQLite 并发专项')
+
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+    await expect(page.getByText('主对话第一条：周末去西湖散步')).toBeVisible()
+    await expect(page.getByText('支线话题：讨论 SQLite WAL 锁机制')).toHaveCount(0)
+    await app.ask('主对话第二条：顺便带杯咖啡')
+    await expect(page.getByText('回复#3')).toBeVisible()
+    expect(app.calls[2]?.map((m) => m.content)).toEqual([
+      expect.stringMatching(/主对话第一条：周末去西湖散步$/),
+      '回复#1',
+      '主对话第二条：顺便带杯咖啡',
+    ])
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    const assertZeroOverflow = async () => {
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      )
+      expect(overflow).toBeLessThanOrEqual(0)
+    }
+    await assertZeroOverflow()
+    await page.getByRole('button', { name: '展开独立话题列表' }).click()
+    await expect(threadList).toBeVisible()
+    await assertZeroOverflow()
+    await threadList.getByRole('button', { name: 'SQLite 并发专项', exact: true }).click()
+    await expect(page.getByText('支线话题：讨论 SQLite WAL 锁机制')).toBeVisible()
+    await assertZeroOverflow()
+
+    for (const navName of ['委托与产物', '资料与记忆', '设置', '主对话'] as const) {
+      await page.getByRole('button', { name: navName, exact: true }).click()
+      await assertZeroOverflow()
+    }
+
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await threadList
+      .getByRole('button', { name: '删除话题 SQLite 并发专项' })
+      .click()
+    await expect(threadList).toHaveCount(0)
+    expect(pageErrors).toEqual([])
   } finally {
     await app.close()
   }

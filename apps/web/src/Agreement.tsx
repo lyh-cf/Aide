@@ -1,9 +1,7 @@
 import './delegation-ux.css'
-import { Access } from './Resources.js'
-import { defaultSchedule, ScheduleFields, SchedulePanel } from './Schedule.js'
-import { ObservationPanel } from './Observations.js'
-import { JobPanel } from './JobPanel.js'
-import { TrackingPanel } from './TrackingPanel.js'
+import { ARTIFACT_KIND_LABELS, openArtifactDrawer, useArtifacts } from './ArtifactDrawer.js'
+import { formatFileSize } from './AttachedImage.js'
+import { SchedulePanel } from './Schedule.js'
 import React, { useState } from 'react'
 import { Delegation, Delegations, DeletionImpact, describeCadence } from '@aide/contracts'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -11,33 +9,7 @@ import { formatTime } from './time.js'
 import { flash } from './locate.js'
 
 const base = '/api/private/delegations'
-type AgreementTerms = (typeof Delegation._output)['terms']
 const maxClause = 16000
-const maxSource = 512
-const maxBudget = 1000000
-
-function termsIssue(terms: AgreementTerms, confirm: boolean) {
-  for (const [key, label] of [
-    ['goal', '研究目标'],
-    ['deliverable', '交付物'],
-    ['acceptance', '验收条件'],
-    ['stop', '终止条件'],
-  ] as const) {
-    const value = terms[key].trim()
-    if (!value) return `请填写${label}`
-    if (value.length > maxClause) return `${label}不能超过 ${maxClause} 个字符`
-  }
-  if (terms.source.trim().length > maxSource)
-    return `项目与版本不能超过 ${maxSource} 个字符`
-  if (
-    !Number.isInteger(terms.budget) ||
-    terms.budget < 0 ||
-    terms.budget > maxBudget
-  )
-    return `费用上限需为 0–${maxBudget} 的整数美元`
-  if (confirm && !terms.source.trim()) return '请填写项目与版本'
-  return ''
-}
 
 const progressStreams = new WeakMap<
   ReturnType<typeof useQueryClient>,
@@ -61,11 +33,12 @@ export function useDelegations(enabled = true) {
         last = version
         for (const key of [
           'delegations',
-          'resources',
-          'research',
-          'observations',
-          'jobs',
-          'tracking',
+          'artifacts',
+          'browser-sites',
+          'channels',
+          'notifications',
+          'chat',
+          'chat-topics',
         ]) {
           const filter = { queryKey: [key] }
           void client
@@ -95,15 +68,6 @@ export function useDelegations(enabled = true) {
   })
 }
 
-// onLocate：在「我的委托」里传入，卡片头部显示「查看原消息」；对话页里卡片就在原消息下方，不传
-export function Agreement({ item, onLocate }: { item: typeof Delegation._output; onLocate?: () => void }) {
-  return item.state === 'Draft' ? (
-    <DraftAgreement item={item} onLocate={onLocate} />
-  ) : (
-    <WorkAgreement item={item} onLocate={onLocate} />
-  )
-}
-
 function OriginButton({ onLocate }: { onLocate: () => void }) {
   return (
     <button type="button" className="quiet btn-sm origin-button" onClick={onLocate}>
@@ -112,7 +76,7 @@ function OriginButton({ onLocate }: { onLocate: () => void }) {
   )
 }
 
-function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; onLocate?: () => void }) {
+export function Agreement({ item, onLocate }: { item: typeof Delegation._output; onLocate?: () => void }) {
   const client = useQueryClient()
   const [error, setError] = useState('')
   const [impact, setImpact] = useState<typeof DeletionImpact._output>()
@@ -122,21 +86,82 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
   const [busy, setBusy] = useState(false)
   const [taskOpen, setTaskOpen] = useState(false)
   const [saved, setSaved] = useState('')
-  // 执行指令超过约 3 行时默认折叠，避免卡片被长指令撑满
   const longTask =
     item.terms.deliverable.length > 140 || item.terms.deliverable.split('\n').length > 3
 
   React.useEffect(() => setRevTerms(item.terms), [item.terms])
 
-  const background = item.schedule?.purpose === 'agent'
-  const live =
+  const background = item.schedule.purpose === 'agent'
+  const { data: allArtifacts = [] } = useArtifacts(background)
+  const producedArtifacts = React.useMemo(() => {
+    if (!background) return []
+    const matched = allArtifacts
+      .filter((art) => art.delegationId === item.id)
+      .map((art) => ({
+        id: art.id,
+        kind: art.kind,
+        title: art.title,
+        version: art.currentVersion,
+      }))
+    if (matched.length > 0) return matched
+    if (item.latestArtifact) {
+      return [
+        {
+          id: item.latestArtifact.id,
+          kind: item.latestArtifact.kind,
+          title: item.latestArtifact.title,
+          version: item.latestArtifact.version,
+        },
+      ]
+    }
+    return []
+  }, [allArtifacts, background, item.id, item.latestArtifact])
+
+  const checkHealth = React.useMemo(() => {
+    if (!background || !item.lastCheckAt || !item.lastCheckOutcome) return null
+    const when = formatTime(item.lastCheckAt, item.schedule.timezone)
+    if (item.lastCheckOutcome === 'no_change') {
+      const silentSuffix =
+        item.silentChecksCount > 0
+          ? `（已静默检查 ${item.silentChecksCount} 次）`
+          : ''
+      return {
+        tone: 'badge-muted',
+        text: `最近巡检 ${when} · 检查正常，暂无新变化${silentSuffix}`,
+      }
+    }
+    if (item.lastCheckOutcome === 'delivered') {
+      return {
+        tone: 'badge-ok',
+        text: `最近交付 ${when}`,
+      }
+    }
+    if (item.lastCheckOutcome === 'cap_paused') {
+      return {
+        tone: 'badge-warn',
+        text: `最近巡检 ${when} · 今日后台调用已达安全上限，已自动暂停`,
+      }
+    }
+    return {
+      tone: 'badge-warn',
+      text: `最近巡检 ${when} · 执行失败，请检查模型或网络后重试`,
+    }
+  }, [
+    background,
+    item.lastCheckAt,
+    item.lastCheckOutcome,
+    item.schedule.timezone,
+    item.silentChecksCount,
+  ])
+
+  const liveRun =
     !!item.runState &&
     ['queued', 'running', 'waiting_for_input', 'retry_scheduled'].includes(
       item.runState,
     )
   const hasFuture =
-    live ||
-    (item.schedule?.status === 'active' && item.schedule.nextRun !== null)
+    liveRun ||
+    (item.schedule.status === 'active' && item.schedule.nextRun !== null)
   const status =
     item.control === 'pause'
       ? '正在暂停'
@@ -151,12 +176,12 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
               : item.state === 'Completed'
                 ? '已完成'
                 : item.state === 'Cancelled'
-                ? '已取消'
-                : ended(item)
-                ? '已结束'
-                : item.futureStopped
-                  ? '约定已生效 · 仅未来已停止'
-                  : '约定已生效'
+                  ? '已取消'
+                  : ended(item)
+                    ? '已结束'
+                    : item.futureStopped
+                      ? '约定已生效 · 仅未来已停止'
+                      : '约定已生效'
 
   const statusTone =
     item.state === 'Cancelled' || item.state === 'Completed' || ended(item)
@@ -166,9 +191,40 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
         : 'badge-ok'
 
   async function refresh() {
-    await client.invalidateQueries({ queryKey: ['delegations'] })
-    await client.invalidateQueries({ queryKey: ['research'] })
-    await client.invalidateQueries({ queryKey: ['resources'] })
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ['delegations'] }),
+      client.invalidateQueries({ queryKey: ['artifacts'] }),
+      client.invalidateQueries({ queryKey: ['notifications'] }),
+      client.invalidateQueries({ queryKey: ['chat'] }),
+    ])
+  }
+
+  async function runNow() {
+    if (busy || liveRun) return
+    setBusy(true)
+    setError('')
+    setSaved('')
+    try {
+      const response = await fetch(base + '/' + item.id + '/run-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }).catch(() => null)
+      if (!response?.ok) {
+        setError(
+          response?.status === 422
+            ? '请先在设置中配置并验证模型'
+            : response?.status === 409
+              ? '当前正在执行中，请稍候'
+              : '立即执行失败，请刷新后重试',
+        )
+      } else {
+        setSaved('已触发立即执行')
+      }
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function act(action: 'pause' | 'resume' | 'cancel' | 'stop_future') {
@@ -206,7 +262,7 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirm: true }),
       }).catch(() => null)
-      if (!response?.ok) return setError('删除失败，请先停止当前 Run 后重试')
+      if (!response?.ok) return setError('删除失败，请先停止当前执行后重试')
       dialog.current?.close()
       setImpact(undefined)
       await refresh()
@@ -215,30 +271,14 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
     }
   }
 
-  async function proposeRevision(e: React.FormEvent) {
+  async function reviseTask(e: React.FormEvent) {
     e.preventDefault()
     if (busy) return
-    if (background) return reviseTask()
-    const issue = termsIssue(revTerms, true)
-    if (issue) return setError(issue)
-    setBusy(true)
-    try {
-      const response = await fetch(base + '/' + item.id + '/revisions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(revTerms),
-      }).catch(() => null)
-      setError(response?.ok ? '' : '保存修订失败，请检查当前状态')
-      if (response?.ok) setEditing(false)
-      await refresh()
-    } finally {
-      setBusy(false)
+    const fields = {
+      goal: revTerms.goal.trim(),
+      deliverable: revTerms.deliverable.trim(),
+      acceptance: revTerms.acceptance.trim(),
     }
-  }
-
-  /** 后台委托只改名称、每次要做的事与完成标准，保存后立即生效。 */
-  async function reviseTask() {
-    const fields = { goal: revTerms.goal.trim(), deliverable: revTerms.deliverable.trim(), acceptance: revTerms.acceptance.trim() }
     if (!fields.goal) return setError('请填写名称')
     if (!fields.deliverable) return setError('请填写每次要做的事')
     if (!fields.acceptance) return setError('请填写完成标准')
@@ -260,44 +300,6 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
     }
   }
 
-  async function confirmRevision(revisionId: string) {
-    if (busy) return
-    setBusy(true)
-    try {
-      const response = await fetch(
-        base + '/' + item.id + '/revisions/' + revisionId + '/confirm',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ confirm: true }),
-        },
-      ).catch(() => null)
-      setError(response?.ok ? '' : '确认修订失败')
-      await refresh()
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function discardRevision(revisionId: string) {
-    if (busy) return
-    setBusy(true)
-    try {
-      const response = await fetch(
-        base + '/' + item.id + '/revisions/' + revisionId + '/discard',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-        },
-      ).catch(() => null)
-      setError(response?.ok ? '' : '放弃修订失败')
-      await refresh()
-    } finally {
-      setBusy(false)
-    }
-  }
-
   return (
     <section className="agreement" id={'delegation-' + item.id} tabIndex={-1}>
       <div className="agreement-header">
@@ -307,69 +309,95 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
           {onLocate && <OriginButton onLocate={onLocate} />}
         </div>
         <div className="agreement-meta-chips">
-          {background ? (
-            <>
-              <span className="status-badge badge-muted">后台委托</span> · 约定 v{item.revision}
-            </>
-          ) : (
-            <>
-              {item.terms.source} · 约定 v{item.revision} · 上限 ${item.terms.budget}
-            </>
-          )}
+          <span className="status-badge badge-muted">
+            {background ? '后台委托' : item.schedule.purpose === 'research' ? '源码研究' : '来源观察'}
+          </span>{' '}
+          · 约定 v{item.revision}
         </div>
       </div>
 
       <h3>{item.terms.goal}</h3>
-      {background && item.schedule && (
-        <div className="muted-hint">
-          <strong aria-label="执行规律">{describeCadence(item.schedule)}</strong>
-          <p
-            aria-label="每次要做的事"
-            className={'delegation-task' + (longTask && !taskOpen ? ' clamped' : '')}
-          >
-            {item.terms.deliverable}
-          </p>
-          {longTask && (
-            <button
-              type="button"
-              className="btn-sm quiet"
-              aria-expanded={taskOpen}
-              onClick={() => setTaskOpen(!taskOpen)}
-            >
-              {taskOpen ? '收起' : '展开全部'}
-            </button>
-          )}
-        </div>
-      )}
-      {background && item.latestTurn && (
-        <div className="controls">
+      <div className="muted-hint">
+        <strong aria-label="执行规律">{describeCadence(item.schedule)}</strong>
+        <p
+          aria-label="每次要做的事"
+          className={'delegation-task' + (longTask && !taskOpen ? ' clamped' : '')}
+        >
+          {item.terms.deliverable}
+        </p>
+        {longTask && (
           <button
             type="button"
-            className="quiet btn-sm"
-            onClick={() =>
-              window.dispatchEvent(
-                new CustomEvent('aide:view', {
-                  detail: { view: '助手', origin: item.latestTurn },
-                }),
-              )
-            }
+            className="btn-sm quiet"
+            aria-expanded={taskOpen}
+            onClick={() => setTaskOpen(!taskOpen)}
           >
-            查看最近一次结果
+            {taskOpen ? '收起' : '展开全部'}
           </button>
+        )}
+      </div>
+      {background && checkHealth && (
+        <div className="delegation-health-row" aria-label="巡检健康状态">
+          <span className={'status-badge ' + checkHealth.tone}>
+            {checkHealth.text}
+          </span>
+        </div>
+      )}
+      {background && (item.latestTurn || producedArtifacts.length > 0) && (
+        <div className="controls delegation-deliverables-row">
+          {item.latestTurn && (
+            <button
+              type="button"
+              className="quiet btn-sm"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent('aide:view', {
+                    detail: { view: '主对话', origin: item.latestTurn },
+                  }),
+                )
+              }
+            >
+              查看最近一次结果
+            </button>
+          )}
+          {producedArtifacts.map((art) => (
+            <button
+              key={art.id}
+              type="button"
+              className="quiet btn-sm delegation-artifact-chip"
+              aria-label={`打开产物 ${art.title}`}
+              onClick={() => openArtifactDrawer(art.id)}
+            >
+              <span className="status-badge badge-ok">
+                {ARTIFACT_KIND_LABELS[art.kind]}
+              </span>
+              <span>{art.title}</span>
+              <small>v{art.version}</small>
+            </button>
+          ))}
         </div>
       )}
       {item.usage && (
         <small className="muted-hint" aria-label="执行用量">
-          已执行 {item.usage.runs} 次 · 模型调用 {item.usage.calls} 次 · 输入{' '}
-          {item.usage.inputTokens.toLocaleString()} tokens（缓存命中{' '}
-          {item.usage.cacheTokens.toLocaleString()}）· 输出{' '}
-          {item.usage.outputTokens.toLocaleString()} tokens
+          已执行 {item.usage.runs} 次
         </small>
       )}
 
       <div className="controls agreement-controls">
-        {(item.state === 'Active' || item.state === 'Paused') &&
-          !item.pending &&
+        {background &&
+          (item.state === 'Active' || item.state === 'Paused') &&
+          !ended(item) && (
+            <button
+              type="button"
+              className="btn-sm"
+              disabled={busy || liveRun}
+              onClick={() => void runNow()}
+            >
+              {liveRun ? '执行中…' : '立即执行'}
+            </button>
+          )}
+        {background &&
+          (item.state === 'Active' || item.state === 'Paused') &&
           !editing && (
             <button
               type="button"
@@ -379,10 +407,10 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
                 setEditing(true)
               }}
             >
-              {background ? '修改' : '提出修订'}
+              修改
             </button>
           )}
-        {item.state === 'Active' && (live || (item.schedule?.purpose === 'agent' && hasFuture)) && !item.control && (
+        {item.state === 'Active' && (liveRun || (background && hasFuture)) && !item.control && (
           <button
             type="button"
             className="quiet btn-sm"
@@ -448,15 +476,15 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
           <summary>查看约定</summary>
           <div className="terms-grid">
             <div>
-              <small>交付物</small>
+              <small>每次要做的事</small>
               <div>{item.terms.deliverable}</div>
             </div>
             <div>
-              <small>验收条件</small>
+              <small>完成标准</small>
               <div>{item.terms.acceptance}</div>
             </div>
             <div>
-              <small>终止条件</small>
+              <small>停止方式</small>
               <div>{item.terms.stop}</div>
             </div>
           </div>
@@ -467,14 +495,10 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
             {item.revisions.map((version) => (
               <li key={version.revision}>
                 <strong>
-                  v{version.revision} ·{' '}
-                  {formatTime(version.created)}
+                  v{version.revision} · {formatTime(version.created)}
                 </strong>
                 <div>{version.terms.goal}</div>
-                <small>
-                  {version.terms.source} · 上限 ${version.terms.budget} ·{' '}
-                  {version.terms.acceptance}
-                </small>
+                <small>{version.terms.acceptance}</small>
               </li>
             ))}
           </ul>
@@ -482,7 +506,7 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
       </div>
 
       {editing && background && (
-        <form className="revision-form compact-form" onSubmit={proposeRevision}>
+        <form className="revision-form compact-form" onSubmit={reviseTask}>
           <h3>修改这项委托</h3>
           <label>
             名称
@@ -512,7 +536,9 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
               onChange={(e) => setRevTerms({ ...revTerms, acceptance: e.target.value })}
             />
           </label>
-          <small className="muted-hint">保存后立即生效，从下次执行开始按新的要求。执行时间在下方“设置持续运行计划”里改。</small>
+          <small className="muted-hint">
+            保存后立即生效，从下次执行开始按新的要求。执行时间在下方“设置持续运行计划”里改。
+          </small>
           <div className="controls">
             <button type="submit" disabled={busy}>
               保存
@@ -531,166 +557,12 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
         </form>
       )}
 
-      {editing && !background && (
-        <form className="revision-form compact-form" onSubmit={proposeRevision}>
-          <h3>提出新版本</h3>
-          <label>
-            研究目标
-            <textarea
-              maxLength={maxClause}
-              className="bordered-textarea"
-              value={revTerms.goal}
-              onChange={(e) =>
-                setRevTerms({ ...revTerms, goal: e.target.value })
-              }
-            />
-          </label>
-          <div className="form-grid-2">
-            <label>
-              项目与版本
-              <input
-                maxLength={maxSource}
-                value={revTerms.source}
-                onChange={(e) =>
-                  setRevTerms({ ...revTerms, source: e.target.value })
-                }
-              />
-            </label>
-            <label>
-              费用上限（美元）
-              <input
-                type="number"
-                min="0"
-                max={maxBudget}
-                step="1"
-                value={revTerms.budget}
-                onChange={(e) =>
-                  setRevTerms({ ...revTerms, budget: Number(e.target.value) })
-                }
-              />
-            </label>
-          </div>
-          <label>
-            交付物
-            <input
-              maxLength={maxClause}
-              value={revTerms.deliverable}
-              onChange={(e) =>
-                setRevTerms({ ...revTerms, deliverable: e.target.value })
-              }
-            />
-          </label>
-          <div className="form-grid-2">
-            <label>
-              验收条件
-              <textarea
-                maxLength={maxClause}
-                className="bordered-textarea"
-                value={revTerms.acceptance}
-                onChange={(e) =>
-                  setRevTerms({ ...revTerms, acceptance: e.target.value })
-                }
-              />
-            </label>
-            <label>
-              终止条件
-              <textarea
-                maxLength={maxClause}
-                className="bordered-textarea"
-                value={revTerms.stop}
-                onChange={(e) =>
-                  setRevTerms({ ...revTerms, stop: e.target.value })
-                }
-              />
-            </label>
-          </div>
-          <div className="controls">
-            <button type="submit" disabled={busy}>
-              保存修订
-            </button>
-            <button
-              type="button"
-              className="quiet"
-              onClick={() => {
-                setEditing(false)
-                setRevTerms(item.terms)
-              }}
-            >
-              取消
-            </button>
-          </div>
-        </form>
-      )}
-
-      {item.pending && (
-        <section className="revision-pending" aria-label="待应用修订">
-          <h4>
-            {item.pending.confirmed
-              ? '已确认，等待安全边界应用'
-              : item.pending.requiresConfirmation
-                ? '待确认：扩大费用或权限'
-                : '待应用修订'}
-          </h4>
-          <small>
-            提交时间 {formatTime(item.pending.created)} · 基于 v
-            {item.pending.baseRevision}
-          </small>
-          <ul>
-            {item.pending.changes.map((change) => (
-              <li key={change}>{change}</li>
-            ))}
-          </ul>
-          <details>
-            <summary>查看修订原文</summary>
-            <div>{item.pending.terms.goal}</div>
-            <div>
-              {item.pending.terms.source} · 上限 ${item.pending.terms.budget}
-            </div>
-            <div>{item.pending.terms.deliverable}</div>
-            <div>{item.pending.terms.acceptance}</div>
-            <div>{item.pending.terms.stop}</div>
-          </details>
-          {!item.pending.confirmed && (
-            <div className="controls">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void confirmRevision(item.pending!.id)}
-              >
-                {item.pending.requiresConfirmation
-                  ? '确认扩大并应用'
-                  : '应用修订'}
-              </button>
-              <button
-                type="button"
-                className="quiet"
-                disabled={busy}
-                onClick={() => void discardRevision(item.pending!.id)}
-              >
-                放弃修订
-              </button>
-            </div>
-          )}
-        </section>
-      )}
-
-      {background ? (
+      {background && (
         <p className="muted-hint">
-          执行时可读取「设置 → 个人资料」中允许外部模型处理的资料，并可联网搜索和读取公开网页。
+          执行时可读取「资料与记忆」中允许外部模型处理的资料，并可联网搜索和读取公开网页。
         </p>
-      ) : (
-        <Access delegation={item.id} />
       )}
-      {item.schedule && (
-        <SchedulePanel delegation={item.id} schedule={item.schedule} />
-      )}
-      {!background && item.state !== 'Cancelled' && item.state !== 'Completed' && (
-        <>
-          <ObservationPanel delegation={item.id} />
-          <JobPanel delegation={item.id} />
-          <TrackingPanel delegation={item.id} />
-        </>
-      )}
+      <SchedulePanel delegation={item.id} schedule={item.schedule} />
 
       <dialog ref={dialog} aria-label="删除委托确认" className="confirm-dialog">
         {impact && (
@@ -730,241 +602,19 @@ function WorkAgreement({ item, onLocate }: { item: typeof Delegation._output; on
   )
 }
 
-function DraftAgreement({ item, onLocate }: { item: typeof Delegation._output; onLocate?: () => void }) {
-  const [terms, setTerms] = useState(item.terms)
-  const [plan, setPlan] = useState(() => defaultSchedule())
-  const client = useQueryClient()
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const issue = termsIssue(terms, true)
-  const draftIssue = termsIssue(terms, false)
-
-  if (item.state === 'Active')
-    return (
-      <section className="agreement" id={'delegation-' + item.id} tabIndex={-1}>
-        <small>当前状态</small> <strong>约定已生效</strong>
-        <h3>{item.terms.goal}</h3>
-        <div>
-          {item.terms.source} · 约定 v{item.revision} · 上限 $
-          {item.terms.budget}
-        </div>
-        <Access delegation={item.id} />
-        <details>
-          <summary>查看约定</summary>
-          <div>{item.terms.deliverable}</div>
-          <div>{item.terms.acceptance}</div>
-          <div>{item.terms.stop}</div>
-        </details>
-      </section>
-    )
-
-  return (
-    <form
-      id={'delegation-' + item.id}
-      className="agreement draft-card"
-      tabIndex={-1}
-      onChange={() => setError('')}
-      onSubmit={async (e) => {
-        e.preventDefault()
-        if (busy) return
-        if (issue) return setError(issue)
-        setBusy(true)
-        try {
-          const response = await fetch(base + '/' + item.id + '/confirm', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ terms, plan }),
-          }).catch(() => null)
-          if (!response?.ok) setError('确认失败，请检查约定并刷新状态')
-          else setError('')
-          await client.invalidateQueries({ queryKey: ['delegations'] })
-        } finally {
-          setBusy(false)
-        }
-      }}
-    >
-      <div className="card-header-row">
-        <h2>委托草稿</h2>
-        {onLocate && <OriginButton onLocate={onLocate} />}
-        {error ? (
-          <span
-            role="alert"
-            className={
-              error === '草稿已保存'
-                ? 'inline-feedback ok'
-                : 'inline-feedback error'
-            }
-          >
-            {error}
-          </span>
-        ) : issue ? (
-          <small role="status" className="status-badge badge-warn">
-            {issue}
-          </small>
-        ) : null}
-      </div>
-
-      <label>
-        研究目标
-        <textarea
-          maxLength={maxClause}
-          rows={3}
-          className="bordered-textarea"
-          value={terms.goal}
-          onChange={(e) => setTerms({ ...terms, goal: e.target.value })}
-        />
-      </label>
-
-      <div className="form-grid-2">
-        <label>
-          项目与版本
-          <input
-            maxLength={maxSource}
-            value={terms.source}
-            placeholder="例如：aide@v1.0"
-            onChange={(e) => setTerms({ ...terms, source: e.target.value })}
-          />
-        </label>
-        <label>
-          费用上限（美元）
-          <input
-            type="number"
-            min="0"
-            max={maxBudget}
-            step="1"
-            value={terms.budget}
-            onChange={(e) =>
-              setTerms({ ...terms, budget: Number(e.target.value) })
-            }
-          />
-          <span className="budget-quick-chips">
-            {[1, 2, 5, 10].map((usd) => (
-              <button
-                key={usd}
-                type="button"
-                className={
-                  terms.budget === usd
-                    ? 'preset-chip active'
-                    : 'quiet preset-chip'
-                }
-                onClick={() => setTerms({ ...terms, budget: usd })}
-              >
-                ${usd}
-              </button>
-            ))}
-          </span>
-        </label>
-      </div>
-
-      <span className="card-desc">
-        仅可只读检查指定的上传资料或服务主机目录。读取及模型处理需另行授权。不保证明早完成；0
-        表示不允许付费调用，价格无法核实时不启动模型。
-      </span>
-
-      <label>
-        交付物
-        <input
-          maxLength={maxClause}
-          value={terms.deliverable}
-          onChange={(e) => setTerms({ ...terms, deliverable: e.target.value })}
-        />
-      </label>
-
-      <div className="form-grid-2">
-        <label>
-          验收条件
-          <textarea
-            maxLength={maxClause}
-            rows={2}
-            className="bordered-textarea"
-            value={terms.acceptance}
-            onChange={(e) => setTerms({ ...terms, acceptance: e.target.value })}
-          />
-        </label>
-        <label>
-          终止条件
-          <textarea
-            maxLength={maxClause}
-            rows={2}
-            className="bordered-textarea"
-            value={terms.stop}
-            onChange={(e) => setTerms({ ...terms, stop: e.target.value })}
-          />
-        </label>
-      </div>
-
-      <details className="nested-disclosure">
-        <summary>持续运行计划</summary>
-        <ScheduleFields value={plan} onChange={setPlan} />
-      </details>
-
-      <div className="form-actions">
-        <button type="submit" disabled={!!issue || busy}>
-          确认委托
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busy}
-          onClick={async () => {
-            if (busy) return
-            if (draftIssue) return setError(draftIssue)
-            setBusy(true)
-            try {
-              const response = await fetch(base + '/' + item.id + '/save', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(terms),
-              }).catch(() => null)
-              setError(response?.ok ? '草稿已保存' : '保存失败，请检查约定')
-              await client.invalidateQueries({ queryKey: ['delegations'] })
-            } finally {
-              setBusy(false)
-            }
-          }}
-        >
-          保存草稿
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busy}
-          onClick={async () => {
-            if (busy) return
-            setBusy(true)
-            try {
-              const res = await command(item.id, 'discard')
-              if (!res?.ok) setError('放弃失败，请刷新后重试')
-              await client.invalidateQueries({ queryKey: ['delegations'] })
-            } finally {
-              setBusy(false)
-            }
-          }}
-        >
-          放弃草稿
-        </button>
-      </div>
-    </form>
-  )
-}
-
-/** 后台委托到了结束时间，计划已到期、不再执行。 */
 function ended(item: typeof Delegation._output) {
-  return item.state === 'Active' && item.schedule?.purpose === 'agent' && item.schedule.status === 'expired'
+  return item.state === 'Active' && item.schedule.purpose === 'agent' && item.schedule.status === 'expired'
 }
 
-/** 目录里委托名称下的一行：状态，研究委托接项目与版本；后台委托的来源是固定文字，不显示。 */
 function indexLine(item: typeof Delegation._output) {
-  const source = item.schedule?.purpose === 'agent' ? '' : item.terms.source
-  return workLabel(item) + (source ? ' · ' + source : '')
+  const cadence = describeCadence(item.schedule)
+  return workLabel(item) + (cadence ? ' · ' + cadence : '')
 }
 
 function workLabel(item: typeof Delegation._output) {
   if (item.control) return '处理操作中'
-  if (item.state === 'Draft') return '草稿'
   if (item.state === 'Cancelled') return '已取消'
   if (item.state === 'Completed') return '已完成'
-  if (item.pending) return '待确认修订'
   if (item.state === 'Paused') return '已暂停'
   if (ended(item)) return '已结束'
   switch (item.runState) {
@@ -1000,21 +650,20 @@ export function DelegationList({
 }) {
   const { data, isError, refetch } = useDelegations()
   const [search, setSearch] = useState('')
-  const [filter, setFilter] = useState<'all' | 'active' | 'draft' | 'inactive'>(
+  const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>(
     'all',
   )
 
   const items = data ?? []
   const filtered = items.filter((item) => {
     if (filter === 'active') return live(item)
-    if (filter === 'draft') return item.state === 'Draft'
     if (filter === 'inactive') return inactive(item)
     return true
   })
 
   const query = items.length > 1 ? search.trim().toLowerCase() : ''
   const matches = filtered.filter(({ terms }) =>
-    [terms.goal, terms.source].some((value) =>
+    [terms.goal, terms.deliverable, terms.source].some((value) =>
       value.toLowerCase().includes(query),
     ),
   )
@@ -1030,29 +679,21 @@ export function DelegationList({
       <p role="status">正在读取委托…</p>
     )
 
+  const filterOptions: ReadonlyArray<
+    readonly ['all' | 'active' | 'inactive', string]
+  > = [
+    ['all', `全部 (${items.length})`],
+    ['active', `执行与待处理 (${items.filter(live).length})`],
+    ['inactive', `已暂停、取消或完成 (${items.filter(inactive).length})`],
+  ]
+
   return (
     <section className={'delegations-page' + (showIndex ? ' with-index' : '')}>
       <div className="delegation-browser">
         {items.length > 0 && (
           <div className="delegations-toolbar">
             <div className="filter-pills" role="group" aria-label="委托筛选">
-              {(
-                [
-                  ['all', `全部 (${items.length})`],
-                  [
-                    'active',
-                    `执行与待处理 (${items.filter(live).length})`,
-                  ],
-                  [
-                    'draft',
-                    `草稿 (${items.filter((d) => d.state === 'Draft').length})`,
-                  ],
-                  [
-                    'inactive',
-                    `已暂停、取消或完成 (${items.filter(inactive).length})`,
-                  ],
-                ] as const
-              ).map(([key, label]) => (
+              {filterOptions.map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
@@ -1074,7 +715,7 @@ export function DelegationList({
             <input
               type="search"
               aria-label="搜索委托"
-              placeholder="搜索目标、项目或版本"
+              placeholder="搜索委托名称或内容"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -1109,7 +750,7 @@ export function DelegationList({
         {items.length === 0 && (
           <div className="empty-welcome">
             <div>
-              <strong>还没有委托。在助手里说说想交给我的事。</strong>
+              <strong>还没有委托。在主对话里说说想交给我的事。</strong>
               <span>
                 比如每天定时推送、到点提醒，或者需要查很多资料的调研，关掉网页也会继续做。
               </span>
@@ -1117,7 +758,7 @@ export function DelegationList({
             {onStartInChat && (
               <div className="form-actions">
                 <button type="button" onClick={onStartInChat}>
-                  去助手交代任务
+                  去主对话交代任务
                 </button>
               </div>
             )}
@@ -1139,15 +780,95 @@ export function DelegationList({
             <Agreement item={item} onLocate={() => locate(item.origin)} />
           </div>
         ))}
+
+        <ArtifactsLibrarySection locate={locate} />
       </div>
     </section>
   )
 }
 
-export function command(id: string, action: 'discard' | 'reference') {
-  return fetch(base + '/' + id + '/' + action, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: '{}',
-  }).catch(() => null)
+function ArtifactsLibrarySection({ locate }: { locate: (id: string) => void }) {
+  const { data: artifacts = [], isError, refetch } = useArtifacts()
+
+  return (
+    <section className="artifacts-library-section" aria-label="产物库">
+      <div className="card-header-row">
+        <div>
+          <h2>产物库</h2>
+          <span className="card-desc">
+            集中保存对话、后台委托与容器沙盒生成的正式文档、图表与数据成果。
+          </span>
+        </div>
+        {artifacts.length > 0 && (
+          <span className="status-badge badge-muted">{artifacts.length} 份产物</span>
+        )}
+      </div>
+
+      {isError && (
+        <div role="alert" className="inline-feedback error">
+          产物库读取失败{' '}
+          <button type="button" className="quiet btn-sm" onClick={() => void refetch()}>
+            重试
+          </button>
+        </div>
+      )}
+
+      {!isError && artifacts.length === 0 && (
+        <p className="muted-hint">
+          暂无正式产物。在对话或后台委托中生成的深度报告、出行攻略、沙盒图表与数据表格会自动沉淀到这里。
+        </p>
+      )}
+
+      {artifacts.length > 0 && (
+        <div className="artifacts-library-grid">
+          {artifacts.map((art) => (
+            <article key={art.id} className="artifact-library-card">
+              <div className="artifact-library-meta">
+                <div className="artifact-library-badges">
+                  <span className="status-badge badge-ok">
+                    {ARTIFACT_KIND_LABELS[art.kind]}
+                  </span>
+                  <span className="status-badge badge-muted">
+                    v{art.currentVersion}
+                    {art.currentVersion > 1 ? ' · 最新' : ''}
+                  </span>
+                  <small className="muted-hint">
+                    {formatFileSize(art.size)} · {formatTime(art.updatedAt)}
+                  </small>
+                </div>
+                <h3>{art.title}</h3>
+                {art.summary && <p className="artifact-library-summary">{art.summary}</p>}
+              </div>
+              <div className="controls">
+                <button
+                  type="button"
+                  className="btn-sm"
+                  aria-label={`预览 ${art.title}`}
+                  onClick={() => openArtifactDrawer(art.id)}
+                >
+                  预览
+                </button>
+                <a
+                  className="quiet btn-sm download-link-btn"
+                  href={`/api/private/artifacts/${art.id}/download`}
+                  download
+                >
+                  下载
+                </a>
+                {art.turnId && (
+                  <button
+                    type="button"
+                    className="quiet btn-sm"
+                    onClick={() => locate(art.turnId!)}
+                  >
+                    定位对话
+                  </button>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  )
 }

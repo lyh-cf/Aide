@@ -46,9 +46,68 @@ export function normalizeModelBase(raw: string): string | null {
     normalized = normalized
       .slice(0, -'/chat/completions'.length)
       .replace(/\/+$/, '')
+  } else if (normalized.endsWith('/embeddings')) {
+    normalized = normalized
+      .slice(0, -'/embeddings'.length)
+      .replace(/\/+$/, '')
   }
   return normalized
 }
+
+export function normalizeChannelApiBase(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 512) return null
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (url.username || url.password || url.hash || url.search) return null
+  const host = url.hostname.toLowerCase()
+  const bareHost = host.replace(/^\[|\]$/g, '')
+  if (
+    !bareHost ||
+    bareHost === '::' ||
+    bareHost === 'metadata.google.internal' ||
+    /^0(?:\.\d{1,3}){3}$/.test(bareHost) ||
+    /^169\.254(?:\.\d{1,3}){2}$/.test(bareHost) ||
+    /^::ffff:(?:a9fe:[0-9a-f]{1,4}|0+:0*)$/i.test(bareHost) ||
+    /^fe[89ab][0-9a-f]:/i.test(bareHost)
+  )
+    return null
+  const loopback =
+    host === '127.0.0.1' || host === 'localhost' || host === '[::1]'
+  if (url.protocol === 'http:' && !loopback) return null
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+  return url.toString().replace(/\/+$/, '')
+}
+
+export const EmbeddingConfig = z.object({
+  reuseMainProvider: z.boolean().default(false),
+  embeddingBase: z.string().trim().max(512).optional(),
+  embeddingModel: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._:@/-]{1,128}$/),
+  embeddingKey: z
+    .string()
+    .trim()
+    .max(1024)
+    .refine((v) => v === '' || /^[!-~]{1,1024}$/.test(v))
+    .optional(),
+})
+export type EmbeddingConfig = z.infer<typeof EmbeddingConfig>
+
+export const EmbeddingInfo = z.object({
+  mode: z.enum(['local', 'cloud']),
+  configured: z.boolean(),
+  reuseMainProvider: z.boolean(),
+  embeddingBase: z.string(),
+  embeddingModel: z.string().nullable(),
+  localAvailable: z.boolean(),
+})
+export type EmbeddingInfo = z.infer<typeof EmbeddingInfo>
 
 export const ModelConfig = z.object({
   base: z.string().trim().min(1).max(512).optional(),
@@ -90,34 +149,6 @@ export const HistoryReference = z.object({
   id: z.string().min(1).max(200),
   version: z.string().min(1).max(200).nullable().optional(),
 })
-const historyRequestFields = {
-  reference: HistoryReference.optional(),
-  temporal: z.enum(['then', 'now', 'compare']).default('now'),
-  auto: z.boolean().optional(),
-}
-export const HistoryQuery = z
-  .object(historyRequestFields)
-  .superRefine((value, context) => {
-    if (!value.reference && !value.auto)
-      context.addIssue({
-        code: 'custom',
-        path: ['reference'],
-        message: '历史提问需要引用对象或显式启用自动查找',
-      })
-  })
-export const HistoryAsk = z
-  .object({
-    question: z.string().trim().min(1).max(8000),
-    ...historyRequestFields,
-  })
-  .superRefine((value, context) => {
-    if (!value.reference && !value.auto)
-      context.addIssue({
-        code: 'custom',
-        path: ['reference'],
-        message: '历史提问需要引用对象或显式启用自动查找',
-      })
-  })
 export const HistoryEvidence = z.object({
   id: z.string(),
   kind: z.enum([
@@ -150,40 +181,297 @@ export const HistoryResult = z.object({
   evidence: z.array(HistoryEvidence),
   choices: z.array(HistoryChoice),
 })
-export const HistoryReferenceItem = z.object({
-  key: z.string(),
-  reference: HistoryReference,
-  label: z.string(),
-  detail: z.string(),
-  at: z.number().int(),
+export const MAX_ATTACHMENT_BYTES = 256 * 1024 * 1024
+
+export const AttachmentType = z.enum([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/mp4',
+  'audio/webm',
+  'audio/ogg',
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'text/csv',
+  'text/tab-separated-values',
+  'application/json',
+  'application/x-ndjson',
+  'text/plain',
+  'text/markdown',
+  'application/xml',
+  'text/xml',
+  'application/yaml',
+  'text/yaml',
+  'application/zip',
+  'text/x-python',
+  'text/javascript',
+  'application/javascript',
+  'text/typescript',
+  'application/sql',
+  'text/x-sql',
+  'text/html',
+])
+export type AttachmentMime = z.infer<typeof AttachmentType>
+
+const EXTENSION_MIMES: Record<string, AttachmentMime> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  qt: 'video/quicktime',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/ogg',
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
+  json: 'application/json',
+  jsonl: 'application/x-ndjson',
+  ndjson: 'application/x-ndjson',
+  txt: 'text/plain',
+  log: 'text/plain',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  xml: 'application/xml',
+  yaml: 'application/yaml',
+  yml: 'application/yaml',
+  zip: 'application/zip',
+  py: 'text/x-python',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  cjs: 'text/javascript',
+  ts: 'text/typescript',
+  tsx: 'text/typescript',
+  mts: 'text/typescript',
+  sql: 'application/sql',
+  html: 'text/html',
+  htm: 'text/html',
+}
+
+const MIME_ALIASES: Record<string, AttachmentMime> = {
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/x-m4a': 'audio/mp4',
+  'audio/aac': 'audio/mp4',
+  'application/x-zip-compressed': 'application/zip',
+  'application/x-yaml': 'application/yaml',
+  'text/x-yaml': 'application/yaml',
+  'text/x-script.python': 'text/x-python',
+  'application/x-python-code': 'text/x-python',
+  'application/typescript': 'text/typescript',
+  'text/sql': 'application/sql',
+  'text/x-markdown': 'text/markdown',
+  'application/ndjson': 'application/x-ndjson',
+}
+
+export function inferAttachmentType(name: string, rawMime?: string | null): AttachmentMime | null {
+  const extMatch = /\.([a-zA-Z0-9]{1,12})$/.exec(name.trim())
+  const ext = extMatch ? extMatch[1]!.toLowerCase() : ''
+  const byExt = ext ? EXTENSION_MIMES[ext] ?? null : null
+  const baseMime = (rawMime ?? '').split(';')[0]!.trim().toLowerCase()
+  if (!baseMime || baseMime === 'application/octet-stream') return byExt
+  if (baseMime === 'text/plain' && byExt && byExt !== 'text/plain') return byExt
+  if (baseMime === 'video/mp2t' && ext === 'ts') return 'text/typescript'
+  if (baseMime === 'application/vnd.ms-excel' && ext === 'csv') return 'text/csv'
+  const aliased = MIME_ALIASES[baseMime] ?? baseMime
+  const parsed = AttachmentType.safeParse(aliased)
+  if (parsed.success) return parsed.data
+  return null
+}
+
+export function safeSandboxFileName(name: string, used?: Set<string>): string {
+  const cleaned = name
+    .replace(/[/\\\x00-\x1f\x7f]+/g, '_')
+    .replace(/^\.+/, '')
+    .replace(/[^a-zA-Z0-9\u4e00-\u9fff._-]+/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 120) || 'input'
+  if (!used) return cleaned
+  if (!used.has(cleaned)) {
+    used.add(cleaned)
+    return cleaned
+  }
+  const dot = cleaned.lastIndexOf('.')
+  const stem = dot > 0 ? cleaned.slice(0, dot) : cleaned
+  const suffix = dot > 0 ? cleaned.slice(dot) : ''
+  for (let n = 2; ; n++) {
+    const candidate = `${stem.slice(0, 108)}_${n}${suffix}`
+    if (!used.has(candidate)) {
+      used.add(candidate)
+      return candidate
+    }
+  }
+}
+
+export const MediaRef = z.object({
+  id: z.uuid(),
+  name: z.string().min(1).max(255).regex(/^[^/\\\x00-\x1f\x7f]+$/),
+  mime: AttachmentType,
+  size: z.number().int().positive().max(MAX_ATTACHMENT_BYTES),
+  sha256: z.string().length(64).optional(),
+})
+export type MediaRef = z.infer<typeof MediaRef>
+
+export const SandboxStatus = z.object({
   available: z.boolean(),
+  runtime: z.enum(['orbstack', 'docker', 'unavailable']),
+  version: z.string().nullable(),
+  image: z.string(),
+  imageReady: z.boolean(),
+  activeContainers: z.number().int().nonnegative(),
+  proxyRunning: z.boolean(),
+  message: z.string(),
 })
-export const HistoryReferences = HistoryReferenceItem.array()
-export const HistoryDecisionInput = z.object({
-  subjectKind: z.enum(['message', 'delegation', 'material', 'report']),
-  subjectId: z.string().min(1).max(200),
-  decision: z.enum(['accepted', 'rejected']),
-  note: z.string().trim().max(500).default(''),
+export type SandboxStatus = z.infer<typeof SandboxStatus>
+
+export const ArtifactKind = z.enum(['markdown', 'image', 'data', 'file'])
+export type ArtifactKind = z.infer<typeof ArtifactKind>
+
+export const ArtifactRef = z.object({
+  id: z.uuid(),
+  version: z.number().int().positive(),
+  kind: ArtifactKind,
+  title: z.string().min(1).max(200),
+  mimeType: z.string().min(1).max(160),
+  size: z.number().int().nonnegative(),
+  summary: z.string().max(1000).default(''),
+  attachmentId: z.uuid().nullable().default(null),
 })
-export const HistoryRebuild = z.object({
-  at: z.number().int(),
-  strategy: z.literal('structured-keyword'),
-  indexed: z.literal(0),
-  note: z.string(),
+export type ArtifactRef = z.infer<typeof ArtifactRef>
+
+export const ArtifactVersion = z.object({
+  id: z.uuid(),
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  mimeType: z.string().min(1).max(160),
+  content: z.string().nullable(),
+  attachmentId: z.uuid().nullable(),
+  size: z.number().int().nonnegative(),
+  digest: z.string().length(64),
+  summary: z.string().max(1000),
+  turnId: z.string().nullable(),
+  delegationId: z.string().nullable(),
+  createdAt: z.number().int(),
 })
+export type ArtifactVersion = z.infer<typeof ArtifactVersion>
+
+export const ArtifactVersionMeta = ArtifactVersion.omit({ content: true })
+export type ArtifactVersionMeta = z.infer<typeof ArtifactVersionMeta>
+
+export const ArtifactFollowupItem = z.object({
+  id: z.uuid(),
+  artifactId: z.uuid(),
+  version: z.number().int().positive(),
+  selection: z.string(),
+  question: z.string(),
+  answer: z.string(),
+  createdAt: z.number().int(),
+})
+export type ArtifactFollowupItem = z.infer<typeof ArtifactFollowupItem>
+
+export const ArtifactSummary = z.object({
+  id: z.uuid(),
+  kind: ArtifactKind,
+  title: z.string().min(1).max(200),
+  currentVersion: z.number().int().positive(),
+  mimeType: z.string().min(1).max(160),
+  size: z.number().int().nonnegative(),
+  summary: z.string().max(1000),
+  attachmentId: z.uuid().nullable(),
+  turnId: z.string().nullable(),
+  delegationId: z.string().nullable(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+  versions: z.array(ArtifactVersionMeta).min(1),
+})
+export type ArtifactSummary = z.infer<typeof ArtifactSummary>
+
+export const Artifacts = z.array(ArtifactSummary)
+
+export const Artifact = z.object({
+  id: z.uuid(),
+  kind: ArtifactKind,
+  title: z.string().min(1).max(200),
+  currentVersion: z.number().int().positive(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+  turnId: z.string().nullable(),
+  delegationId: z.string().nullable(),
+  versions: z.array(ArtifactVersion).min(1),
+  followups: z.array(ArtifactFollowupItem).default([]),
+})
+export type Artifact = z.infer<typeof Artifact>
+
+export const ArtifactAskInput = z.object({
+  version: z.number().int().positive().optional(),
+  selection: z.string().trim().max(8000).optional(),
+  question: z.string().trim().min(1).max(8000),
+})
+export type ArtifactAskInput = z.infer<typeof ArtifactAskInput>
+
+export const ArtifactReviseInput = z.object({
+  version: z.number().int().positive().optional(),
+  selection: z.string().trim().max(8000).optional(),
+  instruction: z.string().trim().min(1).max(8000),
+})
+export type ArtifactReviseInput = z.infer<typeof ArtifactReviseInput>
+
+export const ArtifactReviseResult = z.object({
+  artifact: Artifact,
+  version: ArtifactVersion,
+})
+export type ArtifactReviseResult = z.infer<typeof ArtifactReviseResult>
+
 export const ChatImage = z.object({
   id: z.uuid(),
-  mode: z.enum(['text', 'vision']),
-  model: ModelConfig.shape.model,
-  base: z.string().min(1).max(2048),
+  mode: z.enum(['text', 'vision']).default('vision'),
+  model: ModelConfig.shape.model.optional(),
+  base: z.string().min(1).max(2048).optional(),
 })
 export const ImageText = z.object({ text: z.string().min(1).max(12000), truncated: z.boolean() })
+export const MAIN_TOPIC_ID = 1
+export const ChatTopic = z.object({
+  id: z.number().int().positive(),
+  kind: z.enum(['main', 'thread']),
+  title: z.string(),
+  created: z.number().int(),
+  updated: z.number().int(),
+  turns: z.number().int().nonnegative(),
+})
+export const ChatTopics = z.array(ChatTopic)
+export const CreateTopicInput = z.object({
+  title: z.string().trim().max(80).optional(),
+})
+export const RenameTopicInput = z.object({
+  title: z.string().trim().min(1).max(80),
+})
 export const Ask = z.object({
   id: z.uuid(),
+  topic: z.number().int().positive().optional(),
   image: ChatImage.optional(),
+  files: z.array(MediaRef).max(16).optional(),
   question: z.string().trim().min(1).max(16000),
   memoryDisabled: z.boolean().optional(),
-  history: HistoryQuery.optional(),
+})
+export const EditTurn = z.object({
+  question: Ask.shape.question,
 })
 export const FeedbackRating = z.enum(['useful', 'not_useful'])
 export const DeliveryFeedback = z.object({
@@ -200,8 +488,24 @@ export const ToolActivity = z.object({
   label: z.string(),
   status: z.enum(['running', 'done', 'error']),
 })
+export const TurnSourceChannel = z.enum(['web', 'feishu', 'telegram'])
+export type TurnSourceChannel = z.infer<typeof TurnSourceChannel>
+
 export const Turn = Ask.extend({
   kind: z.enum(['chat', 'proposal', 'clarify', 'task']),
+  sourceChannel: TurnSourceChannel.default('web'),
+  files: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
+      MediaRef.array(),
+    )
+    .default([]),
+  artifacts: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
+      ArtifactRef.array(),
+    )
+    .default([]),
   activity: z
     .preprocess(
       (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
@@ -249,11 +553,13 @@ export const Turn = Ask.extend({
 export const Timeline = z.array(Turn)
 export const timelinePageSize = 60
 export const TimelineQuery = z.object({
+  topic: z.coerce.number().int().positive().optional(),
   start: z.coerce.number().int().nonnegative().optional(),
   limit: z.coerce.number().int().min(1).max(timelinePageSize).optional(),
   around: z.uuid().optional(),
 }).refine((input) => input.start === undefined ? input.limit === undefined : input.around === undefined)
 export const TimelinePage = z.object({
+  topic: z.number().int().positive().default(MAIN_TOPIC_ID),
   total: z.number().int().nonnegative(),
   entries: z.array(z.object({ index: z.number().int().nonnegative(), topicStart: z.boolean(), turn: Turn })),
 })
@@ -263,7 +569,7 @@ export const TimelineSearch = z.object({
 })
 export const TimelineMatches = z.object({
   total: z.number().int().nonnegative(),
-  items: z.array(z.object({ id: z.uuid(), created: z.number().int(), question: z.string(), answer: z.string() })),
+  items: z.array(z.object({ id: z.uuid(), topic: z.number().int().positive().default(MAIN_TOPIC_ID), created: z.number().int(), question: z.string(), answer: z.string() })),
 })
 export const MemoryTurnTimes = z.array(z.object({ id: z.uuid(), created: z.number().int() }))
 export const SuggestionAction = z.object({
@@ -284,7 +590,7 @@ function validTimeZone(value: string) {
 export const SchedulePlan = z
   .object({
     purpose: z
-      .enum(['research', 'observe', 'jobs', 'track', 'agent'])
+      .enum(['research', 'observe', 'agent'])
       .default('research'),
     kind: z.enum(['once', 'at', 'calendar', 'fixed_interval', 'after_completion']),
     timezone: z.string().trim().min(1).max(80).default('Asia/Shanghai'),
@@ -348,6 +654,7 @@ export function shortDateTime(ms: number, timeZone: string) {
 /** 执行计划的中文描述，例如“每天 08:00”“每周一、三 09:30”“每隔 6 小时”；有结束时间时接“，到 12月26日 23:59 为止”。 */
 export function describeCadence(plan: {
   kind: 'once' | 'at' | 'calendar' | 'fixed_interval' | 'after_completion'
+  at?: number | null
   timeOfDay?: string | null
   weekdays?: number[] | null
   everyMs?: number | null
@@ -380,11 +687,75 @@ export const SearchConfig = z.object({
   key: z.string().trim().regex(/^[!-~]{8,256}$/),
 })
 export const SearchInfo = z.object({
-  provider: z.literal('tavily'),
+  provider: z.enum(['tavily', 'keyless']),
+  mode: z.enum(['tavily', 'keyless']).default('keyless'),
   configured: z.boolean(),
-  /** 本次服务启动以来最近一次搜索；失败时带原因 */
+  keylessReady: z.boolean().default(true),
   last: z.object({ at: z.number(), ok: z.boolean(), message: z.string().nullable() }).nullable(),
 })
+export type SearchInfo = z.infer<typeof SearchInfo>
+
+export const BrowserSiteStatus = z.enum([
+  'logged_in',
+  'needs_login',
+  'verification_required',
+])
+export type BrowserSiteStatus = z.infer<typeof BrowserSiteStatus>
+
+export const BrowserSite = z.object({
+  siteKey: z.string().min(1).max(120),
+  label: z.string().min(1).max(120),
+  domain: z.string().min(1).max(255),
+  url: z.string().url().max(2000),
+  preset: z.coerce.boolean().default(false),
+  status: BrowserSiteStatus,
+  pendingReminder: z.coerce.boolean().default(false),
+  pendingReason: z.string().nullable().default(null),
+  cookieCount: z.number().int().nonnegative().default(0),
+  lastCheckedAt: z.number().int().nullable().default(null),
+  updatedAt: z.number().int(),
+})
+export type BrowserSite = z.infer<typeof BrowserSite>
+export const BrowserSites = z.array(BrowserSite)
+
+export const BrowserOverview = z.object({
+  sites: BrowserSites,
+  activeTasks: z.number().int().nonnegative(),
+  queuedTasks: z.number().int().nonnegative(),
+  browserAwake: z.boolean(),
+  handoffActive: z.boolean(),
+  handoffSiteKey: z.string().nullable(),
+})
+export type BrowserOverview = z.infer<typeof BrowserOverview>
+
+export const BrowserAddSiteInput = z.object({
+  domainOrUrl: z.string().trim().min(1).max(2000),
+  label: z.string().trim().max(120).optional(),
+})
+export type BrowserAddSiteInput = z.infer<typeof BrowserAddSiteInput>
+
+export const BrowserHandoffInput = z
+  .object({
+    siteKey: z.string().trim().min(1).max(120).optional(),
+    url: z.string().trim().url().max(2000).optional(),
+    label: z.string().trim().max(120).optional(),
+  })
+  .refine((value) => Boolean(value.siteKey || value.url), '必须提供 siteKey 或 url')
+export type BrowserHandoffInput = z.infer<typeof BrowserHandoffInput>
+
+export const BrowserHandoffResult = z.object({
+  site: BrowserSite,
+  handoffActive: z.boolean(),
+  mode: z.enum(['headed', 'mock']),
+  message: z.string(),
+})
+export type BrowserHandoffResult = z.infer<typeof BrowserHandoffResult>
+
+export const BrowserVerifySiteInput = z.object({
+  siteKey: z.string().trim().min(1).max(120),
+  checkLive: z.boolean().optional(),
+})
+export type BrowserVerifySiteInput = z.infer<typeof BrowserVerifySiteInput>
 
 export function normalizeObservationUrl(
   kind: 'jobs' | 'releases',
@@ -521,60 +892,6 @@ export const NotificationOverview = z.object({
 })
 // 标为已读：带编号时只标这几条，不带时标全部
 export const MarkNotificationsRead = z.object({ ids: z.array(z.uuid()).min(1).max(100).optional() })
-export const JobProfileInput = z.object({
-  delegation: z.uuid(),
-  source: z.uuid(),
-  material: z.uuid(),
-  materialVersion: z.uuid().nullable().optional(),
-  cities: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
-  directions: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
-})
-export const JobMatch = z.object({
-  id: z.uuid(),
-  delegation: z.uuid(),
-  source: z.uuid(),
-  jobId: z.string(),
-  jobFingerprint: z.string().length(64),
-  materialVersion: z.string(),
-  matched: z.boolean(),
-  reasons: z.array(z.string()),
-  gaps: z.array(z.string()),
-  job: ObservationItem,
-  coverage: ObservationCoverage,
-  created: z.number().int(),
-})
-export const JobMatches = JobMatch.array()
-export const JobFeedbackInput = z.object({
-  delegation: z.uuid(),
-  jobId: z.string().min(1).max(200),
-  feedback: z.literal('rejected'),
-  note: z.string().trim().max(500).default(''),
-})
-export const ReportTrackInput = z.object({
-  delegation: z.uuid(),
-  reportDelegation: z.uuid(),
-  reportVersion: z.uuid(),
-  conclusion: z.string().trim().min(1).max(4000),
-  keywords: z.array(z.string().trim().min(1).max(120)).min(1).max(20),
-})
-export const ReportTrack = z.object({
-  id: z.uuid(),
-  delegation: z.uuid(),
-  reportDelegation: z.uuid(),
-  reportVersion: z.uuid(),
-  conclusion: z.string(),
-  keywords: z.array(z.string()),
-  created: z.number().int(),
-})
-export const ReportTrackCreated = z.object({
-  id: z.uuid(),
-  // daily：已安排每天 09:00 检查来源；kept：沿用委托已有的计划
-  schedule: z.enum(['daily', 'kept']),
-})
-export const TrackingContinueResult = z.object({
-  delegation: z.uuid(),
-  origin: z.uuid(),
-})
 const clause = z.string().trim().min(1).max(16000)
 export const Terms = z.object({
   goal: clause,
@@ -584,34 +901,32 @@ export const Terms = z.object({
   acceptance: clause,
   stop: clause,
 })
-// 后台委托在「我的委托」里能改的部分
+// 后台委托在「委托与产物」里能改的部分
 export const TaskTermsInput = z.object({ goal: clause, deliverable: clause, acceptance: clause })
 export const AgreementVersion = z.object({
   revision: z.number().int(),
   terms: Terms,
   created: z.number().int(),
 })
-export const PendingRevision = z.object({
-  id: z.uuid(),
-  baseRevision: z.number().int(),
-  terms: Terms,
-  created: z.number().int(),
-  requiresConfirmation: z.boolean(),
-  confirmed: z.boolean(),
-  changes: z.array(z.string()),
-})
+export const DelegationCheckOutcome = z.enum([
+  'delivered',
+  'no_change',
+  'failed',
+  'cap_paused',
+])
+export type DelegationCheckOutcome = z.infer<typeof DelegationCheckOutcome>
+
 export const Delegation = z.object({
   id: z.uuid(),
   origin: z.uuid(),
   revision: z.number().int(),
-  state: z.enum(['Draft', 'Active', 'Paused', 'Completed', 'Cancelled']),
+  state: z.enum(['Active', 'Paused', 'Completed', 'Cancelled']),
   terms: Terms,
   control: z.enum(['pause', 'resume', 'cancel', 'stop_future']).nullable(),
   runState: z.string().nullable(),
   futureStopped: z.boolean(),
-  schedule: ScheduleState.nullable(),
+  schedule: ScheduleState,
   revisions: z.array(AgreementVersion),
-  pending: PendingRevision.nullable(),
   usage: z
     .object({
       runs: z.number().int(),
@@ -622,10 +937,12 @@ export const Delegation = z.object({
     })
     .nullable()
     .default(null),
-  // 最近一次成功交付所在的对话轮次
   latestTurn: z.string().nullable().default(null),
+  lastCheckAt: z.number().int().nullable().default(null),
+  lastCheckOutcome: DelegationCheckOutcome.nullable().default(null),
+  silentChecksCount: z.number().int().nonnegative().default(0),
+  latestArtifact: ArtifactRef.nullable().default(null),
 })
-export const ConfirmRevision = z.object({ confirm: z.literal(true) })
 export const DelegationControl = z.object({
   action: z.enum(['pause', 'resume', 'cancel', 'stop_future']),
 })
@@ -705,11 +1022,10 @@ export const Resource = z.object({
   count: z.number(),
 })
 export const Resources = Resource.array()
-export const AttachmentType = z.enum(['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm'])
 export const AttachmentInput = z.object({
   name: z.string().min(1).max(255).regex(/^[^/\\\x00-\x1f\x7f]+$/),
   type: AttachmentType,
-  bytes: z.number().int().positive().max(128 * 1024 * 1024),
+  bytes: z.number().int().positive().max(MAX_ATTACHMENT_BYTES),
 })
 export const Attachment = AttachmentInput.extend({
   id: z.uuid(),
@@ -731,9 +1047,9 @@ export const VideoHeader = ImageHeader.extend({
 export const MaterialInput = z.object({
   name: z.string().trim().min(1).max(120),
   text: z.string().min(1).max(524288),
-  source: z.string().trim().min(1).max(200),
-  purpose: z.string().trim().min(1).max(200),
-  allowModel: z.boolean(),
+  source: z.string().trim().max(200).default(''),
+  purpose: z.string().trim().max(200).default(''),
+  allowModel: z.boolean().default(true),
 })
 // 只改变是否允许外部模型处理，正文、来源与用途沿用当前版本
 export const MaterialModelAccess = z.object({ allowModel: z.boolean() })
@@ -775,10 +1091,20 @@ export const MaterialReferenceResult = z.object({
   text: z.string(),
 })
 export const MemoryScope = z.enum(['exchange', 'delegation', 'global'])
+export const MemoryTier = z.enum(['core', 'episodic'])
+export type MemoryTier = z.infer<typeof MemoryTier>
+export const MemoryOrigin = z.enum(['owner', 'assistant_inferred', 'external_untrusted'])
+export type MemoryOrigin = z.infer<typeof MemoryOrigin>
+
 export const MemoryInput = z.object({
   text: z.string().trim().min(1).max(2000),
   quote: z.string().trim().min(1).max(4000),
   scope: MemoryScope.optional(),
+  tier: MemoryTier.optional(),
+  origin: MemoryOrigin.optional(),
+  topicKey: z.string().trim().min(1).max(120).optional(),
+  importance: z.number().int().min(1).max(10).optional(),
+  triggers: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
   delegation: z.uuid().optional(),
   exchange: z.string().optional(),
   source: z.enum(['user', 'click', 'other-resume', 'model']).default('user'),
@@ -794,6 +1120,17 @@ export const MemoryRecord = z.object({
   id: z.uuid(),
   scope: MemoryScope,
   scopeRef: z.string().nullable(),
+  tier: MemoryTier.default('core'),
+  origin: MemoryOrigin.default('owner'),
+  topicKey: z.string().nullable().default(null),
+  supersededBy: z.uuid().nullable().default(null),
+  importance: z.coerce.number().int().min(1).max(10).default(5),
+  triggers: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
+      z.array(z.string()),
+    )
+    .default([]),
   text: z.string(),
   quote: z.string(),
   source: z.string(),
@@ -817,7 +1154,23 @@ export const MemoryConsiderResult = z.object({
   memory: MemoryRecord.nullable(),
   reason: z.string().nullable(),
 })
-export const MemorySupersede = z.object({ text: z.string().trim().min(1).max(2000), quote: z.string().trim().min(1).max(4000) })
+export const MemorySupersede = z.object({
+  text: z.string().trim().min(1).max(2000),
+  quote: z.string().trim().min(1).max(4000),
+  topicKey: z.string().trim().min(1).max(120).optional(),
+  triggers: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
+})
+export const MemoryInlineUpdate = z.object({
+  text: z.string().trim().min(1).max(2000),
+  topicKey: z.string().trim().max(120).nullable().optional(),
+  importance: z.number().int().min(1).max(10).optional(),
+  validUntil: z.number().int().nullable().optional(),
+  triggers: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
+})
+export const MemoryPromoteInput = z.object({
+  topicKey: z.string().trim().min(1).max(120).optional(),
+  text: z.string().trim().min(1).max(2000).optional(),
+})
 export const MemoryScopeTarget = z
   .object({
     scope: MemoryScope,
@@ -955,11 +1308,10 @@ export const ResearchReport=z.object({
 })
 export const ReportFollowup = z.object({
   version: z.uuid(),
-  selection: z.string().trim().min(1).max(8000),
+  selection: z.string().trim().max(8000).default(''),
   question: z.string().trim().min(1).max(8000),
   action: z.enum(['ask', 'rework']),
-  target: z.enum(['original', 'new']).optional(),
-})
+}).strict()
 export const ReportFollowupResult = z.object({
   followup: z.uuid(),
   version: z.uuid(),
@@ -967,3 +1319,89 @@ export const ReportFollowupResult = z.object({
   question: z.string(),
   answer: z.string(),
 })
+
+export const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org'
+export const DEFAULT_FEISHU_API_BASE = 'https://open.feishu.cn'
+
+export const ChannelRuntimeState = z.enum([
+  'disabled',
+  'connecting',
+  'online',
+  'error',
+])
+export type ChannelRuntimeState = z.infer<typeof ChannelRuntimeState>
+
+export const TelegramChannelInput = z.object({
+  enabled: z.boolean().default(true),
+  botToken: z
+    .string()
+    .trim()
+    .max(512)
+    .refine((v) => v === '' || /^[!-~]{1,512}$/.test(v))
+    .optional(),
+  apiBase: z.string().trim().max(512).optional(),
+  allowedChatIds: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
+})
+export type TelegramChannelInput = z.infer<typeof TelegramChannelInput>
+
+export const FeishuChannelInput = z.object({
+  enabled: z.boolean().default(true),
+  appId: z
+    .string()
+    .trim()
+    .max(128)
+    .refine((v) => v === '' || /^[!-~]{1,128}$/.test(v))
+    .optional(),
+  appSecret: z
+    .string()
+    .trim()
+    .max(512)
+    .refine((v) => v === '' || /^[!-~]{1,512}$/.test(v))
+    .optional(),
+  apiBase: z.string().trim().max(512).optional(),
+  allowedOpenIds: z.array(z.string().trim().min(1).max(128)).max(32).optional(),
+})
+export type FeishuChannelInput = z.infer<typeof FeishuChannelInput>
+
+export const TelegramChannelStatus = z.object({
+  enabled: z.boolean(),
+  configured: z.boolean(),
+  apiBase: z.string(),
+  botUsername: z.string().nullable(),
+  allowedChatIds: z.array(z.string()),
+  autoPairPending: z.boolean(),
+  state: ChannelRuntimeState,
+  lastConnectedAt: z.number().int().nullable(),
+  lastMessageAt: z.number().int().nullable(),
+  lastError: z.string().nullable(),
+})
+export type TelegramChannelStatus = z.infer<typeof TelegramChannelStatus>
+
+export const FeishuChannelStatus = z.object({
+  enabled: z.boolean(),
+  configured: z.boolean(),
+  appId: z.string(),
+  apiBase: z.string(),
+  allowedOpenIds: z.array(z.string()),
+  autoPairPending: z.boolean(),
+  state: ChannelRuntimeState,
+  lastConnectedAt: z.number().int().nullable(),
+  lastMessageAt: z.number().int().nullable(),
+  lastError: z.string().nullable(),
+})
+export type FeishuChannelStatus = z.infer<typeof FeishuChannelStatus>
+
+export const ChannelsOverview = z.object({
+  telegram: TelegramChannelStatus,
+  feishu: FeishuChannelStatus,
+  pairingCode: z.string().regex(/^\d{6}$/),
+  queuedCount: z.number().int().nonnegative(),
+})
+export type ChannelsOverview = z.infer<typeof ChannelsOverview>
+
+export const ChannelTestResult = z.object({
+  ok: z.boolean(),
+  identity: z.string().nullable(),
+  message: z.string(),
+})
+export type ChannelTestResult = z.infer<typeof ChannelTestResult>

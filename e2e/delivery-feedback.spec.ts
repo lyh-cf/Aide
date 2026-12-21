@@ -62,7 +62,7 @@ async function boot(page: Page) {
     model,
     server,
     async ask(question: string) {
-      await page.getByRole('button', { name: '助手', exact: true }).click()
+      await page.getByRole('button', { name: '主对话', exact: true }).click()
       await page.getByLabel('输入消息').fill(question)
       await page.getByRole('button', { name: '发送', exact: true }).click()
     },

@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test'
 import { start, setup } from './fixture.js'
 import { scriptedServer } from './model-fixture.js'
 
-test('多轮检索显示命中内容，引用可见，对比提问由历史记录作答、不调用模型', async ({
+test('移动视口下多轮对话支持检索定位、原地重新生成与编辑提问重发', async ({
   page,
 }) => {
   const provider = await scriptedServer(() => undefined)
@@ -14,7 +14,7 @@ test('多轮检索显示命中内容，引用可见，对比提问由历史记�
     await page.getByLabel('API 密钥').fill('fixture')
     await page.getByText('验证并保存').click()
     await expect(page.getByText('已验证 · daily')).toBeVisible()
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const input = page.getByLabel('输入消息')
     const articles = page.getByRole('article')
     for (let i = 1; i <= 4; i++) {
@@ -23,7 +23,7 @@ test('多轮检索显示命中内容，引用可见，对比提问由历史记�
       await input.fill('第' + i + '天的安排')
       await input.press('Enter')
       await expect(
-        articles.nth(i - 1).getByRole('button', { name: '引用此消息' }),
+        articles.nth(i - 1).getByRole('button', { name: '重新生成' }),
       ).toBeVisible()
     }
     await page.getByLabel('搜索记录').fill('湖心亭')
@@ -31,18 +31,15 @@ test('多轮检索显示命中内容，引用可见，对比提问由历史记�
     await expect(hit).toContainText('湖心亭')
     await hit.click()
     await expect(articles.nth(1)).toBeFocused()
-    await articles.nth(1).getByRole('button', { name: '引用此消息' }).click()
-    await expect(input).toBeFocused()
-    const reference = page.getByRole('button', { name: /第2天的安排/ })
-    await expect(reference).toBeInViewport()
-    await reference.click()
-    await expect(page.getByRole('combobox', { name: '引用对象' })).toBeFocused()
-    await page.getByLabel('时间范围').selectOption('compare')
-    await expect(reference).toContainText('对比当时与现在')
-    await input.fill('下周如何安排')
-    await input.press('Enter')
-    await expect(articles.nth(4)).toContainText('当时（')
-    expect(provider.requests).toHaveLength(4)
+
+    provider.answer = '更新后的第2天西湖行程'
+    await articles.nth(1).getByRole('button', { name: '编辑提问' }).click()
+    const editor = articles.nth(1).getByLabel('编辑提问内容')
+    await expect(editor).toHaveValue('第2天的安排')
+    await editor.fill('第2天改去西湖边')
+    await articles.nth(1).getByRole('button', { name: '发送修改' }).click()
+    await expect(articles.nth(1)).toContainText('更新后的第2天西湖行程')
+    expect(provider.requests).toHaveLength(5)
   } finally {
     provider.close()
     await server.stop()

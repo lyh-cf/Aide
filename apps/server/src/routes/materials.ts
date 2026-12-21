@@ -11,7 +11,9 @@ export function materialRoutes(materials: MaterialService) {
   api.post('/', async (c) => {
     const body = MaterialInput.safeParse(await c.req.json().catch(() => null))
     if (!body.success) return c.body(null, 400)
-    return c.json({ id: materials.create(body.data) }, 201)
+    const id = materials.create(body.data)
+    const versionId = materials.list().find((item) => item.id === id)?.current?.id ?? null
+    return c.json({ id, versionId }, 201)
   })
   api.post('/:id/versions', async (c) => {
     const body = MaterialInput.safeParse(await c.req.json().catch(() => null))

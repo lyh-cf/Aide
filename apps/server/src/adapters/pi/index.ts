@@ -202,5 +202,15 @@ export async function investigate(task: ResearchTask) {
   ).finally(() => traced.close())
   return answer.trim()
 }
-export { converse, TOOL_RESULT_BUDGET, type ConverseTool, type ConverseTrace, type ModelResult } from './converse.js'
-export { describeModelFailure } from './failure.js'
+export {
+  converse,
+  TOOL_RESULT_BUDGET,
+  type ConverseHistoryMessage,
+  type ConverseImage,
+  type ConverseTool,
+  type ConverseToolResult,
+  type ConverseTrace,
+  type ConverseUsage,
+  type ModelResult,
+} from './converse.js'
+export { describeModelFailure, isVisionUnsupportedError } from './failure.js'

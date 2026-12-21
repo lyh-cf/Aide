@@ -14,12 +14,15 @@ import { compactContext } from '../apps/server/src/adapters/pi/context.js'
 test('结构化上下文卸载旧工具输出，保留配对和进度，并能重新找回早期 SDK 证据', async () => {
   const mock = await scriptedServer((results) => {
     const path = ['a.ts', 'b.ts', 'c.ts', 'd.ts'][results.length]
-    if (path) return { name: 'read_source', args: { path, line: 1 } }
-    if (results.length === 4)
-      return {
-        name: 'search_source',
-        args: { path: 'a.ts', query: 'EARLY_SDK_EVIDENCE' },
-      }
+    if (path) {
+      const args: Record<string, string | number> = { path, line: 1 }
+      return { name: 'read_source', args }
+    }
+    if (results.length === 4) {
+      const args: Record<string, string | number> = { path: 'a.ts', query: 'EARLY_SDK_EVIDENCE' }
+      return { name: 'search_source', args }
+    }
+    return undefined
   })
   mock.answer =
     '研究草稿：应用调用 SDK，SDK 负责执行；早期证据已重新找回。\n' +
@@ -33,7 +36,9 @@ test('结构化上下文卸载旧工具输出，保留配对和进度，并能�
   const db = openDatabase(home)
   const account = openAccount(home, db)
   const tasks = openDelegations(db)
-  tasks.propose({ id: randomUUID(), question: '请研究源码，区分 SDK 与应用' })
+  const origin = randomUUID()
+  db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究源码，区分 SDK 与应用', Date.now())
+  tasks.draft(origin, 'research', '请研究源码，区分 SDK 与应用', '')
   const draft = tasks.list()[0]!
   tasks.confirm(draft.id, { ...draft.terms, source: 'context@1', budget: 2 })
   await account.model.verify({ key: 'sample', model: 'test' }, () => true)

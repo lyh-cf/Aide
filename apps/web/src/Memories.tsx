@@ -1,12 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Delegations,
-  MemoryDeletionImpact,
   Memories as MemoriesSchema,
   MemoryTurnTimes,
 } from '@aide/contracts'
-import { formatDate, formatTime } from './time.js'
+import { formatTime } from './time.js'
 
 export const scopeLabel = (scope: 'exchange' | 'delegation' | 'global') =>
   scope === 'global' ? '长期' : scope === 'delegation' ? '委托' : '交流'
@@ -23,7 +22,32 @@ const statusLabel: Record<MemoryItem['status'], string> = {
   forgotten: '已遗忘',
 }
 
-// 设置页和对话页共用这一份记忆列表，任一处保存后刷新同一个查询
+const CORE_BUDGET_CHARS = 3000
+
+const TOPIC_KEY_LABELS: Record<string, string> = {
+  diet_coriander: '香菜忌口',
+  residence: '常住地',
+  commute: '日常通勤',
+  occupation: '职业身份',
+  sleep_schedule: '作息时间',
+  coffee_preference: '咖啡偏好',
+  weekend_leisure: '周末休闲',
+  hotel_room: '住宿房间',
+  train_seat: '乘车座位',
+  movie_seat: '观影座位',
+  tech_docs: '文档语言',
+  email_style: '邮件风格',
+}
+
+function formatTopicKeyLabel(topicKey: string | null): string | null {
+  if (!topicKey) return null
+  if (TOPIC_KEY_LABELS[topicKey]) return TOPIC_KEY_LABELS[topicKey]!
+  if (/[0-9a-f]{8}-[0-9a-f]{4}-|global|superseded|active/i.test(topicKey)) {
+    return null
+  }
+  return topicKey
+}
+
 export function useAllMemories() {
   const { data } = useQuery({
     queryKey: ['memories-all'],
@@ -40,7 +64,6 @@ export function useAllMemories() {
     if (item.expiresAt !== null && item.expiresAt > now) next = Math.min(next, item.expiresAt)
     if (item.status !== 'active') return item
     if (pastDeadline(item, now)) return { ...item, status: 'expired' as const }
-    if (item.reviewAt !== null && item.reviewAt > now) next = Math.min(next, item.reviewAt)
     return item
   })
   useEffect(() => {
@@ -75,27 +98,24 @@ export function Memories() {
 
   const [text, setText] = useState('')
   const [until, setUntil] = useState('')
-  // 留空表示长期记忆；选了委托则只用于那项委托
+  const [selectedTier, setSelectedTier] = useState<'core' | 'episodic'>('core')
   const [delegationId, setDelegationId] = useState('')
   const [note, setNote] = useState('')
-  // 底部提示：遗忘后可以当场撤销，恢复后告诉用户恢复了哪条；8 秒后收起
   const [toast, setToast] = useState<{ text: string; undo?: string } | null>(null)
   useEffect(() => {
     if (!toast) return
     const timer = setTimeout(() => setToast(null), 8000)
     return () => clearTimeout(timer)
   }, [toast])
-  const [editing, setEditing] = useState<string | null>(null)
-  const [impact, setImpact] = useState<
-    ReturnType<typeof MemoryDeletionImpact.parse> | undefined
-  >()
-  const dialog = useRef<HTMLDialogElement>(null)
+  const [editingMode, setEditingMode] = useState<{
+    id: string
+    kind: 'inline' | 'supersede'
+  } | null>(null)
 
   async function refresh() {
     await client.invalidateQueries({ queryKey: ['memories-all'] })
   }
 
-  // 遗忘与恢复只在底部提示里反馈，顶部那行上一次操作的结果清掉
   async function forget(item: MemoryItem) {
     setNote('')
     const response = await fetch('/api/private/memories/' + item.id + '/forget', {
@@ -103,7 +123,11 @@ export function Memories() {
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     }).catch(() => null)
-    setToast(response?.ok ? { text: `已遗忘「${item.text}」`, undo: pastDeadline(item) ? undefined : item.id } : { text: '遗忘失败，请刷新后重试' })
+    setToast(
+      response?.ok
+        ? { text: `已遗忘「${item.text}」`, undo: pastDeadline(item) ? undefined : item.id }
+        : { text: '遗忘失败，请刷新后重试' },
+    )
     await refresh()
   }
 
@@ -118,45 +142,54 @@ export function Memories() {
     await refresh()
   }
 
-  async function openDelete(
-    targetScope: 'exchange' | 'delegation' | 'global',
-    scopeRef: string | null,
-  ) {
+  async function promoteToCore(item: MemoryItem) {
     setNote('')
-    const query = new URLSearchParams({ scope: targetScope })
-    if (scopeRef) query.set('scopeRef', scopeRef)
-    const response = await fetch(
-      '/api/private/memories/delete-impact?' + query.toString(),
-    ).catch(() => null)
-    if (!response?.ok) return setNote('无法读取删除影响')
-    setImpact(MemoryDeletionImpact.parse(await response.json()))
-    dialog.current?.showModal()
-  }
-
-  async function confirmDelete() {
-    if (!impact) return
-    const response = await fetch('/api/private/memories/delete', {
+    const response = await fetch('/api/private/memories/' + item.id + '/promote', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        scope: impact.scope,
-        scopeRef: impact.scopeRef,
-        confirm: true,
-      }),
+      body: '{}',
     }).catch(() => null)
-    if (!response?.ok) return setNote('删除失败，请刷新后重试')
-    const count = impact.memories
-    const label = scopeLabel(impact.scope)
-    dialog.current?.close()
-    setImpact(undefined)
-    setNote(`已永久删除 ${count} 条${label}记忆`)
+    setToast({
+      text: response?.ok
+        ? `已提升为核心画像「${item.text}」`
+        : '提升失败，请刷新后重试',
+    })
+    await refresh()
+  }
+
+  async function removeOne(item: MemoryItem) {
+    setNote('')
+    const response = await fetch('/api/private/memories/' + item.id + '/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).catch(() => null)
+    setToast({
+      text: response?.ok ? `已删除「${item.text}」` : '删除失败，请刷新后重试',
+    })
     await refresh()
   }
 
   const active = memories.filter((item) => item.status === 'active')
+  const coreActive = active.filter((item) => item.tier === 'core')
+  const episodicActive = active.filter((item) => item.tier === 'episodic')
+  const coreCharsUsed = coreActive.reduce((sum, item) => sum + item.text.length, 0)
   const history = memories.filter((item) => item.status !== 'active')
   const expired = history.filter((item) => item.status === 'expired').length
   const undo = toast?.undo ? memories.find((item) => item.id === toast.undo) : undefined
+
+  function provenanceBadge(item: MemoryItem) {
+    if (item.origin === 'external_untrusted') {
+      return <span className="status-badge badge-warn">外部线索</span>
+    }
+    if (item.origin === 'assistant_inferred') {
+      return <span className="status-badge badge-muted">助手归纳</span>
+    }
+    if (item.tier === 'episodic') {
+      return <span className="status-badge badge-muted">情景记录</span>
+    }
+    return null
+  }
 
   function memoryCard(item: (typeof MemoriesSchema._output)[number]) {
     const turn = item.sourceTurn
@@ -165,146 +198,211 @@ export function Memories() {
     const previous = item.supersedes
       ? memories.find((m) => m.id === item.supersedes)
       : undefined
-    const next = memories.find((m) => m.supersedes === item.id)
-    // 更正链往后又更正过时，不能越过中间那条恢复
-    const restorable = (item.status === 'forgotten' || item.status === 'superseded') &&
-      next?.status !== 'superseded' && !pastDeadline(item)
+    const next = memories.find((m) => m.supersedes === item.id || m.id === item.supersededBy)
+    const restorable =
+      (item.status === 'forgotten' || item.status === 'superseded') &&
+      next?.status !== 'superseded' &&
+      !pastDeadline(item)
     const delegation =
       item.scope === 'delegation'
         ? delegations.data?.find((d) => d.id === item.scopeRef)
         : undefined
+    const topicLabel = item.tier === 'core' ? formatTopicKeyLabel(item.topicKey) : null
+    const decayHint =
+      item.tier === 'episodic' && item.status === 'active' && item.validUntil === null
+        ? ' · 30天自然衰减'
+        : ''
+    const isEditingInline =
+      editingMode?.id === item.id && editingMode.kind === 'inline' && item.status === 'active'
+    const isEditingSupersede =
+      editingMode?.id === item.id && editingMode.kind === 'supersede' && item.status === 'active'
+
     return (
-    <section
-      key={item.id}
-      className="agreement memory-card"
-      aria-label={'记忆 ' + item.text}
-    >
-      <div className="card-header-row">
+      <section
+        key={item.id}
+        className="agreement memory-card"
+        aria-label={'记忆 ' + item.text}
+      >
+        <div className="card-header-row">
+          <small className="meta-line">
+            {item.scope === 'exchange'
+              ? '仅用于那次交流'
+              : delegation
+                ? `委托「${delegation.terms.goal}」`
+                : scopeLabel(item.scope)}{' '}
+            · {statusLabel[item.status]} · 有效自{' '}
+            {formatTime(item.validFrom)}
+            {item.validUntil !== null &&
+              (item.expiresAt === item.validUntil
+                ? ` · ${formatTime(item.validUntil)} 起失效`
+                : ' 至 ' + formatTime(item.validUntil))}
+            {decayHint}
+            {topicLabel ? ` · 主题：${topicLabel}` : ''}
+          </small>
+          <div className="memory-badges">{provenanceBadge(item)}</div>
+        </div>
+        <h3>{item.text}</h3>
+        {item.quote.trim() !== item.text.trim() && <div>原话：{item.quote}</div>}
         <small className="meta-line">
-          {item.scope === 'exchange'
-            ? '仅用于那次交流'
-            : delegation
-              ? `委托「${delegation.terms.goal}」`
-              : scopeLabel(item.scope)}{' '}
-          · {statusLabel[item.status]} · 有效自{' '}
-          {formatTime(item.validFrom)}
-          {item.validUntil !== null && (item.expiresAt === item.validUntil
-            ? ` · ${formatTime(item.validUntil)} 起失效`
-            : ' 至 ' + formatTime(item.validUntil))}
-          {item.status === 'active' && item.reviewAt !== null && (
-            <>
-              {' · 复查：' + formatDate(item.reviewAt)}
-              {item.reviewAt <= Date.now() && ' · 该复查了'}
-            </>
-          )}
-        </small>
-      </div>
-      <h3>{item.text}</h3>
-      {item.quote.trim() !== item.text.trim() && <div>原话：{item.quote}</div>}
-      <small className="meta-line">
-        {item.sourceTurn ? (
-          turn ? (
-            <button
-              type="button"
-              className="btn-sm quiet"
-              onClick={() =>
-                window.dispatchEvent(
-                  new CustomEvent('aide:view', {
-                    detail: { view: '助手', origin: turn.id },
-                  }),
-                )
-              }
-            >
-              来自 {formatTime(turn.created)} 的对话
-            </button>
-          ) : (
-            '来自一段已不在时间线中的对话'
-          )
-        ) : item.supersedes ? (
-          '你手动更正'
-        ) : (
-          '你手动添加'
-        )}
-        {item.materialVersion ? ` · 资料版本 ${item.materialVersion}` : ''}
-      </small>
-      {item.supersedes && (
-        <small className="meta-line">
-          更正自「{previous?.text ?? '一条已删除的记忆'}」
-        </small>
-      )}
-      {next && (
-        <small className="meta-line">已被「{next.text}」取代</small>
-      )}
-      {editing === item.id && item.status === 'active' ? (
-        <form
-          className="compact-form"
-          onSubmit={async (e) => {
-            e.preventDefault()
-            const fd = new FormData(e.currentTarget)
-            const corrected = String(fd.get('text') ?? '').trim()
-            const response = await fetch(
-              '/api/private/memories/' + item.id + '/supersede',
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text: corrected, quote: corrected }),
-              },
-            ).catch(() => null)
-            setNote(
-              response?.ok ? '已纠正，旧版本保留历史时间' : '纠正失败',
+          {item.sourceTurn ? (
+            turn ? (
+              <button
+                type="button"
+                className="btn-sm quiet"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent('aide:view', {
+                      detail: { view: '主对话', origin: turn.id },
+                    }),
+                  )
+                }
+              >
+                来自 {formatTime(turn.created)} 的对话
+              </button>
+            ) : (
+              '来自一段已不在时间线中的对话'
             )
-            if (response?.ok) setEditing(null)
-            await refresh()
-          }}
-        >
-          <label>
-            纠正后的记忆内容
-            <input name="text" required defaultValue={item.text} />
-          </label>
+          ) : item.origin === 'external_untrusted' ? (
+            '来自外部网页或搜索线索（隔离存储）'
+          ) : item.origin === 'assistant_inferred' ? (
+            '来自后台委托或会话归纳'
+          ) : item.supersedes ? (
+            '你手动更正'
+          ) : (
+            '你手动添加'
+          )}
+          {item.materialVersion ? ` · 资料版本 ${item.materialVersion}` : ''}
+        </small>
+        {item.supersedes && (
+          <small className="meta-line">
+            更正自「{previous?.text ?? '一条已删除的记忆'}」
+          </small>
+        )}
+        {next && (
+          <small className="meta-line">已被「{next.text}」取代</small>
+        )}
+        {isEditingInline ? (
+          <form
+            className="compact-form"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              const fd = new FormData(e.currentTarget)
+              const updatedText = String(fd.get('text') ?? '').trim()
+              const response = await fetch('/api/private/memories/' + item.id, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text: updatedText }),
+              }).catch(() => null)
+              setNote(response?.ok ? '已保存修改' : '修改失败')
+              if (response?.ok) setEditingMode(null)
+              await refresh()
+            }}
+          >
+            <label>
+              编辑记忆内容
+              <input name="text" required defaultValue={item.text} />
+            </label>
+            <div className="controls">
+              <button type="submit">保存编辑</button>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => setEditingMode(null)}
+              >
+                取消编辑
+              </button>
+            </div>
+          </form>
+        ) : isEditingSupersede ? (
+          <form
+            className="compact-form"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              const fd = new FormData(e.currentTarget)
+              const corrected = String(fd.get('text') ?? '').trim()
+              const response = await fetch(
+                '/api/private/memories/' + item.id + '/supersede',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ text: corrected, quote: corrected }),
+                },
+              ).catch(() => null)
+              setNote(
+                response?.ok ? '已纠正，旧版本保留历史时间' : '纠正失败',
+              )
+              if (response?.ok) setEditingMode(null)
+              await refresh()
+            }}
+          >
+            <label>
+              纠正后的记忆内容
+              <input name="text" required defaultValue={item.text} />
+            </label>
+            <div className="controls">
+              <button type="submit">保存纠正</button>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => setEditingMode(null)}
+              >
+                取消纠正
+              </button>
+            </div>
+          </form>
+        ) : (
           <div className="controls">
-            <button type="submit">保存纠正</button>
+            {item.status === 'active' && item.tier === 'episodic' && (
+              <button
+                type="button"
+                className="btn-sm"
+                onClick={() => void promoteToCore(item)}
+              >
+                提升为核心画像
+              </button>
+            )}
+            {item.status === 'active' && (
+              <button
+                type="button"
+                className="quiet btn-sm"
+                onClick={() => setEditingMode({ id: item.id, kind: 'inline' })}
+              >
+                编辑
+              </button>
+            )}
+            {item.status === 'active' && (
+              <button
+                type="button"
+                className="quiet btn-sm"
+                onClick={() => setEditingMode({ id: item.id, kind: 'supersede' })}
+              >
+                纠正
+              </button>
+            )}
+            {restorable && (
+              <button type="button" className="quiet btn-sm" onClick={() => void restore(item)}>
+                {item.status === 'superseded' ? '改回这条' : '恢复'}
+              </button>
+            )}
+            {item.status !== 'forgotten' && (
+              <button type="button" className="quiet btn-sm" onClick={() => void forget(item)}>
+                遗忘
+              </button>
+            )}
             <button
               type="button"
-              className="quiet"
-              onClick={() => setEditing(null)}
+              className="quiet danger-quiet btn-sm"
+              onClick={() => void removeOne(item)}
             >
-              取消纠正
+              删除此条
             </button>
           </div>
-        </form>
-      ) : (
-        <div className="controls">
-          {item.status === 'active' && (
-            <button
-              type="button"
-              className="quiet btn-sm"
-              onClick={() => setEditing(item.id)}
-            >
-              纠正
-            </button>
-          )}
-          {restorable && (
-            <button type="button" className="quiet btn-sm" onClick={() => void restore(item)}>
-              {item.status === 'superseded' ? '改回这条' : '恢复'}
-            </button>
-          )}
-          {item.status !== 'forgotten' && (
-            <button type="button" className="quiet btn-sm" onClick={() => void forget(item)}>
-              遗忘
-            </button>
-          )}
-          <button
-            type="button"
-            className="quiet btn-sm"
-            onClick={() => void openDelete(item.scope, item.scopeRef)}
-          >
-            彻底删除此范围
-          </button>
-        </div>
-      )}
-    </section>
+        )}
+      </section>
     )
   }
+
+  const effectiveAddTier = until || delegationId ? 'episodic' : selectedTier
 
   return (
     <section className="settings-section">
@@ -324,6 +422,7 @@ export function Memories() {
               quote: content,
               source: 'user',
               scope: delegationId ? 'delegation' : 'global',
+              tier: effectiveAddTier,
               delegation: delegationId || undefined,
               validUntil,
             }),
@@ -342,11 +441,11 @@ export function Memories() {
         <div>
           <h2>个人记忆</h2>
           <span className="card-desc">
-            这里的内容会作为背景，参与以后的对话和后台委托。你在对话里说“记住……”也会记到这里；顺带提到的事，会先问你要不要记。遗忘后不再使用，彻底删除会清除原文。
+            分层管理长期身份偏好与近期情景线索。核心画像常驻系统提示并在会话内保持冻结；情景与外部线索按语义混合相关性与 30 天半衰期按需召回。遗忘后不再使用，删除此条会彻底移除单条记录。
           </span>
         </div>
 
-        <div className={activeDelegations.length ? 'form-grid-3' : 'form-grid-2'}>
+        <div className="form-grid-3">
           <label>
             记忆内容
             <input
@@ -358,8 +457,27 @@ export function Memories() {
             />
           </label>
           <label>
+            记忆层级
+            <select
+              name="tier"
+              value={effectiveAddTier}
+              disabled={Boolean(until || delegationId)}
+              onChange={(e) =>
+                setSelectedTier(e.target.value === 'episodic' ? 'episodic' : 'core')
+              }
+            >
+              <option value="core">核心画像（长期身份与偏好）</option>
+              <option value="episodic">情景与外部线索（30天自然衰减）</option>
+            </select>
+          </label>
+          <label>
             有效至（可选，含当天）
-            <input type="date" min={new Date().toLocaleDateString('sv-SE')} value={until} onChange={(e) => setUntil(e.target.value)} />
+            <input
+              type="date"
+              min={new Date().toLocaleDateString('sv-SE')}
+              value={until}
+              onChange={(e) => setUntil(e.target.value)}
+            />
           </label>
           {activeDelegations.length > 0 && (
             <label>
@@ -398,10 +516,41 @@ export function Memories() {
         </div>
       </form>
 
-      {active.map(memoryCard)}
+      {active.length > 0 && (
+        <section className="memory-tier-group" aria-label="核心画像">
+          <div className="memory-tier-header">
+            <h3>核心画像（长期身份与偏好）</h3>
+            <small className="meta-line">
+              {coreActive.length} 条生效 · 已用 {coreCharsUsed} / {CORE_BUDGET_CHARS} 字
+            </small>
+          </div>
+          {coreActive.length > 0 ? (
+            coreActive.map(memoryCard)
+          ) : (
+            <small className="meta-line">
+              暂无核心画像，可在上方添加长期偏好，或将下方情景线索提升为核心画像。
+            </small>
+          )}
+        </section>
+      )}
+
+      {episodicActive.length > 0 && (
+        <section className="memory-tier-group" aria-label="情景与外部线索">
+          <div className="memory-tier-header">
+            <h3>情景与外部线索</h3>
+            <small className="meta-line">
+              {episodicActive.length} 条生效 · 按需混合语义召回与 30 天衰减
+            </small>
+          </div>
+          {episodicActive.map(memoryCard)}
+        </section>
+      )}
+
       {history.length > 0 && (
         <details className="memory-history" aria-label="记忆历史">
-          <summary>历史：{history.length} 条{expired ? `，其中 ${expired} 条已过期` : '已取代或已遗忘'}</summary>
+          <summary>
+            历史：{history.length} 条{expired ? `，其中 ${expired} 条已过期` : '已取代或已遗忘'}
+          </summary>
           {history.map(memoryCard)}
         </details>
       )}
@@ -420,48 +569,6 @@ export function Memories() {
           )}
         </div>
       )}
-
-      <dialog
-        ref={dialog}
-        aria-label="删除记忆范围确认"
-        className="confirm-dialog"
-      >
-        {impact && (
-          <>
-            <h3>
-              删除{scopeLabel(impact.scope)}记忆
-              {impact.scopeRef ? `（${impact.scopeRef}）` : ''}
-            </h3>
-            <p>请确认这次永久删除的范围和保留内容：</p>
-            <ul>
-              {impact.effects.map((effect) => (
-                <li key={effect}>{effect}</li>
-              ))}
-            </ul>
-            {!impact.canDelete && (
-              <div role="alert" className="inline-feedback error">
-                {impact.reason}
-              </div>
-            )}
-            <div className="controls">
-              <button
-                type="button"
-                disabled={!impact.canDelete}
-                onClick={() => void confirmDelete()}
-              >
-                确认删除范围
-              </button>
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => dialog.current?.close()}
-              >
-                保留
-              </button>
-            </div>
-          </>
-        )}
-      </dialog>
     </section>
   )
 }

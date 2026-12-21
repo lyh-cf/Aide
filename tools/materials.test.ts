@@ -13,7 +13,9 @@ test('个人资料更新创建不可变新版本，动态与固定引用按 Run 
   const tasks = openDelegations(db)
   const delegations: string[] = []
   for (const source of ['job-a@1', 'job-b@1', 'job-c@1']) {
-    tasks.propose({ id: randomUUID(), question: '请研究源码' })
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究源码', Date.now())
+    tasks.draft(origin, 'research', '请研究源码', '')
     const item = tasks.list().find((v) => !delegations.includes(v.id))!
     tasks.confirm(item.id, { ...item.terms, source })
     delegations.push(item.id)

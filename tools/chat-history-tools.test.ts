@@ -20,7 +20,6 @@ import { describeModelFailure } from '../apps/server/src/adapters/pi/index.js'
 type Step = { tool: string; args: object } | { answer: (results: string[]) => string } | { status: number; body: string }
 type Request = { tools: string[]; messages: { role: string; content: unknown }[] }
 
-/** 可控模型：按当前问题与已有工具结果数量走脚本中的下一步。 */
 async function fixture(script: (question: string) => Step[]) {
   const requests: Request[] = []
   const server = createServer(async (req, res) => {
@@ -67,15 +66,20 @@ async function fixture(script: (question: string) => Step[]) {
   const chat = openChat(db, account.model, delegations, memory, history, undefined, {
     control: (id, action) => research.control(id, action),
     configureSchedule: (id, plan) => scheduler.configure(id, plan),
+    materials: {
+      list: () => materials.forModel(),
+      read: (id) => materials.readForModel(id),
+      withheld: () => materials.withheld(),
+    },
   })
-  async function say(question: string) {
+  async function say(question: string, topic?: number) {
     const id = randomUUID()
-    expect(chat.ask({ id, question })).toBe(202)
+    expect(chat.ask({ id, question, ...(topic ? { topic } : {}) })).toBe(202)
     for (let i = 0; i < 200 && chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
     return chat.get(id)!
   }
   return {
-    db, chat, delegations, history, research, requests, say, memory, account,
+    db, chat, delegations, history, research, materials, requests, say, memory, account,
     close() {
       db.close()
       rmSync(home, { recursive: true, force: true })
@@ -260,12 +264,16 @@ test('版本 41 升级保留原话题、历史和临时交流标记，话题时�
     db.exec('UPDATE current_topic SET topic=3')
     db.close()
     db = openDatabase(home)
-    expect(db.pragma('user_version', { simple: true })).toBe(43)
+    expect(db.pragma('user_version', { simple: true })).toBe(51)
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'turns_topic_%' ORDER BY name").pluck().all())
       .toEqual(['turns_topic_time', 'turns_topic_window'])
     expect(db.prepare('SELECT topic FROM current_topic').pluck().get()).toBe(3)
     const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
-    expect(chat.timeline()).toMatchObject([{ id, question: '旧问题', answer: '旧回答', topic: 3, memoryDisabled: true }])
+    expect(chat.listTopics()).toMatchObject([
+      { id: 1, kind: 'main', title: '主对话' },
+      { id: 3, kind: 'thread', title: '旧问题' },
+    ])
+    expect(chat.timeline(3)).toMatchObject([{ id, question: '旧问题', answer: '旧回答', topic: 3, memoryDisabled: true }])
   } finally {
     if (db.open) db.close()
     rmSync(home, { recursive: true, force: true })
@@ -316,43 +324,81 @@ test('原位重试按原话题及写入顺序选满二十轮，跨过提案、�
   }
 })
 
-for (const delta of [-1, 0]) {
-  test(`当前话题的最新时间距今 6 小时加 ${delta} 毫秒时，切换边界与模型上文一致`, async () => {
-    const app = await fixture(() => [{ answer: () => '收到' }])
-    const now = Date.now()
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
-    try {
-      const add = app.db.prepare(`INSERT INTO turns(id,question,answer,state,topic,kind,created)
-        VALUES(?,?,'回答','done',?,?,?)`)
-      add.run(randomUUID(), '同话题提案', 1, 'proposal', now - 6 * 3600_000 - delta)
-      add.run(randomUUID(), '早先问答', 1, 'chat', now - 7 * 3600_000)
-      add.run(randomUUID(), '其他话题', 3, 'chat', now)
-      const turn = await app.say('接着聊')
-      expect(turn.topic).toBe(delta === 0 ? 2 : 1)
-      const users = app.requests[0]!.messages.filter((m) => m.role === 'user').map((m) => m.content)
-      expect(users).toEqual(delta === 0 ? ['接着聊'] : [expect.stringMatching(/早先问答$/), '接着聊'])
-    } finally {
-      clock.mockRestore()
-      app.close()
-    }
-  })
-}
-
-test('距上一轮超过 6 小时再开口时自动开始新话题：之前的对话不再发给模型，新话题里接着聊仍带上下文', async () => {
-  const app = await fixture(() => [{ answer: () => '好' }])
+test('主对话跨 6 小时以上仍保持连续上下文，不静默切话题；后台委托交付始终落在主对话', async () => {
+  const app = await fixture(() => [{ answer: () => '收到' }])
   try {
     app.db
       .prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'chat',?)")
-      .run(randomUUID(), '昨晚的问题', '昨晚的回答', Date.now() - 7 * 3600_000)
-    const first = await app.say('今天的新问题')
-    expect(first.topic).toBeGreaterThan(1)
-    expect(app.requests.at(-1)!.messages.filter((m) => m.role !== 'system')).toEqual([{ role: 'user', content: '今天的新问题' }])
-    const second = await app.say('接着问')
-    expect(second.topic).toBe(first.topic)
-    expect(app.requests.at(-1)!.messages.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
-      expect.stringMatching(/今天的新问题$/),
-      '接着问',
+      .run(randomUUID(), '昨晚的问题', '昨晚的回答', Date.now() - 8 * 3600_000)
+    const turn = await app.say('今天接着聊')
+    expect(turn.topic).toBe(1)
+    expect(app.requests[0]!.messages.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
+      expect.stringMatching(/昨晚的问题$/),
+      '今天接着聊',
     ])
+
+    const thread = app.chat.createTopic('专项深潜')
+    await app.say('支线问题', thread.id)
+    const d = app.delegations.createScheduled(
+      turn.id,
+      { goal: '每日简报', source: '公开网页', budget: 0, deliverable: '整理今日简报', acceptance: '三条要点', stop: '取消时停止' },
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '08:00', firstBehavior: 'notify' },
+      Date.now(),
+    )!
+    await app.chat.runDelegation(d.id, Date.now())
+    const taskTurn = app.chat.timeline(1).find((t) => t.kind === 'task')
+    expect(taskTurn).toMatchObject({ topic: 1, kind: 'task' })
+    expect(app.chat.timeline(thread.id).some((t) => t.kind === 'task')).toBe(false)
+  } finally {
+    app.close()
+  }
+})
+
+test('独立话题与主对话严格隔离近期上下文、共享长期记忆与资料，且支持自动命名、重命名与删除（主对话不可删改）', async () => {
+  const app = await fixture((q) =>
+    q.includes('Rust 异步')
+      ? [{ tool: 'list_materials', args: {} }, { answer: (r) => r[0]! }]
+      : [{ answer: () => '好' }],
+  )
+  try {
+    app.memory.consider({ text: '用户偏好精简要点回答', quote: '偏好精简要点回答', source: 'user', scope: 'global' })
+    app.materials.create({ name: '出行备忘', text: '证件放随身包' })
+
+    await app.say('主对话里的日常闲聊', 1)
+    const side = app.chat.createTopic()
+    expect(side).toMatchObject({ kind: 'thread', title: '新话题' })
+
+    const sideTurn = await app.say('深潜分析 Rust 异步运行时调度细节', side.id)
+    expect(sideTurn.topic).toBe(side.id)
+    expect(sideTurn.answer).toContain('出行备忘')
+    const sideReq = app.requests.at(-1)!
+    expect(String(sideReq.messages[0]?.content)).toContain('用户偏好精简要点回答')
+    expect(sideReq.messages.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
+      '深潜分析 Rust 异步运行时调度细节',
+    ])
+
+    const topicsAfterAsk = app.chat.listTopics()
+    expect(topicsAfterAsk[0]).toMatchObject({ id: 1, kind: 'main', title: '主对话' })
+    expect(topicsAfterAsk.find((t) => t.id === side.id)?.title).toBe('深潜分析 Rust 异步运行时调度细节')
+
+    await app.say('回到主对话继续聊', 1)
+    expect(app.requests.at(-1)!.messages.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
+      expect.stringMatching(/主对话里的日常闲聊$/),
+      '回到主对话继续聊',
+    ])
+
+    const incognitoId = randomUUID()
+    expect(app.chat.ask({ id: incognitoId, question: '支线无痕提问', topic: side.id, memoryDisabled: true })).toBe(202)
+    await expect.poll(() => app.chat.get(incognitoId)?.state).toBe('done')
+    expect(String(app.requests.at(-1)!.messages[0]?.content)).not.toContain('用户偏好精简要点回答')
+
+    expect(app.chat.renameTopic(1, '改主对话')).toBe('forbidden')
+    expect(app.chat.deleteTopic(1)).toBe(409)
+    expect(app.chat.renameTopic(side.id, 'Rust 异步专项')).toMatchObject({ id: side.id, title: 'Rust 异步专项' })
+    expect(app.chat.deleteTopic(side.id)).toBe(204)
+    expect(app.chat.deleteTopic(side.id)).toBe(404)
+    expect(app.chat.listTopics().map((t) => t.id)).toEqual([1])
+    expect(app.chat.timeline(side.id)).toEqual([])
   } finally {
     app.close()
   }
@@ -422,57 +468,89 @@ test('检索只找到讨论，工具与当前时间线均保留没有最终决�
   }
 })
 
-test('同一轮先查未决提案再查另一条决定，保留两次的证据与各自边界', async () => {
+test('同一轮先查未决讨论再查已确认委托约定，保留两次的证据与各自边界且排除本轮自身', async () => {
   const app = await fixture(() => [
     { tool: 'search_history', args: { query: '海岛接驳确认了吗' } },
     { tool: 'search_history', args: { query: '森林营地' } },
     { answer: () => '两组记录' },
   ])
   try {
-    const first = randomUUID(), second = randomUUID()
-    const add = app.db.prepare("INSERT INTO turns(id,question,answer,state,created) VALUES(?,?,?,'done',?)")
-    add.run(first, '海岛接驳', '还在讨论', Date.now())
-    add.run(second, '森林营地', '可以预约', Date.now())
-    app.history.recordDecision({ subjectKind: 'message', subjectId: second, decision: 'accepted', note: '同意' })
-    const turn = await app.say('帮我分别查两件事')
+    const first = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,answer,state,created) VALUES(?,?,?,'done',?)")
+      .run(first, '海岛接驳', '还在讨论', Date.now())
+    const created = app.delegations.createScheduled(
+      first,
+      { goal: '森林营地预订巡检', source: '公开网页', budget: 0, deliverable: '每周检查森林营地余位', acceptance: '附链接', stop: '取消时停止' },
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      Date.now(),
+    )!
+    const turn = await app.say('帮我分别查海岛接驳和森林营地')
     const tools = app.requests.at(-1)!.messages.filter((m) => m.role === 'tool')
     expect(tools).toHaveLength(2)
     expect(tools[0]!.content).toContain('没有可核验的最终决定')
-    expect(tools[1]!.content).toContain('已采纳')
+    expect(tools[1]!.content).toContain('已确认的约定')
     expect(tools[1]!.content).not.toContain('没有可核验的最终决定')
-    expect(turn.history).toMatchObject({ status: 'related', evidence: [
-      { objectId: first, decision: null }, { objectId: second, decision: 'accepted' },
-    ] })
-    expect(turn.history?.gap).not.toContain('没有可核验的最终决定')
+    expect(turn.history?.evidence.some((e) => e.objectId === turn.id)).toBe(false)
+    expect(turn.history?.evidence.map((e) => e.objectId)).toEqual(
+      expect.arrayContaining([first, created.id]),
+    )
+    expect(app.chat.ask({ id: turn.id, question: '帮我分别查海岛接驳和森林营地' })).toBe(204)
   } finally {
     app.close()
   }
 })
 
-test('询问过去的决定：工具结果标出已采纳与说明，回答附可定位的证据，且不把本轮提问当作证据', async () => {
-  const app = await fixture((q) =>
-    q.includes('做过什么决定')
-      ? [{ tool: 'search_history', args: { query: 'Pi Durable 决定' } }, { answer: (r) => '依据历史：' + (r[0]!.includes('已采纳') ? '已采纳' : '无决定') }]
-      : [{ answer: () => '建议先验证 Pi Agent Core 与应用侧持久化，暂不绑定 Pi Durable。' }],
-  )
+test('已完成回答支持重新生成与编辑重发，随消息附带的文档直接注入模型上下文且单条记忆删除不影响同范围其他记忆', async () => {
+  let round = 0
+  const app = await fixture((q) => [
+    { answer: () => `第${++round}次答复：${q.includes('PINEAPPLE_DOC_42') ? '已读文档 PINEAPPLE_DOC_42' : q}` },
+  ])
   try {
-    const advice = await app.say('持久化和 Pi Durable 路线应该怎么选？')
-    expect(app.history.recordDecision({ subjectKind: 'message', subjectId: advice.id, decision: 'accepted', note: 'E01 实测通过，正式采纳 Pi Core 加应用侧持久化' })).toBe(true)
-    const turn = await app.say('我们之前关于 Pi Durable 做过什么决定？')
-    expect(turn.answer).toBe('依据历史：已采纳')
-    expect(turn.history?.evidence.map((e) => e.objectId)).toContain(advice.id)
-    expect(turn.history?.evidence.some((e) => e.objectId === turn.id)).toBe(false)
-    expect(turn.history?.evidence.find((e) => e.objectId === advice.id)?.decision).toBe('accepted')
-    const toolText = String(app.requests.at(-1)!.messages.find((m) => m.role === 'tool')!.content)
-    expect(toolText).toContain('E01 实测通过')
+    const matId = app.materials.create({ name: '架构草案', text: '核心代号 PINEAPPLE_DOC_42，采用单库单表。' })
+    const versionId = app.materials.list().find((m) => m.id === matId)!.current!.id
+    expect(app.materials.list().find((m) => m.id === matId)!.current!.allowModel).toBe(true)
 
-    const durable = await app.say('要不要直接上 Pi Durable 做持久化？')
-    expect(app.history.recordDecision({ subjectKind: 'message', subjectId: durable.id, decision: 'rejected', note: '否决 Pi Durable 直接绑定' })).toBe(true)
-    await app.say('我们之前关于 Pi Durable 做过什么决定？现在还有效吗？')
-    const second = String(app.requests.at(-1)!.messages.filter((m) => m.role === 'tool').at(-1)!.content)
-    expect(second).toContain('已否决')
-    expect(second).toContain('已采纳')
-    expect(app.chat.ask({ id: turn.id, question: '我们之前关于 Pi Durable 做过什么决定？' })).toBe(204)
+    const docTurn = await app.say(`[附件文档：架构草案.md（资料 id=${versionId}）]\n总结核心代号`)
+    expect(docTurn.state).toBe('done')
+    expect(docTurn.answer).toBe('第1次答复：已读文档 PINEAPPLE_DOC_42')
+    const lastUserMsg = String(app.requests.at(-1)!.messages.filter((m) => m.role === 'user').at(-1)!.content)
+    expect(lastUserMsg).toContain('PINEAPPLE_DOC_42')
+    expect(lastUserMsg).toContain('总结核心代号')
+
+    expect(app.chat.retry(docTurn.id)).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(docTurn.id)?.state === 'writing'; i++) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(app.chat.get(docTurn.id)).toMatchObject({
+      state: 'done',
+      answer: '第2次答复：已读文档 PINEAPPLE_DOC_42',
+    })
+
+    expect(app.chat.edit(docTurn.id, '改成一个全新问题')).toBe(202)
+    for (let i = 0; i < 200 && app.chat.get(docTurn.id)?.state === 'writing'; i++) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(app.chat.get(docTurn.id)).toMatchObject({
+      state: 'done',
+      question: '改成一个全新问题',
+      answer: '第3次答复：改成一个全新问题',
+    })
+
+    const m1 = app.memory.consider({
+      text: '偏好一：喜欢深色主题',
+      quote: '我喜欢深色主题',
+      source: 'user',
+      scope: 'global',
+    }).memory!
+    const m2 = app.memory.consider({
+      text: '偏好二：周末不接收工作通知',
+      quote: '周末不接收工作通知',
+      source: 'user',
+      scope: 'global',
+    }).memory!
+    expect(app.memory.removeOne(m1.id)).toBe(true)
+    expect(app.memory.removeOne(m1.id)).toBe(false)
+    expect(app.memory.list().map((m) => m.id)).toEqual([m2.id])
   } finally {
     app.close()
   }
@@ -499,7 +577,7 @@ test('查看委托的工具结果用中文状态与规律，id 标明只供调�
   }
 })
 
-test('在对话里修改后台委托：改说明与计划后立即生效；源码研究委托只能在「我的委托」里修改', async () => {
+test('在对话里修改后台委托：改说明与计划后立即生效；未生效记录不能被工具修改', async () => {
   let agentId = ''
   let researchId = ''
   const app = await fixture((q) =>
@@ -530,63 +608,75 @@ test('在对话里修改后台委托：改说明与计划后立即生效；源�
     expect(updated.schedule).toMatchObject({ purpose: 'agent', kind: 'calendar', timeOfDay: '08:00', weekdays: [1], status: 'active' })
     expect(app.db.prepare('SELECT count(*) FROM runs').pluck().get()).toBe(0)
 
-    app.delegations.propose({ id: randomUUID(), question: '请研究项目 alpha 的源码' })
-    researchId = app.delegations.list().find((d) => d.state === 'Draft')!.id
+    const rOrigin = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(rOrigin, '请研究项目 alpha 的源码', Date.now())
+    expect(app.delegations.draft(rOrigin, 'research', '请研究项目 alpha 的源码', '')).toBe(true)
+    researchId = app.delegations.list().find((d) => d.origin === rOrigin)!.id
     const before = JSON.stringify(app.delegations.list().find((d) => d.id === researchId))
     const refused = await app.say('把那个研究的预算改成 5 美元')
     expect(refused.kind).toBe('chat')
-    expect(refused.answer).toContain('我的委托')
+    expect(refused.answer).toContain('找不到该委托')
     expect(JSON.stringify(app.delegations.list().find((d) => d.id === researchId))).toBe(before)
   } finally {
     app.close()
   }
 })
 
-test('专用委托由模型起草：没有命中关键词的源码研究请求也生成待确认草稿，挂在本轮下方，确认前不执行', async () => {
+test('对话委托统一走 create_delegation 与 create_artifact：chatTools 与系统提示均不再暴露已退役的 draft_delegation 合同草稿', async () => {
   const app = await fixture((q) =>
     q.includes('LangGraph')
       ? [
-          { tool: 'draft_delegation', args: { kind: 'research', goal: '研究 LangGraph checkpoint 的源码实现', source: 'langchain-ai/langgraph@0.6.0' } },
-          { tool: 'draft_delegation', args: { kind: 'research', goal: '重复起草', source: 'x' } },
+          {
+            tool: 'create_delegation',
+            args: {
+              title: 'LangGraph checkpoint 源码与架构调研',
+              instruction: '系统分析 LangGraph checkpoint 机制并生成正式 Markdown 报告产物',
+              acceptance: '结合公开文档与代码给出架构结论并沉淀到产物库',
+              schedule: 'daily',
+              time_of_day: '09:00',
+            },
+          },
           { answer: (r) => r.join('\n') },
         ]
-      : q.includes('简历')
-        ? [{ tool: 'draft_delegation', args: { kind: 'jobs', goal: '结合简历持续关注 Anthropic 的 Agent 工程岗位', source: 'anthropic（Greenhouse：job-boards.greenhouse.io/anthropic）' } }, { answer: (r) => r[0]! }]
-        : [{ answer: () => '好的' }],
+      : [{ answer: () => '好的' }],
   )
   try {
-    const turn = await app.say('我想系统研究一下 LangGraph 的代码实现，特别是 checkpoint 那块，出一份能逐条核对源码的报告')
+    const turn = await app.say('我想系统研究一下 LangGraph 的代码实现，特别是 checkpoint 那块，每天早上帮我跟进并出报告')
     expect(turn.kind).toBe('chat')
-    expect(turn.activity.map((a) => `${a.label}:${a.status}`)).toEqual(['起草委托：研究 LangGraph checkpoint 的源码实现:done', '起草委托：重复起草:done'])
-    expect(turn.answer).toContain('已起草')
-    expect(turn.answer).toContain('本轮已经起草过')
-    const drafts = app.delegations.list().filter((d) => d.origin === turn.id)
-    expect(drafts).toHaveLength(1)
-    expect(drafts[0]).toMatchObject({ state: 'Draft', terms: { goal: '研究 LangGraph checkpoint 的源码实现', source: 'langchain-ai/langgraph@0.6.0', budget: 0, deliverable: 'Markdown 研究报告' } })
-    expect(drafts[0]!.terms.acceptance).toContain('逐条引用固定版本源码')
-    expect(app.db.prepare('SELECT count(*) FROM runs').pluck().get()).toBe(0)
+    expect(turn.activity.map((a) => `${a.label}:${a.status}`)).toEqual(['建立委托：LangGraph checkpoint 源码与架构调研:done'])
+    expect(turn.answer).toContain('已建立并生效')
+    const created = app.delegations.list().filter((d) => d.origin === turn.id)
+    expect(created).toHaveLength(1)
+    expect(created[0]).toMatchObject({
+      state: 'Active',
+      schedule: { purpose: 'agent', status: 'active' },
+      terms: {
+        goal: 'LangGraph checkpoint 源码与架构调研',
+        deliverable: '系统分析 LangGraph checkpoint 机制并生成正式 Markdown 报告产物',
+      },
+    })
+    expect(app.delegations.list().filter((d) => d.state === 'Draft')).toEqual([])
 
-    const jobs = await app.say('结合我的简历，帮我持续关注 Anthropic 和 OpenAI 的上海 Agent 工程岗位')
-    const jobDraft = app.delegations.list().find((d) => d.origin === jobs.id)!
-    expect(jobDraft).toMatchObject({ state: 'Draft', terms: { source: 'anthropic', deliverable: '持续岗位匹配清单（附原始岗位链接、匹配依据与能力缺口）' } })
-    expect(app.delegations.list().filter((d) => d.state !== 'Draft')).toEqual([])
-
-    const system = JSON.stringify(app.requests.at(-1)!.messages[0])
-    expect(system).toContain('draft_delegation')
-    expect(system).not.toContain('「我的委托」里还可以发起')
+    const lastReq = app.requests.at(-1)!
+    expect(lastReq.tools).not.toContain('draft_delegation')
+    expect(lastReq.tools).toContain('create_delegation')
+    const system = JSON.stringify(lastReq.messages[0])
+    expect(system).not.toContain('draft_delegation')
+    expect(system).toContain('create_delegation')
   } finally {
     app.close()
   }
 })
 
-test('只是看看仓库内容的问题交给模型直接回答，不再被关键词当成源码研究起草', async () => {
+test('所有普通对话消息一律直达模型，不再做正则关键词拦截或自动吐出提案卡片', async () => {
   const app = await fixture(() => [{ answer: () => 'README 介绍了一个极简的 Agent 框架。' }])
   try {
     const turn = await app.say('帮我查看一下这个仓库的 README 讲了什么')
     expect(turn).toMatchObject({ kind: 'chat', answer: 'README 介绍了一个极简的 Agent 框架。' })
     expect(app.delegations.list()).toEqual([])
     const research = await app.say('睡前帮我研究一下 pi-mono 的源码，明早给我报告')
-    expect(research.kind).toBe('proposal')
+    expect(research).toMatchObject({ kind: 'chat', answer: 'README 介绍了一个极简的 Agent 框架。' })
+    expect(app.delegations.list()).toEqual([])
   } finally {
     app.close()
   }
@@ -604,7 +694,6 @@ test('停止或中断的那一轮仍进入下一轮的对话上下文，并标�
       .prepare("INSERT INTO turns(id,question,answer,state,kind,topic,created) VALUES(?,?,?,'interrupted','chat',1,?)")
       .run(broken, '再查一下 LangGraph', '', Date.now() - 1000)
     await app.say('刚才那个先不用了')
-    // 历史里的用户消息带“（时间）”前缀，这里只核对正文与未答完的标注
     const messages = app.requests
       .at(-1)!
       .messages.slice(1)
@@ -930,7 +1019,6 @@ test('对话里记住只在一段时间内成立的事时，模型给出的复�
     const stable = await app.say('记住：我是后端 Java 工程师')
     expect(stable.answer).toContain('已记住')
     expect((await app.say('记住：我一直写 Java')).answer).toContain('review_days')
-    // 只用于当前交流的记忆不复查，带了天数就不写入，免得模型告诉用户之后会再问
     const exchange = await app.say('记住：我最近在学 LangGraph')
     expect(exchange.answer).toContain('没有记住')
     expect(exchange.answer).toContain('global')
@@ -1051,7 +1139,7 @@ test('模型请求的常见失败翻译成用户能看懂、知道下一步怎�
   expect(other.message).not.toContain('sk-abcdefghijklmnopqrstuvwxyz123456')
 })
 
-test('在「我的委托」里修改后台委托的名称、每次要做的事和完成标准：保存后立即生效，不留待应用修订；源码研究委托不走这里', async () => {
+test('在「委托与产物」里修改后台委托的名称、每次要做的事和完成标准：保存后立即生效，不留待应用修订；源码研究委托不走这里', async () => {
   const app = await fixture(() => [{ answer: () => '好的' }])
   try {
     const origin = await app.say('每天早上推送 AI 新闻')
@@ -1061,15 +1149,17 @@ test('在「我的委托」里修改后台委托的名称、每次要做的事�
       { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '08:00', firstBehavior: 'notify' },
       Date.now(),
     )!
-    expect(app.chat.reviseTask(created.id, { goal: 'AI 早报（开源）', deliverable: '搜索 AI 新闻\n- 不放融资\n- 优先开源', acceptance: '三条带链接，附为什么重要' })).toBe(204)
+    expect(app.delegations.reviseTask(created.id, { goal: 'AI 早报（开源）', deliverable: '搜索 AI 新闻\n- 不放融资\n- 优先开源', acceptance: '三条带链接，附为什么重要' })).toBe(204)
     const after = app.delegations.list().find((d) => d.id === created.id)!
     expect(after).toMatchObject({ revision: 2, pending: null, terms: { goal: 'AI 早报（开源）', deliverable: '搜索 AI 新闻\n- 不放融资\n- 优先开源', acceptance: '三条带链接，附为什么重要', source: '联网搜索与已授权资料', stop: '用户取消时停止。' } })
-    expect(app.chat.reviseTask(created.id, { goal: 'AI 早报（开源）', deliverable: '搜索 AI 新闻\n- 不放融资\n- 优先开源', acceptance: '三条带链接，附为什么重要' })).toBe(204)
+    expect(app.delegations.reviseTask(created.id, { goal: 'AI 早报（开源）', deliverable: '搜索 AI 新闻\n- 不放融资\n- 优先开源', acceptance: '三条带链接，附为什么重要' })).toBe(204)
     expect(app.delegations.list().find((d) => d.id === created.id)!.revision).toBe(2)
-    expect(app.chat.reviseTask(created.id, { goal: ' ', deliverable: 'x', acceptance: 'y' })).toBe(400)
-    app.delegations.propose({ id: randomUUID(), question: '请研究项目 alpha 的源码' })
-    const draft = app.delegations.list().find((d) => d.state === 'Draft')!
-    expect(app.chat.reviseTask(draft.id, { goal: 'x', deliverable: 'y', acceptance: 'z' })).toBe(404)
+    expect(app.delegations.reviseTask(created.id, { goal: ' ', deliverable: 'x', acceptance: 'y' })).toBe(400)
+    const draftOrigin = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(draftOrigin, '请研究项目 alpha 的源码', Date.now())
+    expect(app.delegations.draft(draftOrigin, 'research', '请研究项目 alpha 的源码', '')).toBe(true)
+    const draft = app.delegations.list().find((d) => d.origin === draftOrigin)!
+    expect(app.delegations.reviseTask(draft.id, { goal: 'x', deliverable: 'y', acceptance: 'z' })).toBe(404)
   } finally {
     app.close()
   }

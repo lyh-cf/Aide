@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { start, setup } from './fixture.js'
+import { start, startWithDelegationModel, setup } from './fixture.js'
 
 // 卡片要等记忆列表读回后才能判断显不显示，断言“不显示”前先等这次请求
 const memoriesLoaded = (page: Page) =>
@@ -19,7 +19,7 @@ test('还没有长期记忆时，对话里的卡片一次问一个问题，前�
   const server = await start()
   try {
     await setup(page, server.address)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const card = page.getByRole('region', { name: '了解你' })
     await expect(card).toContainText('我还不太了解你')
     await expect(card).toBeInViewport()
@@ -54,7 +54,7 @@ test('还没有长期记忆时，对话里的卡片一次问一个问题，前�
     await card.getByRole('button', { name: '好的' }).click()
     await expect(card).toHaveCount(0)
 
-    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await expect(
       page.getByRole('region', {
         name: '记忆 我平时主要做：独立开发一个私人助手',
@@ -63,9 +63,10 @@ test('还没有长期记忆时，对话里的卡片一次问一个问题，前�
     await expect(
       page.getByRole('region', { name: '记忆 我平时主要做：独立开发一个私人助手' }),
     ).toContainText('你手动添加')
+    await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(page.getByLabel('回答要求')).toHaveValue('先给结论')
 
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const loaded = memoriesLoaded(page)
     await page.reload()
     await loaded
@@ -82,7 +83,7 @@ test('点「以后再说」后卡片收起，刷新后在这个浏览器里也�
   const server = await start()
   try {
     await setup(page, server.address)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const card = page.getByRole('region', { name: '了解你' })
     await card.getByRole('button', { name: '以后再说' }).click()
     await expect(card).toHaveCount(0)
@@ -100,18 +101,18 @@ test('在设置里记住一条长期记忆后，对话里不再显示卡片', as
   const server = await start()
   try {
     await setup(page, server.address)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const card = page.getByRole('region', { name: '了解你' })
     await expect(card).toBeVisible()
 
-    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await page.getByLabel('记忆内容').fill('我住在杭州')
     await page.getByRole('button', { name: '记住', exact: true }).click()
     await expect(
       page.getByRole('status').filter({ hasText: '已记住' }),
     ).toBeVisible()
     const loaded = memoriesLoaded(page)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await loaded
     await expect(page.getByRole('button', { name: /^示例：/ }).first()).toBeVisible()
     await expect(card).toHaveCount(0)
@@ -122,16 +123,22 @@ test('在设置里记住一条长期记忆后，对话里不再显示卡片', as
 
 test('最后一轮很长时，打开对话页也能直接看到卡片', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  const server = await start()
+  const server = await startWithDelegationModel()
   try {
     await setup(page, server.address)
-    // 研究请求会在这一轮下面生成一张很高的委托草稿卡片
+    const origin = crypto.randomUUID()
     await page.request.post(server.address + '/api/private/chat', {
       headers: { origin: server.address },
-      data: { id: crypto.randomUUID(), question: '请研究项目 mobile 的源码' },
+      data: { id: origin, question: '请研究项目 mobile 的源码' },
     })
-    await page.getByRole('button', { name: '助手', exact: true }).click()
-    await expect(page.getByText('委托草稿')).toBeVisible()
+    await expect
+      .poll(async () => {
+        const list = await (await page.request.get(server.address + '/api/private/delegations')).json()
+        return list.some((item: any) => item.origin === origin)
+      })
+      .toBe(true)
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+    await expect(page.getByText('约定已生效')).toBeVisible()
     const card = page.getByRole('region', { name: '了解你' })
     await expect(card.getByRole('button', { name: '开始' })).toBeInViewport()
     await noOverflow(page)
@@ -149,7 +156,7 @@ test('答案保存不了时在卡片里写明原因并停在这一步', async ({
     await page.getByRole('button', { name: '保存资料', exact: true }).click()
     await expect(page.getByText('资料已保存')).toBeVisible()
 
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const card = page.getByRole('region', { name: '了解你' })
     await card.getByRole('button', { name: '开始' }).click()
     const answer = card.getByRole('textbox')
@@ -174,6 +181,7 @@ test('答案保存不了时在卡片里写明原因并停在这一步', async ({
 
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(page.getByLabel('回答要求')).toHaveValue(existing)
+    await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await expect(page.getByRole('region', { name: /^记忆 / })).toHaveCount(0)
   } finally {
     await server.stop()
@@ -184,7 +192,7 @@ test('答了最近最关心的事后，可以让助手提议一项后台委托�
   const server = await start()
   try {
     await setup(page, server.address)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const card = page.getByRole('region', { name: '了解你' })
     await card.getByRole('button', { name: '开始' }).click()
     await card.getByRole('button', { name: '跳过' }).click()
@@ -209,7 +217,7 @@ test('没答最近最关心的事时，结束页不出现提议按钮', async ({
   const server = await start()
   try {
     await setup(page, server.address)
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     const card = page.getByRole('region', { name: '了解你' })
     await card.getByRole('button', { name: '开始' }).click()
     await card.getByRole('textbox').fill('做后端开发')

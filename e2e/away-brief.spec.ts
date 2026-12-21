@@ -51,7 +51,7 @@ async function boot(page: Page) {
   await page.getByLabel('API 密钥').fill('test-secret')
   await page.getByText('验证并保存').click()
   await expect(page.getByText('已验证 · sample')).toBeVisible()
-  await page.getByRole('button', { name: '助手', exact: true }).click()
+  await page.getByRole('button', { name: '主对话', exact: true }).click()
   await page.getByLabel('输入消息').fill('每天早上 9 点给我一份开源模型简报')
   await page.getByRole('button', { name: '发送', exact: true }).click()
   await expect(page.getByRole('article').filter({ hasText: '好的。已建立并生效：开源模型简报' })).toBeVisible()
@@ -198,11 +198,11 @@ test('到了结束时间的后台委托在「我的委托」列表里写「已�
     await expect(page.getByRole('region', { name: '委托进展简报' }).getByText('开源模型简报 已结束')).toBeVisible({ timeout: 10000 })
 
     // 目录在有两项及以上委托时出现：再建一项每天的简报
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await page.getByLabel('输入消息').fill('再给我一份每天的开源模型简报')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByRole('article').filter({ hasText: '再给我一份' }).filter({ hasText: '已建立并生效' })).toBeVisible()
-    await page.getByRole('button', { name: /^我的委托/ }).click()
+    await page.getByRole('button', { name: '委托与产物', exact: true }).click()
     const entries = page.getByRole('button', { name: /^打开委托 开源模型简报/ })
     await expect(entries).toHaveCount(2)
     await expect(entries.filter({ hasText: '已结束' })).toHaveCount(1)
@@ -213,15 +213,14 @@ test('到了结束时间的后台委托在「我的委托」列表里写「已�
     await expect(entries).toContainText('已结束')
     await expect(page.locator('.agreement').filter({ hasText: '已结束' }).first()).toBeVisible()
 
-    // 通知抽屉的标题写「最近通知」，副标题写明打开即算已读；打开后简报随之收起
-    await page.getByRole('button', { name: '助手', exact: true }).click()
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(page.getByRole('region', { name: '委托进展简报' })).toBeVisible()
     await page.getByText('站内通知', { exact: true }).first().click()
     const drawer = page.locator('.drawer-header')
     await expect(drawer).toContainText('最近通知')
-    await expect(drawer).toContainText('打开即算已读')
+    await expect(drawer).not.toContainText('打开即算已读')
+    await expect(drawer.getByRole('button', { name: '全部标为已读' })).toBeVisible()
     for (const jargon of ['站内消息中心', '低打扰异步反馈']) await expect(drawer).not.toContainText(jargon)
-    // 手机宽度下「查看结果」按内容宽度显示，用浅色按钮，不拉满整行
     await page.setViewportSize({ width: 390, height: 844 })
     const item = page.getByRole('region', { name: '站内通知项' }).first()
     const open = item.getByRole('button', { name: '查看结果' })
@@ -229,6 +228,10 @@ test('到了结束时间的后台委托在「我的委托」列表里写「已�
     expect(openBox!.width).toBeLessThan(itemBox!.width / 2)
     expect(await open.getAttribute('class')).toContain('quiet')
     await page.setViewportSize({ width: 1280, height: 800 })
+    await drawer.getByRole('button', { name: '收起' }).click()
+    await expect(page.getByRole('region', { name: '委托进展简报' })).toBeVisible()
+    await page.getByText('站内通知', { exact: true }).first().click()
+    await drawer.getByRole('button', { name: '全部标为已读' }).click()
     await drawer.getByRole('button', { name: '收起' }).click()
     await expect(page.getByRole('region', { name: '委托进展简报' })).toHaveCount(0)
   } finally {

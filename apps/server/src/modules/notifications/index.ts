@@ -57,6 +57,10 @@ function minutes(value: string) {
   return hour * 60 + minute
 }
 
+export function nextAllowedDeliveryAt(at: number, preferences: Preferences) {
+  return nextAllowed(at, preferences)
+}
+
 function nextAllowed(at: number, preferences: Preferences) {
   const start = minutes(preferences.dndStart)
   const end = minutes(preferences.dndEnd)

@@ -155,11 +155,10 @@ describe('产品打磨与真实模型联通回归', () => {
       const delegations = openDelegations(db)
       const resources = openResources(db, home, account.model.info)
       const id = randomUUID()
-      delegations.propose({
-        id,
-        question:
-          '睡前我把一个开源项目交给你。请读源码，解释 Agent Loop 怎样调用工具、怎样处理执行中断。把 Pi 提供的机制和应用自己实现的部分分开，给我一份能逐条核对源码的 Markdown 报告。明早我来看。',
-      })
+      const question =
+        '睡前我把一个开源项目交给你。请读源码，解释 Agent Loop 怎样调用工具、怎样处理执行中断。把 Pi 提供的机制和应用自己实现的部分分开，给我一份能逐条核对源码的 Markdown 报告。明早我来看。'
+      db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(id, question, Date.now())
+      delegations.draft(id, 'research', question, '')
       const draft = delegations.list().find((d) => d.origin === id)!
       // 不在未经确认前静默扩大费用授权
       expect(draft.terms.budget).toBe(0)
@@ -183,7 +182,7 @@ describe('产品打磨与真实模型联通回归', () => {
     }
   })
 
-  it('自然语言可直接发起场景 A（招聘追踪）与场景 C（报告更新追踪），且智能规范化 GitHub 与 Greenhouse 地址', () => {
+  it('智能规范化 GitHub 与公开招聘看板地址', () => {
     expect(normalizeObservationUrl('releases', 'openai/openai-node')).toBe(
       'https://api.github.com/repos/openai/openai-node/releases',
     )
@@ -196,33 +195,5 @@ describe('产品打磨与真实模型联通回归', () => {
     expect(normalizeObservationUrl('jobs', 'https://boards.greenhouse.io/anthropic')).toBe(
       'https://boards-api.greenhouse.io/v1/boards/anthropic/jobs?content=true',
     )
-
-    const home = mkdtempSync(join(tmpdir(), 'aide-polish-scenarios-'))
-    const db = openDatabase(home)
-    try {
-      const delegations = openDelegations(db)
-      const jobTurn = randomUUID()
-      expect(
-        delegations.propose({
-          id: jobTurn,
-          question: '结合我的简历，帮我关注 Stripe 的上海 Agent 工程岗位',
-        }),
-      ).toBe(true)
-      const jobDraft = delegations.list().find((d) => d.origin === jobTurn)!
-      expect(jobDraft.terms.deliverable).toContain('岗位')
-
-      const trackTurn = randomUUID()
-      expect(
-        delegations.propose({
-          id: trackTurn,
-          question: '以后帮我盯着它，影响这个设计的更新再告诉我',
-        }),
-      ).toBe(true)
-      const trackDraft = delegations.list().find((d) => d.origin === trackTurn)!
-      expect(trackDraft.terms.deliverable).toContain('追踪')
-    } finally {
-      db.close()
-      rmSync(home, { recursive: true, force: true })
-    }
   })
 })

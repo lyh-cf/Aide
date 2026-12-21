@@ -7,7 +7,7 @@ type PlanValue = typeof SchedulePlan._output
 
 export function defaultSchedule(): PlanValue {
   return {
-    purpose: 'research',
+    purpose: 'agent',
     kind: 'once',
     timezone: 'Asia/Shanghai',
     at: null,
@@ -120,29 +120,24 @@ export function ScheduleFields({
         执行方式
         <select
           value={value.kind}
-          onChange={(event) =>
-            update({ kind: event.target.value as PlanValue['kind'] })
-          }
+          onChange={(event) => {
+            const nextKind = event.target.value as PlanValue['kind']
+            update({
+              kind: nextKind,
+              ...(nextKind === 'fixed_interval' || nextKind === 'after_completion'
+                ? { everyMs: value.everyMs ?? 3600000 }
+                : {}),
+              ...(nextKind === 'calendar'
+                ? { timeOfDay: value.timeOfDay ?? '09:00' }
+                : {}),
+            })
+          }}
         >
           {Object.entries(kindLabels).map(([kind, label]) => (
             <option key={kind} value={kind}>
               {label}
             </option>
           ))}
-        </select>
-      </label>
-      <label>
-        运行用途
-        <select
-          value={value.purpose}
-          onChange={(event) =>
-            update({ purpose: event.target.value as PlanValue['purpose'] })
-          }
-        >
-          <option value="research">研究运行（调用模型）</option>
-          <option value="observe">仅检查观察来源</option>
-          <option value="jobs">检查来源并匹配岗位</option>
-          <option value="track">检查来源并处理报告追踪</option>
         </select>
       </label>
       <label>
@@ -302,7 +297,7 @@ export function SchedulePanel({
       <details>
         <summary>设置持续运行计划</summary>
         <small className="card-desc">
-          轮询间隔约 1 秒；时间按所选 IANA 时区计算，漏跑不补发多次，只推进到下一个未来时间。暂停、取消或只停未来后不会启动新工作；观察、岗位与追踪用途仅检查后台来源，不创建模型 Run。
+          时间按所选时区计算；服务暂停期间错过的计划不会重复补发，恢复后自动排到下一次未来时间。
         </small>
         <ScheduleFields value={plan} onChange={setPlan} />
         <div className="form-actions">

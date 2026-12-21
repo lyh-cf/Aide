@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { HistoryResult } from '@aide/contracts'
 import { scriptedServer } from '../e2e/model-fixture.js'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
@@ -78,7 +77,7 @@ describe('账户与普通对话边界', () => {
     ).json()
     expect(session.profile).toMatchObject({ name: '栗子', nickname: '小林' })
 
-    for (const headers of [
+    const invalidHeaders: Record<string, string>[] = [
       { cookie, origin: 'http://127.0.0.1', 'content-type': 'text/plain' },
       { cookie, 'content-type': 'application/json' },
       {
@@ -90,7 +89,8 @@ describe('账户与普通对话边界', () => {
         origin: 'http://127.0.0.1',
         'content-type': 'application/json',
       },
-    ]) {
+    ]
+    for (const headers of invalidHeaders) {
       const rejected = await app.request('http://127.0.0.1/private/profile', {
         method: 'POST',
         headers,
@@ -102,7 +102,7 @@ describe('账户与普通对话边界', () => {
     }
   })
 
-  it('同一标识的临时交流标志或历史引用不同时拒绝重放', async () => {
+  it('同一标识的问题内容或临时交流标志不同时拒绝重放', async () => {
     const mock = await scriptedServer(() => undefined)
     mock.answer = '答复'
     vi.stubEnv('AIDE_MODEL_BASE', mock.base)
@@ -116,17 +116,7 @@ describe('账户与普通对话边界', () => {
     })
     const account = openAccount(home, db)
     const delegations = openDelegations(db)
-    const chat = openChat(db, account.model, delegations, undefined, {
-      ask: (input) =>
-        HistoryResult.parse({
-          status: 'resolved',
-          answer: '历史答复',
-          gap: null,
-          temporal: input.temporal ?? 'now',
-          evidence: [],
-          choices: [],
-        }),
-    })
+    const chat = openChat(db, account.model, delegations)
     await account.model.verify({ key: 'sample', model: 'test' }, () => true)
 
     const id = randomUUID()
@@ -134,41 +124,9 @@ describe('账户与普通对话边界', () => {
     expect(chat.ask({ id, question })).toBe(202)
     await expect.poll(() => chat.get(id)?.state).toBe('done')
     expect(chat.ask({ id, question })).toBe(204)
+    expect(chat.ask({ id, question: '篡改问题' })).toBe(409)
     expect(chat.ask({ id, question, memoryDisabled: true })).toBe(409)
     expect(chat.get(id)?.memoryDisabled).toBe(false)
-
-    const historyId = randomUUID()
-    const history = {
-      reference: { kind: 'message' as const, id, version: null },
-      temporal: 'now' as const,
-      auto: false,
-    }
-    expect(
-      chat.ask({ id: historyId, question: '历史问题', history }),
-    ).toBe(202)
-    expect(chat.timeline().find((turn) => turn.id === historyId)?.history).not.toHaveProperty(
-      'request',
-    )
-    expect(
-      chat.ask({ id: historyId, question: '历史问题', history }),
-    ).toBe(204)
-    expect(
-      chat.ask({
-        id: historyId,
-        question: '历史问题',
-        history: { ...history, temporal: 'then' },
-      }),
-    ).toBe(409)
-    expect(
-      chat.ask({
-        id: historyId,
-        question: '历史问题',
-        history: {
-          ...history,
-          reference: { kind: 'message', id: randomUUID(), version: null },
-        },
-      }),
-    ).toBe(409)
   })
 
   it('支持用户配置模型服务地址、同地址复用密钥、跨地址隔离密钥并拦截不安全地址', async () => {

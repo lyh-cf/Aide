@@ -12,9 +12,9 @@ import {
 type MaterialInputValue = {
   name: string
   text: string
-  source: string
-  purpose: string
-  allowModel: boolean
+  source?: string
+  purpose?: string
+  allowModel?: boolean
 }
 const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 
@@ -65,9 +65,12 @@ export function openMaterials(db: Database.Database, home: string) {
           .pluck()
           .get(material),
       ) + 1
+    const source = (input.source ?? '').trim()
+    const purpose = (input.purpose ?? '').trim()
+    const allowModel = input.allowModel ?? true
     db.prepare(
       'INSERT INTO material_versions(id,material,version,digest,source,purpose,allowModel,created) VALUES(?,?,?,?,?,?,?,?)',
-    ).run(id, material, next, key, input.source, input.purpose, input.allowModel ? 1 : 0, Date.now())
+    ).run(id, material, next, key, source, purpose, allowModel ? 1 : 0, Date.now())
     return id
   }
   function list() {

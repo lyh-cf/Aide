@@ -10,7 +10,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b && node tools/build-image.mjs && vite build apps/web",
+    "build": "tsc -b && tsc --noEmit -p tools/tsconfig.json && node tools/build-image.mjs && vite build apps/web",
     "start": "node apps/server/dist/main.js",
     "check": "depcruise --config .dependency-cruiser.cjs apps packages",
     "test": "vitest run && npm run check",
