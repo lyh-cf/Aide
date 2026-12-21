@@ -7,8 +7,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 const repo = new URL('../../../../', import.meta.url).pathname.replace(/\/$/, '')
-const require = createRequire(join(repo, 'apps/server/package.json'))
-const Database = require('better-sqlite3')
+const { openDatabase } = await import(join(repo, 'apps/server/dist/database.js'))
 const { chromium } = createRequire(join(repo, 'package.json'))('@playwright/test')
 const sizes = process.argv.slice(2).map(Number)
 const answer = (i) => `第 ${i} 轮的回答。\n\n## 要点\n\n` + Array.from({ length: 8 }, (_, k) => `- 第 ${k + 1} 条：` + '这是一段用于模拟真实回答长度的文字，'.repeat(3)).join('\n') + '\n\n```ts\nconst x = 1\n```\n'
@@ -30,7 +29,7 @@ for (const n of sizes) {
     }
     await call('/api/setup', { password: 'scale-check-passphrase-1234' })
     await call('/api/private/profile', { name: 'Aide', avatar: '🌿', nickname: '' })
-    const db = new Database(join(home, 'aide.sqlite'))
+    const db = openDatabase(home)
     const insert = db.prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created,activity) VALUES(?,?,?,'done',?,?,?,?)")
     const start = Date.now() - n * 3600_000
     db.transaction(() => { for (let i = 0; i < n; i++) insert.run(randomUUID(), `第 ${i} 个问题：帮我看看这个`, answer(i), 1, i % 3 === 0 ? 'task' : 'chat', start + i * 3600_000, activity) })()
@@ -51,8 +50,8 @@ for (const n of sizes) {
     const browser = await chromium.launch()
     const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage()
     await page.goto(url)
-    await page.getByLabel('密码').fill('scale-check-passphrase-1234')
-    await page.getByRole('button', { name: '登录' }).click()
+    await page.getByLabel('密码', { exact: true }).fill('scale-check-passphrase-1234')
+    await page.getByRole('button', { exact: true, name: '登录' }).click()
     await page.getByRole('button', { name: '设置', exact: true }).waitFor()
     await page.getByRole('button', { name: '设置', exact: true }).click()
     const t0 = performance.now()

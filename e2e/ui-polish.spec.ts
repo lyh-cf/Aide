@@ -3,25 +3,25 @@ import { setup, start, startWithDelegationModel } from './fixture.js'
 
 const request = '睡前我把一个开源项目交给你。请读源码，解释 Agent Loop 怎样调用工具，给我一份 Markdown 报告。'
 
-test('对话创建后台委托直接生效无美元预算表单；资料列表去除死表单且默认允许模型处理', async ({ page }) => {
+test('对话创建后台委托直接生效无美元预算表单；新建笔记直接进入资料库', async ({ page }) => {
   const server = await startWithDelegationModel()
   try {
     await setup(page, server.address)
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    await page.getByLabel('输入消息').fill(request)
+    await page.getByLabel('输入消息', { exact: true }).fill(request)
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText('约定已生效')).toBeVisible({ timeout: 2000 })
-    await expect(page.getByLabel('项目与版本')).toHaveCount(0)
-    await expect(page.getByLabel('费用上限（美元）')).toHaveCount(0)
+    await expect(page.getByLabel('项目与版本', { exact: true })).toHaveCount(0)
+    await expect(page.getByLabel('费用上限（美元）', { exact: true })).toHaveCount(0)
 
-    const created = await page.request.post(server.address + '/api/private/materials', {
+    const created = await page.request.post(server.address + '/api/private/attachments/note', {
       headers: { origin: server.address },
-      data: { name: '笔记', text: '一些笔记' },
+      data: { title: '笔记', content: '一些笔记' },
     })
     expect(created.status()).toBe(201)
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-    await expect(page.getByLabel('引用到委托')).toHaveCount(0)
-    await expect(page.getByRole('region', { name: '资料 笔记' })).toContainText('允许模型处理')
+    await expect(page.getByLabel('引用到委托', { exact: true })).toHaveCount(0)
+    await expect(page.getByRole('region', { exact: true, name: '资料 笔记' })).toContainText('移出资料库')
   } finally {
     await server.stop()
   }
@@ -33,7 +33,7 @@ test('深色模式下设置页的输入框和多行输入框都是深色底，�
     await page.emulateMedia({ colorScheme: 'dark' })
     await setup(page, server.address)
     await page.getByRole('button', { name: '设置', exact: true }).click()
-    const instructions = page.getByLabel('回答要求')
+    const instructions = page.getByLabel('回答要求', { exact: true })
     await instructions.fill('先给结论')
     const luminance = (rgb: string) => {
       const [r, g, b] = rgb.match(/\d+/g)!.slice(0, 3).map(Number)
@@ -45,7 +45,7 @@ test('深色模式下设置页的输入框和多行输入框都是深色底，�
     })
     expect(luminance(style.bg)).toBeLessThan(80)
     expect(luminance(style.color) - luminance(style.bg)).toBeGreaterThan(100)
-    const input = await page.getByLabel('助手名称').evaluate((el) => getComputedStyle(el).backgroundColor)
+    const input = await page.getByLabel('助手名称', { exact: true }).evaluate((el) => getComputedStyle(el).backgroundColor)
     expect(style.bg).toBe(input)
   } finally {
     await server.stop()
@@ -59,7 +59,7 @@ test('英文浏览器里，每轮旁边的时间也是 24 小时制', async ({ b
   try {
     await setup(page, server.address)
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    await page.getByLabel('输入消息').fill(request)
+    await page.getByLabel('输入消息', { exact: true }).fill(request)
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText('约定已生效')).toBeVisible({ timeout: 2000 })
     const time = page.locator('.turn-time').last()
@@ -75,11 +75,11 @@ test('没有执行中、待决定或新结果时对话页顶部不显示状态�
   try {
     await setup(page, server.address)
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    await expect(page.getByLabel('搜索记录')).toBeVisible()
+    await expect(page.getByLabel('搜索记录', { exact: true })).toBeVisible()
     await expect(page.locator('.activity-pulse-pill')).toHaveCount(0)
     await expect(page.getByText('持续在线')).toHaveCount(0)
 
-    await page.getByLabel('输入消息').fill(request)
+    await page.getByLabel('输入消息', { exact: true }).fill(request)
     await page.getByRole('button', { name: '发送', exact: true }).click()
     const turn = page.getByRole('article').first()
     await expect(turn.getByText('约定已生效')).toBeVisible({ timeout: 2000 })

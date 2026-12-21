@@ -1,14 +1,16 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { createServer, request as httpRequest } from 'node:http'
-import { connect as netConnect, createServer as createTcpServer } from 'node:net'
+import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
+  createReadStream,
+  closeSync,
+  openSync,
+  readSync,
+  truncateSync,
   readFileSync,
-  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -16,38 +18,15 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { deflateRawSync, deflateSync } from 'node:zlib'
+import { crc32, deflateRawSync, deflateSync } from 'node:zlib'
 import { expect, test } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
-import {
-  SPILLOVER_THRESHOLD,
-  hasFfmpegBinary,
-  openAttachments,
-} from '../apps/server/src/modules/attachments/index.js'
+import { SPILLOVER_THRESHOLD, inspectMediaAttachment, openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { openChat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
-import {
-  IN_CONTAINER_GUARD,
-  IN_CONTAINER_STDIO_PROXY,
-  assertSafeSandboxMounts,
-  attachStdioProxyBridge,
-  openSandbox,
-  startSandboxProxy,
-  type DockerRunner,
-} from '../apps/server/src/modules/sandbox/index.js'
-
-function crc32(buf: Buffer): number {
-  let crc = 0xffffffff
-  for (let i = 0; i < buf.length; i++) {
-    crc ^= buf[i]!
-    for (let bit = 0; bit < 8; bit++) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0
-}
+import { IN_CONTAINER_GUARD, openSandbox, resolvePublicProxyTarget } from '../apps/server/src/modules/sandbox/index.js'
 
 function buildZipBuffer(entries: { name: string; content: string | Buffer; store?: boolean }[]): Buffer {
   const localParts: Buffer[] = []
@@ -141,10 +120,10 @@ async function waitForTurnDone(chat: ReturnType<typeof openChat>, id: string) {
 }
 
 async function startMockModel(
-  responder: (body: {
-    messages: { role: string; content: unknown; tool_call_id?: string }[]
-    tools: string[]
-  }) => { tool?: { name: string; args: Record<string, unknown> }; answer?: string },
+  responder: (body: { messages: { role: string; content: unknown; tool_call_id?: string }[]; tools: string[] }) => {
+    tool?: { name: string; args: Record<string, unknown> }
+    answer?: string
+  },
 ) {
   const requests: {
     messages: { role: string; content: unknown; tool_call_id?: string }[]
@@ -163,10 +142,7 @@ async function startMockModel(
     }
     const tools = (parsed.tools ?? []).map((t: { function: { name: string } }) => t.function.name)
     requests.push({ messages: parsed.messages, tools, raw })
-    const step =
-      parsed.tool_choice === 'none'
-        ? { answer: '工具预算结束' }
-        : responder({ messages: parsed.messages, tools })
+    const step = parsed.tool_choice === 'none' ? { answer: '工具预算结束' } : responder({ messages: parsed.messages, tools })
     const toolCount = parsed.messages.filter((m: { role: string }) => m.role === 'tool').length
     const delta = step.tool
       ? {
@@ -213,12 +189,7 @@ async function startMockModel(
 test('超过 30000 字符的工具输出自动溢出落盘返回首尾预览，模型可通过 file_read 分页读取全量内容', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-spillover-'))
   const db = openDatabase(home)
-  const fullPayload =
-    'HEAD_ANCHOR_001_' +
-    'A'.repeat(16000) +
-    '_MIDDLE_SECRET_TOKEN_8848_' +
-    'B'.repeat(20000) +
-    '_TAIL_ANCHOR_999'
+  const fullPayload = 'HEAD_ANCHOR_001_' + 'A'.repeat(16000) + '_MIDDLE_SECRET_TOKEN_8848_' + 'B'.repeat(20000) + '_TAIL_ANCHOR_999'
   expect(fullPayload.length).toBeGreaterThan(SPILLOVER_THRESHOLD)
 
   const model = await startMockModel(({ messages }) => {
@@ -232,26 +203,20 @@ test('超过 30000 字符的工具输出自动溢出落盘返回首尾预览，�
       return {
         tool: {
           name: 'file_read',
-          args: { id: `spillover:${match![1]}`, offset: 15500, limit: 2000 },
+          args: { attachment_id: `spillover:${match![1]}`, offset: 15500, limit: 2000 },
         },
       }
     }
     return {
-      answer: toolMsgs[1]!.includes('MIDDLE_SECRET_TOKEN_8848')
-        ? '已分页找回中段密钥 MIDDLE_SECRET_TOKEN_8848'
-        : '未找到中段密钥',
+      answer: toolMsgs[1]!.includes('MIDDLE_SECRET_TOKEN_8848') ? '已分页找回中段密钥 MIDDLE_SECRET_TOKEN_8848' : '未找到中段密钥',
     }
   })
 
   try {
-    writeFileSync(
-      join(home, 'model.secret'),
-      JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }),
-      { mode: 0o600 },
-    )
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }), { mode: 0o600 })
     const account = openAccount(home, db)
     const attachments = openAttachments(db, home)
-    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, undefined, {
+    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, {
       home,
       attachments,
       extraTools: [
@@ -333,39 +298,13 @@ test('零 Docker 内置解析 DOCX、XLSX、CSV、PDF 与 >100MiB 大文件流�
   const scannedPdfBuf = buildFlatePdfBuffer('q 500 0 0 700 0 0 cm /Im0 Do Q')
   const csvBuf = Buffer.from('region,quota,code\nhangzhou,4200,CSV_DELTA_19\n', 'utf8')
 
-  const savedDocx = await attachments.save(
-    {
-      name: '评审纪要.docx',
-      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      bytes: docxBuf.length,
-    },
-    bufferChunks(docxBuf),
-    () => true,
-  )
-  const savedXlsx = await attachments.save(
-    {
-      name: '经营数据.xlsx',
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      bytes: xlsxBuf.length,
-    },
-    bufferChunks(xlsxBuf),
-    () => true,
-  )
-  const savedPdf = await attachments.save(
-    { name: '简报.pdf', type: 'application/pdf', bytes: pdfBuf.length },
-    bufferChunks(pdfBuf),
-    () => true,
-  )
-  const savedScannedPdf = await attachments.save(
-    { name: '扫描件.pdf', type: 'application/pdf', bytes: scannedPdfBuf.length },
-    bufferChunks(scannedPdfBuf),
-    () => true,
-  )
-  const savedCsv = await attachments.save(
-    { name: '配额.csv', type: 'text/csv', bytes: csvBuf.length },
-    bufferChunks(csvBuf),
-    () => true,
-  )
+  const save = (name: string, type: Parameters<typeof attachments.save>[0]['type'], buf: Buffer) =>
+    attachments.save({ name, type, bytes: buf.length }, bufferChunks(buf), () => true)
+  const savedDocx = await save('评审纪要.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', docxBuf)
+  const savedXlsx = await save('经营数据.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xlsxBuf)
+  const savedPdf = await save('简报.pdf', 'application/pdf', pdfBuf)
+  const savedScannedPdf = await save('扫描件.pdf', 'application/pdf', scannedPdfBuf)
+  const savedCsv = await save('配额.csv', 'text/csv', csvBuf)
 
   const largeBytes = 104 * 1024 * 1024
   async function* streamHugeCsv() {
@@ -379,11 +318,7 @@ test('零 Docker 内置解析 DOCX、XLSX、CSV、PDF 与 >100MiB 大文件流�
       yield slice
     }
   }
-  const savedLarge = await attachments.save(
-    { name: '百兆流水.csv', type: 'text/csv', bytes: largeBytes },
-    streamHugeCsv(),
-    () => true,
-  )
+  const savedLarge = await attachments.save({ name: '百兆流水.csv', type: 'text/csv', bytes: largeBytes }, streamHugeCsv(), () => true)
 
   if (
     typeof savedDocx === 'string' ||
@@ -418,17 +353,15 @@ test('零 Docker 内置解析 DOCX、XLSX、CSV、PDF 与 >100MiB 大文件流�
         tool: { name: 'file_read', args: { attachment_id: targetIds[tools.length], limit: 1000 } },
       }
     }
-    return { answer: `汇总：${tools.some((t) => t.includes('LOTUS_DOCX_402'))}-${tools.some((t) => t.includes('98765.43'))}-${tools.some((t) => t.includes('AIDE_PDF_KEY_7731'))}-${tools.some((t) => t.includes('HUGE_HEAD_MARKER_104MB'))}` }
+    return {
+      answer: `汇总：${tools.some((t) => t.includes('LOTUS_DOCX_402'))}-${tools.some((t) => t.includes('98765.43'))}-${tools.some((t) => t.includes('AIDE_PDF_KEY_7731'))}-${tools.some((t) => t.includes('HUGE_HEAD_MARKER_104MB'))}`,
+    }
   })
 
   try {
-    writeFileSync(
-      join(home, 'model.secret'),
-      JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }),
-      { mode: 0o600 },
-    )
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }), { mode: 0o600 })
     const account = openAccount(home, db)
-    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, undefined, {
+    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, {
       home,
       attachments,
     })
@@ -462,777 +395,7 @@ test('零 Docker 内置解析 DOCX、XLSX、CSV、PDF 与 >100MiB 大文件流�
   }
 }, 30000)
 
-test('沙盒出网代理拦截回环、私网、链路本地、host.docker.internal 与 DNS 重绑定，仅放行公网目标', async () => {
-  let seenUpstreamHeaders: Record<string, unknown> = {}
-  const upstreamHttp = createServer((req, res) => {
-    seenUpstreamHeaders = req.headers
-    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end(`PUBLIC_OK:${req.url}`)
-  })
-  upstreamHttp.listen(0, '127.0.0.1')
-  await once(upstreamHttp, 'listening')
-  const httpPort = (upstreamHttp.address() as { port: number }).port
-
-  const upstreamTcp = createTcpServer((socket) => {
-    socket.on('data', (chunk) => {
-      socket.write(Buffer.from(`TUNNEL_ECHO:${chunk.toString('utf8')}`))
-    })
-  })
-  upstreamTcp.listen(0, '127.0.0.1')
-  await once(upstreamTcp, 'listening')
-  const tcpPort = (upstreamTcp.address() as { port: number }).port
-
-  const proxy = await startSandboxProxy({
-    lookup: async (hostname) => {
-      if (hostname === 'public.example.com') return [{ address: '93.184.216.34', family: 4 }]
-      if (hostname === 'rebind.example.com') return [{ address: '127.0.0.1', family: 4 }]
-      if (hostname === 'lan.example.com') return [{ address: '192.168.10.25', family: 4 }]
-      return [{ address: '10.0.0.2', family: 4 }]
-    },
-    transportEndpoint: (target) => {
-      if (target.ip === '93.184.216.34') {
-        return { host: '127.0.0.1', port: target.port === 443 ? tcpPort : httpPort }
-      }
-      return { host: target.ip, port: target.port }
-    },
-  })
-
-  async function proxyHttpGet(targetUrl: string): Promise<{ status: number; body: string }> {
-    return new Promise((resolve, reject) => {
-      const req = httpRequest(
-        {
-          host: '127.0.0.1',
-          port: proxy.port,
-          method: 'GET',
-          path: targetUrl,
-          setHost: false,
-          headers: {
-            Host: new URL(targetUrl).host,
-            'Proxy-Authorization': 'Basic secret',
-            Connection: 'close',
-          },
-        },
-        (res) => {
-          let body = ''
-          res.setEncoding('utf8')
-          res.on('data', (chunk) => {
-            body += chunk
-          })
-          res.once('end', () => {
-            resolve({ status: res.statusCode ?? 0, body })
-          })
-        },
-      )
-      req.on('error', reject)
-      req.end()
-    })
-  }
-
-  async function proxyConnect(authority: string, payload?: string): Promise<{ status: number; body: string }> {
-    return new Promise((resolve, reject) => {
-      const socket = netConnect({ host: '127.0.0.1', port: proxy.port })
-      let buffer = ''
-      let established = false
-      socket.setEncoding('utf8')
-      socket.on('error', reject)
-      socket.once('connect', () => {
-        socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`)
-      })
-      socket.on('data', (chunk) => {
-        buffer += chunk
-        if (!established && buffer.includes('\r\n\r\n')) {
-          const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(buffer)?.[1] ?? 0)
-          if (status === 200 && payload) {
-            established = true
-            socket.write(payload)
-            setTimeout(() => socket.end(), 60)
-          } else {
-            socket.end()
-          }
-        }
-      })
-      socket.once('close', () => {
-        const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(buffer)?.[1] ?? 0)
-        const idx = buffer.indexOf('\r\n\r\n')
-        resolve({ status, body: idx >= 0 ? buffer.slice(idx + 4) : '' })
-      })
-    })
-  }
-
-  try {
-    for (const blockedUrl of [
-      `http://127.0.0.1:${httpPort}/secret`,
-      'http://localhost:3765/api/status',
-      'http://host.docker.internal:3765/api/status',
-      'http://10.0.0.9/internal',
-      'http://172.16.12.3/internal',
-      'http://192.168.1.1/admin',
-      'http://169.254.169.254/latest/meta-data/',
-      'http://[::1]:3765/',
-      'http://rebind.example.com/private',
-      'http://lan.example.com/router',
-    ]) {
-      const res = await proxyHttpGet(blockedUrl)
-      expect(res.status, blockedUrl).toBe(403)
-    }
-
-    for (const blockedAuthority of [
-      `127.0.0.1:${tcpPort}`,
-      'localhost:443',
-      'host.docker.internal:443',
-      '192.168.0.10:443',
-      '10.1.2.3:443',
-      '[::1]:443',
-      '[fe80::1]:443',
-      '[fc00::1]:443',
-      'rebind.example.com:443',
-    ]) {
-      const res = await proxyConnect(blockedAuthority)
-      expect(res.status, blockedAuthority).toBe(403)
-    }
-
-    const okHttp = await proxyHttpGet('http://public.example.com/feed.json?page=1')
-    expect(okHttp.status).toBe(200)
-    expect(okHttp.body).toBe('PUBLIC_OK:/feed.json?page=1')
-    expect(seenUpstreamHeaders['proxy-authorization']).toBeUndefined()
-
-    const okTunnel = await proxyConnect('public.example.com:443', 'HELLO_TLS')
-    expect(okTunnel.status).toBe(200)
-    expect(okTunnel.body).toContain('TUNNEL_ECHO:HELLO_TLS')
-  } finally {
-    await proxy.close()
-    upstreamHttp.close()
-    upstreamTcp.close()
-  }
-})
-
-test('严格挂载守卫拦截 $HOME 与 *.secret，无 Docker 时优雅降级绝不裸跑宿主机脚本，沙盒生命周期与 /outputs 入库完整闭环', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'aide-sandbox-unit-'))
-  const aideHome = join(root, 'aide-home')
-  const fakeUserHome = join(root, 'user-home')
-  const stagingRoot = join(root, 'staging')
-  mkdirSync(aideHome, { recursive: true, mode: 0o700 })
-  mkdirSync(fakeUserHome, { recursive: true, mode: 0o700 })
-  mkdirSync(stagingRoot, { recursive: true, mode: 0o700 })
-  writeFileSync(join(aideHome, 'model.secret'), 'SECRET', { mode: 0o600 })
-
-  const sessionDir = join(stagingRoot, 's1')
-  const inputsDir = join(sessionDir, 'inputs')
-  const outputsDir = join(sessionDir, 'outputs')
-  mkdirSync(inputsDir, { recursive: true })
-  mkdirSync(outputsDir, { recursive: true })
-
-  expect(() =>
-    assertSafeSandboxMounts(
-      [
-        { source: inputsDir, target: '/inputs', readOnly: true },
-        { source: outputsDir, target: '/outputs', readOnly: false },
-      ],
-      { stagingRoot, aideHome, userHome: fakeUserHome },
-    ),
-  ).not.toThrow()
-
-  expect(() =>
-    assertSafeSandboxMounts(
-      [
-        { source: fakeUserHome, target: '/inputs', readOnly: true },
-        { source: outputsDir, target: '/outputs', readOnly: false },
-      ],
-      { stagingRoot, aideHome, userHome: fakeUserHome },
-    ),
-  ).toThrow(/\$HOME/)
-
-  expect(() =>
-    assertSafeSandboxMounts(
-      [
-        { source: aideHome, target: '/inputs', readOnly: true },
-        { source: outputsDir, target: '/outputs', readOnly: false },
-      ],
-      { stagingRoot, aideHome, userHome: fakeUserHome },
-    ),
-  ).toThrow(/Aide/)
-
-  expect(() =>
-    assertSafeSandboxMounts(
-      [
-        { source: inputsDir, target: '/inputs', readOnly: false },
-        { source: outputsDir, target: '/outputs', readOnly: false },
-      ],
-      { stagingRoot, aideHome, userHome: fakeUserHome },
-    ),
-  ).toThrow(/只读/)
-
-  const symlinkPath = join(stagingRoot, 'escape-link')
-  symlinkSync(fakeUserHome, symlinkPath)
-  expect(() =>
-    assertSafeSandboxMounts(
-      [
-        { source: symlinkPath, target: '/inputs', readOnly: true },
-        { source: outputsDir, target: '/outputs', readOnly: false },
-      ],
-      { stagingRoot, aideHome, userHome: fakeUserHome },
-    ),
-  ).toThrow(/符号链接/)
-
-  const db = openDatabase(aideHome)
-  const attachments = openAttachments(db, aideHome)
-  const sentinelFile = join(root, 'SHOULD_NEVER_EXIST_ON_HOST.txt')
-
-  const offlineSandbox = openSandbox(db, aideHome, attachments, {
-    stagingRoot,
-    userHome: fakeUserHome,
-    probeCacheMs: 0,
-    runner: async () => ({
-      code: 1,
-      stdout: '',
-      stderr: 'Cannot connect to the Docker daemon',
-      timedOut: false,
-    }),
-  })
-
-  try {
-    const st = await offlineSandbox.status()
-    expect(st.available).toBe(false)
-    expect(st.runtime).toBe('unavailable')
-
-    const res = await offlineSandbox.exec({
-      topic: 1,
-      language: 'python',
-      code: `open(${JSON.stringify(sentinelFile)}, "w").write("pwned")`,
-    })
-    expect(res.ok).toBe(false)
-    expect(res.degraded).toBe(true)
-    expect(res.message).toContain('绝不在宿主机裸环境')
-    expect(existsSync(sentinelFile)).toBe(false)
-  } finally {
-    await offlineSandbox.shutdown()
-  }
-
-  const inputCsv = Buffer.from('item,qty\napple,10\npear,25\n', 'utf8')
-  const savedInput = await attachments.save(
-    { name: '库存.csv', type: 'text/csv', bytes: inputCsv.length },
-    bufferChunks(inputCsv),
-    () => true,
-  )
-  if (typeof savedInput === 'string') throw Error(savedInput)
-
-  const orphanContainerId = 'deadbeef'.repeat(8)
-  const orphanStaging = join(stagingRoot, 'orphan-dir')
-  mkdirSync(orphanStaging, { recursive: true })
-  db.prepare(
-    "INSERT INTO sandbox_runs(id,topic,containerId,stagingDir,pid,state,created,lastUsed) VALUES(?,1,?,?,?,'active',?,?)",
-  ).run(randomUUID(), orphanContainerId, orphanStaging, 999999, Date.now() - 5000, Date.now() - 5000)
-
-  const removedContainers: string[] = []
-  let activeMounts: { Source: string; Target: string; ReadOnly: boolean }[] = []
-  let createArgsSnapshot: string[] = []
-  const fakeContainerId = 'cafebabe'.repeat(8)
-
-  const simulatedDocker: DockerRunner = async (args) => {
-    if (args[0] === 'info') {
-      return {
-        code: 0,
-        stdout: JSON.stringify({ ServerVersion: '27.5.1', OperatingSystem: 'OrbStack' }),
-        stderr: '',
-        timedOut: false,
-      }
-    }
-    if (args[0] === 'image' && args[1] === 'inspect') {
-      return { code: 0, stdout: 'sha256:1234', stderr: '', timedOut: false }
-    }
-    if (args[0] === 'container' && args[1] === 'ls') {
-      return { code: 0, stdout: '', stderr: '', timedOut: false }
-    }
-    if (args[0] === 'container' && args[1] === 'rm') {
-      removedContainers.push(args.at(-1)!)
-      return { code: 0, stdout: args.at(-1)!, stderr: '', timedOut: false }
-    }
-    if (args[0] === 'create') {
-      createArgsSnapshot = args
-      const mountFlags: string[] = []
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === '--mount' && args[i + 1]) mountFlags.push(args[i + 1]!)
-      }
-      activeMounts = mountFlags.map((spec) => {
-        const kv = Object.fromEntries(
-          spec.split(',').map((part) => {
-            const [k, v] = part.split('=')
-            return [k, v ?? 'true']
-          }),
-        )
-        return {
-          Source: String(kv.src),
-          Target: String(kv.dst),
-          ReadOnly: kv.readonly === 'true',
-        }
-      })
-      return { code: 0, stdout: fakeContainerId, stderr: '', timedOut: false }
-    }
-    if (args[0] === 'inspect') {
-      if (args.includes('{{.State.Running}}')) {
-        return { code: 0, stdout: 'true', stderr: '', timedOut: false }
-      }
-      return {
-        code: 0,
-        stdout: JSON.stringify({
-          NetworkMode: 'none',
-          Privileged: false,
-          ReadonlyRootfs: true,
-          CapDrop: ['ALL'],
-          SecurityOpt: ['no-new-privileges'],
-          Binds: [],
-          Mounts: activeMounts,
-        }),
-        stderr: '',
-        timedOut: false,
-      }
-    }
-    if (args[0] === 'start') {
-      return { code: 0, stdout: fakeContainerId, stderr: '', timedOut: false }
-    }
-    if (args[0] === 'exec') {
-      expect(activeMounts).toHaveLength(2)
-      const inMount = activeMounts.find((m) => m.Target === '/inputs')!
-      const outMount = activeMounts.find((m) => m.Target === '/outputs')!
-      expect(activeMounts.find((m) => m.Target === '/aide-proxy')).toBeUndefined()
-      const stagedInput = readFileSync(join(inMount.Source, '库存.csv'), 'utf8')
-      expect(statSync(join(inMount.Source, '库存.csv')).mode & 0o777).toBe(0o444)
-      expect(statSync(join(aideHome, 'attachments', savedInput.id)).mode & 0o777).toBe(0o600)
-      writeFileSync(join(outMount.Source, '汇总结果.csv'), `total_lines,3\n${stagedInput}`, 'utf8')
-      return { code: 0, stdout: '计算完成：共 35 件\n', stderr: '', timedOut: false }
-    }
-    return { code: 1, stdout: '', stderr: 'unexpected command', timedOut: false }
-  }
-
-  const activeSandbox = openSandbox(db, aideHome, attachments, {
-    stagingRoot,
-    userHome: fakeUserHome,
-    idleTimeoutMs: 50,
-    probeCacheMs: 0,
-    runner: simulatedDocker,
-  })
-
-  try {
-    await activeSandbox.reconcileOrphans()
-    expect(removedContainers).toContain(orphanContainerId)
-    expect(existsSync(orphanStaging)).toBe(false)
-
-    const st = await activeSandbox.status()
-    expect(st.available).toBe(true)
-    expect(st.runtime).toBe('orbstack')
-
-    const execRes = await activeSandbox.exec({
-      topic: 1,
-      language: 'python',
-      code: 'print("ok")',
-      timeoutSeconds: 15,
-      inputFiles: [
-        { id: savedInput.id, name: savedInput.name, mime: savedInput.type, size: savedInput.bytes },
-      ],
-    })
-    expect(execRes.ok).toBe(true)
-    expect(execRes.stdout).toContain('计算完成：共 35 件')
-    expect(execRes.outputs).toHaveLength(1)
-    expect(execRes.outputs[0]).toMatchObject({
-      name: '汇总结果.csv',
-      mime: 'text/csv',
-      url: `/api/private/attachments/${execRes.outputs[0]!.id}`,
-    })
-    expect(await attachments.readDocument(execRes.outputs[0]!.id)).toContain('total_lines,3')
-
-    expect(createArgsSnapshot).toContain('--network=none')
-    expect(createArgsSnapshot).toContain('--cap-drop=ALL')
-    expect(createArgsSnapshot).toContain('--security-opt=no-new-privileges')
-    expect(createArgsSnapshot).toContain('--pids-limit=64')
-    expect(createArgsSnapshot).toContain('--memory=1024m')
-    expect(createArgsSnapshot).toContain('--cpus=1')
-    expect(createArgsSnapshot).toContain('--read-only')
-    expect(createArgsSnapshot).toContain('--user=65534:65534')
-    expect(createArgsSnapshot.join(' ')).not.toContain('dst=/aide-proxy')
-    expect(createArgsSnapshot.join(' ')).not.toContain('host.docker.internal')
-    expect(createArgsSnapshot.join(' ')).not.toContain('SECRET')
-
-    await new Promise((r) => setTimeout(r, 80))
-    expect(await activeSandbox.reapIdle()).toBe(1)
-    expect(removedContainers).toContain(fakeContainerId)
-  } finally {
-    await activeSandbox.shutdown()
-    db.close()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('跨平台 docker exec -i 标准流多路复用代理桥接（macOS OrbStack / Docker Desktop VM 与 Linux 通用）端到端放行公网 HTTP/CONNECT 并以 403 拦截 127.0.0.1 与 192.168.1.1', async () => {
-  const shortBase = existsSync('/tmp') ? realpathSync('/tmp') : realpathSync(tmpdir())
-  const tempRoot = mkdtempSync(join(shortBase, 'aide-stdio-mux-'))
-  const workDir = join(tempRoot, 'work')
-  mkdirSync(workDir, { recursive: true, mode: 0o700 })
-  const portFile = join(workDir, '.aide-proxy-port')
-
-  const upstreamHttp = createServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end(`STDIO_PUBLIC_OK:${req.url}`)
-  })
-  upstreamHttp.listen(0, '127.0.0.1')
-  await once(upstreamHttp, 'listening')
-  const httpPort = (upstreamHttp.address() as { port: number }).port
-
-  const upstreamTcp = createTcpServer((socket) => {
-    socket.on('data', (chunk) => {
-      socket.write(Buffer.from(`STDIO_TUNNEL_OK:${chunk.toString('utf8')}`))
-    })
-  })
-  upstreamTcp.listen(0, '127.0.0.1')
-  await once(upstreamTcp, 'listening')
-  const tcpPort = (upstreamTcp.address() as { port: number }).port
-
-  const proxy = await startSandboxProxy({
-    lookup: async (hostname) => {
-      if (hostname === 'public.example.com') return [{ address: '93.184.216.34', family: 4 }]
-      if (hostname === 'rebind.example.com') return [{ address: '127.0.0.1', family: 4 }]
-      return [{ address: '192.168.1.1', family: 4 }]
-    },
-    transportEndpoint: (target) => {
-      if (target.ip === '93.184.216.34') {
-        return { host: '127.0.0.1', port: target.port === 443 ? tcpPort : httpPort }
-      }
-      return { host: target.ip, port: target.port }
-    },
-  })
-
-  const relayProc = spawn('python3', ['-I', '-B', '-S', '-u', '-c', IN_CONTAINER_STDIO_PROXY], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: {
-      PATH: process.env.PATH ?? '/usr/bin:/bin',
-      AIDE_PROXY_PORT_FILE: portFile,
-      HOME: workDir,
-      TMPDIR: workDir,
-      LC_ALL: 'C',
-    },
-  })
-  const bridge = attachStdioProxyBridge(relayProc.stdin, relayProc.stdout, proxy.port, 5000)
-
-  try {
-    const relayPort = await bridge.readyPort
-    expect(relayPort).toBeGreaterThan(0)
-    expect(Number(readFileSync(portFile, 'ascii').trim())).toBe(relayPort)
-
-    const pyScript = [
-      'import json, os, socket, urllib.error, urllib.parse, urllib.request',
-      'proxy_url = os.environ["HTTP_PROXY"]',
-      'assert proxy_url.startswith("http://127.0.0.1:")',
-      'assert os.environ["HTTPS_PROXY"] == proxy_url',
-      'opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))',
-      'def fetch_status(url):',
-      '    try:',
-      '        with opener.open(url, timeout=5) as resp:',
-      '            return resp.status, resp.read().decode("utf-8")',
-      '    except urllib.error.HTTPError as err:',
-      '        return err.code, err.read().decode("utf-8", errors="ignore")',
-      'parsed = urllib.parse.urlparse(proxy_url)',
-      'def connect_status(authority, payload=b""):',
-      '    s = socket.create_connection((parsed.hostname, parsed.port), timeout=5)',
-      '    s.sendall(f"CONNECT {authority} HTTP/1.1\\r\\nHost: {authority}\\r\\n\\r\\n".encode("ascii"))',
-      '    buf = b""',
-      '    while b"\\r\\n\\r\\n" not in buf:',
-      '        part = s.recv(4096)',
-      '        if not part:',
-      '            break',
-      '        buf += part',
-      '    head, rest = buf.split(b"\\r\\n\\r\\n", 1)',
-      '    code = int(head.split(b" ")[1])',
-      '    body = rest',
-      '    if code == 200 and payload:',
-      '        s.sendall(payload)',
-      '        body += s.recv(4096)',
-      '    s.close()',
-      '    return code, body.decode("utf-8", errors="ignore")',
-      'pub_code, pub_body = fetch_status("http://public.example.com/data.json?x=1")',
-      `loop_code, _ = fetch_status("http://127.0.0.1:${httpPort}/secret")`,
-      'lan_code, _ = fetch_status("http://192.168.1.1/router")',
-      'host_code, _ = fetch_status("http://host.docker.internal:3765/api/status")',
-      'rebind_code, _ = fetch_status("http://rebind.example.com/internal")',
-      'tun_code, tun_body = connect_status("public.example.com:443", b"PING_TLS")',
-      `tun_loop_code, _ = connect_status("127.0.0.1:${tcpPort}")`,
-      'tun_lan_code, _ = connect_status("192.168.1.1:443")',
-      'print(json.dumps({',
-      '    "pub_code": pub_code,',
-      '    "pub_body": pub_body,',
-      '    "loop_code": loop_code,',
-      '    "lan_code": lan_code,',
-      '    "host_code": host_code,',
-      '    "rebind_code": rebind_code,',
-      '    "tun_code": tun_code,',
-      '    "tun_body": tun_body,',
-      '    "tun_loop_code": tun_loop_code,',
-      '    "tun_lan_code": tun_lan_code,',
-      '}))',
-    ].join('\n')
-
-    const child = await new Promise<{ status: number | null; stdout: string; stderr: string }>(
-      (resolve, reject) => {
-        const proc = spawn(
-          'python3',
-          ['-I', '-B', '-S', '-c', IN_CONTAINER_GUARD, 'python', '15', String(relayPort)],
-          {
-            stdio: ['pipe', 'pipe', 'pipe'],
-            env: {
-              PATH: process.env.PATH ?? '/usr/bin:/bin',
-              AIDE_WORK_DIR: workDir,
-              AIDE_PROXY_PORT_FILE: portFile,
-              HOME: workDir,
-              TMPDIR: workDir,
-              LC_ALL: 'C',
-            },
-          },
-        )
-        let stdout = ''
-        let stderr = ''
-        proc.stdout.setEncoding('utf8').on('data', (chunk) => {
-          stdout += chunk
-        })
-        proc.stderr.setEncoding('utf8').on('data', (chunk) => {
-          stderr += chunk
-        })
-        proc.on('error', reject)
-        proc.stdin.end(pyScript, 'utf8')
-        proc.once('close', (status) => resolve({ status, stdout, stderr }))
-      },
-    )
-    expect(child.status, child.stderr).toBe(0)
-    const report = JSON.parse(child.stdout.trim()) as Record<string, unknown>
-    expect(report).toEqual({
-      pub_code: 200,
-      pub_body: 'STDIO_PUBLIC_OK:/data.json?x=1',
-      loop_code: 403,
-      lan_code: 403,
-      host_code: 403,
-      rebind_code: 403,
-      tun_code: 200,
-      tun_body: 'STDIO_TUNNEL_OK:PING_TLS',
-      tun_loop_code: 403,
-      tun_lan_code: 403,
-    })
-  } finally {
-    bridge.close()
-    if (relayProc.exitCode === null && relayProc.signalCode === null) {
-      relayProc.kill('SIGKILL')
-    }
-    await proxy.close()
-    upstreamHttp.close()
-    upstreamTcp.close()
-    rmSync(tempRoot, { recursive: true, force: true })
-  }
-})
-
-test('sandbox_exec 超过前台等待上限自动转后台继续运行，完成后向话题投递结果并自动注册 /outputs 产物', async () => {
-  const shortBase = existsSync('/tmp') ? realpathSync('/tmp') : realpathSync(tmpdir())
-  const root = mkdtempSync(join(shortBase, 'aide-bg-sbx-'))
-  const aideHome = join(root, 'home')
-  const stagingRoot = join(root, 'staging')
-  mkdirSync(aideHome, { recursive: true, mode: 0o700 })
-  mkdirSync(stagingRoot, { recursive: true, mode: 0o700 })
-
-  const db = openDatabase(aideHome)
-  const attachments = openAttachments(db, aideHome)
-  let activeMounts: { Source: string; Target: string; ReadOnly: boolean }[] = []
-  const fakeContainerId = 'feedface'.repeat(8)
-
-  const slowDocker: DockerRunner = async (args) => {
-    if (args[0] === 'info') {
-      return {
-        code: 0,
-        stdout: JSON.stringify({ ServerVersion: '27.5.1', OperatingSystem: 'OrbStack' }),
-        stderr: '',
-        timedOut: false,
-      }
-    }
-    if (args[0] === 'image' && args[1] === 'inspect') {
-      return { code: 0, stdout: 'sha256:5678', stderr: '', timedOut: false }
-    }
-    if (args[0] === 'container' && args[1] === 'ls') {
-      return { code: 0, stdout: '', stderr: '', timedOut: false }
-    }
-    if (args[0] === 'container' && args[1] === 'rm') {
-      return { code: 0, stdout: args.at(-1)!, stderr: '', timedOut: false }
-    }
-    if (args[0] === 'create') {
-      const mountFlags: string[] = []
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === '--mount' && args[i + 1]) mountFlags.push(args[i + 1]!)
-      }
-      activeMounts = mountFlags.map((spec) => {
-        const kv = Object.fromEntries(
-          spec.split(',').map((part) => {
-            const [k, v] = part.split('=')
-            return [k, v ?? 'true']
-          }),
-        )
-        return {
-          Source: String(kv.src),
-          Target: String(kv.dst),
-          ReadOnly: kv.readonly === 'true',
-        }
-      })
-      return { code: 0, stdout: fakeContainerId, stderr: '', timedOut: false }
-    }
-    if (args[0] === 'inspect') {
-      if (args.includes('{{.State.Running}}')) {
-        return { code: 0, stdout: 'true', stderr: '', timedOut: false }
-      }
-      return {
-        code: 0,
-        stdout: JSON.stringify({
-          NetworkMode: 'none',
-          Privileged: false,
-          ReadonlyRootfs: true,
-          CapDrop: ['ALL'],
-          SecurityOpt: ['no-new-privileges'],
-          Binds: [],
-          Mounts: activeMounts,
-        }),
-        stderr: '',
-        timedOut: false,
-      }
-    }
-    if (args[0] === 'start') {
-      return { code: 0, stdout: fakeContainerId, stderr: '', timedOut: false }
-    }
-    if (args[0] === 'exec') {
-      await new Promise((r) => setTimeout(r, 200))
-      const outMount = activeMounts.find((m) => m.Target === '/outputs')!
-      writeFileSync(join(outMount.Source, '长耗时报表.csv'), 'metric,value\nlatency_ms,42\n', 'utf8')
-      return { code: 0, stdout: 'BATCH_JOB_FINISHED_42\n', stderr: '', timedOut: false }
-    }
-    return { code: 1, stdout: '', stderr: 'unexpected', timedOut: false }
-  }
-
-  const deliveries: MainDeliveryEvent[] = []
-  const model = await startMockModel(({ messages, tools }) => {
-    const lastUser = String(messages.filter((m) => m.role === 'user').at(-1)?.content ?? '')
-    if (tools.length === 0 && lastUser.includes('BATCH_JOB_FINISHED_42')) {
-      return { answer: '后台沙盒脚本已完成，输出 BATCH_JOB_FINISHED_42，已生成《长耗时报表.csv》。' }
-    }
-    const toolMsgs = messages.filter((m) => m.role === 'tool').map((m) => String(m.content))
-    if (toolMsgs.length === 0) {
-      return {
-        tool: {
-          name: 'sandbox_exec',
-          args: { language: 'python', code: 'import time; time.sleep(45)', timeoutSeconds: 120 },
-        },
-      }
-    }
-    return {
-      answer: toolMsgs[0]!.includes('已转为后台继续执行')
-        ? '脚本超过前台等待阈值，已转入后台继续运行。'
-        : '未触发后台转换',
-    }
-  })
-
-  const sandbox = openSandbox(db, aideHome, attachments, {
-    stagingRoot,
-    foregroundWaitMs: 60,
-    probeCacheMs: 0,
-    runner: slowDocker,
-  })
-
-  try {
-    writeFileSync(
-      join(aideHome, 'model.secret'),
-      JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }),
-      { mode: 0o600 },
-    )
-    const account = openAccount(aideHome, db)
-    const artifacts = openArtifacts(db, aideHome, { model: account.model, attachments })
-    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, undefined, {
-      home: aideHome,
-      attachments,
-      artifacts,
-      sandbox,
-      onMainDelivery: (ev) => {
-        deliveries.push(ev)
-      },
-    })
-
-    const turnId = randomUUID()
-    expect(chat.ask({ id: turnId, question: '跑一段长耗时批处理脚本' })).toBe(202)
-    const firstTurn = await waitForTurnDone(chat, turnId)
-    expect(firstTurn.state).toBe('done')
-    expect(firstTurn.answer).toBe('脚本超过前台等待阈值，已转入后台继续运行。')
-
-    await sandbox.waitForBackgroundJobs()
-    const deadline = Date.now() + 5000
-    while (Date.now() < deadline) {
-      const allTurns = chat.timeline(1)
-      if (allTurns.length >= 2 && allTurns[1]?.state === 'done') break
-      await new Promise((r) => setTimeout(r, 25))
-    }
-
-    const timeline = chat.timeline(1)
-    expect(timeline).toHaveLength(2)
-    const bgTurn = timeline[1]!
-    expect(bgTurn.kind).toBe('task')
-    expect(bgTurn.state).toBe('done')
-    expect(bgTurn.answer).toContain('BATCH_JOB_FINISHED_42')
-    expect(bgTurn.artifacts).toHaveLength(1)
-    expect(bgTurn.artifacts[0]?.title).toBe('长耗时报表.csv')
-    expect(deliveries).toHaveLength(1)
-    expect(deliveries[0]?.artifacts[0]?.title).toBe('长耗时报表.csv')
-  } finally {
-    await sandbox.shutdown()
-    await model.close()
-    db.close()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('当宿主机 Docker 守护进程在线时执行真实隔离容器；不在线时真实探针准确返回 unavailable 且不崩溃', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'aide-real-docker-probe-'))
-  const db = openDatabase(home)
-  const attachments = openAttachments(db, home)
-  const sandbox = openSandbox(db, home, attachments, { probeCacheMs: 0 })
-  try {
-    const status = await sandbox.status({ refresh: true })
-    if (!status.available) {
-      expect(status.runtime).toBe('unavailable')
-      const degraded = await sandbox.exec({
-        topic: 1,
-        language: 'sh',
-        code: 'echo SHOULD_NOT_RUN',
-      })
-      expect(degraded.degraded).toBe(true)
-      expect(degraded.stdout).toBe('')
-      expect(degraded.exitCode).toBeNull()
-      return
-    }
-    const realRun = await sandbox.exec({
-      topic: 1,
-      language: 'python',
-      code:
-        'import os, pathlib, urllib.error, urllib.request\n' +
-        'pathlib.Path("/outputs/hello.txt").write_text("REAL_CONTAINER_OK", encoding="utf-8")\n' +
-        'proxy_url = os.environ.get("HTTP_PROXY", "")\n' +
-        'assert proxy_url.startswith("http://127.0.0.1:"), proxy_url\n' +
-        'try:\n' +
-        '    urllib.request.urlopen("http://192.168.1.1/admin", timeout=5)\n' +
-        '    lan_code = 200\n' +
-        'except urllib.error.HTTPError as e:\n' +
-        '    lan_code = e.code\n' +
-        'print(f"UID_OK:{lan_code}")',
-      timeoutSeconds: 30,
-    })
-    expect(realRun.ok).toBe(true)
-    expect(realRun.stdout).toContain('UID_OK:403')
-    expect(realRun.outputs[0]?.name).toBe('hello.txt')
-  } finally {
-    await sandbox.shutdown()
-    db.close()
-    rmSync(home, { recursive: true, force: true })
-  }
-}, 60000)
-
 test('inspect_media 使用真实 ffmpeg 抽取 <=1568px 关键帧 3x3 拼图并随工具结果直传视觉模型，同时支持 16kHz 音频提取与转写降级', async () => {
-  if (!hasFfmpegBinary()) return
   const home = mkdtempSync(join(tmpdir(), 'aide-inspect-media-'))
   const db = openDatabase(home)
   const attachments = openAttachments(db, home)
@@ -1245,7 +408,7 @@ test('inspect_media 使用真实 ffmpeg 抽取 <=1568px 关键帧 3x3 拼图并�
   )
   if (typeof savedSilent === 'string') throw Error(savedSilent)
 
-  const silentInspection = await attachments.inspectMedia(savedSilent.id, new AbortController().signal)
+  const silentInspection = await inspectMediaAttachment({ attachments, home, attachmentId: savedSilent.id })
   expect(silentInspection.width).toBe(320)
   expect(silentInspection.height).toBe(180)
   expect(silentInspection.durationMs).toBe(1250)
@@ -1304,8 +467,15 @@ test('inspect_media 使用真实 ffmpeg 抽取 <=1568px 关键帧 3x3 拼图并�
 
   let capturedWavBytes = 0
   const avInspection = await attachments.inspectMedia(savedAv.id, new AbortController().signal, {
-    transcribeAudio: async (wav) => {
-      capturedWavBytes = wav.length
+    transcribeAudio: async (path) => {
+      capturedWavBytes = statSync(path).size
+      const fd = openSync(path, 'r')
+      const wav = Buffer.alloc(44)
+      try {
+        readSync(fd, wav)
+      } finally {
+        closeSync(fd)
+      }
       expect(wav.toString('latin1', 0, 4)).toBe('RIFF')
       expect(wav.readUInt16LE(22)).toBe(1)
       expect(wav.readUInt32LE(24)).toBe(16000)
@@ -1323,10 +493,7 @@ test('inspect_media 使用真实 ffmpeg 抽取 <=1568px 关键帧 3x3 拼图并�
       return { tool: { name: 'inspect_media', args: { attachment_id: savedSilent.id } } }
     }
     const hasInjectedFrameImage = messages.some(
-      (m) =>
-        m.role === 'user' &&
-        Array.isArray(m.content) &&
-        m.content.some((part: { type?: string }) => part?.type === 'image_url'),
+      (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((part: { type?: string }) => part?.type === 'image_url'),
     )
     return {
       answer: hasInjectedFrameImage ? '已直接看到视频关键帧拼图（320×180）' : '未收到关键帧图像',
@@ -1334,13 +501,9 @@ test('inspect_media 使用真实 ffmpeg 抽取 <=1568px 关键帧 3x3 拼图并�
   })
 
   try {
-    writeFileSync(
-      join(home, 'model.secret'),
-      JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }),
-      { mode: 0o600 },
-    )
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }), { mode: 0o600 })
     const account = openAccount(home, db)
-    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, undefined, {
+    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, {
       home,
       attachments,
     })
@@ -1370,3 +533,243 @@ test('inspect_media 使用真实 ffmpeg 抽取 <=1568px 关键帧 3x3 拼图并�
     rmSync(home, { recursive: true, force: true })
   }
 }, 30000)
+
+test('真实容器处理 112 MiB 视频与同名文件，按 UID 选择硬链接或副本、按授权挂载，代理拦截内网，输出可读产物', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-sbx-real-'))
+  const db = openDatabase(home)
+  const attachments = openAttachments(db, home)
+  const artifacts = openArtifacts(db, home, { attachments })
+  const sandbox = openSandbox({ db, home, attachments, artifacts })
+  try {
+    for (const path of [process.env.HOME!, join(home, 'model.secret'), '/etc', '/var', home])
+      await expect(sandbox.exec({ sessionKey: 'test', command: ['ls'], extraReadPaths: [path] })).rejects.toThrow(/拒绝/)
+    await expect(
+      resolvePublicProxyTarget('rebind.example', 80, async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ]),
+    ).rejects.toThrow()
+    const small = async (name: string, text: string, inLibrary = false) => {
+      const saved = await attachments.save(
+        { name, type: 'text/csv', bytes: text.length },
+        bufferChunks(Buffer.from(text)),
+        () => true,
+        { inLibrary },
+      )
+      if (typeof saved === 'string') throw Error(saved)
+      return { id: saved.id, name, mime: saved.type, size: saved.bytes }
+    }
+    const first = await small('report.csv', 'first')
+    const second = await small('report.csv', 'metric\n42\n')
+    const library = await small('library.csv', 'from-library', true)
+    const secret = await small('key.secret', 'forbidden', true)
+    const hidden = await small('unrelated.csv', 'unrelated')
+    const path = join(home, 'video.mp4')
+    writeFileSync(path, readFileSync('experiments/attachments/blue.mp4'))
+    const size = 112 * 1024 * 1024
+    truncateSync(path, size)
+    const upload = await attachments.upload({ name: 'video.mp4', type: 'video/mp4', bytes: size, body: createReadStream(path) })
+    if (!upload.ok) throw Error(upload.error)
+    const video = upload.attachment
+    const png = execFileSync('ffmpeg', ['-v', 'error', '-i', path, '-frames:v', '1', '-c:v', 'png', '-f', 'image2pipe', '-'])
+    const image = await attachments.save({ name: 'frame.png', type: 'image/png', bytes: png.length }, bufferChunks(png), () => true)
+    if (typeof image === 'string') throw Error(image)
+    const inspection = await inspectMediaAttachment({ attachments, attachmentId: video.id, home })
+    expect(inspection.contactSheetDataUrl).toMatch(/^data:image\/jpeg;base64,\/9j/)
+    db.prepare("INSERT INTO turns(id,question,state,image,files) VALUES(?,'test','done',?,?)").run(
+      randomUUID(),
+      JSON.stringify({ id: image.id, mode: 'vision' }),
+      JSON.stringify([first, second, { id: video.id, name: video.name, mime: video.type, size: video.bytes }]),
+    )
+    attachments.remove(first.id)
+    const status = await sandbox.status(true)
+    expect(status.available, status.message).toBe(true)
+    const result = await sandbox.exec({
+      topic: 1,
+      inputFiles: [library, secret],
+      language: 'python',
+      code: `
+import os, urllib.request, urllib.error, subprocess, pypdf, pandas, openpyxl, matplotlib.pyplot as plt
+assert os.getuid() != 0 and set(os.listdir("/inputs")) == {"report_2.csv","library.csv","video.mp4","frame.png"}
+assert os.stat("/inputs/video.mp4").st_size == ${size}
+assert open("/inputs/library.csv").read() == "from-library"
+try:
+    open("/inputs/report_2.csv","a")
+    raise RuntimeError("writable")
+except PermissionError:
+    pass
+except OSError as e:
+    assert e.errno == 30
+for ip in ["169.254.169.254", "192.168.1.1", "127.0.0.1"]:
+    try:
+        urllib.request.urlopen("http://"+ip+"/",timeout=3)
+        raise RuntimeError("forbidden target reached")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403
+subprocess.run(["ffmpeg","-v","error","-i","/inputs/video.mp4","-frames:v","1","-f","null","-"],check=True)
+table = pandas.read_csv("/inputs/report_2.csv")
+table.to_excel("/outputs/report.xlsx", index=False)
+plt.plot(table.metric)
+plt.savefig("/outputs/chart.png")
+print(openpyxl.load_workbook("/outputs/report.xlsx").active["A2"].value)
+`,
+    })
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stdout.trim()).toBe('42')
+    expect(
+      artifacts
+        .list()
+        .map((a) => a.title)
+        .sort(),
+    ).toEqual(['chart.png', 'report.xlsx'])
+    const dir = db.prepare("SELECT stagingDir FROM sandbox_runs WHERE state='active'").pluck().get() as string
+    const original = statSync(attachments.verifiedPath(video.id)!.path)
+    const staged = statSync(join(dir, 'inputs', 'video.mp4'))
+    const uid = process.platform === 'linux' && process.getuid?.() || 65534
+    if (original.uid === uid && original.dev === staged.dev) {
+      expect(staged.ino).toBe(original.ino)
+    } else {
+      expect([staged.dev, staged.ino]).not.toEqual([original.dev, original.ino])
+      expect(staged.mode & 0o777).toBe(0o444)
+    }
+    expect(original.mode & 0o777).toBe(0o600)
+    const delegated = await sandbox.exec({ delegationRun: 'active', inputFiles: [library], command: ['ls', '/inputs'] })
+    expect(delegated.stdout.trim()).toBe('library.csv')
+    await expect(sandbox.exec({ delegationRun: 'active', inputFiles: [hidden], command: ['ls'] })).rejects.toThrow(/未授权/)
+    const released = await sandbox.exec({ delegationRun: 'active', command: ['ls', '/inputs'] })
+    expect(released.stdout).toBe('')
+    attachments.updateLibraryMeta(library.id, { inLibrary: false })
+    const revoked = await sandbox.exec({ topic: 1, inputFiles: [library], includeLibrary: true, command: ['ls', '/inputs'] })
+    expect(revoked.exitCode).toBe(0)
+    expect(revoked.stdout).toContain('report_2.csv')
+    expect(revoked.stdout).not.toContain('library.csv')
+    attachments.updateLibraryMeta(library.id, { inLibrary: true })
+    const broken = attachments.verifiedPath(library.id)!.path
+    rmSync(broken)
+    symlinkSync(path, broken)
+    await expect(sandbox.exec({ topic: 1, includeLibrary: true, command: ['ls'] })).rejects.toThrow(/符号链接/)
+  } finally {
+    await sandbox.shutdown()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+}, 650_000)
+
+test('同一容器内超时和 stdin EOF 后进程组完全回收，shutdown 不留下容器', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-reap-'))
+  const db = openDatabase(home)
+  const sandbox = openSandbox(db, home, openAttachments(db, home))
+  let id = ''
+  try {
+    const code = 'import subprocess,time;subprocess.Popen(["sleep","97"]);print("ready",flush=True);time.sleep(97)'
+    const timed = await sandbox.exec({ sessionKey: 'run', language: 'python', code, timeoutSeconds: 1 })
+    expect(timed.stdout).toContain('ready')
+    expect(timed.timedOut).toBe(true)
+    id = db.prepare("SELECT containerId FROM sandbox_runs WHERE state='active'").pluck().get() as string
+    const ps = () => execFileSync('docker', ['exec', id, 'ps', '-eo', 'comm=,state='], { encoding: 'utf8' })
+    expect(ps()).not.toMatch(/sleep|\sZ\b/)
+    const child = spawn('docker', ['exec', '-i', id, 'python3', '-I', '-B', '-S', '-c', IN_CONTAINER_GUARD, 'python', '60', '1'])
+    const done = once(child, 'close')
+    child.stdin.write(JSON.stringify(code) + '\n')
+    await once(child.stdout, 'data')
+    expect(ps()).toContain('sleep')
+    child.stdin.end()
+    expect((await done)[0]).toBe(125)
+    expect(ps()).not.toMatch(/sleep|\sZ\b/)
+    const after = await sandbox.exec({ sessionKey: 'run', language: 'sh', code: 'echo resumed' })
+    expect(after.stdout.trim()).toBe('resumed')
+    expect(db.prepare("SELECT containerId FROM sandbox_runs WHERE state='active'").pluck().get()).toBe(id)
+  } finally {
+    await sandbox.shutdown()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+  expect(execFileSync('docker', ['ps', '-aq', '--filter', `id=${id}`], { encoding: 'utf8' })).toBe('')
+}, 650_000)
+
+test('沙盒后台任务向原独立话题交付文件，周期委托不得将其认领为交付', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-thread-'))
+  const db = openDatabase(home)
+  const attachments = openAttachments(db, home)
+  const sandbox = openSandbox(db, home, attachments, { foregroundWaitMs: 30 })
+  const artifacts = openArtifacts(db, home, { attachments })
+  const model = await startMockModel(({ messages, tools }) => {
+    if (!tools.length) return { answer: JSON.stringify(messages).includes('FINISHED_42') ? '确认完成 42' : '未完成' }
+    if (messages.some((m) => m.role === 'tool')) return { answer: '已转后台' }
+    return {
+      tool: { name: 'sandbox_exec', args: { language: 'sh', code: 'sleep 0.2; echo 42 > /outputs/data.csv; echo FINISHED_42' } },
+    }
+  })
+  const deliveries: MainDeliveryEvent[] = []
+  try {
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'sample', key: 'local' }))
+    const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, {
+      home,
+      attachments,
+      artifacts,
+      sandbox,
+      onMainDelivery: (ev) => {
+        deliveries.push(ev)
+      },
+    })
+    const topic = chat.createTopic('分析').id
+    const id = randomUUID()
+    expect(chat.ask({ id, topic, question: '生成文件' })).toBe(202)
+    expect((await waitForTurnDone(chat, id)).state).toBe('done')
+    await sandbox.waitForBackgroundJobs()
+    await expect.poll(() => chat.timeline(topic).length, { timeout: 5000 }).toBe(2)
+    const task = chat.timeline(topic)[1]!
+    expect(task).toMatchObject({ kind: 'task', state: 'done', answer: '确认完成 42', artifacts: [{ title: 'data.csv' }] })
+    expect(deliveries).toHaveLength(0)
+    expect(chat.timeline(1)).toHaveLength(0)
+    db.prepare("INSERT INTO delegations VALUES('d',?,'Active','{}',1,NULL,NULL,0,NULL)").run(id)
+    expect(() =>
+      db.prepare("INSERT INTO task_runs(id,delegation,state,turn,scheduledAt,created) VALUES('r','d','succeeded',?,1,1)").run(task.id),
+    ).toThrow(/invalid delegation delivery/)
+    expect(db.prepare('SELECT count(*) FROM chat_topics').pluck().get()).toBe(2)
+  } finally {
+    await sandbox.shutdown()
+    await model.close()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+}, 650_000)
+
+test('服务进程退出后，孤立的真实容器在租约到期时自行删除', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-lease-'))
+  try {
+    const id = execFileSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        `
+      import {openDatabase} from './apps/server/src/database.ts'
+      import {openAttachments} from './apps/server/src/modules/attachments/index.ts'
+      import {openSandbox} from './apps/server/src/modules/sandbox/index.ts'
+      const home = process.argv[1]
+      const db = openDatabase(home)
+      const sb = openSandbox(db, home, openAttachments(db,home), {idleTimeoutMs: 2400})
+      const result = await sb.exec({topic:1, language:'sh', code:'sleep 3; echo active'})
+      if (result.stdout.trim() !== 'active') throw Error(result.stderr)
+      const id = db.prepare("SELECT containerId FROM sandbox_runs WHERE state='active'").pluck().get()
+      process.stdout.write(id, () => process.exit(0))
+    `,
+        home,
+      ],
+      { encoding: 'utf8', timeout: 30_000 },
+    ).trim()
+    expect(id).toMatch(/^[a-f0-9]{64}$/)
+    const running = () => execFileSync('docker', ['ps', '-aq', '--filter', `id=${id}`], { encoding: 'utf8' }).trim()
+    expect(running()).toBe(id.slice(0, 12))
+    await expect.poll(running, { timeout: 8000, interval: 350 }).toBe('')
+  } finally {
+    const db = openDatabase(home)
+    const restarted = openSandbox(db, home, openAttachments(db, home))
+    await restarted.shutdown()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+}, 50_000)

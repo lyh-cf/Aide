@@ -21,9 +21,9 @@ async function assertNoHorizontalOverflow(page: Page) {
 }
 
 async function configureModel(page: Page) {
-  await page.getByLabel('模型名称').fill('test')
-  await page.getByLabel('API 密钥').fill('test-secret')
-  await page.getByRole('button', { name: '验证并保存' }).click()
+  await page.getByLabel('模型名称', { exact: true }).fill('test')
+  await page.getByLabel('API 密钥', { exact: true }).fill('test-secret')
+  await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
   await expect(page.getByText('已验证 · test')).toBeVisible()
 }
 
@@ -145,28 +145,28 @@ test('对话生成 Artifact 卡片与右侧分栏阅读器：动态标题目录�
     chartAttachmentId = ((await uploadRes.json()) as { id: string }).id
 
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    await page.getByLabel('输入消息').fill('帮我规划莫干山周末攻略')
+    await page.getByLabel('输入消息', { exact: true }).fill('帮我规划莫干山周末攻略')
     await page.getByRole('button', { name: '发送', exact: true }).click()
 
-    const openCardBtn = page.getByRole('button', { name: '打开产物 莫干山周末徒步攻略' })
+    const openCardBtn = page.getByRole('button', { exact: true, name: '打开产物 莫干山周末徒步攻略' })
     await expect(openCardBtn).toBeVisible({ timeout: 10000 })
     await openCardBtn.click()
 
-    const drawer = page.getByRole('complementary', { name: '产物预览' })
+    const drawer = page.getByRole('complementary', { exact: true, name: '产物预览' })
     await expect(drawer).toBeVisible()
-    await expect(page.getByLabel('输入消息')).toBeVisible()
+    await expect(page.getByLabel('输入消息', { exact: true })).toBeVisible()
     await assertNoHorizontalOverflow(page)
 
-    const toc = drawer.getByRole('navigation', { name: '目录' })
+    const toc = drawer.getByRole('navigation', { exact: true, name: '目录' })
     await expect(toc).toBeVisible()
-    await expect(toc.getByRole('button', { name: '第一天行程' })).toBeVisible()
-    await expect(toc.getByRole('button', { name: '剑池竹海环线' })).toBeVisible()
-    await expect(toc.getByRole('button', { name: '装备与预算表' })).toBeVisible()
-    await expect(toc.getByRole('button', { name: /代码块内的注释/ })).toHaveCount(0)
-    await expect(toc.getByRole('button', { name: '来源事实' })).toHaveCount(0)
+    await expect(toc.getByRole('button', { exact: true, name: '第一天行程' })).toBeVisible()
+    await expect(toc.getByRole('button', { exact: true, name: '剑池竹海环线' })).toBeVisible()
+    await expect(toc.getByRole('button', { exact: true, name: '装备与预算表' })).toBeVisible()
+    await expect(toc.getByRole('button', { name: '代码块内的注释', exact: true })).toHaveCount(0)
+    await expect(toc.getByRole('button', { exact: true, name: '来源事实' })).toHaveCount(0)
 
-    await toc.getByRole('button', { name: '装备与预算表' }).click()
-    await expect(drawer.getByRole('heading', { name: '装备与预算表' })).toBeFocused()
+    await toc.getByRole('button', { exact: true, name: '装备与预算表' }).click()
+    await expect(drawer.getByRole('heading', { exact: true, name: '装备与预算表' })).toBeFocused()
 
     const embeddedImg = drawer.locator('img[alt="海拔示意图"]')
     await expect(embeddedImg).toBeVisible()
@@ -176,56 +176,56 @@ test('对话生成 Artifact 卡片与右侧分栏阅读器：动态标题目录�
       )
       .toBe(true)
 
-    await page.getByLabel('输入消息').fill('抽屉打开时继续对话')
+    await page.getByLabel('输入消息', { exact: true }).fill('抽屉打开时继续对话')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText('收到，抽屉开启期间主对话依然实时响应。')).toBeVisible()
     await expect(drawer).toBeVisible()
 
-    const followupPanel = drawer.getByRole('region', { name: '产物追问与修订' })
+    const followupPanel = drawer.getByRole('region', { exact: true, name: '产物追问与修订' })
     const askBtn = followupPanel.getByRole('button', { name: '追问', exact: true })
     const reviseBtn = followupPanel.getByRole('button', { name: '修订生成新版', exact: true })
-    await followupPanel.getByLabel('追问或修订要求').fill('需要准备什么鞋子？')
+    await followupPanel.getByLabel('追问或修订要求', { exact: true }).fill('需要准备什么鞋子？')
     await expect(askBtn).toBeEnabled()
     await expect(reviseBtn).toBeEnabled()
     await askBtn.click()
 
-    const answerRegion = drawer.getByRole('region', { name: '追问回答' })
+    const answerRegion = drawer.getByRole('region', { exact: true, name: '追问回答' })
     await expect(answerRegion).toBeVisible()
     await expect(answerRegion.locator('strong')).toHaveText('防滑徒步鞋')
     await expect(answerRegion.locator('li')).toHaveCount(2)
     expect(await answerRegion.evaluate((el) => el.tagName)).not.toBe('PRE')
     await expect(drawer.locator('.artifact-drawer-footer')).not.toContainText('SHA-256')
 
-    await followupPanel.getByLabel('追问或修订要求').fill('增加第二天雨天备选方案')
+    await followupPanel.getByLabel('追问或修订要求', { exact: true }).fill('增加第二天雨天备选方案')
     await reviseBtn.click()
     await expect(followupPanel.getByRole('status')).toContainText('已生成 v2')
-    await expect(drawer.getByRole('heading', { name: '第二天雨天备选' })).toBeVisible()
+    await expect(drawer.getByRole('heading', { exact: true, name: '第二天雨天备选' })).toBeVisible()
 
-    const versionGroup = drawer.getByRole('group', { name: '产物版本' })
+    const versionGroup = drawer.getByRole('group', { exact: true, name: '产物版本' })
     await expect(versionGroup.getByRole('button')).toHaveText(['v1', 'v2 · 最新'])
-    await expect(versionGroup.getByRole('button', { name: 'v2 · 最新' })).toHaveAttribute(
+    await expect(versionGroup.getByRole('button', { exact: true, name: 'v2 · 最新' })).toHaveAttribute(
       'aria-pressed',
       'true',
     )
 
-    await versionGroup.getByRole('button', { name: 'v1' }).click()
-    await expect(drawer.getByRole('heading', { name: '第二天雨天备选' })).toHaveCount(0)
-    await versionGroup.getByRole('button', { name: 'v2 · 最新' }).click()
-    await expect(drawer.getByRole('heading', { name: '第二天雨天备选' })).toBeVisible()
+    await versionGroup.getByRole('button', { exact: true, name: 'v1' }).click()
+    await expect(drawer.getByRole('heading', { exact: true, name: '第二天雨天备选' })).toHaveCount(0)
+    await versionGroup.getByRole('button', { exact: true, name: 'v2 · 最新' }).click()
+    await expect(drawer.getByRole('heading', { exact: true, name: '第二天雨天备选' })).toBeVisible()
 
-    await drawer.getByRole('button', { name: '关闭产物预览' }).click()
+    await drawer.getByRole('button', { exact: true, name: '关闭产物预览' }).click()
     await expect(drawer).toHaveCount(0)
 
-    await page.getByLabel('输入消息').fill('帮我统计月度开销表格')
+    await page.getByLabel('输入消息', { exact: true }).fill('帮我统计月度开销表格')
     await page.getByRole('button', { name: '发送', exact: true }).click()
-    const openCsvBtn = page.getByRole('button', { name: '打开产物 月度开销汇总.csv' })
+    const openCsvBtn = page.getByRole('button', { exact: true, name: '打开产物 月度开销汇总.csv' })
     await expect(openCsvBtn).toBeVisible({ timeout: 10000 })
     await openCsvBtn.click()
-    await expect(drawer.getByRole('table', { name: '数据表格预览' })).toContainText('1850')
-    await drawer.getByRole('button', { name: '关闭产物预览' }).click()
+    await expect(drawer.getByRole('table', { exact: true, name: '数据表格预览' })).toContainText('1850')
+    await drawer.getByRole('button', { exact: true, name: '关闭产物预览' }).click()
 
     await page.getByRole('button', { name: '委托与产物', exact: true }).click()
-    const library = page.getByRole('region', { name: '产物库' })
+    const library = page.getByRole('region', { exact: true, name: '产物库' })
     await expect(library).toBeVisible()
     await expect(library).toContainText('莫干山周末徒步攻略')
     await expect(library).toContainText('v2 · 最新')
@@ -233,20 +233,28 @@ test('对话生成 Artifact 卡片与右侧分栏阅读器：动态标题目录�
 
     const guideCard = library.locator('.artifact-library-card').filter({ hasText: '莫干山周末徒步攻略' })
     const downloadPromise = page.waitForEvent('download')
-    await guideCard.getByRole('link', { name: '下载' }).click()
+    await guideCard.getByRole('link', { exact: true, name: '下载' }).click()
     const downloaded = await downloadPromise
     const downloadedText = readFileSync(await downloaded.path(), 'utf8')
     expect(downloadedText).toContain('## 第二天雨天备选')
 
-    await guideCard.getByRole('button', { name: '预览 莫干山周末徒步攻略' }).click()
+    await guideCard.getByRole('button', { exact: true, name: '预览 莫干山周末徒步攻略' }).click()
     await expect(drawer).toBeVisible()
     await assertNoHorizontalOverflow(page)
 
     await page.setViewportSize({ width: 390, height: 844 })
     await expect(drawer).toBeVisible()
     await assertNoHorizontalOverflow(page)
-    await drawer.getByRole('button', { name: '关闭产物预览' }).click()
+    await drawer.getByRole('button', { exact: true, name: '关闭产物预览' }).click()
     await assertNoHorizontalOverflow(page)
+    const url = await guideCard.getByRole('link', { name: '下载', exact: true }).getAttribute('href')
+    expect(url).toMatch(/^\/api\/private\/artifacts\/[^/]+\/download$/)
+    page.once('dialog', (prompt) => prompt.accept())
+    await guideCard.getByRole('button', { name: '删除产物 莫干山周末徒步攻略', exact: true }).click()
+    await expect(guideCard).toHaveCount(0)
+    await expect(library).toContainText('已删除产物「莫干山周末徒步攻略」')
+    await expect(library).toContainText('月度开销汇总.csv')
+    expect((await page.request.get(server.address + url)).status()).toBe(404)
     await page.getByRole('button', { name: '主对话', exact: true }).click()
     await assertNoHorizontalOverflow(page)
   } finally {

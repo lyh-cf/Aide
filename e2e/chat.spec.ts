@@ -39,7 +39,12 @@ async function chat(
       return
     }
     rawCalls.push(input.messages)
-    calls.push(input.messages.filter((m: { role: string }) => m.role !== 'system'))
+    const visible = input.messages.filter((m: { role: string }) => m.role !== 'system')
+    const last = visible.at(-1)
+    if (last?.role === 'user' && typeof last.content === 'string') {
+      visible[visible.length - 1] = { ...last, content: last.content.replace(/^\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n\n/u, '') }
+    }
+    calls.push(visible)
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     respond(res, calls.length)
   })
@@ -57,9 +62,9 @@ async function chat(
   }
   try {
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('sample')
-    await page.getByLabel('API 密钥').fill('test-secret')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('sample')
+    await page.getByLabel('API 密钥', { exact: true }).fill('test-secret')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
     await page
       .getByRole('button', { name: '主对话', exact: true })
@@ -74,7 +79,7 @@ async function chat(
     close,
     address: server.address,
     async ask(question: string) {
-      await page.getByLabel('输入消息').fill(question)
+      await page.getByLabel('输入消息', { exact: true }).fill(question)
       await page.getByRole('button', { name: '发送', exact: true }).click()
     },
   }
@@ -98,7 +103,7 @@ test('临时交流禁止写入记忆，说明历史和附件保留且后续模�
     await expect(page.getByText('普通答复')).toHaveCount(1)
     expect(JSON.stringify(app.rawCalls[0])).toContain('长期偏好：只看上海岗位')
 
-    const toggle = page.getByLabel('临时交流（禁止写入记忆）')
+    const toggle = page.getByLabel('临时交流（禁止写入记忆）', { exact: true })
     await toggle.check()
     await expect(
       page.getByText('无痕模式开启中：对话仍保存在历史记录中，不会读取也不会写入个人记忆。'),
@@ -208,7 +213,7 @@ test('模型断流后刷新保留未完成片段，手动重试不重复用户�
     await expect(page.getByText('回答未完成')).toBeVisible({ timeout: 2000 })
     await page.reload()
     await expect(page.getByText('一半')).toBeVisible()
-    await page.getByRole('button', { name: '重试' }).click()
+    await page.getByRole('button', { exact: true, name: '重试' }).click()
     await expect(page.getByText('完整答案')).toBeVisible()
     await expect(page.getByText('断流问题')).toHaveCount(1)
     expect(app.calls[1]).toEqual([{ role: 'user', content: '断流问题' }])
@@ -217,7 +222,7 @@ test('模型断流后刷新保留未完成片段，手动重试不重复用户�
   }
 })
 
-test('侧栏提供「+ 新话题」按钮，第一轮上方写日期与时刻，同一段对话带上文，搜索可回到原消息', async ({ page }) => {
+test('侧栏提供「新话题」按钮，第一轮上方写日期与时刻，同一段对话带上文，搜索可回到原消息', async ({ page }) => {
   const app = await chat(page, (res, n) => chunk(res, '回答' + n, true))
   try {
     await app.ask('老话题的松鼠')
@@ -229,18 +234,18 @@ test('侧栏提供「+ 新话题」按钮，第一轮上方写日期与时刻，
       '回答1',
       '请继续',
     ])
-    await expect(page.getByRole('button', { name: '+ 新话题', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: '新话题', exact: true })).toBeVisible()
     await expect(page.locator('.topic-divider')).toHaveCount(1)
     await expect(page.locator('.topic-divider')).toHaveText(/^\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/)
-    await page.getByLabel('搜索记录').fill('松鼠')
-    await page.getByRole('button', { name: '定位消息' }).click()
+    await page.getByLabel('搜索记录', { exact: true }).fill('松鼠')
+    await page.getByRole('button', { exact: true, name: '定位消息' }).click()
     await expect(page.locator('article:focus')).toContainText('老话题的松鼠')
   } finally {
     await app.close()
   }
 })
 
-test('超长回答只在后续模型窗口保留首尾，网页仍能定位中间原文', async ({ page }) => {
+test('超长回答在后续模型窗口逐字节保留，网页仍能定位中间原文', async ({ page }) => {
   const original = '开头依据' + '甲'.repeat(55000) + '中间凭证松塔七号' + '乙'.repeat(55000) + '结尾限制'
   const app = await chat(page, (res, n) => chunk(res, n === 1 ? original : '已核对近期内容', true))
   try {
@@ -253,16 +258,11 @@ test('超长回答只在后续模型窗口保留首尾，网页仍能定位中�
     const messages = app.calls[1]!
     expect(messages).toHaveLength(3)
     expect(messages[0]!.content).toMatch(/只整理资料，未经确认不要发送$/)
-    expect(messages[0]!.content.length + messages[1]!.content.length).toBeLessThanOrEqual(96000)
-    expect(messages[1]!.content.startsWith('开头依据')).toBe(true)
-    expect(messages[1]!.content.endsWith('结尾限制')).toBe(true)
-    expect(messages[1]!.content).toContain('中段已省略')
-    expect(messages[1]!.content.includes('中间凭证松塔七号')).toBe(false)
-    expect(messages[1]!.content.includes('�')).toBe(false)
+    expect(Buffer.compare(Buffer.from(messages[1]!.content), Buffer.from(original))).toBe(0)
     expect(messages[2]).toEqual({ role: 'user', content: current })
     await page.reload()
-    await page.getByLabel('搜索记录').fill('中间凭证松塔七号')
-    await page.getByRole('button', { name: '定位消息' }).click()
+    await page.getByLabel('搜索记录', { exact: true }).fill('中间凭证松塔七号')
+    await page.getByRole('button', { exact: true, name: '定位消息' }).click()
     await expect(page.locator('article:focus')).toContainText('中间凭证松塔七号')
     const timeline = await (await page.request.get(app.address + '/api/private/chat/page')).json()
     expect(timeline.entries[0].turn.answer === original).toBe(true)
@@ -271,7 +271,7 @@ test('超长回答只在后续模型窗口保留首尾，网页仍能定位中�
   }
 })
 
-test('超过二十轮后只带近期问答，早期消息仍可从搜索定位', async ({ page }) => {
+test('未达压缩阈值时带齐二十二轮问答，早期消息仍可从搜索定位', async ({ page }) => {
   const app = await chat(page, (res) => chunk(res, '窗口检查完成', true))
   try {
     for (let n = 1; n <= 22; n++) {
@@ -288,14 +288,14 @@ test('超过二十轮后只带近期问答，早期消息仍可从搜索定位',
     await app.ask('核对近期窗口')
     await expect.poll(() => app.calls.length).toBe(23)
     const messages = app.calls.at(-1)!
-    expect(messages).toHaveLength(41)
-    for (let n = 0; n < 20; n++) {
-      expect(messages[n * 2]!.content).toMatch(new RegExp(`合成对话第${n + 3}轮$`))
+    expect(messages).toHaveLength(45)
+    for (let n = 0; n < 22; n++) {
+      expect(messages[n * 2]!.content).toMatch(new RegExp(`合成对话第${n + 1}轮$`))
       expect(messages[n * 2 + 1]).toEqual({ role: 'assistant', content: '窗口检查完成' })
     }
     expect(messages.at(-1)).toEqual({ role: 'user', content: '核对近期窗口' })
-    await page.getByLabel('搜索记录').fill('合成对话第1轮')
-    await page.getByRole('button', { name: '定位消息' }).click()
+    await page.getByLabel('搜索记录', { exact: true }).fill('合成对话第1轮')
+    await page.getByRole('button', { exact: true, name: '定位消息' }).click()
     await expect(page.locator('article:focus')).toContainText('合成对话第1轮')
   } finally {
     await app.close()
@@ -354,10 +354,10 @@ test('回答写完后可以一键复制原文，按钮短暂显示“已复制�
   try {
     await app.ask('帮我写一段请假消息')
     await expect(page.getByText('请假半天')).toBeVisible()
-    await page.getByRole('button', { name: '复制回答' }).click()
-    await expect(page.getByRole('button', { name: '复制回答' })).toHaveText('已复制')
+    await page.getByRole('button', { exact: true, name: '复制回答' }).click()
+    await expect(page.getByRole('button', { exact: true, name: '复制回答' })).toHaveText('已复制')
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(text)
-    await expect(page.getByRole('button', { name: '复制回答' })).toHaveText('复制', { timeout: 4000 })
+    await expect(page.getByRole('button', { exact: true, name: '复制回答' })).toHaveText('复制', { timeout: 4000 })
   } finally {
     await app.close()
   }
@@ -372,7 +372,7 @@ test('回答下方的操作是浅色小按钮：最新一轮一直显示，更�
     await app.ask('第二个问题')
     await expect(page.getByText('第2轮的回答')).toBeVisible()
     const [older, latest] = [page.getByRole('article').nth(0), page.getByRole('article').nth(1)]
-    const copy = latest.getByRole('button', { name: '复制回答' })
+    const copy = latest.getByRole('button', { exact: true, name: '复制回答' })
     // 没有底色和边框，不比正文抢眼
     expect(await copy.evaluate((el) => getComputedStyle(el).backgroundColor)).toBe('rgba(0, 0, 0, 0)')
     expect(await copy.evaluate((el) => getComputedStyle(el).borderTopColor)).toBe('rgba(0, 0, 0, 0)')
@@ -382,7 +382,7 @@ test('回答下方的操作是浅色小按钮：最新一轮一直显示，更�
     await expect.poll(() => opacity(older)).toBe(0)
     await older.hover()
     await expect.poll(() => opacity(older)).toBe(1)
-    await older.getByRole('button', { name: '重新生成' }).click()
+    await older.getByRole('button', { exact: true, name: '重新生成' }).click()
     await expect(older.getByText('第3轮的回答')).toBeVisible()
     await expect(page.getByText('第一个问题')).toHaveCount(1)
   } finally {
@@ -397,16 +397,16 @@ test('已完成轮次支持重新生成与编辑提问重发，原地更新回�
     const turn = page.getByRole('article').first()
     await expect(turn.getByText('生成结果#1')).toBeVisible()
 
-    await turn.getByRole('button', { name: '重新生成' }).click()
+    await turn.getByRole('button', { exact: true, name: '重新生成' }).click()
     await expect(turn.getByText('生成结果#2')).toBeVisible()
     await expect(page.getByRole('article')).toHaveCount(1)
     expect(app.calls[1]).toEqual([{ role: 'user', content: '初始提问：解释事件循环' }])
 
-    await turn.getByRole('button', { name: '编辑提问' }).click()
-    const editor = turn.getByLabel('编辑提问内容')
+    await turn.getByRole('button', { exact: true, name: '编辑提问' }).click()
+    const editor = turn.getByLabel('编辑提问内容', { exact: true })
     await expect(editor).toHaveValue('初始提问：解释事件循环')
     await editor.fill('修改后提问：解释微任务队列')
-    await turn.getByRole('button', { name: '发送修改' }).click()
+    await turn.getByRole('button', { exact: true, name: '发送修改' }).click()
 
     await expect(turn.getByText('修改后提问：解释微任务队列')).toBeVisible()
     await expect(turn.getByText('生成结果#3')).toBeVisible()
@@ -433,12 +433,12 @@ test('选中回答里的一段文字可以只引用这一段：浮出「引用�
     await page.mouse.down()
     await page.mouse.move(box.x + box.width + 4, box.y + box.height / 2, { steps: 8 })
     await page.mouse.up()
-    const quote = page.getByRole('button', { name: '引用所选内容' })
+    const quote = page.getByRole('button', { exact: true, name: '引用所选内容' })
     await expect(quote).toBeVisible()
     const at = (await quote.boundingBox())!
     expect(at.y + at.height).toBeLessThanOrEqual(box.y + 2)
     await quote.click()
-    const input = page.getByLabel('输入消息')
+    const input = page.getByLabel('输入消息', { exact: true })
     await expect(input).toBeFocused()
     await expect(input).toHaveValue('> 关键结论：选用方案乙。\n\n')
     await expect(quote).toHaveCount(0)
@@ -466,10 +466,10 @@ test('搜索对话：最新的排在前面并显示时间，点开后滚到匹�
   try {
     for (const q of ['问题一', '问题二', '问题三', '问题四']) {
       await app.ask(q)
-      await expect(page.getByRole('article').last().getByRole('button', { name: '复制回答' })).toBeVisible()
+      await expect(page.getByRole('article').last().getByRole('button', { exact: true, name: '复制回答' })).toBeVisible()
     }
-    await page.getByLabel('搜索记录').fill('松鼠')
-    const hits = page.getByRole('button', { name: '定位消息' })
+    await page.getByLabel('搜索记录', { exact: true }).fill('松鼠')
+    const hits = page.getByRole('button', { exact: true, name: '定位消息' })
     await expect(hits).toHaveCount(3)
     await expect(hits.nth(0)).toContainText('问题四')
     await expect(hits.nth(1)).toContainText('问题二')
@@ -502,9 +502,9 @@ test('左侧导航栏五入口切换、独立话题上下文隔离与长期记�
   const app = await chat(page, (res, n) => chunk(res, `回复#${n}`, true))
   try {
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-    await page.getByLabel('记忆内容').fill('偏好无糖热美式')
+    await page.getByLabel('记忆内容', { exact: true }).fill('偏好无糖热美式')
     await page.getByRole('button', { name: '记住', exact: true }).click()
-    await expect(page.getByRole('region', { name: '记忆 偏好无糖热美式' })).toBeVisible()
+    await expect(page.getByRole('region', { exact: true, name: '记忆 偏好无糖热美式' })).toBeVisible()
 
     await page.getByRole('button', { name: '委托与产物', exact: true }).click()
     await expect(page.getByText('还没有委托。在主对话里说说想交给我的事。')).toBeVisible()
@@ -512,20 +512,21 @@ test('左侧导航栏五入口切换、独立话题上下文隔离与长期记�
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(page.getByLabel('服务地址', { exact: true })).toBeVisible()
 
-    await page.getByRole('button', { name: '折叠侧边栏' }).click()
+    await page.getByRole('button', { exact: true, name: '折叠侧边栏' }).click()
     await expect(page.locator('.workspace-shell.sidebar-collapsed')).toBeVisible()
-    await page.getByRole('button', { name: '展开侧边栏' }).click()
+    await page.getByRole('button', { exact: true, name: '展开侧边栏' }).click()
     await expect(page.locator('.workspace-shell.sidebar-collapsed')).toHaveCount(0)
 
-    await page.getByRole('button', { name: '全局搜索历史' }).click()
-    await expect(page.getByLabel('搜索记录')).toBeFocused()
+    await page.getByRole('button', { exact: true, name: '全局搜索历史' }).click()
+    await expect(page.getByLabel('搜索记录', { exact: true })).toBeFocused()
 
     await page.getByRole('button', { name: '主对话', exact: true }).click()
     await app.ask('主对话第一条：周末去西湖散步')
     await expect(page.getByText('回复#1')).toBeVisible()
 
-    await page.getByRole('button', { name: '+ 新话题', exact: true }).click()
-    await expect(page.locator('.topic-context-pill')).toContainText('新话题')
+    await page.getByRole('button', { name: '新话题', exact: true }).click()
+    await expect(page.locator('.topbar-context-title')).toHaveText('新话题')
+    await expect(page.locator('.topic-context-pill')).toContainText('独立话题 · 独立上下文')
     await expect(page.getByText('主对话第一条：周末去西湖散步')).toHaveCount(0)
 
     await app.ask('支线话题：讨论 SQLite WAL 锁机制')
@@ -535,13 +536,13 @@ test('左侧导航栏五入口切换、独立话题上下文隔离与长期记�
       { role: 'user', content: '支线话题：讨论 SQLite WAL 锁机制' },
     ])
 
-    const threadList = page.getByRole('region', { name: '独立话题列表' })
+    const threadList = page.getByRole('region', { exact: true, name: '独立话题列表' })
     await expect(threadList).toContainText('支线话题：讨论 SQLite WAL 锁机制')
     await threadList
-      .getByRole('button', { name: /重命名话题 支线话题/ })
+      .getByRole('button', { exact: true, name: '重命名话题 支线话题：讨论 SQLite WAL 锁机制' })
       .click()
-    await threadList.getByLabel('重命名话题输入').fill('SQLite 并发专项')
-    await threadList.getByRole('button', { name: '保存' }).click()
+    await threadList.getByLabel('重命名话题输入', { exact: true }).fill('SQLite 并发专项')
+    await threadList.getByRole('button', { exact: true, name: '保存' }).click()
     await expect(threadList).toContainText('SQLite 并发专项')
 
     await page.getByRole('button', { name: '主对话', exact: true }).click()
@@ -563,10 +564,10 @@ test('左侧导航栏五入口切换、独立话题上下文隔离与长期记�
       expect(overflow).toBeLessThanOrEqual(0)
     }
     await assertZeroOverflow()
-    await page.getByRole('button', { name: '展开独立话题列表' }).click()
+    await page.getByRole('button', { exact: true, name: '展开独立话题列表' }).click()
     await expect(threadList).toBeVisible()
     await assertZeroOverflow()
-    await threadList.getByRole('button', { name: 'SQLite 并发专项', exact: true }).click()
+    await threadList.getByRole('button', { name: '打开话题 SQLite 并发专项', exact: true }).click()
     await expect(page.getByText('支线话题：讨论 SQLite WAL 锁机制')).toBeVisible()
     await assertZeroOverflow()
 
@@ -577,7 +578,7 @@ test('左侧导航栏五入口切换、独立话题上下文隔离与长期记�
 
     await page.setViewportSize({ width: 1280, height: 900 })
     await threadList
-      .getByRole('button', { name: '删除话题 SQLite 并发专项' })
+      .getByRole('button', { exact: true, name: '删除话题 SQLite 并发专项' })
       .click()
     await expect(threadList).toHaveCount(0)
     expect(pageErrors).toEqual([])

@@ -1,21 +1,9 @@
 import type Database from 'better-sqlite3'
-import { randomInt, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import {
-  ArtifactRef,
-  ChannelsOverview,
-  ChannelTestResult,
-  DEFAULT_FEISHU_API_BASE,
-  DEFAULT_TELEGRAM_API_BASE,
-  MAIN_TOPIC_ID,
-  MediaRef,
-  normalizeChannelApiBase,
-  type ChannelRuntimeState,
-  type FeishuChannelInput,
-  type TelegramChannelInput,
-} from '@aide/contracts'
+import { ArtifactRef, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
 import type { ArtifactService } from '../artifacts/index.js'
 import type { AttachmentService } from '../attachments/index.js'
 import type { Chat, MainDeliveryEvent } from '../chat/index.js'
@@ -26,8 +14,6 @@ import {
   downloadFeishuResource,
   extractFeishuMessagePayload,
   fetchFeishuWsEndpoint,
-  startFeishuLongConnection,
-  validateFeishuApp,
 } from './feishu.js'
 import {
   PBBP2_METHOD_CONTROL,
@@ -50,12 +36,9 @@ import {
   type ChannelInboxPayload,
   type StreamedDownloadFile,
 } from './shared.js'
-import {
-  deliverTelegramContent,
-  downloadTelegramFile,
-  startTelegramLongPolling,
-  validateTelegramBot,
-} from './telegram.js'
+import { deliverTelegramContent, downloadTelegramFile } from './telegram.js'
+import { openPairing } from './pairing.js'
+import { openConnections } from './connections.js'
 
 export {
   ChannelAuthError,
@@ -78,42 +61,6 @@ export {
   type Pbbp2Header,
   type StreamedDownloadFile,
 }
-
-const StoredTelegramSecret = z.object({
-  enabled: z.boolean().default(false),
-  botToken: z.string().default(''),
-  apiBase: z.string().default(DEFAULT_TELEGRAM_API_BASE),
-  allowedChatIds: z.array(z.string()).default([]),
-  botUsername: z.string().nullable().default(null),
-})
-
-const StoredFeishuSecret = z.object({
-  enabled: z.boolean().default(false),
-  appId: z.string().default(''),
-  appSecret: z.string().default(''),
-  apiBase: z.string().default(DEFAULT_FEISHU_API_BASE),
-  allowedOpenIds: z.array(z.string()).default([]),
-})
-
-const StoredChannelsSecret = z.object({
-  pairingCode: z.string().regex(/^\d{6}$/).optional(),
-  telegram: StoredTelegramSecret.default({
-    enabled: false,
-    botToken: '',
-    apiBase: DEFAULT_TELEGRAM_API_BASE,
-    allowedChatIds: [],
-    botUsername: null,
-  }),
-  feishu: StoredFeishuSecret.default({
-    enabled: false,
-    appId: '',
-    appSecret: '',
-    apiBase: DEFAULT_FEISHU_API_BASE,
-    allowedOpenIds: [],
-  }),
-})
-
-type StoredSecret = z.infer<typeof StoredChannelsSecret>
 
 const DeferredDeliveryItem = z.object({
   id: z.string(),
@@ -146,315 +93,37 @@ export type ChannelsOptions = {
   retryDelayMs?: number
 }
 
-function dedupeStrings(values: readonly string[]): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const raw of values) {
-    const item = raw.trim()
-    if (!item || seen.has(item)) continue
-    seen.add(item)
-    out.push(item)
-  }
-  return out
-}
-
-function generateSixDigitPairingCode(exclude?: string): string {
-  for (let i = 0; i < 16; i++) {
-    const candidate = String(randomInt(100_000, 1_000_000))
-    if (candidate !== exclude) return candidate
-  }
-  return String(randomInt(100_000, 1_000_000))
-}
-
-function matchPairingCodeInText(
-  rawText: string,
-  code: string,
-): { matched: boolean; strippedText: string } {
-  const commandPattern = new RegExp(
-    `^\\s*/pair(?:@[A-Za-z0-9_]+)?\\s+${code}(?:\\s+([\\s\\S]*))?$`,
-    'i',
-  )
-  const cmdMatch = commandPattern.exec(rawText)
-  if (cmdMatch) {
-    return { matched: true, strippedText: (cmdMatch[1] ?? '').trim() }
-  }
-  const tokenPattern = new RegExp(`(?:^|\\D)${code}(?:\\D|$)`)
-  if (tokenPattern.test(rawText)) {
-    const trimmed = rawText.trim()
-    return {
-      matched: true,
-      strippedText: trimmed === code ? '' : trimmed,
-    }
-  }
-  return { matched: false, strippedText: rawText }
-}
-
-export function openChannels(
-  db: Database.Database,
-  home: string,
-  chat: Chat,
-  options: ChannelsOptions,
-) {
+export function openChannels(db: Database.Database, home: string, chat: Chat, options: ChannelsOptions) {
   const nowFn = options.clock ?? Date.now
-  const secretFile = join(home, 'channels.secret')
   const downloadTempDir = join(home, 'cache', 'channel-downloads')
   mkdirSync(downloadTempDir, { recursive: true, mode: 0o700 })
-
-  function bumpProgress() {
-    if (!db.open) return
-    try {
-      db.prepare('UPDATE progress SET version=version+1').run()
-    } catch {}
-  }
-
-  function readCursor(key: string): string | null {
-    if (!db.open) return null
-    const row = db
-      .prepare('SELECT cursor FROM channel_cursors WHERE channel=?')
-      .get(key) as { cursor: string } | undefined
-    return row?.cursor ?? null
-  }
-
-  function writeCursor(key: string, cursor: string) {
-    if (!db.open) return
-    db.prepare(
-      `INSERT INTO channel_cursors(channel, cursor, updatedAt)
-       VALUES(?, ?, ?)
-       ON CONFLICT(channel) DO UPDATE SET cursor=excluded.cursor, updatedAt=excluded.updatedAt`,
-    ).run(key, cursor, nowFn())
-  }
-
-  function deleteCursor(key: string) {
-    if (!db.open) return
-    db.prepare('DELETE FROM channel_cursors WHERE channel=?').run(key)
-  }
-
-  function readPairedCursor(key: string): string[] {
-    const raw = readCursor(key)
-    if (!raw) return []
-    try {
-      const parsed = z.array(z.string()).safeParse(JSON.parse(raw))
-      return parsed.success ? dedupeStrings(parsed.data) : []
-    } catch {
-      return []
-    }
-  }
-
-  function loadSecretFromDisk(): StoredSecret {
-    let base = StoredChannelsSecret.parse({})
-    if (existsSync(secretFile)) {
-      try {
-        const parsed = StoredChannelsSecret.safeParse(
-          JSON.parse(readFileSync(secretFile, 'utf8')),
-        )
-        if (parsed.success) base = parsed.data
-      } catch {}
-    }
-    if (!base.telegram.allowedChatIds.length) {
-      const paired = readPairedCursor('telegram:paired')
-      if (paired.length) base.telegram.allowedChatIds = paired
-    }
-    if (!base.feishu.allowedOpenIds.length) {
-      const paired = readPairedCursor('feishu:paired')
-      if (paired.length) base.feishu.allowedOpenIds = paired
-    }
-    const storedCode = readCursor('pairing:code')
-    if (!base.pairingCode) {
-      if (storedCode && /^\d{6}$/.test(storedCode)) {
-        base.pairingCode = storedCode
-      } else {
-        const fresh = generateSixDigitPairingCode()
-        base.pairingCode = fresh
-        writeCursor('pairing:code', fresh)
-      }
-    } else if (storedCode !== base.pairingCode) {
-      writeCursor('pairing:code', base.pairingCode)
-    }
-    return base
-  }
-
-  let secret: StoredSecret = loadSecretFromDisk()
-
-  function activePairingCode(): string {
-    if (secret.pairingCode && /^\d{6}$/.test(secret.pairingCode)) {
-      return secret.pairingCode
-    }
-    const fresh = generateSixDigitPairingCode()
-    secret = { ...secret, pairingCode: fresh }
-    writeCursor('pairing:code', fresh)
-    return fresh
-  }
-
-  function saveSecretToDisk(next: StoredSecret) {
-    const validated = StoredChannelsSecret.parse({
-      ...next,
-      pairingCode: next.pairingCode ?? activePairingCode(),
-    })
-    secret = validated
-    const hasAnySecret = Boolean(
-      validated.telegram.botToken || validated.feishu.appId || validated.feishu.appSecret,
-    )
-    if (!hasAnySecret) {
-      rmSync(secretFile, { force: true })
-    } else {
-      const tmp = `${secretFile}.${randomUUID()}.part`
-      writeFileSync(tmp, JSON.stringify(validated, null, 2) + '\n', {
-        mode: 0o600,
-        flag: 'wx',
-        flush: true,
-      })
-      renameSync(tmp, secretFile)
-    }
-    if (validated.pairingCode) {
-      writeCursor('pairing:code', validated.pairingCode)
-    }
-    writeCursor('telegram:paired', JSON.stringify(validated.telegram.allowedChatIds))
-    writeCursor('feishu:paired', JSON.stringify(validated.feishu.allowedOpenIds))
-    bumpProgress()
-  }
-
-  function rotatePairingCode(): ChannelsOverview {
-    const nextCode = generateSixDigitPairingCode(activePairingCode())
-    saveSecretToDisk({
-      ...secret,
-      pairingCode: nextCode,
-    })
-    return overview()
-  }
-
-  const runtime: {
-    telegram: {
-      state: ChannelRuntimeState
-      lastConnectedAt: number | null
-      lastMessageAt: number | null
-      lastError: string | null
-      handle: { stop: () => Promise<void> } | null
-    }
-    feishu: {
-      state: ChannelRuntimeState
-      lastConnectedAt: number | null
-      lastMessageAt: number | null
-      lastError: string | null
-      handle: { stop: () => Promise<void> } | null
-      tokenProvider: ReturnType<typeof createFeishuTokenProvider> | null
-    }
-  } = {
-    telegram: {
-      state: 'disabled',
-      lastConnectedAt: null,
-      lastMessageAt: null,
-      lastError: null,
-      handle: null,
-    },
-    feishu: {
-      state: 'disabled',
-      lastConnectedAt: null,
-      lastMessageAt: null,
-      lastError: null,
-      handle: null,
-      tokenProvider: null,
-    },
-  }
 
   let shuttingDown = false
   let drainingPromise: Promise<void> | null = null
 
-  function getTelegramOffset(): number {
-    const raw = readCursor('telegram')
-    const parsed = raw !== null ? Number.parseInt(raw, 10) : 0
-    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
-  }
+  const pairing = openPairing(db, home, nowFn, (channel, id) => {
+    runtime[channel].lastMessageAt = nowFn()
+    void deliverReplyToChannel(channel, id, '已完成主人配对，后续私聊消息将与桌面主对话实时同步。', []).catch(() => {})
+  })
+  const { readCursor, writeCursor, deleteCursor, bumpProgress } = pairing
+  const {
+    runtime,
+    startTelegramRuntimeIfEnabled,
+    stopTelegramRuntime,
+    startFeishuRuntimeIfEnabled,
+    stopFeishuRuntime,
+    overview,
+    testTelegram,
+    configureTelegram,
+    removeTelegram,
+    testFeishu,
+    configureFeishu,
+    removeFeishu,
+  } = openConnections(db, pairing, nowFn, () => shuttingDown, options, enqueueInbound)
 
-  function setTelegramOffset(offset: number) {
-    writeCursor('telegram', String(offset))
-  }
-
-  function authorizeTelegramChat(
-    chatId: string,
-    chatType: string,
-    payload: ChannelInboxPayload,
-  ): { status: 'allow'; payload: ChannelInboxPayload } | { status: 'paired_only' | 'reject' } {
-    const currentAllowed = secret.telegram.allowedChatIds
-    if (currentAllowed.length > 0) {
-      return currentAllowed.includes(chatId)
-        ? { status: 'allow', payload }
-        : { status: 'reject' }
-    }
-    if (chatType !== 'private' || !chatId) {
-      return { status: 'reject' }
-    }
-    const pair = matchPairingCodeInText(payload.text, activePairingCode())
-    if (!pair.matched) {
-      return { status: 'reject' }
-    }
-    saveSecretToDisk({
-      ...secret,
-      telegram: {
-        ...secret.telegram,
-        allowedChatIds: [chatId],
-      },
-    })
-    runtime.telegram.lastMessageAt = nowFn()
-    if (!pair.strippedText && payload.media.length === 0) {
-      void deliverReplyToChannel(
-        'telegram',
-        chatId,
-        '已完成主人配对，后续私聊消息将与桌面主对话实时同步。',
-        [],
-      ).catch(() => {})
-      return { status: 'paired_only' }
-    }
-    return {
-      status: 'allow',
-      payload: {
-        ...payload,
-        text: pair.strippedText,
-      },
-    }
-  }
-
-  function authorizeFeishuSender(
-    openId: string,
-    chatType: string,
-    payload: ChannelInboxPayload,
-  ): { status: 'allow'; payload: ChannelInboxPayload } | { status: 'paired_only' | 'reject' } {
-    const currentAllowed = secret.feishu.allowedOpenIds
-    if (currentAllowed.length > 0) {
-      return currentAllowed.includes(openId)
-        ? { status: 'allow', payload }
-        : { status: 'reject' }
-    }
-    if (chatType !== 'p2p' || !openId) {
-      return { status: 'reject' }
-    }
-    const pair = matchPairingCodeInText(payload.text, activePairingCode())
-    if (!pair.matched) {
-      return { status: 'reject' }
-    }
-    saveSecretToDisk({
-      ...secret,
-      feishu: {
-        ...secret.feishu,
-        allowedOpenIds: [openId],
-      },
-    })
-    runtime.feishu.lastMessageAt = nowFn()
-    if (!pair.strippedText && payload.media.length === 0) {
-      void deliverReplyToChannel(
-        'feishu',
-        openId,
-        '已完成主人配对，后续私聊消息将与桌面主对话实时同步。',
-        [],
-      ).catch(() => {})
-      return { status: 'paired_only' }
-    }
-    return {
-      status: 'allow',
-      payload: {
-        ...payload,
-        text: pair.strippedText,
-      },
-    }
+  function rotatePairingCode() {
+    pairing.rotatePairingCode()
+    return overview()
   }
 
   function enqueueInbound(
@@ -470,19 +139,11 @@ export function openChannels(
     const now = nowFn()
     const inserted = db
       .prepare(
-        `INSERT OR IGNORE INTO channel_inbox(
+        `INSERT OR IGNORE INTO channel_inbound_dedup(
            id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt
          ) VALUES(?, ?, ?, ?, ?, ?, 'queued', NULL, ?)`,
       )
-      .run(
-        randomUUID(),
-        channel,
-        entry.externalMessageId,
-        entry.senderId,
-        entry.chatId,
-        JSON.stringify(entry.payload),
-        now,
-      )
+      .run(randomUUID(), channel, entry.externalMessageId, entry.senderId, entry.chatId, JSON.stringify(entry.payload), now)
     if (!inserted.changes) return false
     runtime[channel].lastMessageAt = now
     void drainInbox()
@@ -505,12 +166,12 @@ export function openChannels(
 
     for (const item of payload.media) {
       if (item.kind === 'telegram_file') {
-        if (!secret.telegram.botToken) {
+        if (!pairing.secret.telegram.botToken) {
           throw new ChannelUpstreamError('Telegram Bot Token 未配置，无法下载入站媒体')
         }
         const downloaded = await downloadTelegramFile({
-          apiBase: secret.telegram.apiBase,
-          botToken: secret.telegram.botToken,
+          apiBase: pairing.secret.telegram.apiBase,
+          botToken: pairing.secret.telegram.botToken,
           fileId: item.fileId,
           tempDir: downloadTempDir,
           fetchImpl: options.fetchImpl,
@@ -544,7 +205,7 @@ export function openChannels(
           throw new ChannelUpstreamError('飞书凭证未配置，无法下载入站媒体')
         }
         const downloaded = await downloadFeishuResource({
-          apiBase: secret.feishu.apiBase,
+          apiBase: pairing.secret.feishu.apiBase,
           getToken: (sig) => tokenProvider.getToken(sig),
           messageId: item.messageId,
           resourceKey: item.resourceKey,
@@ -582,21 +243,18 @@ export function openChannels(
       resolvedFiles: files,
     }
     if (db.open) {
-      db.prepare('UPDATE channel_inbox SET payload=? WHERE id=?').run(
-        JSON.stringify(updatedPayload),
-        rowId,
-      )
+      db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(updatedPayload), rowId)
     }
     return { imageId, files }
   }
 
   function ensureFeishuTokenProvider() {
-    if (!secret.feishu.appId || !secret.feishu.appSecret) return null
+    if (!pairing.secret.feishu.appId || !pairing.secret.feishu.appSecret) return null
     if (!runtime.feishu.tokenProvider) {
       runtime.feishu.tokenProvider = createFeishuTokenProvider({
-        apiBase: secret.feishu.apiBase,
-        appId: secret.feishu.appId,
-        appSecret: secret.feishu.appSecret,
+        apiBase: pairing.secret.feishu.apiBase,
+        appId: pairing.secret.feishu.appId,
+        appSecret: pairing.secret.feishu.appSecret,
         fetchImpl: options.fetchImpl,
         clock: nowFn,
       })
@@ -612,10 +270,10 @@ export function openChannels(
   ) {
     if (!text.trim() && artifacts.length === 0) return
     if (channel === 'telegram') {
-      if (!secret.telegram.botToken) return
+      if (!pairing.secret.telegram.botToken) return
       await deliverTelegramContent({
-        apiBase: secret.telegram.apiBase,
-        botToken: secret.telegram.botToken,
+        apiBase: pairing.secret.telegram.apiBase,
+        botToken: pairing.secret.telegram.botToken,
         chatId: recipientId,
         text,
         artifacts,
@@ -627,7 +285,7 @@ export function openChannels(
     const tokenProvider = ensureFeishuTokenProvider()
     if (!tokenProvider) return
     await deliverFeishuContent({
-      apiBase: secret.feishu.apiBase,
+      apiBase: pairing.secret.feishu.apiBase,
       getToken: (sig) => tokenProvider.getToken(sig),
       openId: recipientId,
       text,
@@ -639,18 +297,18 @@ export function openChannels(
 
   function claimNextQueuedInboxRow(): ChannelInboxRow | null {
     if (!db.open || shuttingDown) return null
-    return db.transaction((): ChannelInboxRow | null => {
-      const next = db
-        .prepare(
-          "SELECT * FROM channel_inbox WHERE state='queued' ORDER BY createdAt ASC, rowid ASC LIMIT 1",
-        )
-        .get() as ChannelInboxRow | undefined
-      if (!next) return null
-      const claimed = db
-        .prepare("UPDATE channel_inbox SET state='running' WHERE id=? AND state='queued'")
-        .run(next.id)
-      return claimed.changes ? { ...next, state: 'running' } : null
-    }).immediate()
+    return db
+      .transaction((): ChannelInboxRow | null => {
+        const next = db
+          .prepare("SELECT * FROM channel_inbound_dedup WHERE state='queued' ORDER BY createdAt ASC, rowid ASC LIMIT 1")
+          .get() as ChannelInboxRow | undefined
+        if (!next) return null
+        const claimed = db
+          .prepare("UPDATE channel_inbound_dedup SET state='running' WHERE id=? AND state='queued'")
+          .run(next.id)
+        return claimed.changes ? { ...next, state: 'running' } : null
+      })
+      .immediate()
   }
 
   async function processInboxRow(row: ChannelInboxRow): Promise<void> {
@@ -666,12 +324,10 @@ export function openChannels(
 
     if (!settledTurn || settledTurn.state !== 'done') {
       const { imageId, files } = await resolvePayloadMedia(row.id, payload)
-      const question = (
-        payload.text.trim() || defaultPromptForInboundMedia(Boolean(imageId), files)
-      ).slice(0, 16_000)
+      const question = (payload.text.trim() || defaultPromptForInboundMedia(Boolean(imageId), files)).slice(0, 16_000)
       if (!question) {
         if (db.open) {
-          db.prepare("UPDATE channel_inbox SET state='done' WHERE id=?").run(row.id)
+          db.prepare("UPDATE channel_inbound_dedup SET state='done' WHERE id=?").run(row.id)
         }
         return
       }
@@ -691,7 +347,7 @@ export function openChannels(
           unattended: true,
           onTurnInserted: (insertedId) => {
             if (db.open) {
-              db.prepare('UPDATE channel_inbox SET turnId=? WHERE id=?').run(insertedId, row.id)
+              db.prepare('UPDATE channel_inbound_dedup SET turnId=? WHERE id=?').run(insertedId, row.id)
             }
           },
         },
@@ -705,7 +361,7 @@ export function openChannels(
           [],
         ).catch(() => {})
         if (db.open) {
-          db.prepare("UPDATE channel_inbox SET state='failed' WHERE id=?").run(row.id)
+          db.prepare("UPDATE channel_inbound_dedup SET state='failed' WHERE id=?").run(row.id)
         }
         return
       }
@@ -715,7 +371,7 @@ export function openChannels(
 
     if (!settledTurn) {
       if (db.open) {
-        db.prepare("UPDATE channel_inbox SET state='failed' WHERE id=?").run(row.id)
+        db.prepare("UPDATE channel_inbound_dedup SET state='failed' WHERE id=?").run(row.id)
       }
       return
     }
@@ -728,15 +384,10 @@ export function openChannels(
           ? `本轮处理未完成：${settledTurn.failure.message}`
           : '')
 
-    await deliverReplyToChannel(
-      row.channel,
-      row.chatId,
-      answerText,
-      settledTurn.artifacts,
-    )
+    await deliverReplyToChannel(row.channel, row.chatId, answerText, settledTurn.artifacts)
 
     if (db.open) {
-      db.prepare("UPDATE channel_inbox SET state='done', turnId=? WHERE id=?").run(
+      db.prepare("UPDATE channel_inbound_dedup SET state='done', turnId=? WHERE id=?").run(
         activeTurnId ?? settledTurn.id,
         row.id,
       )
@@ -752,11 +403,10 @@ export function openChannels(
         try {
           await processInboxRow(next)
         } catch (error) {
-          const message =
-            error instanceof Error ? error.message : '处理入站消息失败'
+          const message = error instanceof Error ? error.message : '处理入站消息失败'
           runtime[next.channel].lastError = message
           if (db.open) {
-            db.prepare("UPDATE channel_inbox SET state='failed' WHERE id=?").run(next.id)
+            db.prepare("UPDATE channel_inbound_dedup SET state='failed' WHERE id=?").run(next.id)
           }
         }
       }
@@ -764,11 +414,7 @@ export function openChannels(
       if (drainingPromise === job) {
         drainingPromise = null
       }
-      if (
-        db.open &&
-        !shuttingDown &&
-        db.prepare("SELECT 1 FROM channel_inbox WHERE state='queued' LIMIT 1").get()
-      ) {
+      if (db.open && !shuttingDown && db.prepare("SELECT 1 FROM channel_inbound_dedup WHERE state='queued' LIMIT 1").get()) {
         void drainInbox()
       }
     })
@@ -795,45 +441,37 @@ export function openChannels(
     writeCursor('outbox:deferred', JSON.stringify(items))
   }
 
-  async function broadcastProactiveToPairedChannels(
-    text: string,
-    artifacts: readonly ArtifactRef[],
-  ) {
+  async function broadcastProactiveToPairedChannels(text: string, artifacts: readonly ArtifactRef[]) {
     const tasks: Promise<void>[] = []
 
     if (
-      secret.telegram.enabled &&
-      secret.telegram.botToken &&
-      secret.telegram.allowedChatIds.length > 0
+      pairing.secret.telegram.enabled &&
+      pairing.secret.telegram.botToken &&
+      pairing.secret.telegram.allowedChatIds.length > 0
     ) {
-      for (const chatId of secret.telegram.allowedChatIds) {
+      for (const chatId of pairing.secret.telegram.allowedChatIds) {
         tasks.push(
           deliverTelegramContent({
-            apiBase: secret.telegram.apiBase,
-            botToken: secret.telegram.botToken,
+            apiBase: pairing.secret.telegram.apiBase,
+            botToken: pairing.secret.telegram.botToken,
             chatId,
             text,
             artifacts,
             artifactService: options.artifacts,
             fetchImpl: options.fetchImpl,
           }).catch((err) => {
-            runtime.telegram.lastError =
-              err instanceof Error ? err.message : 'Telegram 主动推送失败'
+            runtime.telegram.lastError = err instanceof Error ? err.message : 'Telegram 主动推送失败'
           }),
         )
       }
     }
 
     const feishuTokens = ensureFeishuTokenProvider()
-    if (
-      secret.feishu.enabled &&
-      feishuTokens &&
-      secret.feishu.allowedOpenIds.length > 0
-    ) {
-      for (const openId of secret.feishu.allowedOpenIds) {
+    if (pairing.secret.feishu.enabled && feishuTokens && pairing.secret.feishu.allowedOpenIds.length > 0) {
+      for (const openId of pairing.secret.feishu.allowedOpenIds) {
         tasks.push(
           deliverFeishuContent({
-            apiBase: secret.feishu.apiBase,
+            apiBase: pairing.secret.feishu.apiBase,
             getToken: (sig) => feishuTokens.getToken(sig),
             openId,
             text,
@@ -841,8 +479,7 @@ export function openChannels(
             artifactService: options.artifacts,
             fetchImpl: options.fetchImpl,
           }).catch((err) => {
-            runtime.feishu.lastError =
-              err instanceof Error ? err.message : '飞书主动推送失败'
+            runtime.feishu.lastError = err instanceof Error ? err.message : '飞书主动推送失败'
           }),
         )
       }
@@ -867,19 +504,14 @@ export function openChannels(
 
   async function handleMainDelivery(delivery: MainDeliveryEvent) {
     if (shuttingDown || !db.open) return
-    if (
-      !delivery.backgroundJobId &&
-      (delivery.sourceChannel === 'telegram' || delivery.sourceChannel === 'feishu')
-    ) {
+    if (!delivery.backgroundJobId && (delivery.sourceChannel === 'telegram' || delivery.sourceChannel === 'feishu')) {
       return
     }
     if (!delivery.delegationId && !delivery.backgroundJobId) return
     const bodyText = delivery.answer.trim()
     if (!bodyText && delivery.artifacts.length === 0) return
     const heading = delivery.question.trim() ? `【${delivery.question.trim()}】\n\n` : ''
-    const combinedText = `${heading}${
-      bodyText || `已生成产物：${delivery.artifacts.map((a) => a.title).join('、')}`
-    }`.trim()
+    const combinedText = `${heading}${bodyText || `已生成产物：${delivery.artifacts.map((a) => a.title).join('、')}`}`.trim()
 
     const refAt = delivery.at ?? nowFn()
     if (delivery.recurring && !delivery.manual && options.notifications) {
@@ -900,491 +532,28 @@ export function openChannels(
     await broadcastProactiveToPairedChannels(combinedText, delivery.artifacts)
   }
 
-  const unsubscribeMainDelivery = chat.onMainDelivery((delivery) =>
-    handleMainDelivery(delivery),
-  )
+  const unsubscribeMainDelivery = chat.onMainDelivery((delivery) => handleMainDelivery(delivery))
 
   const deferredTimer = setInterval(() => {
     void flushDeferred().catch(() => {})
   }, 5_000)
   deferredTimer.unref?.()
 
-  async function stopTelegramRuntime() {
-    const prev = runtime.telegram.handle
-    runtime.telegram.handle = null
-    if (prev) {
-      await prev.stop()
-    }
-    runtime.telegram.state = 'disabled'
-  }
-
-  async function startTelegramRuntimeIfEnabled() {
-    await stopTelegramRuntime()
-    if (shuttingDown || !secret.telegram.enabled || !secret.telegram.botToken) {
-      runtime.telegram.state = 'disabled'
-      bumpProgress()
-      return
-    }
-    runtime.telegram.state = 'connecting'
-    runtime.telegram.lastError = null
-    bumpProgress()
-    runtime.telegram.handle = startTelegramLongPolling({
-      apiBase: secret.telegram.apiBase,
-      botToken: secret.telegram.botToken,
-      pollTimeoutSeconds: options.telegramPollTimeoutSeconds,
-      retryDelayMs: options.retryDelayMs,
-      fetchImpl: options.fetchImpl,
-      getOffset: getTelegramOffset,
-      setOffset: setTelegramOffset,
-      authorizeChat: authorizeTelegramChat,
-      onVerified: (username) => {
-        if (secret.telegram.botUsername !== username) {
-          saveSecretToDisk({
-            ...secret,
-            telegram: {
-              ...secret.telegram,
-              botUsername: username,
-            },
-          })
-        }
-      },
-      onState: (nextState, err) => {
-        const changed =
-          runtime.telegram.state !== nextState || runtime.telegram.lastError !== err
-        runtime.telegram.state = nextState
-        runtime.telegram.lastError = err
-        if (nextState === 'online') {
-          runtime.telegram.lastConnectedAt = nowFn()
-        }
-        if (changed) bumpProgress()
-      },
-      onInbound: (entry) => {
-        enqueueInbound('telegram', entry)
-      },
-    })
-  }
-
-  async function stopFeishuRuntime() {
-    const prev = runtime.feishu.handle
-    runtime.feishu.handle = null
-    runtime.feishu.tokenProvider = null
-    if (prev) {
-      await prev.stop()
-    }
-    runtime.feishu.state = 'disabled'
-  }
-
-  async function startFeishuRuntimeIfEnabled() {
-    await stopFeishuRuntime()
-    if (
-      shuttingDown ||
-      !secret.feishu.enabled ||
-      !secret.feishu.appId ||
-      !secret.feishu.appSecret
-    ) {
-      runtime.feishu.state = 'disabled'
-      bumpProgress()
-      return
-    }
-    runtime.feishu.tokenProvider = createFeishuTokenProvider({
-      apiBase: secret.feishu.apiBase,
-      appId: secret.feishu.appId,
-      appSecret: secret.feishu.appSecret,
-      fetchImpl: options.fetchImpl,
-      clock: nowFn,
-    })
-    runtime.feishu.state = 'connecting'
-    runtime.feishu.lastError = null
-    bumpProgress()
-    runtime.feishu.handle = startFeishuLongConnection({
-      apiBase: secret.feishu.apiBase,
-      appId: secret.feishu.appId,
-      appSecret: secret.feishu.appSecret,
-      fetchImpl: options.fetchImpl,
-      createWebSocket: options.createWebSocket,
-      retryDelayMs: options.retryDelayMs,
-      authorizeSender: authorizeFeishuSender,
-      onState: (nextState, err) => {
-        const changed =
-          runtime.feishu.state !== nextState || runtime.feishu.lastError !== err
-        runtime.feishu.state = nextState
-        runtime.feishu.lastError = err
-        if (nextState === 'online') {
-          runtime.feishu.lastConnectedAt = nowFn()
-        }
-        if (changed) bumpProgress()
-      },
-      onInbound: (entry) => {
-        enqueueInbound('feishu', entry)
-      },
-    })
-  }
-
-  function overview(): ChannelsOverview {
-    const queuedCount = db.open
-      ? Number(
-          db
-            .prepare(
-              "SELECT COUNT(*) FROM channel_inbox WHERE state IN ('queued','running')",
-            )
-            .pluck()
-            .get() ?? 0,
-        )
-      : 0
-
-    const tgConfigured = Boolean(secret.telegram.botToken)
-    const fsConfigured = Boolean(secret.feishu.appId && secret.feishu.appSecret)
-
-    return ChannelsOverview.parse({
-      telegram: {
-        enabled: secret.telegram.enabled && tgConfigured,
-        configured: tgConfigured,
-        apiBase: secret.telegram.apiBase,
-        botUsername: secret.telegram.botUsername,
-        allowedChatIds: secret.telegram.allowedChatIds,
-        autoPairPending:
-          secret.telegram.enabled &&
-          tgConfigured &&
-          secret.telegram.allowedChatIds.length === 0,
-        state: secret.telegram.enabled && tgConfigured ? runtime.telegram.state : 'disabled',
-        lastConnectedAt: runtime.telegram.lastConnectedAt,
-        lastMessageAt: runtime.telegram.lastMessageAt,
-        lastError: runtime.telegram.lastError,
-      },
-      feishu: {
-        enabled: secret.feishu.enabled && fsConfigured,
-        configured: fsConfigured,
-        appId: secret.feishu.appId,
-        apiBase: secret.feishu.apiBase,
-        allowedOpenIds: secret.feishu.allowedOpenIds,
-        autoPairPending:
-          secret.feishu.enabled &&
-          fsConfigured &&
-          secret.feishu.allowedOpenIds.length === 0,
-        state: secret.feishu.enabled && fsConfigured ? runtime.feishu.state : 'disabled',
-        lastConnectedAt: runtime.feishu.lastConnectedAt,
-        lastMessageAt: runtime.feishu.lastMessageAt,
-        lastError: runtime.feishu.lastError,
-      },
-      pairingCode: activePairingCode(),
-      queuedCount,
-    })
-  }
-
-  async function testTelegram(
-    input: TelegramChannelInput,
-  ): Promise<{ status: 200 | 400 | 403 | 422 | 502; result: ChannelTestResult }> {
-    const rawBase = input.apiBase?.trim() || secret.telegram.apiBase || DEFAULT_TELEGRAM_API_BASE
-    const apiBase = normalizeChannelApiBase(rawBase)
-    if (!apiBase) {
-      return {
-        status: 422,
-        result: ChannelTestResult.parse({
-          ok: false,
-          identity: null,
-          message: 'Telegram 服务地址无效，请填写 https:// 地址或本机 127.0.0.1 / localhost 测试地址',
-        }),
-      }
-    }
-    const canReuse = Boolean(secret.telegram.botToken) && apiBase === secret.telegram.apiBase
-    const botToken = input.botToken?.trim() || (canReuse ? secret.telegram.botToken : '')
-    if (!botToken) {
-      return {
-        status: 400,
-        result: ChannelTestResult.parse({
-          ok: false,
-          identity: null,
-          message: '请填写 Telegram Bot Token',
-        }),
-      }
-    }
-    try {
-      const me = await validateTelegramBot({
-        apiBase,
-        botToken,
-        fetchImpl: options.fetchImpl,
-      })
-      return {
-        status: 200,
-        result: ChannelTestResult.parse({
-          ok: true,
-          identity: me.username,
-          message: `Telegram 连通验证成功（${me.username}）`,
-        }),
-      }
-    } catch (error) {
-      const isAuth = error instanceof ChannelAuthError
-      return {
-        status: isAuth ? 403 : 502,
-        result: ChannelTestResult.parse({
-          ok: false,
-          identity: null,
-          message: error instanceof Error ? error.message : 'Telegram 验证失败',
-        }),
-      }
-    }
-  }
-
-  async function configureTelegram(
-    input: TelegramChannelInput,
-  ): Promise<
-    | { status: 200; overview: ChannelsOverview }
-    | { status: 400 | 403 | 422 | 502; message: string }
-  > {
-    const rawBase = input.apiBase?.trim() || secret.telegram.apiBase || DEFAULT_TELEGRAM_API_BASE
-    const apiBase = normalizeChannelApiBase(rawBase)
-    if (!apiBase) {
-      return {
-        status: 422,
-        message: 'Telegram 服务地址无效，请填写 https:// 地址或本机 127.0.0.1 / localhost 测试地址',
-      }
-    }
-    const canReuse = Boolean(secret.telegram.botToken) && apiBase === secret.telegram.apiBase
-    const botToken = input.botToken?.trim() || (canReuse ? secret.telegram.botToken : '')
-    const allowedChatIds =
-      input.allowedChatIds !== undefined
-        ? dedupeStrings(input.allowedChatIds)
-        : secret.telegram.allowedChatIds
-
-    if (!input.enabled) {
-      await stopTelegramRuntime()
-      runtime.telegram.lastError = null
-      saveSecretToDisk({
-        ...secret,
-        telegram: {
-          ...secret.telegram,
-          enabled: false,
-          apiBase,
-          botToken,
-          allowedChatIds,
-        },
-      })
-      return { status: 200, overview: overview() }
-    }
-
-    if (!botToken) {
-      return { status: 400, message: '首次启用或更换服务地址时必须填写 Telegram Bot Token' }
-    }
-
-    let verifiedUsername = secret.telegram.botUsername
-    try {
-      const me = await validateTelegramBot({
-        apiBase,
-        botToken,
-        fetchImpl: options.fetchImpl,
-      })
-      verifiedUsername = me.username
-    } catch (error) {
-      return {
-        status: error instanceof ChannelAuthError ? 403 : 502,
-        message: error instanceof Error ? error.message : '验证 Telegram Bot Token 失败',
-      }
-    }
-
-    saveSecretToDisk({
-      ...secret,
-      telegram: {
-        enabled: true,
-        apiBase,
-        botToken,
-        allowedChatIds,
-        botUsername: verifiedUsername,
-      },
-    })
-    await startTelegramRuntimeIfEnabled()
-    return { status: 200, overview: overview() }
-  }
-
-  async function removeTelegram(): Promise<void> {
-    await stopTelegramRuntime()
-    runtime.telegram.lastConnectedAt = null
-    runtime.telegram.lastMessageAt = null
-    runtime.telegram.lastError = null
-    deleteCursor('telegram')
-    deleteCursor('telegram:paired')
-    saveSecretToDisk({
-      ...secret,
-      telegram: {
-        enabled: false,
-        botToken: '',
-        apiBase: DEFAULT_TELEGRAM_API_BASE,
-        allowedChatIds: [],
-        botUsername: null,
-      },
-    })
-  }
-
-  async function testFeishu(
-    input: FeishuChannelInput,
-  ): Promise<{ status: 200 | 400 | 403 | 422 | 502; result: ChannelTestResult }> {
-    const rawBase = input.apiBase?.trim() || secret.feishu.apiBase || DEFAULT_FEISHU_API_BASE
-    const apiBase = normalizeChannelApiBase(rawBase)
-    if (!apiBase) {
-      return {
-        status: 422,
-        result: ChannelTestResult.parse({
-          ok: false,
-          identity: null,
-          message: '飞书服务地址无效，请填写 https:// 地址或本机 127.0.0.1 / localhost 测试地址',
-        }),
-      }
-    }
-    const appId = input.appId?.trim() || secret.feishu.appId
-    const canReuse =
-      Boolean(secret.feishu.appSecret) &&
-      appId === secret.feishu.appId &&
-      apiBase === secret.feishu.apiBase
-    const appSecret = input.appSecret?.trim() || (canReuse ? secret.feishu.appSecret : '')
-    if (!appId || !appSecret) {
-      return {
-        status: 400,
-        result: ChannelTestResult.parse({
-          ok: false,
-          identity: null,
-          message: '请填写飞书 App ID 与 App Secret',
-        }),
-      }
-    }
-    try {
-      await validateFeishuApp({
-        apiBase,
-        appId,
-        appSecret,
-        fetchImpl: options.fetchImpl,
-      })
-      return {
-        status: 200,
-        result: ChannelTestResult.parse({
-          ok: true,
-          identity: appId,
-          message: `飞书应用鉴权验证成功（${appId}）`,
-        }),
-      }
-    } catch (error) {
-      const isAuth = error instanceof ChannelAuthError
-      return {
-        status: isAuth ? 403 : 502,
-        result: ChannelTestResult.parse({
-          ok: false,
-          identity: null,
-          message: error instanceof Error ? error.message : '飞书连接验证失败',
-        }),
-      }
-    }
-  }
-
-  async function configureFeishu(
-    input: FeishuChannelInput,
-  ): Promise<
-    | { status: 200; overview: ChannelsOverview }
-    | { status: 400 | 403 | 422 | 502; message: string }
-  > {
-    const rawBase = input.apiBase?.trim() || secret.feishu.apiBase || DEFAULT_FEISHU_API_BASE
-    const apiBase = normalizeChannelApiBase(rawBase)
-    if (!apiBase) {
-      return {
-        status: 422,
-        message: '飞书服务地址无效，请填写 https:// 地址或本机 127.0.0.1 / localhost 测试地址',
-      }
-    }
-    const appId = input.appId?.trim() ?? secret.feishu.appId
-    const canReuse =
-      Boolean(secret.feishu.appSecret) &&
-      appId === secret.feishu.appId &&
-      apiBase === secret.feishu.apiBase
-    const appSecret = input.appSecret?.trim() || (canReuse ? secret.feishu.appSecret : '')
-    const allowedOpenIds =
-      input.allowedOpenIds !== undefined
-        ? dedupeStrings(input.allowedOpenIds)
-        : secret.feishu.allowedOpenIds
-
-    if (!input.enabled) {
-      await stopFeishuRuntime()
-      runtime.feishu.lastError = null
-      saveSecretToDisk({
-        ...secret,
-        feishu: {
-          ...secret.feishu,
-          enabled: false,
-          apiBase,
-          appId,
-          appSecret,
-          allowedOpenIds,
-        },
-      })
-      return { status: 200, overview: overview() }
-    }
-
-    if (!appId || !appSecret) {
-      return {
-        status: 400,
-        message: '启用飞书长连接时必须填写 App ID 与 App Secret',
-      }
-    }
-
-    try {
-      await validateFeishuApp({
-        apiBase,
-        appId,
-        appSecret,
-        fetchImpl: options.fetchImpl,
-      })
-    } catch (error) {
-      return {
-        status: error instanceof ChannelAuthError ? 403 : 502,
-        message: error instanceof Error ? error.message : '飞书应用凭证验证失败',
-      }
-    }
-
-    saveSecretToDisk({
-      ...secret,
-      feishu: {
-        enabled: true,
-        apiBase,
-        appId,
-        appSecret,
-        allowedOpenIds,
-      },
-    })
-    await startFeishuRuntimeIfEnabled()
-    return { status: 200, overview: overview() }
-  }
-
-  async function removeFeishu(): Promise<void> {
-    await stopFeishuRuntime()
-    runtime.feishu.lastConnectedAt = null
-    runtime.feishu.lastMessageAt = null
-    runtime.feishu.lastError = null
-    deleteCursor('feishu:paired')
-    saveSecretToDisk({
-      ...secret,
-      feishu: {
-        enabled: false,
-        appId: '',
-        appSecret: '',
-        apiBase: DEFAULT_FEISHU_API_BASE,
-        allowedOpenIds: [],
-      },
-    })
-  }
-
   async function startup(): Promise<void> {
     if (shuttingDown || !db.open) return
-    const orphaned = db
-      .prepare("SELECT id, turnId FROM channel_inbox WHERE state='running'")
-      .all() as { id: string; turnId: string | null }[]
+    const orphaned = db.prepare("SELECT id, turnId FROM channel_inbound_dedup WHERE state='running'").all() as {
+      id: string
+      turnId: string | null
+    }[]
     for (const item of orphaned) {
       const turnDone = Boolean(item.turnId && chat.get(item.turnId)?.state === 'done')
-      db.prepare('UPDATE channel_inbox SET state=?, turnId=? WHERE id=?').run(
+      db.prepare('UPDATE channel_inbound_dedup SET state=?, turnId=? WHERE id=?').run(
         'queued',
         turnDone ? item.turnId : null,
         item.id,
       )
     }
-    await Promise.all([
-      startTelegramRuntimeIfEnabled(),
-      startFeishuRuntimeIfEnabled(),
-    ])
+    await Promise.all([startTelegramRuntimeIfEnabled(), startFeishuRuntimeIfEnabled()])
     await drainInbox()
     await flushDeferred()
   }

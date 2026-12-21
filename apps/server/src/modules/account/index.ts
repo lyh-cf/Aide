@@ -1,7 +1,7 @@
 import { embeddingAccess } from './embedding.js'
 import { modelAccess, type FetchLike } from './model.js'
 import Database from 'better-sqlite3'
-import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { Profile } from '@aide/contracts'
 
 function derive(password: string, salt: string) {
@@ -22,15 +22,17 @@ export function openAccount(
   customFetch?: FetchLike,
 ) {
   const initialized = () => !!db.prepare('SELECT 1 FROM account').get()
-  const sessions = new Map<string, number>()
+  const digest = (token: string) => createHash('sha256').update(token).digest('hex')
   function issue() {
     const token = randomBytes(32).toString('hex')
-    for (const [id, expires] of sessions)
-      if (expires <= Date.now()) sessions.delete(id)
-    sessions.set(token, Date.now() + 86400000)
+    const now = Date.now()
+    db.prepare('DELETE FROM sessions WHERE expires<=?').run(now)
+    db.prepare('INSERT INTO sessions(digest,expires) VALUES(?,?)').run(digest(token), now + 86400000)
     return token
   }
-  const valid = (token: string) => (sessions.get(token) ?? 0) > Date.now()
+  const valid = (token: string) => Boolean(token && db.prepare(
+    'SELECT 1 FROM sessions WHERE digest=? AND expires>?',
+  ).get(digest(token), Date.now()))
   const model = modelAccess(home, customFetch)
   const embedding = embeddingAccess(home, () => model.connection(), customFetch)
   return {
@@ -65,7 +67,7 @@ export function openAccount(
         : null
     },
     logout(token: string) {
-      sessions.delete(token)
+      db.prepare('DELETE FROM sessions WHERE digest=?').run(digest(token))
     },
     session(token: string) {
       const raw = valid(token)
@@ -78,7 +80,6 @@ export function openAccount(
       }
     },
     update(profile: typeof Profile._output) {
-      // 旧版页面提交的资料不带回答要求，此时沿用已保存的内容，避免被清空
       const raw = db.prepare('SELECT profile FROM account').pluck().get()
       const previous = typeof raw === 'string' ? Profile.parse(JSON.parse(raw)) : null
       const instructions = profile.instructions ?? previous?.instructions

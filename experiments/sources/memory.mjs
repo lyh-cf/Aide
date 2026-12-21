@@ -1,4 +1,4 @@
-import { fetchPublicSource } from '../../apps/server/dist/modules/observations/index.js'
+import { fetchPublicPage } from '../../apps/server/dist/modules/search/index.js'
 
 const sizeMiB = Number(process.argv[2])
 if (![8, 100].includes(sizeMiB)) throw Error('请选择 8 或 100 MiB 样本')
@@ -18,22 +18,18 @@ const response = new Response(new ReadableStream({
     if (bytes === size) controller.close()
   },
   cancel() { cancelled = true },
-}, { highWaterMark: 0 }))
+}, { highWaterMark: 0 }), { headers: { 'content-type': 'application/json' } })
 
 globalThis.fetch = async () => response
 const priorMaxKiB = process.resourceUsage().maxRSS
-const result = await fetchPublicSource({
-  id: 'sample', kind: 'releases', label: '合成发布', url: 'https://sample.example/releases', config: {},
-}, { lookup: async () => [{ address: '93.184.216.34', family: 4 }] })
+const result = await fetchPublicPage('https://sample.example/releases', {
+  lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+})
 const maxKiB = process.resourceUsage().maxRSS
-if (result.state === 'complete') {
-  if (bytes !== size || cancelled || result.items.length !== 1 || result.items[0].title !== 'v1')
-    throw Error('未读完合法样本')
-} else if (sizeMiB !== 100 || result.state !== 'failed' || !result.error?.includes('超过 8 MiB') ||
-           !cancelled || bytes !== 8 * 1024 * 1024 + block) {
-  throw Error('超限后未按预期中止')
-}
+const cap = 2 * 1024 * 1024
+if (!result.truncated || result.body.length !== cap || !cancelled || bytes !== cap + block)
+  throw Error('公开网页超限后未按预期中止')
 console.log(JSON.stringify({
   node: process.version, platform: process.platform, arch: process.arch, sizeMiB, block,
-  bytes, cancelled, state: result.state, priorMaxKiB, maxKiB,
+  bytes, cancelled, truncated: result.truncated, priorMaxKiB, maxKiB,
 }))

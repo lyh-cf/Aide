@@ -61,9 +61,9 @@ async function boot(page: Page) {
   const model = await controlledModel()
   const server = await start('0', { AIDE_MODEL_BASE: model.base })
   await setup(page, server.address)
-  await page.getByLabel('模型名称').fill('sample')
-  await page.getByLabel('API 密钥').fill('test-secret')
-  await page.getByText('验证并保存').click()
+  await page.getByLabel('模型名称', { exact: true }).fill('sample')
+  await page.getByLabel('API 密钥', { exact: true }).fill('test-secret')
+  await page.getByRole('button', { name: '验证并保存', exact: true }).click()
   await expect(page.getByText('已验证 · sample')).toBeVisible()
   // 默认免打扰为 22:00 至 07:00，关掉它，让通知立即可见，结果不随运行时刻变化
   const off = await page.request.put(server.address + '/api/private/notifications/preferences', {
@@ -76,7 +76,7 @@ async function boot(page: Page) {
 }
 
 async function send(page: Page, text: string) {
-  await page.getByLabel('输入消息').fill(text)
+  await page.getByLabel('输入消息', { exact: true }).fill(text)
   await page.getByRole('button', { name: '发送', exact: true }).click()
 }
 
@@ -84,12 +84,15 @@ test('后台委托执行期间主对话仍可用：可以继续发消息并得�
   const app = await boot(page)
   try {
     await send(page, '睡前把今天的要点交给你整理')
-    await expect(page.getByText('委托「夜间整理」 · 后台执行')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('button', { exact: true, name: '1 项委托后台执行中' })).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('heading', { exact: true, name: '夜间整理' })).toBeVisible()
     await expect(page.getByText(/已建立并开始在后台执行：夜间整理/)).toBeVisible()
     await send(page, '在吗')
     await expect(page.getByText('在的，随时可以聊。')).toBeVisible()
+    const delivery = page.getByRole('article').filter({ hasText: '委托「夜间整理」 · 后台执行' })
+    await expect(delivery).toHaveCount(0)
     app.model.releaseTask()
-    await expect(page.getByText('后台整理完成。')).toBeVisible({ timeout: 10000 })
+    await expect(delivery.getByText('后台整理完成。')).toBeVisible({ timeout: 10000 })
   } finally {
     app.model.releaseTask()
     await app.server.stop()
@@ -101,21 +104,22 @@ test('通知抽屉打开期间新到的通知保留未读状态，点击全部�
   const app = await boot(page)
   try {
     await send(page, '睡前把今天的要点交给你整理')
-    await expect(page.getByText('委托「夜间整理」 · 后台执行')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('button', { exact: true, name: '1 项委托后台执行中' })).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('heading', { exact: true, name: '夜间整理' })).toBeVisible()
     await page.getByText('站内通知', { exact: true }).click()
     await expect(page.getByText('暂无站内通知。', { exact: false })).toBeVisible()
     app.model.releaseTask()
-    const notice = page.getByRole('region', { name: '站内通知项' }).filter({ hasText: '夜间整理 已完成' })
+    const notice = page.getByRole('region', { exact: true, name: '站内通知项' }).filter({ hasText: '夜间整理 已完成' })
     await expect(notice).toBeVisible({ timeout: 10000 })
     await expect(notice.getByText('新', { exact: true })).toBeVisible()
     await expect
       .poll(async () => ((await (await page.request.get(app.server.address + '/api/private/notifications')).json()) as { unread: number }).unread)
       .toBe(1)
-    await page.getByRole('button', { name: '全部标为已读' }).click()
+    await page.getByRole('button', { exact: true, name: '全部标为已读' }).click()
     await expect
       .poll(async () => ((await (await page.request.get(app.server.address + '/api/private/notifications')).json()) as { unread: number }).unread)
       .toBe(0)
-    await page.getByRole('button', { name: '收起' }).click()
+    await page.getByRole('button', { exact: true, name: '收起' }).click()
     await expect(page.locator('.notif-badge')).toBeHidden()
     await page.reload()
     await expect(page.getByText('站内通知', { exact: true })).toBeVisible()
@@ -134,7 +138,7 @@ test('回答过程中可以停止：保留已写出的部分并标为未完成�
     await send(page, '这是一个长问题')
     await expect(page.getByText('第一段已经写出。')).toBeVisible()
     await expect(page.getByRole('button', { name: '发送', exact: true })).toBeDisabled()
-    await page.getByRole('button', { name: '停止回答' }).click()
+    await page.getByRole('button', { exact: true, name: '停止回答' }).click()
     await expect(page.getByText('已停止，以下为停止前写出的部分')).toBeVisible()
     await expect(page.getByText('第一段已经写出。')).toBeVisible()
     await expect.poll(() => app.model.aborted.length).toBe(1)

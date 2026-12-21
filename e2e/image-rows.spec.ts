@@ -24,15 +24,18 @@ test('多列截图多轮追问无需重复附图，上一轮图片在后续轮�
       res.end(JSON.stringify({ error: { message: 'Unsupported content type: image_url' } }))
       return
     }
+    const messageText = (content: string | { text?: string }[]) =>
+      typeof content === 'string' ? content : content.map((part) => part.text ?? '').join('\n')
     const allUserText = body.messages
       .filter((m: any) => m.role === 'user')
-      .map((m: any) => String(m.content))
+      .map((m: any) => messageText(m.content))
       .join('\n')
-    const lastQuestion = String(body.messages.at(-1).content)
-    const actualQuestion = lastQuestion.split('\n\n用户问题：').at(-1)!
+    const lastQuestion = messageText(body.messages.at(-1).content)
+    const actualQuestion = lastQuestion.split('[图片本地识字回退]')[0]!
     const label = actualQuestion.match(/[A-Z]{4}/)?.[0]
-    const ocrMatch = allUserText.match(/图片识别文字[^：]*：\n("[\s\S]*?")\n\n/)
-    const ocrText = ocrMatch ? (JSON.parse(ocrMatch[1]!) as string) : ''
+    const ocrParts: string[] = allUserText.split('[图片本地识字回退]\n').slice(1)
+    for (const hit of allUserText.matchAll(/图片识别文字[^：]*：\n("[\s\S]*?")\n\n/g)) ocrParts.push(JSON.parse(hit[1]!))
+    const ocrText = ocrParts.join('\n')
     const row = ocrText.split('\n').find((line) => label && line.includes(label))
     const matches = row?.match(/\d{6}/g)
     const answer = matches?.length === 1 ? `对应编号 ${matches[0]}` : '没有找到可确定的对应行'
@@ -46,9 +49,9 @@ test('多列截图多轮追问无需重复附图，上一轮图片在后续轮�
 
   try {
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('sample')
-    await page.getByLabel('API 密钥').fill('test-only')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('sample')
+    await page.getByLabel('API 密钥', { exact: true }).fill('test-only')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
     await page.getByRole('button', { name: '主对话', exact: true }).click()
 
@@ -65,16 +68,16 @@ test('多列截图多轮追问无需重复附图，上一轮图片在后续轮�
       ctx.fillText('处理状态', 460, 44)
       ctx.fillText('核对编号', 986, 44)
       rows.forEach(({ name, value }, i) => {
-        const y = 84 + i * 40
+        const y = Math.round((i + 2) * canvas.height / 10) + 4
         ctx.fillText(name, 54, y)
-        ctx.fillText(i % 2 ? '已确认' : '待确认', 460, y + 1)
-        ctx.fillText(value, 986, y - 1)
+        ctx.fillText(i % 2 ? '已确认' : '待确认', 460, y)
+        ctx.fillText(value, 986, y)
       })
       return canvas.toDataURL()
     }, rows)
 
-    const input = page.getByLabel('输入消息')
-    const chip = page.getByRole('region', { name: '本条消息的图片' })
+    const input = page.getByLabel('输入消息', { exact: true })
+    const chip = page.getByRole('region', { exact: true, name: '本条消息的图片' })
 
     await input.evaluate(async (el, dataUrl) => {
       const blob = await (await fetch(dataUrl)).blob()
@@ -127,18 +130,18 @@ test('流式 writing 状态实时增量解析渲染 Markdown，不裸露未解�
 
   try {
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('sample')
-    await page.getByLabel('API 密钥').fill('test-only')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('sample')
+    await page.getByLabel('API 密钥', { exact: true }).fill('test-only')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
     await page.getByRole('button', { name: '主对话', exact: true }).click()
 
-    const input = page.getByLabel('输入消息')
+    const input = page.getByLabel('输入消息', { exact: true })
     await input.fill('测试流式 Markdown 渲染')
     await input.press('Enter')
 
     const turn = page.getByRole('article').last()
-    await expect(page.getByRole('button', { name: '停止回答' })).toBeVisible()
+    await expect(page.getByRole('button', { exact: true, name: '停止回答' })).toBeVisible()
     await expect(turn.locator('.streaming-text')).toHaveCount(0)
     await expect(turn.locator('.answer-markdown h3')).toHaveText('流式标题')
     await expect(turn.locator('.answer-markdown strong')).toHaveText('实时加粗')
@@ -148,7 +151,7 @@ test('流式 writing 状态实时增量解析渲染 Markdown，不裸露未解�
 
     finishStream()
     await expect(turn.locator('.answer-markdown li')).toHaveText(['列表第一项', '列表第二项'])
-    await expect(page.getByRole('button', { name: '停止回答' })).toHaveCount(0)
+    await expect(page.getByRole('button', { exact: true, name: '停止回答' })).toHaveCount(0)
   } finally {
     finishStream()
     await server.stop()

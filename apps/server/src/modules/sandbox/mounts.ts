@@ -1,5 +1,5 @@
 import { lstatSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export type SandboxMountSpec = {
@@ -59,6 +59,7 @@ export function assertSafeSandboxMounts(
     userHome?: string
   },
 ): void {
+  assertSafeStagingRoot(context.stagingRoot, context.aideHome, context.userHome)
   if (mounts.length !== 2) {
     throw Error('沙盒仅允许挂载 /inputs 与 /outputs 两个受控目录')
   }
@@ -101,10 +102,7 @@ export function assertSafeSandboxMounts(
     realUserHome = realpathSync(resolvedUserHome)
   } catch {}
 
-  if (
-    isInsideOrEqual(realAideHome, realStagingRoot) ||
-    isInsideOrEqual(resolvedAideHome, realStagingRoot)
-  ) {
+  if (isInsideOrEqual(realAideHome, realStagingRoot) || isInsideOrEqual(resolvedAideHome, realStagingRoot)) {
     throw Error('沙盒暂存根目录不得位于 Aide 数据目录内')
   }
 
@@ -132,13 +130,55 @@ export function assertSafeSandboxMounts(
       throw Error('严禁将 Aide 数据目录挂载进容器沙盒')
     }
     if (!isStrictlyInside(realStagingRoot, realSource)) {
-      if (
-        isInsideOrEqual(realUserHome, realSource) ||
-        isInsideOrEqual(resolvedUserHome, realSource)
-      ) {
+      if (isInsideOrEqual(realUserHome, realSource) || isInsideOrEqual(resolvedUserHome, realSource)) {
         throw Error('严禁将宿主机 $HOME 目录挂载进容器沙盒')
       }
       throw Error('沙盒挂载目录必须位于受控隔离暂存区内')
     }
   }
+}
+
+export function assertSafeStagingRoot(root: string, aideHome: string, userHome = homedir()) {
+  const temp = tmpdir()
+  const raw = resolve(root)
+  const target = isStrictlyInside(temp, raw) ? join(realpathSync(temp), relative(temp, raw)) : raw
+  const system = isStrictlyInside(realpathSync(temp), target) ? [] : ['/var', '/private/var']
+  const forbidden = [resolve(userHome), resolve(homedir()), resolve(aideHome), '/etc', '/private/etc', ...system]
+  if (
+    hasForbiddenSecretSegment(target) ||
+    target.includes(',') ||
+    forbidden.some((path) => isInsideOrEqual(target, path) || isInsideOrEqual(path, target))
+  ) {
+    throw Error('拒绝挂载 $HOME、Aide 数据或系统目录')
+  }
+  let current = target
+  for (;;) {
+    const entry = lstatSync(current, { throwIfNoEntry: false })
+    if (entry) {
+      if (entry.isSymbolicLink() || realpathSync(current) !== current) throw Error('拒绝通过符号链接设置暂存目录')
+      return
+    }
+    current = resolve(current, '..')
+  }
+}
+
+export function assertSafeExtraReadPaths(paths: readonly string[], authorized: ReadonlySet<string> = new Set()) {
+  for (const path of paths) {
+    if (!isAbsolute(path) || !authorized.has(path) || hasForbiddenSecretSegment(path))
+      throw Error('拒绝额外挂载 $HOME、系统路径、密钥或未经授权的文件')
+  }
+}
+
+export function checkedMediaSource(home: string, source: string) {
+  const root = join(home, 'attachments')
+  if (hasForbiddenSecretSegment(source) || !isStrictlyInside(root, source) || lstatSync(root).isSymbolicLink()) {
+    throw Error('拒绝挂载媒体目录外的文件或符号链接')
+  }
+  const stat = lstatSync(source, { throwIfNoEntry: false })
+  if (!stat) return null
+  const expected = join(realpathSync.native(home), 'attachments', basename(source))
+  if (stat.isSymbolicLink() || realpathSync.native(source) !== expected) {
+    throw Error('拒绝挂载媒体目录外的文件或符号链接')
+  }
+  return stat.isFile() ? stat : null
 }

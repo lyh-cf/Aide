@@ -1,6 +1,9 @@
 import { runAgentLoop, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
+import { normalizeContext } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
-import type { AssistantMessage, Context, Model } from '@earendil-works/pi-ai'
+import { recognizeImagePart } from '../../modules/attachments/index.js'
+import { isVisionUnsupportedError } from './failure.js'
+import type { AssistantMessage, Context, ImageContent, Model } from '@earendil-works/pi-ai'
 
 /** 一次模型请求的结果：output 是角色分明的回复，usage 中 input 不含缓存命中部分。 */
 export type ModelResult = {
@@ -30,7 +33,8 @@ export function chatMessages(context: Context) {
     else if (message.role === 'toolResult')
       out.push({ role: 'tool', tool_call_id: message.toolCallId, content: textOf(message.content) })
     // Pi 用空正文的系统消息声明工具变化，不是给模型的文字
-    else if (message.role !== 'system' || textOf(message.content)) out.push({ role: message.role, content: textOf(message.content) })
+    else if (message.role !== 'system' || textOf(message.content))
+      out.push({ role: message.role, content: textOf(message.content) })
   }
   return out
 }
@@ -39,7 +43,9 @@ export function chatMessages(context: Context) {
 export function replyOf(message: AssistantMessage) {
   const thinking = message.content.map((c) => (c.type === 'thinking' ? c.thinking : '')).join('')
   const calls = message.content.flatMap((c) =>
-    c.type === 'toolCall' ? [{ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.arguments) } }] : [],
+    c.type === 'toolCall'
+      ? [{ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.arguments) } }]
+      : [],
   )
   return {
     role: 'assistant',
@@ -75,7 +81,8 @@ export function traceEvents(trace: ConverseTrace | undefined) {
         })
         call = null
       }
-      if (event.type === 'tool_execution_start') tools.set(event.toolCallId, trace.tool({ id: event.toolCallId, name: event.toolName, args: event.args }))
+      if (event.type === 'tool_execution_start')
+        tools.set(event.toolCallId, trace.tool({ id: event.toolCallId, name: event.toolName, args: event.args }))
       if (event.type === 'tool_execution_end') {
         tools.get(event.toolCallId)?.({ output: textOf(event.result?.content), error: event.isError })
         tools.delete(event.toolCallId)
@@ -135,6 +142,8 @@ export type ConverseTask = {
   image?: ConverseImage
   disableVision?: boolean
   onVisionToolResult?: () => void
+  onVisionDowngraded?: () => void
+  downgradeImagePart?: (imagePart: ImageContent) => Promise<string>
   tools: ConverseTool[]
   config: { model: string; key: string; base: string }
   signal: AbortSignal
@@ -152,10 +161,14 @@ const CONTEXT_WINDOW = 128000
 export const TOOL_RESULT_BUDGET = 48000
 
 /** 先预留工具结果占位，再按从新到旧的顺序分配正文额度。 */
-export function clearOldToolResults(messages: AgentMessage[], budget = TOOL_RESULT_BUDGET, formats?: WeakMap<object, FitResult>): AgentMessage[] {
+export function clearOldToolResults(
+  messages: AgentMessage[],
+  budget = TOOL_RESULT_BUDGET,
+  formats?: WeakMap<object, FitResult>,
+): AgentMessage[] {
   const results = messages.flatMap((message, index) => {
     if (message.role !== 'toolResult') return []
-    const body = message.content.flatMap((c) => c.type === 'text' ? [c.text] : []).join('\n')
+    const body = message.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('\n')
     const text = body.trim() ? body : '（工具没有返回正文）'
     const omitted = `[${message.toolName} 结果已移出上下文（原 ${text.length} 字）。缺少依据时请说明，不要重复执行写入操作。]`
     return [{ message, index, text, omitted, reserved: Math.min(text.length, omitted.length) }]
@@ -175,13 +188,13 @@ export function clearOldToolResults(messages: AgentMessage[], budget = TOOL_RESU
         const formatted = fit(limit)
         text = formatted && formatted.length <= limit ? formatted : row.omitted
       } else {
-        text = limit > note.length ? text.slice(0, limit - note.length).replace(/[\uD800-\uDBFF]$/, '') + note : row.omitted
+        text =
+          limit > note.length ? text.slice(0, limit - note.length).replace(/[\uD800-\uDBFF]$/, '') + note : row.omitted
       }
     }
     if (text.length > row.reserved) hasLongResult = true
     free = limit - text.length
-    if (text !== textOf(row.message.content))
-      out[row.index] = { ...row.message, content: [{ type: 'text', text }] }
+    if (text !== textOf(row.message.content)) out[row.index] = { ...row.message, content: [{ type: 'text', text }] }
   }
   return out
 }
@@ -195,22 +208,75 @@ const emptyUsage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 }
 
-export async function converse(task: ConverseTask) {
-  const currentImage = task.disableVision
-    ? undefined
-    : (task.image ?? (task.jpeg ? { data: task.jpeg, mimeType: 'image/jpeg' as const } : undefined))
-  const allowImages = !task.disableVision
-  const model: Model<'openai-completions'> = {
+function piModel(config: ConverseTask['config'], allowImages: boolean): Model<'openai-completions'> {
+  return {
     api: 'openai-completions',
     provider: 'aide',
-    baseUrl: task.config.base,
-    id: task.config.model,
-    name: task.config.model,
+    baseUrl: config.base,
+    id: config.model,
+    name: config.model,
     reasoning: false,
     input: allowImages ? ['text', 'image'] : ['text'],
     contextWindow: CONTEXT_WINDOW,
     maxTokens: MAX_OUTPUT_TOKENS,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+}
+
+// Stateless auxiliary passes share the foreground provider, credential and redirect policy.
+// Never commit a partial or refused summary, even when the gateway returns HTTP 200.
+export async function completeTextViaPi(input: {
+  config: ConverseTask['config']
+  system: string
+  prompt: string
+  maxTokens?: number
+  signal?: AbortSignal
+}): Promise<string | null> {
+  try {
+    const result = await streamSimple(piModel(input.config, false), normalizeContext({
+      systemPrompt: input.system,
+      messages: [{ role: 'user', content: input.prompt, timestamp: Date.now() }],
+    }), {
+      apiKey: input.config.key,
+      maxTokens: input.maxTokens ?? 1200,
+      maxRetries: 0,
+      signal: input.signal ?? AbortSignal.timeout(15_000),
+      fetch: (url, init) => fetch(url, { ...init, redirect: 'error' }),
+    }).result()
+    if (result.stopReason !== 'stop' || result.errorMessage) return null
+    const value = textOf(result.content).trim()
+    if (!value || /^(?:sorry|i (?:am sorry|can['’]?t|cannot)|抱歉|对不起|很抱歉|我无法)/iu.test(value)) return null
+    return value
+  } catch {
+    return null
+  }
+}
+
+export async function converse(task: ConverseTask) {
+  const currentImage = task.disableVision
+    ? undefined
+    : (task.image ?? (task.jpeg ? { data: task.jpeg, mimeType: 'image/jpeg' as const } : undefined))
+  const allowImages = !task.disableVision
+  const model = piModel(task.config, allowImages)
+  let textOnly = Boolean(task.disableVision)
+  const recognized = new Map<string, string>()
+  async function downgrade(context: Context) {
+    for (const message of context.messages) {
+      if (message.role !== 'user' && message.role !== 'toolResult') continue
+      if (typeof message.content === 'string') continue
+      for (const [index, part] of message.content.entries()) {
+        if (part.type !== 'image') continue
+        task.signal.throwIfAborted()
+        let text = recognized.get(part.data)
+        if (text === undefined) {
+          text = task.downgradeImagePart
+            ? await task.downgradeImagePart(part)
+            : await recognizeImagePart(part.data, task.signal)
+          recognized.set(part.data, text)
+        }
+        message.content[index] = { type: 'text', text: `[图片本地识字回退]\n${text}` }
+      }
+    }
   }
   const formats = new WeakMap<object, FitResult>()
   const tools: AgentTool<any>[] = task.tools.map((tool) => ({
@@ -221,7 +287,7 @@ export async function converse(task: ConverseTask) {
     async execute(_id: string, params: unknown) {
       const result = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
       if (typeof result === 'object' && result !== null && 'text' in result) {
-        if (allowImages && result.image) {
+        if (result.image) {
           task.onVisionToolResult?.()
           return {
             content: [
@@ -237,7 +303,7 @@ export async function converse(task: ConverseTask) {
         }
         return { content: [{ type: 'text' as const, text: result.text }], details: {} }
       }
-      const text = typeof result === 'string' ? result : result(TOOL_RESULT_BUDGET) ?? '工具结果过长，请缩小范围。'
+      const text = typeof result === 'string' ? result : (result(TOOL_RESULT_BUDGET) ?? '工具结果过长，请缩小范围。')
       const content = [{ type: 'text' as const, text }]
       if (typeof result === 'function') formats.set(content, result)
       return { content, details: {} }
@@ -247,12 +313,13 @@ export async function converse(task: ConverseTask) {
     item.role === 'user'
       ? {
           role: 'user',
-          content: item.image
-            ? [
-                { type: 'text', text: item.content },
-                { type: 'image', mimeType: item.image.mimeType ?? 'image/jpeg', data: item.image.data },
-              ]
-            : item.content,
+          content:
+            item.image && allowImages
+              ? [
+                  { type: 'text', text: item.content },
+                  { type: 'image', mimeType: item.image.mimeType ?? 'image/jpeg', data: item.image.data },
+                ]
+              : item.content,
           timestamp: 0,
         }
       : ({
@@ -277,20 +344,28 @@ export async function converse(task: ConverseTask) {
   const traced = traceEvents(task.trace)
   try {
     await runAgentLoop(
-      [{
-        role: 'user', timestamp: Date.now(),
-        content: currentImage ? [
-          { type: 'text', text: task.prompt },
-          { type: 'image', mimeType: currentImage.mimeType ?? 'image/jpeg', data: currentImage.data },
-        ] : task.prompt,
-      }],
+      [
+        {
+          role: 'user',
+          timestamp: Date.now(),
+          content: currentImage
+            ? [
+                { type: 'text', text: task.prompt },
+                { type: 'image', mimeType: currentImage.mimeType ?? 'image/jpeg', data: currentImage.data },
+              ]
+            : task.prompt,
+        },
+      ],
       {
         messages: [{ role: 'system', content: task.system, timestamp: 0 }, ...history],
         tools: tools.map((tool) => ({
           ...tool,
           execute: (id: string, params: unknown) =>
             wrapUp === 'sent'
-              ? Promise.resolve({ content: [{ type: 'text' as const, text: '工具调用次数已用完，未执行。' }], details: {} })
+              ? Promise.resolve({
+                  content: [{ type: 'text' as const, text: '工具调用次数已用完，未执行。' }],
+                  details: {},
+                })
               : tool.execute(id, params),
         })),
       },
@@ -311,12 +386,14 @@ export async function converse(task: ConverseTask) {
             },
           ]
         },
-        finishTurn: (turn) => (wrapUp === 'sent' && turn.message.role === 'assistant' && turn.message.stopReason === 'toolUse' ? { action: 'end' } : undefined),
+        finishTurn: (turn) =>
+          wrapUp === 'sent' && turn.message.role === 'assistant' && turn.message.stopReason === 'toolUse'
+            ? { action: 'end' }
+            : undefined,
       },
       (event) => {
         traced.on(event)
-        if (event.type === 'message_start' && event.message.role === 'assistant')
-          separate = wroteText
+        if (event.type === 'message_start' && event.message.role === 'assistant') separate = wroteText
         if (
           event.type === 'message_update' &&
           event.assistantMessageEvent.type === 'text_delta' &&
@@ -357,9 +434,7 @@ export async function converse(task: ConverseTask) {
           if (message.stopReason === 'error' || message.stopReason === 'aborted')
             failure = message.errorMessage || message.stopReason
           if (message.stopReason === 'stop' || message.stopReason === 'length')
-            answer = message.content
-              .map((c) => (c.type === 'text' ? c.text : ''))
-              .join('')
+            answer = message.content.map((c) => (c.type === 'text' ? c.text : '')).join('')
           if (
             message.stopReason === 'toolUse' &&
             wrapUp === null &&
@@ -369,22 +444,69 @@ export async function converse(task: ConverseTask) {
         }
       },
       task.signal,
-      (_model, context, options) => {
-        traced.begin(model.id, context)
-        return streamSimple(model, context, {
-          ...options,
-          ...(task.sessionId ? { sessionId: task.sessionId } : {}),
-          apiKey: task.config.key,
-          maxRetries: 0,
-          maxTokens: MAX_OUTPUT_TOKENS,
-          ...(wrapUp === 'sent' ? { toolChoice: 'none' as const } : {}),
-          fetch: (url, init) => fetch(url, { ...init, redirect: 'error' }),
+      async (_model, context, options) => {
+        const generate = (onStatus?: (status: number) => void) => {
+          traced.begin(model.id, context)
+          return streamSimple(model, context, {
+            ...options,
+            ...(task.sessionId ? { sessionId: task.sessionId } : {}),
+            apiKey: task.config.key,
+            maxRetries: 0,
+            maxTokens: MAX_OUTPUT_TOKENS,
+            ...(wrapUp === 'sent' ? { toolChoice: 'none' as const } : {}),
+            fetch: async (url, init) => {
+              const response = await fetch(url, { ...init, redirect: 'error' })
+              onStatus?.(response.status)
+              return response
+            },
+          })
+        }
+        if (textOnly) {
+          await downgrade(context)
+          return generate()
+        }
+        if (
+          !context.messages.some(
+            (m) =>
+              (m.role === 'user' || m.role === 'toolResult') &&
+              Array.isArray(m.content) &&
+              m.content.some((part) => part.type === 'image'),
+          )
+        )
+          return generate()
+
+        // Only gate the response headers. Successful streams keep their normal first-token latency.
+        let report!: (status: number) => void
+        const headers = new Promise<number>((resolve) => {
+          report = resolve
         })
+        const response = generate(report)
+        const status = await Promise.race([headers, response.result().then(() => 0)])
+        if (![400, 415, 422].includes(status) || task.signal.aborted) return response
+        const rejected = await response.result()
+        const detail = rejected.errorMessage ?? ''
+        const unsupported =
+          isVisionUnsupportedError(`${status} ${detail}`) ||
+          /only (?:accepts?|supports?) (?:plain )?text\b|(?:does not|doesn't|cannot) accept (?:images?|multimodal)\b/i.test(
+            detail,
+          )
+        if (rejected.stopReason !== 'error' || !unsupported) return response
+        traced.on({ type: 'message_end', message: rejected })
+        textOnly = true
+        task.onVisionDowngraded?.()
+        await downgrade(context)
+        task.signal.throwIfAborted()
+        return generate()
       },
     )
   } finally {
     traced.close()
   }
-  if (failure && !answer.trim()) throw Error(failure)
+  if (failure && !answer.trim()) {
+    // An outer image retry would replay already committed tool effects.
+    if ((textOnly || toolTurns > 0) && isVisionUnsupportedError(failure))
+      throw Error('模型拒绝了当前请求，已保留执行过的工具结果。', { cause: failure })
+    throw Error(failure)
+  }
   return answer.trim()
 }

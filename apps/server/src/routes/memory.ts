@@ -68,10 +68,6 @@ export function memoryRoutes(memory: MemoryService) {
     })
     return item ? c.json(item) : c.body(null, 404)
   })
-  api.post('/:id/review', (c) => {
-    const item = memory.review(c.req.param('id'))
-    return item ? c.json(item) : c.body(null, 404)
-  })
   api.post('/:id/forget', (c) =>
     c.body(null, memory.forget(c.req.param('id')) ? 204 : 404),
   )

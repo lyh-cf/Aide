@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { auditLayout } from './layout-audit.mjs'
 import { verifyImageChat } from './image-chat.mjs'
+import { runMonkeyPass, runSmokeKernels } from './smoke-kernels.mjs'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -17,7 +18,6 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
 
 const repoRoot = resolve(
@@ -43,13 +43,11 @@ function pathsFor(runId, customEvidence) {
     throw new Error('Provide a safe --run-id (letters, digits, ., _, -)')
   }
   const home = join(tmpdir(), `aide-verify-${runId}`)
-  const sourceRoot = join(tmpdir(), `aide-src-${runId}`)
   const evidenceDir = resolve(
     customEvidence ?? join(tmpdir(), `aide-verify-evidence-${runId}`),
   )
   return {
     home,
-    sourceRoot,
     evidenceDir,
     metaFile: join(home, 'instance.json'),
     serverLog: join(home, 'server.log'),
@@ -93,41 +91,10 @@ import { createServer } from 'node:http'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 
 let patrolChanged = false
-let paged = false
-let releases = [
-  {
-    id: 1,
-    tag_name: 'v1.0.0',
-    body: '常规文档更新，不影响循环设计。',
-    html_url: 'https://example.test/releases/1',
-    published_at: '2026-12-15T00:00:00Z',
-  },
-]
-
-const jobsPayload = {
-  jobs: [
-    {
-      id: 501,
-      title: 'AI Agent Runtime Engineer',
-      location: { name: '上海' },
-      absolute_url: 'https://example.test/jobs/501',
-      content: 'TypeScript SQLite Agent Loop runtime architecture',
-      updated_at: '2026-12-16T00:00:00Z',
-    },
-    {
-      id: 502,
-      title: 'AI Agent Runtime Engineer',
-      location: { name: '深圳' },
-      absolute_url: 'https://example.test/jobs/502',
-      content: 'TypeScript SQLite Agent Loop runtime architecture',
-      updated_at: '2026-12-16T00:00:00Z',
-    },
-  ],
-  meta: { total: 2 },
-}
-
 function textOf(content) {
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
@@ -155,7 +122,7 @@ function latestImageUrl(messages) {
 }
 
 function stripEpisodicPrefix(text) {
-  let s = text
+  let s = text.replace(/^(?:\\[sourceChannel=\\w+\\]\\n)?会话日期：[^\\n]+\\n+/u, '')
   while (
     s.startsWith('[本轮按需召回的情景与近期记忆') ||
     s.startsWith('[外部参考线索') ||
@@ -266,39 +233,6 @@ const server = createServer(async (req, res) => {
   if (pathname === '/fixtures/long-page') {
     res.setHeader('content-type', 'text/html; charset=utf-8')
     res.end('<p>合成报道首段</p><script>' + 'x'.repeat(2 * 1024 * 1024) + '</script><p>合成报道尾段</p>')
-    return
-  }
-  if (pathname === '/fixtures/jobs') {
-    res.setHeader('content-type', 'application/json')
-    res.end(JSON.stringify(jobsPayload))
-    return
-  }
-  if (pathname === '/fixtures/releases' && req.method === 'GET') {
-    res.setHeader('content-type', 'application/json')
-    if (paged) res.setHeader('link', '</fixtures/releases?page=2>; rel="next"')
-    res.end(JSON.stringify(paged ? releases.slice(-1) : releases))
-    return
-  }
-  if (pathname === '/fixtures/releases/restore' && req.method === 'POST') {
-    paged = false
-    res.writeHead(204)
-    res.end()
-    return
-  }
-  if (pathname === '/fixtures/releases/bump' && req.method === 'POST') {
-    paged = true
-    releases = [
-      ...releases,
-      {
-        id: 2,
-        tag_name: 'v2.0.0 breaking change',
-        body: 'breaking change 调整工具调用循环接口。',
-        html_url: 'https://example.test/releases/2',
-        published_at: '2026-12-16T08:00:00Z',
-      },
-    ]
-    res.writeHead(204)
-    res.end()
     return
   }
   if (pathname === '/tavily/search' && req.method === 'POST') {
@@ -419,19 +353,6 @@ const server = createServer(async (req, res) => {
     return
   }
 
-  if (toolNames.includes('read_source')) {
-    const nextFile = ['package-lock.json', 'main.ts', 'sdk.ts'][turnTools.length]
-    if (nextFile) {
-      sseReply(res, '', { name: 'read_source', args: { path: nextFile, line: 1 } })
-      return
-    }
-    sseReply(
-      res,
-      '研究结论：应用层持有授权与状态，SDK 负责驱动工具循环。\\n[应用] main.ts:2 runAgentLoop 应用入口调用研究循环\\n[SDK] sdk.ts:1 runAgentLoop SDK 执行工具批次',
-    )
-    return
-  }
-
   if (lastUserText === '这次不附清单') {
     if (lastUserHasImage || lastUserText.includes('图片识别文字')) {
       sseReply(res, '本轮错误附带了清单。')
@@ -444,6 +365,13 @@ const server = createServer(async (req, res) => {
       res,
       historyHasImage ? '本次未新附图片，历史附图仍可见。' : '本次没有新附清单。',
     )
+    return
+  }
+
+  if (lastUserText.includes('[图片本地识字回退]')) {
+    const text = lastUserText.split('[图片本地识字回退]').at(-1)
+    const numbers = text.match(/[0-9]{6}/g) ?? []
+    sseReply(res, numbers.length === 1 ? '截图里的编号是 ' + numbers[0] + '。' : '未识别到唯一编号。')
     return
   }
 
@@ -469,16 +397,20 @@ const server = createServer(async (req, res) => {
 
   if ((lastUserHasImage || /R[0-9]{3}/.test(lastUserText)) && anyMessageHasImage) {
     const dataUrl = latestImageUrl(messages)
-    const clean = toolNames.length > 0 && Boolean(dataUrl) && !raw.includes('不传文件名')
+    const clean = toolNames.length > 0 && Boolean(dataUrl) && !lastUserText.includes('不传文件名')
     let matches = []
     if (clean) {
       try {
         const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
-        const ocrText = execFileSync(
-          join(process.cwd(), 'apps/server/dist/image-input'),
-          ['text'],
-          { input: Buffer.from(b64, 'base64'), encoding: 'utf8' },
-        )
+        const dir = mkdtempSync(join(tmpdir(), 'aide-visual-proof-'))
+        let ocrText
+        try {
+          const imagePath = join(dir, 'frame')
+          writeFileSync(imagePath, Buffer.from(b64, 'base64'), { mode: 0o600 })
+          ocrText = execFileSync(join(process.cwd(), 'apps/server/dist/image-input'), ['text', imagePath], { encoding: 'utf8' })
+        } finally {
+          rmSync(dir, { recursive: true, force: true })
+        }
         const label = lastUserText.match(/R[0-9]{3}/)?.[0]
         matches = ocrText
           .split('\\n')
@@ -538,35 +470,23 @@ const server = createServer(async (req, res) => {
 
   if (
     lastUserText.includes('回查之前关于网关限流的讨论') &&
-    toolNames.includes('search_history')
+    toolNames.includes('session_search')
   ) {
     if (!turnTools.length) {
-      sseReply(res, '', { name: 'search_history', args: { query: '网关限流' } })
+      sseReply(res, '', { name: 'session_search', args: { query: '网关限流' } })
       return
     }
-    sseReply(res, '根据历史记录，之前讨论过网关限流与令牌桶策略。')
+    const recalled = turnTools.some((tool) => String(tool.content).includes('DOC_BUCKET_2026'))
+    sseReply(res, recalled ? '根据历史记录，之前讨论过网关限流与令牌桶策略。' : '未检索到文档讨论原文。')
     return
   }
 
   if (lastUserText === '核对合成历史文本预算') {
     const previous = messages.filter((m) => m.role !== 'system').slice(0, -1)
-    const chars = previous.reduce((sum, m) => sum + textOf(m.content).length, 0)
-    const answer = textOf(previous.at(-1)?.content)
-    const valid =
-      previous.length === 40 &&
-      textOf(previous.at(-2)?.content).endsWith('合成问题 239') &&
-      answer.startsWith('长文开头') &&
-      answer.endsWith('长文结尾') &&
-      answer.includes('中段已省略') &&
-      !answer.includes('松塔凭证') &&
-      !answer.includes('\\uFFFD') &&
-      chars <= 96000
-    sseReply(
-      res,
-      valid
-        ? '历史文本核对通过，合计 ' + chars + ' 码元。'
-        : '历史文本超限或片段不符。',
-    )
+    const answer = Buffer.from(textOf(previous.at(-1)?.content))
+    const original = Buffer.from('长文开头' + '甲a'.repeat(40000) + '松塔凭证' + '乙b'.repeat(40000) + '长文结尾')
+    const valid = textOf(previous.at(-2)?.content).endsWith('合成问题 239') && answer.equals(original)
+    sseReply(res, valid ? '历史文本核对通过，合计 ' + answer.length + ' 字节。' : '历史文本与原文不符。')
     return
   }
 
@@ -828,21 +748,7 @@ async function cmdLaunch(flags) {
     throw new Error('Build artifacts missing; run `npm run build` first')
   }
   mkdirSync(p.home, { recursive: true, mode: 0o700 })
-  mkdirSync(join(p.sourceRoot, 'sample'), { recursive: true, mode: 0o700 })
   mkdirSync(p.evidenceDir, { recursive: true })
-
-  writeFileSync(
-    join(p.sourceRoot, 'sample/package-lock.json'),
-    '{"version":"1.0.0","entry":"ENTRY=main.ts"}',
-  )
-  writeFileSync(
-    join(p.sourceRoot, 'sample/main.ts'),
-    'import {runAgentLoop} from "./sdk" // ENTRY=sdk.ts\nrunAgentLoop()',
-  )
-  writeFileSync(
-    join(p.sourceRoot, 'sample/sdk.ts'),
-    'export function runAgentLoop(){ executeTool() }',
-  )
 
   const mockScript = join(p.home, 'mock-fixture.mjs')
   writeFileSync(mockScript, MOCK_SERVER_SOURCE)
@@ -867,14 +773,11 @@ async function cmdLaunch(flags) {
         ...process.env,
         PORT: '0',
         AIDE_HOME: p.home,
-        AIDE_SOURCE_ROOT: p.sourceRoot,
         AIDE_CALL_MAX_USD: '0.20',
-        AIDE_TEST_ALLOW_PRIVATE_OBSERVATION_SOURCES: '1',
+        AIDE_TEST_PAGE_ORIGIN: mockOrigin,
         AIDE_SEARCH_BASE: mockOrigin + '/tavily',
         AIDE_KEYLESS_SEARCH_URL: mockOrigin + '/keyless',
         AIDE_TELEGRAM_POLL_TIMEOUT_SECONDS: '0',
-        AIDE_BROWSER_HANDOFF_MODE: 'mock',
-        AIDE_BROWSER_ALLOW_LOOPBACK_TEST: '1',
       },
       stdio: ['ignore', srvOut, srvOut],
     },
@@ -897,10 +800,7 @@ async function cmdLaunch(flags) {
     mockOrigin,
     mockBaseA: mockOrigin + '/provider-a/v1',
     mockBaseB: mockOrigin + '/provider-b/v1',
-    jobsUrl: mockOrigin + '/fixtures/jobs',
-    releasesUrl: mockOrigin + '/fixtures/releases',
     home: p.home,
-    sourceRoot: p.sourceRoot,
     evidenceDir: p.evidenceDir,
     startedAt: new Date().toISOString(),
   }
@@ -975,21 +875,21 @@ async function ensureAuthenticatedAndConfigured(page, meta) {
   await page.goto(meta.url)
   const session = await page.evaluate(async () => (await fetch('/api/session')).json())
   if (!session.initialized) {
-    await page.getByLabel('密码').fill('verify-passphrase-1234')
-    await page.getByRole('button', { name: '创建账户' }).click()
-    await page.getByLabel('助手名称').waitFor()
+    await page.getByLabel('密码', { exact: true }).fill('verify-passphrase-1234')
+    await page.getByRole('button', { exact: true, name: '创建账户' }).click()
+    await page.getByLabel('助手名称', { exact: true }).waitFor()
   } else if (!session.profile) {
-    await page.getByLabel('密码').fill('verify-passphrase-1234')
-    await page.getByRole('button', { name: '登录' }).click()
+    await page.getByLabel('密码', { exact: true }).fill('verify-passphrase-1234')
+    await page.getByRole('button', { exact: true, name: '登录' }).click()
     await page.getByRole('button', { name: '设置', exact: true }).waitFor()
   }
   const model = await page.evaluate(async () => (await fetch('/api/private/model')).json())
   if (!model.model) {
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await page.getByLabel('服务地址', { exact: true }).fill(meta.mockBaseB)
-    await page.getByLabel('模型名称').fill('verify-model-b')
-    await page.getByLabel('API 密钥').fill('verify-key-b')
-    await page.getByRole('button', { name: '验证并保存' }).click()
+    await page.getByLabel('模型名称', { exact: true }).fill('verify-model-b')
+    await page.getByLabel('API 密钥', { exact: true }).fill('verify-key-b')
+    await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
     // 首次验证成功后自动跳转到主对话（#chat），顶栏提示胶囊显示「已验证 · verify-model-b」
     await page.getByText('已验证 · verify-model-b').waitFor()
   }
@@ -1002,33 +902,33 @@ async function driveAccountAndModel(page, meta) {
 
   const session = await (await page.request.get(meta.url + '/api/session')).json()
   if (!session.initialized) {
-    await page.getByLabel('密码').fill(' '.repeat(12))
-    await page.getByRole('button', { name: '创建账户' }).click()
+    await page.getByLabel('密码', { exact: true }).fill(' '.repeat(12))
+    await page.getByRole('button', { exact: true, name: '创建账户' }).click()
     await assertInViewport(
       page.getByText('密码不能只有空白字符'),
       viewport,
       'whitespace-password-alert',
     )
-    await page.getByLabel('密码').fill('verify-passphrase-1234')
-    await page.getByRole('button', { name: '创建账户' }).click()
+    await page.getByLabel('密码', { exact: true }).fill('verify-passphrase-1234')
+    await page.getByRole('button', { exact: true, name: '创建账户' }).click()
   } else if (!session.profile) {
-    await page.getByLabel('密码').fill('verify-passphrase-1234')
-    await page.getByRole('button', { name: '登录' }).click()
+    await page.getByLabel('密码', { exact: true }).fill('verify-passphrase-1234')
+    await page.getByRole('button', { exact: true, name: '登录' }).click()
   }
 
   await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByLabel('助手名称').fill('   ')
-  await page.getByRole('button', { name: '保存资料' }).click()
+  await page.getByLabel('助手名称', { exact: true }).fill('   ')
+  await page.getByRole('button', { exact: true, name: '保存资料' }).click()
   await assertInViewport(
     page.getByText(/请填写助手名称/),
     viewport,
     'empty-name-alert',
   )
 
-  await page.getByLabel('助手名称').fill('知微')
-  await page.getByLabel('头像').selectOption('🌿')
-  await page.getByLabel('如何称呼我').fill('老罗')
-  await page.getByRole('button', { name: '保存资料' }).click()
+  await page.getByLabel('助手名称', { exact: true }).fill('知微')
+  await page.getByRole('combobox', { name: '头像', exact: true }).selectOption('🌿')
+  await page.getByLabel('如何称呼我', { exact: true }).fill('老罗')
+  await page.getByRole('button', { exact: true, name: '保存资料' }).click()
   const savedBox = await assertInViewport(
     page.getByText('资料已保存'),
     viewport,
@@ -1055,9 +955,9 @@ async function driveAccountAndModel(page, meta) {
   }
 
   await page.getByLabel('服务地址', { exact: true }).fill('http://external.example.com/v1')
-  await page.getByLabel('模型名称').fill('model-a1')
-  await page.getByLabel('API 密钥').fill('verify-key-a')
-  await page.getByRole('button', { name: '验证并保存' }).click()
+  await page.getByLabel('模型名称', { exact: true }).fill('model-a1')
+  await page.getByLabel('API 密钥', { exact: true }).fill('verify-key-a')
+  await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
   await assertInViewport(
     page.getByText(/服务地址无效/),
     viewport,
@@ -1070,9 +970,9 @@ async function driveAccountAndModel(page, meta) {
   await page
     .getByLabel('服务地址', { exact: true })
     .fill(meta.mockBaseA + '/chat/completions/')
-  await page.getByLabel('模型名称').fill('model-a1')
-  await page.getByLabel('API 密钥').fill('verify-key-a')
-  await page.getByRole('button', { name: '验证并保存' }).click()
+  await page.getByLabel('模型名称', { exact: true }).fill('model-a1')
+  await page.getByLabel('API 密钥', { exact: true }).fill('verify-key-a')
+  await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
 
   let initialVerifiedToastBox = null
   if (wasUnconfigured) {
@@ -1097,21 +997,21 @@ async function driveAccountAndModel(page, meta) {
   if ((await page.getByLabel('服务地址', { exact: true }).inputValue()) !== meta.mockBaseA) {
     throw new Error('Base URL trailing /chat/completions/ was not normalized')
   }
-  if ((await page.getByLabel('API 密钥').inputValue()) !== '') {
+  if ((await page.getByLabel('API 密钥', { exact: true }).inputValue()) !== '') {
     throw new Error('API key field was not cleared after save')
   }
 
   // 同一服务地址复用密钥与模型列表筛选
   await page.getByRole('button', { name: '获取模型', exact: true }).click()
-  await page.getByLabel('筛选模型').fill('a2')
-  await page.getByLabel('模型名称').selectOption('model-a2')
+  await page.getByLabel('筛选模型', { exact: true }).fill('a2')
+  await page.getByRole('combobox', { name: '模型名称', exact: true }).selectOption('model-a2')
   await page.screenshot({ path: join(meta.evidenceDir, 'model-selection.png') })
-  await page.getByRole('button', { name: '验证并保存' }).click()
+  await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
   await modelCard.getByText('已验证 · model-a2').waitFor()
 
   // 切换服务地址必须重新填写密钥
   await page.getByLabel('服务地址', { exact: true }).fill(meta.mockBaseB)
-  await page.getByLabel('模型名称').fill('verify-model-b')
+  await page.getByLabel('模型名称', { exact: true }).fill('verify-model-b')
   const blockedCross = await page.request.post(meta.url + '/api/private/model', {
     headers: { origin: meta.url },
     data: { base: meta.mockBaseB, model: 'verify-model-b', key: '' },
@@ -1119,8 +1019,8 @@ async function driveAccountAndModel(page, meta) {
   if (blockedCross.status() !== 400) {
     throw new Error('Expected 400 when switching base URL with empty key')
   }
-  await page.getByLabel('API 密钥').fill('verify-key-b')
-  await page.getByRole('button', { name: '验证并保存' }).click()
+  await page.getByLabel('API 密钥', { exact: true }).fill('verify-key-b')
+  await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
   const modelSavedBox = await assertInViewport(
     modelCard.getByText('配置已保存'),
     viewport,
@@ -1132,9 +1032,9 @@ async function driveAccountAndModel(page, meta) {
   }
 
   // 双向消息通道：6 位主人安全配对码刷新、Telegram 测试与启用保存（0600）后停用
-  const settingsNav = page.getByRole('complementary', { name: '设置目录' })
+  const settingsNav = page.getByRole('complementary', { exact: true, name: '设置目录' })
   await settingsNav.getByRole('button', { name: '双向消息通道', exact: true }).click()
-  const pairingEl = page.getByLabel('通道配对码')
+  const pairingEl = page.getByLabel('通道配对码', { exact: true })
   await pairingEl.waitFor()
   const pairingBefore = (await pairingEl.innerText()).trim()
   if (!/^\d{6}$/.test(pairingBefore)) {
@@ -1142,7 +1042,7 @@ async function driveAccountAndModel(page, meta) {
   }
   let pairingAfter = pairingBefore
   for (let attempt = 0; attempt < 3 && pairingAfter === pairingBefore; attempt++) {
-    await page.getByRole('button', { name: '刷新配对码' }).click()
+    await page.getByRole('button', { exact: true, name: '刷新配对码' }).click()
     await page.waitForTimeout(150)
     pairingAfter = (await pairingEl.innerText()).trim()
   }
@@ -1150,20 +1050,20 @@ async function driveAccountAndModel(page, meta) {
     throw new Error(`Pairing code did not rotate: ${pairingBefore} -> ${pairingAfter}`)
   }
 
-  const tgForm = page.getByRole('form', { name: 'Telegram Bot 配置' })
-  await tgForm.getByLabel('Telegram 服务地址').fill(meta.mockOrigin + '/telegram')
-  await tgForm.getByLabel('Telegram Bot Token').fill('verify-tg-wrong')
-  await tgForm.getByRole('button', { name: '测试 Telegram 连接' }).click()
+  const tgForm = page.getByRole('form', { exact: true, name: 'Telegram Bot 配置' })
+  await tgForm.getByLabel('Telegram 服务地址', { exact: true }).fill(meta.mockOrigin + '/telegram')
+  await tgForm.getByLabel('Telegram Bot Token', { exact: true }).fill('verify-tg-wrong')
+  await tgForm.getByRole('button', { exact: true, name: '测试 Telegram 连接' }).click()
   await assertInViewport(
     tgForm.getByRole('alert'),
     viewport,
     'telegram-invalid-token-alert',
   )
 
-  await tgForm.getByLabel('Telegram Bot Token').fill('verify-tg-token')
-  await tgForm.getByRole('button', { name: '测试 Telegram 连接' }).click()
+  await tgForm.getByLabel('Telegram Bot Token', { exact: true }).fill('verify-tg-token')
+  await tgForm.getByRole('button', { exact: true, name: '测试 Telegram 连接' }).click()
   await tgForm.getByRole('status').waitFor()
-  await tgForm.getByRole('button', { name: '启用并保存 Telegram' }).click()
+  await tgForm.getByRole('button', { exact: true, name: '启用并保存 Telegram' }).click()
   const telegramSavedBox = await assertInViewport(
     tgForm.getByText('Telegram 长轮询已启用并保存'),
     viewport,
@@ -1174,14 +1074,14 @@ async function driveAccountAndModel(page, meta) {
       .querySelector('[aria-label="Telegram 通道状态"]')
       ?.textContent?.includes('轮询在线'),
   )
-  if ((await tgForm.getByLabel('Telegram Bot Token').inputValue()) !== '') {
+  if ((await tgForm.getByLabel('Telegram Bot Token', { exact: true }).inputValue()) !== '') {
     throw new Error('Telegram Bot Token field was not cleared after save')
   }
   const channelsMode = statSync(join(meta.home, 'channels.secret')).mode & 0o777
   if (channelsMode !== 0o600) {
     throw new Error(`Expected channels.secret mode 0600, got ${channelsMode.toString(8)}`)
   }
-  await tgForm.getByRole('button', { name: '停用 Telegram 通道' }).click()
+  await tgForm.getByRole('button', { exact: true, name: '停用 Telegram 通道' }).click()
   await tgForm.getByText('Telegram 通道已停用').waitFor()
   await page.waitForFunction(
     () =>
@@ -1198,15 +1098,15 @@ async function driveAccountAndModel(page, meta) {
   if (!searchAlready) {
     await searchCard.getByText('默认就绪 · 免配置搜索', { exact: true }).waitFor()
   }
-  await searchCard.getByLabel('Tavily 搜索密钥').fill('verify-tavily-wrong')
-  await searchCard.getByRole('button', { name: '保存搜索密钥' }).click()
+  await searchCard.getByLabel('Tavily 搜索密钥', { exact: true }).fill('verify-tavily-wrong')
+  await searchCard.getByRole('button', { exact: true, name: '保存搜索密钥' }).click()
   await assertInViewport(
     searchCard.getByText('密钥无效，请检查后重试'),
     viewport,
     'search-invalid-key-alert',
   )
-  await searchCard.getByLabel('Tavily 搜索密钥').fill('verify-tavily-key')
-  await searchCard.getByRole('button', { name: '保存搜索密钥' }).click()
+  await searchCard.getByLabel('Tavily 搜索密钥', { exact: true }).fill('verify-tavily-key')
+  await searchCard.getByRole('button', { exact: true, name: '保存搜索密钥' }).click()
   const searchSavedBox = await assertInViewport(
     searchCard.getByText('已验证并保存 Tavily 增强密钥'),
     viewport,
@@ -1214,8 +1114,8 @@ async function driveAccountAndModel(page, meta) {
   )
   await searchCard.getByText('已启用 · Tavily').waitFor()
   await searchCard.getByText(/^最近一次搜索：\d{1,2}月\d{1,2}日 \d{2}:\d{2} 成功$/).waitFor()
-  await searchCard.getByRole('button', { name: '停用联网搜索' }).waitFor()
-  if ((await searchCard.getByLabel('Tavily 搜索密钥').inputValue()) !== '') {
+  await searchCard.getByRole('button', { exact: true, name: '停用联网搜索' }).waitFor()
+  if ((await searchCard.getByLabel('Tavily 搜索密钥', { exact: true }).inputValue()) !== '') {
     throw new Error('Search key field was not cleared after save')
   }
   const searchMode = statSync(join(meta.home, 'search.secret')).mode & 0o777
@@ -1232,9 +1132,9 @@ async function driveAccountAndModel(page, meta) {
   if (!embAlready) {
     await embCard.getByText('默认就绪 · 本机免配置语义向量').waitFor()
   }
-  await embCard.getByLabel('复用主模型服务的地址与密钥').check()
-  await embCard.getByLabel('Embedding 模型标识').fill('text-embedding-3-small')
-  await embCard.getByRole('button', { name: '验证并启用云端向量' }).click()
+  await embCard.getByLabel('复用主模型服务的地址与密钥', { exact: true }).check()
+  await embCard.getByLabel('Embedding 模型标识', { exact: true }).fill('text-embedding-3-small')
+  await embCard.getByRole('button', { exact: true, name: '验证并启用云端向量' }).click()
   const embeddingSavedBox = await assertInViewport(
     embCard.getByText('云端向量模型已验证并启用'),
     viewport,
@@ -1245,60 +1145,62 @@ async function driveAccountAndModel(page, meta) {
   if (embeddingMode !== 0o600) {
     throw new Error(`Expected embedding.secret mode 0600, got ${embeddingMode.toString(8)}`)
   }
-  await embCard.getByRole('button', { name: '切回本机语义向量' }).click()
+  await embCard.getByRole('button', { exact: true, name: '切回本机语义向量' }).click()
   await embCard.getByText('已切回本机免配置语义向量').waitFor()
   await embCard.getByText('默认就绪 · 本机免配置语义向量').waitFor()
 
   const sandboxCard = page.locator('#settings-sandbox')
   await sandboxCard.scrollIntoViewIfNeeded()
   await sandboxCard.getByText(/已就绪 · (OrbStack|Docker)|未启动 · 优雅降级/).waitFor()
-  await sandboxCard.getByRole('button', { name: '重新检测' }).click()
-  await sandboxCard.getByRole('button', { name: '重新检测' }).waitFor()
+  await sandboxCard.getByRole('button', { exact: true, name: '重新检测' }).click()
+  await sandboxCard.getByRole('button', { exact: true, name: '重新检测' }).waitFor()
   const sandboxBadge = (
     await sandboxCard.locator('.status-badge').first().innerText()
   ).trim()
 
-  // 资料与记忆 -> 受控浏览器登录态（4 个预置站点 + 自定义豆瓣站点 mock 接管闭环）
-  const primaryNav = page.getByRole('navigation', { name: '主导航' })
+  // 资料与记忆 -> 受控浏览器登录态（自定义豆瓣站点的刷新、清理和移除）
+  const primaryNav = page.getByRole('navigation', { exact: true, name: '主导航' })
   await primaryNav.getByRole('button', { name: '资料与记忆', exact: true }).click()
   await page.getByRole('button', { name: '受控浏览器登录态', exact: true }).click()
-  const browserSection = page.getByRole('region', { name: '受控浏览器登录态' })
+  const browserSection = page.getByRole('region', { exact: true, name: '受控浏览器登录态' })
   await browserSection.waitFor()
   for (const presetName of ['小红书', 'Bilibili', '知乎', 'GitHub']) {
-    await browserSection.getByRole('listitem', { name: `站点 ${presetName}` }).waitFor()
+    await browserSection.getByRole('listitem', { exact: true, name: `站点 ${presetName}` }).waitFor()
   }
-  await browserSection.getByLabel('添加自定义站点域名').fill('douban.com')
-  await browserSection.getByLabel('自定义站点名称').fill('豆瓣')
-  await browserSection.getByRole('button', { name: '添加站点' }).click()
-  const doubanItem = browserSection.getByRole('listitem', { name: '站点 豆瓣' })
+  await browserSection.getByLabel('添加自定义站点域名', { exact: true }).fill('douban.com')
+  await browserSection.getByLabel('自定义站点名称', { exact: true }).fill('豆瓣')
+  await browserSection.getByRole('button', { exact: true, name: '添加站点' }).click()
+  const doubanItem = browserSection.getByRole('listitem', { exact: true, name: '站点 豆瓣' })
   await doubanItem.waitFor()
   await doubanItem.scrollIntoViewIfNeeded()
-  await doubanItem.getByRole('button', { name: '打开窗口扫码登录' }).click()
-  await doubanItem.getByRole('button', { name: '我已完成登录' }).waitFor()
-  await doubanItem.getByRole('button', { name: '我已完成登录' }).click()
-  await doubanItem.getByText('已保存登录态', { exact: true }).waitFor()
-  await doubanItem.getByRole('button', { name: '清除站点 Cookie' }).click()
+  await browserSection.getByRole('button', { exact: true, name: '刷新状态' }).click()
+  await browserSection.getByText('已刷新受控浏览器站点登录态', { exact: true }).waitFor()
   await doubanItem.getByText('未登录', { exact: true }).waitFor()
-  await doubanItem.getByRole('button', { name: '移除站点' }).click()
+  await doubanItem.getByRole('button', { exact: true, name: '清除站点 Cookie' }).click()
+  await browserSection.getByText('已清除 豆瓣（douban.com）在受控浏览器中的 Cookie', { exact: true }).waitFor()
+  await doubanItem.getByRole('button', { exact: true, name: '移除站点' }).click()
   await doubanItem.waitFor({ state: 'detached' })
+  const remainingSites = await (await page.request.get(meta.url + '/api/private/browser/sites')).json()
+  const removed = !remainingSites.sites.some((site) => site.domain === 'douban.com')
+  if (!removed) throw Error('已移除的自定义站点仍然存在')
 
   // 回到设置页核对退出登录、错误密码拦截与重新登录后的持久化状态
   await primaryNav.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByRole('button', { name: '退出登录' }).click()
-  await page.getByLabel('密码').fill('wrong-passphrase-0000')
-  await page.getByRole('button', { name: '登录' }).click()
+  await page.getByRole('button', { exact: true, name: '退出登录' }).click()
+  await page.getByLabel('密码', { exact: true }).fill('wrong-passphrase-0000')
+  await page.getByRole('button', { exact: true, name: '登录' }).click()
   await assertInViewport(
     page.getByText('密码不正确'),
     viewport,
     'wrong-password-alert',
   )
-  await page.getByLabel('密码').fill('verify-passphrase-1234')
-  await page.getByRole('button', { name: '登录' }).click()
+  await page.getByLabel('密码', { exact: true }).fill('verify-passphrase-1234')
+  await page.getByRole('button', { exact: true, name: '登录' }).click()
   await page.getByRole('button', { name: '设置', exact: true }).waitFor()
   await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByLabel('助手名称').waitFor()
+  await page.getByLabel('助手名称', { exact: true }).waitFor()
   await page.reload()
-  await page.getByLabel('助手名称').waitFor()
+  await page.getByLabel('助手名称', { exact: true }).waitFor()
 
   const overflow = await assertNoHorizontalOverflow(page, 'account-and-model')
   await page.screenshot({
@@ -1311,7 +1213,7 @@ async function driveAccountAndModel(page, meta) {
     modelSavedFeedbackBox: modelSavedBox,
     selectedFromCatalog: true,
     persistedBase: await page.getByLabel('服务地址', { exact: true }).inputValue(),
-    persistedAssistantName: await page.getByLabel('助手名称').inputValue(),
+    persistedAssistantName: await page.getByLabel('助手名称', { exact: true }).inputValue(),
     secretFileModeOctal: secretMode.toString(8),
     pairingRotated: [pairingBefore, pairingAfter],
     telegramSavedFeedbackBox: telegramSavedBox,
@@ -1321,16 +1223,14 @@ async function driveAccountAndModel(page, meta) {
     embeddingSavedFeedbackBox: embeddingSavedBox,
     embeddingSecretFileModeOctal: embeddingMode.toString(8),
     sandboxStatusBadge: sandboxBadge,
-    browserMockHandoffVerified: true,
+    customSite: { domain: 'douban.com', refreshed: true, cookiesCleared: true, removed },
     horizontalOverflowPx: overflow,
   }
 }
 
 async function checkTimelineWindow(page, meta, viewport) {
-  const Database = createRequire(join(repoRoot, 'apps/server/package.json'))(
-    'better-sqlite3',
-  )
-  const db = new Database(join(meta.home, 'aide.sqlite'))
+  const { openDatabase } = await import(resolve(repoRoot, 'apps/server/dist/database.js'))
+  const db = openDatabase(meta.home)
   db.pragma('busy_timeout = 5000')
   const ids = Array.from({ length: 240 }, () => randomUUID())
   const marker = '早期合成记录·松鼠'
@@ -1390,8 +1290,8 @@ async function checkTimelineWindow(page, meta, viewport) {
       throw Error(`自动展开后轮数或阅读锚点偏移不符: expanded=${expanded}, shift=${shift}`)
     }
 
-    await page.getByLabel('搜索记录').fill(marker)
-    await page.getByRole('button', { name: '定位消息' }).click()
+    await page.getByLabel('搜索记录', { exact: true }).fill(marker)
+    await page.getByRole('button', { exact: true, name: '定位消息' }).click()
     await page.waitForFunction((id) => {
       const el = document.getElementById(id)
       const area = el?.closest('.conversation-scroll')?.getBoundingClientRect()
@@ -1431,22 +1331,19 @@ async function checkTimelineWindow(page, meta, viewport) {
       '乙b'.repeat(40000) +
       '长文结尾'
     db.prepare('UPDATE turns SET answer=? WHERE id=?').run(original, ids[239])
-    const input = page.getByLabel('输入消息')
+    const input = page.getByLabel('输入消息', { exact: true })
     await input.fill('核对合成历史文本预算')
     await input.press('Enter')
     const reply = page
       .getByRole('article')
       .filter({ hasText: '核对合成历史文本预算' })
       .last()
-    await reply.getByText(/历史文本核对通过，合计 \d+ 码元/).waitFor()
+    const bytes = Buffer.byteLength(original)
+    await reply.getByText('历史文本核对通过，合计 ' + bytes + ' 字节。', { exact: true }).waitFor()
     ids.push(await reply.getAttribute('id'))
-    const chars = Number((await reply.innerText()).match(/合计 (\d+) 码元/)[1])
-    const retained =
-      db.prepare('SELECT answer FROM turns WHERE id=?').pluck().get(ids[239]) ===
-      original
-    if (!retained || chars !== 96000) {
-      throw Error(`长回答原文或近期预算不符: retained=${retained}, chars=${chars}`)
-    }
+    const stored = db.prepare('SELECT answer FROM turns WHERE id=?').pluck().get(ids[239])
+    const retained = Buffer.from(stored).equals(Buffer.from(original))
+    if (!retained) throw Error('长回答与数据库原文不符')
     return {
       initial,
       expanded,
@@ -1454,7 +1351,7 @@ async function checkTimelineWindow(page, meta, viewport) {
       located,
       targetBox,
       requests,
-      recentBudget: { chars, retained },
+      historyRetention: { bytes, retained },
     }
   } finally {
     page.off('request', record)
@@ -1485,8 +1382,8 @@ async function driveChatAndHistory(page, meta) {
   await ensureAuthenticatedAndConfigured(page, meta)
   await page.getByRole('button', { name: '主对话', exact: true }).click()
 
-  const input = page.getByLabel('输入消息')
-  const picker = page.getByLabel('添加文件')
+  const input = page.getByLabel('输入消息', { exact: true })
+  const picker = page.getByLabel('添加文件', { exact: true })
   const api = meta.url + '/api/private/attachments'
 
   // 1. 统一「+ 添加」入口：Markdown 文档磁盘指针与 file_read 按需读取
@@ -1496,7 +1393,7 @@ async function driveChatAndHistory(page, meta) {
     mimeType: 'text/markdown',
     buffer: Buffer.from(docBody),
   })
-  const docChip = page.getByRole('region', { name: '本条消息的文档' })
+  const docChip = page.getByRole('region', { exact: true, name: '本条消息的文档' })
   const docChipBox = await assertInViewport(docChip, viewport, '待发送文档卡片')
   await docChip.getByText('网关限流纪要.md', { exact: true }).waitFor()
   await input.fill('请总结这份网关限流文档')
@@ -1518,7 +1415,7 @@ async function driveChatAndHistory(page, meta) {
     mimeType: 'video/webm',
     buffer: clip,
   })
-  const mediaChip = page.getByRole('region', { name: '本条消息的附件' })
+  const mediaChip = page.getByRole('region', { exact: true, name: '本条消息的附件' })
   const attachmentBox = await assertInViewport(mediaChip, viewport, '待发送视频卡片')
   await page.setViewportSize({ width: 390, height: 844 })
   await assertNoHorizontalOverflow(page, '窄屏视频附件卡片')
@@ -1527,7 +1424,7 @@ async function driveChatAndHistory(page, meta) {
   await page.setViewportSize(viewport)
 
   const downloadPromise = page.waitForEvent('download')
-  await mediaChip.getByRole('link', { name: '下载原件' }).click()
+  await mediaChip.getByRole('link', { exact: true, name: '下载原件' }).click()
   const downloaded = readFileSync(await (await downloadPromise).path())
   const matchesSample = downloaded.equals(clip)
   if (!matchesSample) throw Error('下载的视频原件与样本字节不符')
@@ -1545,7 +1442,7 @@ async function driveChatAndHistory(page, meta) {
   if (videoHeader.width !== 192 || videoHeader.height !== 108) {
     throw Error('视频轨道尺寸不符: ' + JSON.stringify(videoHeader))
   }
-  await mediaChip.getByRole('button', { name: '从消息移除附件' }).click()
+  await mediaChip.getByRole('button', { exact: true, name: '从消息移除附件' }).click()
   await mediaChip.waitFor({ state: 'hidden' })
   const delRes = await page.request.post(`${api}/${videoFile.id}/delete`, {
     headers: { origin: meta.url },
@@ -1575,7 +1472,7 @@ async function driveChatAndHistory(page, meta) {
   const mdTurnId = await mdTurn.getAttribute('id')
 
   // 原地重新生成（同一 turn ID）
-  await mdTurn.getByRole('button', { name: '重新生成' }).click()
+  await mdTurn.getByRole('button', { exact: true, name: '重新生成' }).click()
   await mdTurn.locator('h3', { hasText: '架构建议' }).waitFor()
   await page.waitForFunction(
     (id) => !document.getElementById(id)?.querySelector('[aria-label="重新生成"]')?.hasAttribute('disabled'),
@@ -1586,9 +1483,9 @@ async function driveChatAndHistory(page, meta) {
   }
 
   // 原地编辑提问
-  await mdTurn.getByRole('button', { name: '编辑提问' }).click()
-  await mdTurn.getByLabel('编辑提问内容').fill('架构选型建议第一行（已补充网关限流条件）')
-  await mdTurn.getByRole('button', { name: '发送修改' }).click()
+  await mdTurn.getByRole('button', { exact: true, name: '编辑提问' }).click()
+  await mdTurn.getByLabel('编辑提问内容', { exact: true }).fill('架构选型建议第一行（已补充网关限流条件）')
+  await mdTurn.getByRole('button', { exact: true, name: '发送修改' }).click()
   await mdTurn
     .locator('.question', { hasText: '架构选型建议第一行（已补充网关限流条件）' })
     .waitFor()
@@ -1599,7 +1496,7 @@ async function driveChatAndHistory(page, meta) {
 
   // 较早一轮的操作栏无底色，鼠标移开隐藏、悬停显现
   const copyBg = await docTurn
-    .getByRole('button', { name: '复制回答' })
+    .getByRole('button', { exact: true, name: '复制回答' })
     .evaluate((el) => getComputedStyle(el).backgroundColor)
   if (copyBg !== 'rgba(0, 0, 0, 0)') {
     throw new Error('Answer action has a filled background: ' + copyBg)
@@ -1621,22 +1518,20 @@ async function driveChatAndHistory(page, meta) {
 
   // 划词引用
   await mdTurn.locator('.answer-markdown h3').first().selectText()
-  await page.getByRole('button', { name: '引用所选内容' }).waitFor()
+  await page.getByRole('button', { exact: true, name: '引用所选内容' }).waitFor()
   await page.screenshot({ path: join(meta.evidenceDir, 'selection-quote.png') })
-  await page.getByRole('button', { name: '引用所选内容' }).click()
+  await page.getByRole('button', { exact: true, name: '引用所选内容' }).click()
   const quotedDraft = await input.inputValue()
   if (!quotedDraft.startsWith('> 架构建议')) {
     throw new Error('Selection quote did not reach the composer: ' + quotedDraft.slice(0, 60))
   }
   await input.fill('')
 
-  // 4. 主对话跨 7 小时自动插入日期分隔线且不断短期上下文 + 「+ 新话题」物理隔离短期上下文与重命名
+  // 4. 主对话跨 7 小时自动插入日期分隔线且不断短期上下文 + 「新话题」物理隔离短期上下文与重命名
   const dividers = page.locator('.topic-divider')
   const beforeDividers = await dividers.count()
-  const Database = createRequire(join(repoRoot, 'apps/server/package.json'))(
-    'better-sqlite3',
-  )
-  const db = new Database(join(meta.home, 'aide.sqlite'))
+  const { openDatabase } = await import(resolve(repoRoot, 'apps/server/dist/database.js'))
+  const db = openDatabase(meta.home)
   try {
     db.pragma('busy_timeout = 5000')
     db.prepare('UPDATE turns SET created = created - ? WHERE topic = 1').run(
@@ -1662,15 +1557,15 @@ async function driveChatAndHistory(page, meta) {
   }
 
   // 新建独立话题：短期上下文为 0 轮，支持侧栏内联重命名，随后切回主对话
-  await page.getByRole('button', { name: '+ 新话题' }).click()
+  await page.getByRole('button', { exact: true, name: '新话题' }).click()
   await page.locator('.topic-context-pill', { hasText: '独立话题' }).waitFor()
   await input.fill('上文还剩几轮')
   await input.press('Enter')
   await page.getByText('上文 0 轮', { exact: true }).waitFor()
 
-  const threadList = page.getByRole('region', { name: '独立话题列表' })
-  await threadList.getByRole('button', { name: /^重命名话题/ }).first().click()
-  await threadList.getByLabel('重命名话题输入').fill('网关架构独立讨论')
+  const threadList = page.getByRole('region', { exact: true, name: '独立话题列表' })
+  await threadList.getByRole('button', { exact: true, name: '重命名话题 上文还剩几轮' }).click()
+  await threadList.getByLabel('重命名话题输入', { exact: true }).fill('网关架构独立讨论')
   await threadList.getByRole('button', { name: '保存', exact: true }).click()
   await threadList.getByText('网关架构独立讨论', { exact: true }).waitFor()
   await page
@@ -1680,7 +1575,7 @@ async function driveChatAndHistory(page, meta) {
   await page.locator('.app-topbar .topbar-context-title', { hasText: '主对话' }).waitFor()
 
   // 5. 顶栏持久多轮无痕模式：连续两轮保持开启并标记「临时交流」，用完显式关闭
-  const incognito = page.getByLabel('临时交流（禁止写入记忆）')
+  const incognito = page.getByLabel('临时交流（禁止写入记忆）', { exact: true })
   await incognito.check()
   await page.getByText(/无痕模式开启中：对话仍保存在历史记录中/).waitFor()
   await input.fill('临时帮朋友看一段配置')
@@ -1689,6 +1584,8 @@ async function driveChatAndHistory(page, meta) {
   if (!(await incognito.isChecked())) {
     throw new Error('Incognito mode did not persist across turns in v2.0')
   }
+  await page.getByRole('article').last().getByRole('button', { name: '复制回答', exact: true }).waitFor()
+  await page.getByRole('button', { name: '停止回答', exact: true }).waitFor({ state: 'hidden' })
   await input.fill('无痕第二轮确认保持开启')
   await input.press('Enter')
   const secondIncog = page
@@ -1700,6 +1597,8 @@ async function driveChatAndHistory(page, meta) {
   if (!/^\d{2}:\d{2}$/.test(turnTime)) {
     throw new Error('Turn time is not 24-hour HH:MM: ' + turnTime)
   }
+  await page.getByRole('article').last().getByRole('button', { name: '复制回答', exact: true }).waitFor()
+  await page.getByRole('button', { name: '停止回答', exact: true }).waitFor({ state: 'hidden' })
   await incognito.uncheck()
   if (await incognito.isChecked()) {
     throw new Error('Incognito checkbox did not uncheck')
@@ -1721,8 +1620,8 @@ async function driveChatAndHistory(page, meta) {
   const mainChatBtn = page.getByRole('button', { name: '主对话', exact: true })
   if (!(await (await page.request.get(searchApi)).json()).configured) {
     await settingsBtn.click()
-    await page.getByLabel('Tavily 搜索密钥').fill('verify-tavily-key')
-    await page.getByRole('button', { name: '保存搜索密钥' }).click()
+    await page.getByLabel('Tavily 搜索密钥', { exact: true }).fill('verify-tavily-key')
+    await page.getByRole('button', { exact: true, name: '保存搜索密钥' }).click()
     await page.getByText('已启用 · Tavily').waitFor()
     await mainChatBtn.click()
   }
@@ -1756,7 +1655,7 @@ async function driveChatAndHistory(page, meta) {
   await page.screenshot({ path: join(meta.evidenceDir, 'search-limit.png') })
   await mainChatBtn.click()
 
-  // 7. 自然语言触发 search_history 回查历史证据卡片与「定位原消息」
+  // 7. 回查原文，并从搜索记录定位到同一轮对话
   const historyQuestion = '回查之前关于网关限流的讨论'
   await input.fill(historyQuestion)
   await input.press('Enter')
@@ -1767,32 +1666,23 @@ async function driveChatAndHistory(page, meta) {
   await related
     .getByText('根据历史记录，之前讨论过网关限流与令牌桶策略。')
     .waitFor()
-  const historyRegion = related.getByRole('region', { name: '历史回答' })
+  const historyRegion = related.getByRole('list', { exact: true, name: '工具调用' })
+  const label = '回查会话原文：网关限流'
+  await historyRegion.getByText('✓ ' + label, { exact: true }).waitFor()
   await historyRegion.scrollIntoViewIfNeeded()
-  const hintBox = await assertInViewport(
-    historyRegion,
-    viewport,
-    '历史回答证据卡片',
-  )
-  const recentPage = await (
-    await page.request.get(meta.url + '/api/private/chat/page')
-  ).json()
-  const turnHistory = recentPage.entries.find(
-    (e) => e.turn.question === historyQuestion,
-  )?.turn.history
-  const msgEvidence = turnHistory?.evidence?.find((e) => e.kind === 'message')
-  if (!turnHistory || !msgEvidence) {
-    throw Error('search_history 未挂载消息类历史证据')
-  }
+  const hintBox = await assertInViewport(historyRegion, viewport, '原文回查记录')
+  const recentPage = await (await page.request.get(meta.url + '/api/private/chat/page')).json()
+  const relatedId = await related.getAttribute('id')
+  const historyTurn = recentPage.entries.find((e) => e.turn.id === relatedId)?.turn
+  const lookup = historyTurn?.activity.find((item) => item.label === label)
+  if (lookup?.tool !== 'session_search' || lookup.status !== 'done') throw Error('session_search 没有成功完成')
   await page.screenshot({ path: join(meta.evidenceDir, 'history-related.png') })
-  await historyRegion.getByRole('button', { name: '定位原消息' }).first().click()
-  await page.waitForFunction(
-    (id) => document.activeElement?.id === id,
-    msgEvidence.objectId,
-  )
+  await page.getByLabel('搜索记录', { exact: true }).fill('请总结这份网关限流文档')
+  await page.getByRole('button', { exact: true, name: '定位消息' }).click()
+  await page.waitForFunction((id) => document.activeElement?.id === id, docTurnId)
 
-  await page.getByLabel('搜索记录').fill('架构选型建议第一行')
-  await page.getByRole('button', { name: '定位消息' }).first().click()
+  await page.getByLabel('搜索记录', { exact: true }).fill('架构选型建议第一行')
+  await page.getByRole('button', { exact: true, name: '定位消息' }).first().click()
   await page.waitForFunction((id) => document.activeElement?.id === id, mdTurnId)
 
   const overflow = await assertNoHorizontalOverflow(page, 'chat-and-history')
@@ -1812,8 +1702,8 @@ async function driveChatAndHistory(page, meta) {
     feature: 'chat-and-history',
     imageChat,
     relatedHistory: {
-      status: turnHistory.status,
-      evidenceObjectId: msgEvidence.objectId,
+      status: lookup.status,
+      tool: 'session_search',
       docTurnId,
       hintBox,
       located: true,
@@ -1869,7 +1759,7 @@ async function driveDelegationAndResearch(page, meta) {
   })
 
   await page.getByRole('button', { name: '主对话', exact: true }).click()
-  const input = page.getByLabel('输入消息')
+  const input = page.getByLabel('输入消息', { exact: true })
 
   // 1. 自然语言直接建立后台委托「模拟早报」（零 $0 草稿阻塞），在「委托与产物」暂停/恢复、修改为约定 v2、删除
   await input.fill('每天早上 9 点帮我整理模拟早报')
@@ -1878,7 +1768,7 @@ async function driveDelegationAndResearch(page, meta) {
     .getByText(/已建立并生效：模拟早报.*到 12月31日 23:59 为止/)
     .first()
     .waitFor()
-  if ((await page.getByRole('button', { name: '确认委托' }).count()) !== 0) {
+  if ((await page.getByRole('button', { exact: true, name: '确认委托' }).count()) !== 0) {
     throw new Error('Unexpected legacy draft confirmation gate appeared')
   }
 
@@ -1888,7 +1778,7 @@ async function driveDelegationAndResearch(page, meta) {
     .filter({ hasText: '后台委托' })
     .filter({ hasText: '模拟早报' })
   await task
-    .getByLabel('执行规律')
+    .getByLabel('执行规律', { exact: true })
     .filter({ hasText: '每天 09:00，到 12月31日 23:59 为止' })
     .waitFor()
 
@@ -1900,7 +1790,7 @@ async function driveDelegationAndResearch(page, meta) {
   await task.getByRole('button', { name: '修改', exact: true }).click()
   const taskForm = task.locator('.revision-form')
   await taskForm
-    .getByLabel('每次要做的事')
+    .getByRole('textbox', { name: '每次要做的事', exact: true })
     .fill('整理当天的公开新闻。\n- 只看开源模型')
   await taskForm.getByRole('button', { name: '保存', exact: true }).click()
   const taskSavedBox = await assertInViewport(
@@ -1909,15 +1799,15 @@ async function driveDelegationAndResearch(page, meta) {
     'task-terms-saved-feedback',
   )
   if (
-    (await task.getByLabel('每次要做的事').innerText()) !==
+    (await task.getByLabel('每次要做的事', { exact: true }).innerText()) !==
     '整理当天的公开新闻。\n- 只看开源模型'
   ) {
     throw new Error('Background delegation instruction did not update on the card')
   }
   await task.getByText('约定 v2').waitFor()
-  await task.getByRole('button', { name: '删除委托' }).click()
-  const deleteDialog = page.getByRole('dialog', { name: '删除委托确认' })
-  await deleteDialog.getByRole('button', { name: '确认删除' }).click()
+  await task.getByRole('button', { exact: true, name: '删除委托' }).click()
+  const deleteDialog = page.getByRole('dialog', { exact: true, name: '删除委托确认' })
+  await deleteDialog.getByRole('button', { exact: true, name: '确认删除' }).click()
   await task.waitFor({ state: 'detached' })
   const remaining = await (
     await page.request.get(meta.url + '/api/private/delegations')
@@ -1937,8 +1827,8 @@ async function driveDelegationAndResearch(page, meta) {
     .locator('.agreement')
     .filter({ hasText: '后台委托' })
     .filter({ hasText: '模拟简报' })
-  await briefCard.getByRole('button', { name: '立即执行' }).click()
-  const openBriefArtifact = briefCard.getByRole('button', {
+  await briefCard.getByRole('button', { exact: true, name: '立即执行' }).click()
+  const openBriefArtifact = briefCard.getByRole('button', { exact: true,
     name: '打开产物 开源模型动态周报',
   })
   await openBriefArtifact.waitFor({ timeout: 12000 })
@@ -1947,31 +1837,31 @@ async function driveDelegationAndResearch(page, meta) {
   const deliveryText = '模拟简报：今天有三条开源模型动态。'
   await page.getByRole('article').filter({ hasText: deliveryText }).first().waitFor()
   await page
-    .getByRole('button', { name: '打开产物 开源模型动态周报' })
+    .getByRole('button', { exact: true, name: '打开产物 开源模型动态周报' })
     .first()
     .click()
 
-  const drawer = page.getByRole('complementary', { name: '产物预览' })
+  const drawer = page.getByRole('complementary', { exact: true, name: '产物预览' })
   await drawer.waitFor({ state: 'visible' })
   // 非模态分栏：主对话输入框在抽屉打开期间依然可见可用
   await assertInViewport(input, viewport, 'composer-with-artifact-drawer')
   await assertNoHorizontalOverflow(page, 'artifact-drawer-1280')
 
-  const toc = drawer.getByRole('navigation', { name: '目录' })
-  await toc.getByRole('button', { name: '核心进展' }).click()
+  const toc = drawer.getByRole('navigation', { exact: true, name: '目录' })
+  await toc.getByRole('button', { exact: true, name: '核心进展' }).click()
   await page.waitForFunction(
     () =>
       document.activeElement?.tagName === 'H2' &&
       document.activeElement?.textContent?.includes('核心进展'),
   )
 
-  const followup = drawer.getByRole('region', { name: '产物追问与修订' })
-  await followup.getByLabel('追问或修订要求').fill('核心进展包含哪些方向？')
+  const followup = drawer.getByRole('region', { exact: true, name: '产物追问与修订' })
+  await followup.getByLabel('追问或修订要求', { exact: true }).fill('核心进展包含哪些方向？')
   await followup.getByRole('button', { name: '追问', exact: true }).click()
-  const askAnswer = drawer.getByRole('region', { name: '追问回答' })
+  const askAnswer = drawer.getByRole('region', { exact: true, name: '追问回答' })
   await askAnswer.getByText(/推理加速与量化部署/).waitFor()
 
-  await followup.getByLabel('追问或修订要求').fill('补充风险与应对章节')
+  await followup.getByLabel('追问或修订要求', { exact: true }).fill('补充风险与应对章节')
   await followup
     .getByRole('button', { name: '修订生成新版', exact: true })
     .click()
@@ -1980,9 +1870,9 @@ async function driveDelegationAndResearch(page, meta) {
     viewport,
     'artifact-v2-revised-feedback',
   )
-  await drawer.getByRole('heading', { name: '风险与应对' }).waitFor()
+  await drawer.getByRole('heading', { exact: true, name: '风险与应对' }).waitFor()
 
-  const versionGroup = drawer.getByRole('group', { name: '产物版本' })
+  const versionGroup = drawer.getByRole('group', { exact: true, name: '产物版本' })
   const versionNames = (await versionGroup.getByRole('button').allInnerTexts()).map((t) =>
     t.trim(),
   )
@@ -1991,7 +1881,7 @@ async function driveDelegationAndResearch(page, meta) {
   }
   if (
     (await versionGroup
-      .getByRole('button', { name: 'v2 · 最新' })
+      .getByRole('button', { exact: true, name: 'v2 · 最新' })
       .getAttribute('aria-pressed')) !== 'true'
   ) {
     throw new Error('Newest artifact version v2 is not selected by default')
@@ -2004,7 +1894,7 @@ async function driveDelegationAndResearch(page, meta) {
     throw new Error('Downloaded v2 Markdown does not contain revised section')
   }
   const artifactV2Digest = createHash('sha256').update(dlBytes).digest('hex')
-  await drawer.getByRole('button', { name: '关闭产物预览' }).click()
+  await drawer.getByRole('button', { exact: true, name: '关闭产物预览' }).click()
   await drawer.waitFor({ state: 'detached' })
 
   // 3. 上翻「回到最新」期间定时交付到达 -> 「1 条新消息」胶囊不拉走视口，点击定位后评价交付
@@ -2028,7 +1918,7 @@ async function driveDelegationAndResearch(page, meta) {
     el.scrollTop = 0
   })
   await page
-    .getByRole('button', { name: '回到最新' })
+    .getByRole('button', { exact: true, name: '回到最新' })
     .waitFor({ timeout: 3000 })
     .catch(() => {
       throw new Error('No 回到最新 button after scrolling to the top')
@@ -2062,7 +1952,7 @@ async function driveDelegationAndResearch(page, meta) {
     { text: deliveryText, minCount: deliveriesBefore + 1 },
     { timeout: 12000 },
   )
-  const newMessages = page.getByRole('button', { name: '1 条新消息' })
+  const newMessages = page.getByRole('button', { exact: true, name: '1 条新消息' })
   await newMessages.waitFor({ timeout: 3000 }).catch(() => {
     throw new Error('No 1 条新消息 pill while scrolled up during a delivery')
   })
@@ -2080,11 +1970,11 @@ async function driveDelegationAndResearch(page, meta) {
     .getByRole('article')
     .filter({ hasText: deliveryText })
     .last()
-  const rating = latestDeliveryArticle.getByRole('group', { name: '评价这次交付' })
+  const rating = latestDeliveryArticle.getByRole('group', { exact: true, name: '评价这次交付' })
   await rating.waitFor({ state: 'visible', timeout: 10000 })
   await rating.getByRole('button', { name: '没用', exact: true }).click()
-  await rating.getByLabel('补一句说明').fill('太长了，只要三条')
-  await rating.getByRole('button', { name: '保存说明' }).click()
+  await rating.getByLabel('补一句说明', { exact: true }).fill('太长了，只要三条')
+  await rating.getByRole('button', { exact: true, name: '保存说明' }).click()
   const feedbackLine = rating.getByText('下次执行会参考：没用 · 太长了，只要三条')
   const feedbackBox = await assertInViewport(
     feedbackLine,
@@ -2128,7 +2018,7 @@ async function driveDelegationAndResearch(page, meta) {
   }
 
   // 4. 「你不在时」回来简报：核对状态胶囊、「查看」定位单条与「都看过了」清空
-  const awayBrief = page.getByRole('region', { name: '委托进展简报' })
+  const awayBrief = page.getByRole('region', { exact: true, name: '委托进展简报' })
   const briefItems = awayBrief.getByRole('listitem')
   const deliveryItems = briefItems.filter({ hasText: '模拟简报 已完成' })
   await deliveryItems.first().waitFor({ timeout: 8000 })
@@ -2156,7 +2046,7 @@ async function driveDelegationAndResearch(page, meta) {
 
   await page.setViewportSize(narrowView)
   await assertInViewport(
-    awayBrief.getByRole('button', { name: '都看过了' }),
+    awayBrief.getByRole('button', { exact: true, name: '都看过了' }),
     narrowView,
     'away-brief seen button at 390',
   )
@@ -2168,7 +2058,7 @@ async function driveDelegationAndResearch(page, meta) {
   const targetActionTurn = notifDataBefore.items.find(
     (n) => !n.read && n.title.includes('模拟简报 已完成'),
   )?.action
-  await deliveryItems.first().getByRole('button', { name: '查看' }).click()
+  await deliveryItems.first().getByRole('button', { exact: true, name: '查看' }).click()
   await page.waitForFunction(
     (id) => document.activeElement?.id === id,
     targetActionTurn,
@@ -2191,7 +2081,7 @@ async function driveDelegationAndResearch(page, meta) {
 
   await page.setViewportSize(viewport)
   if ((await awayBrief.count()) > 0) {
-    await awayBrief.getByRole('button', { name: '都看过了' }).click()
+    await awayBrief.getByRole('button', { exact: true, name: '都看过了' }).click()
     await awayBrief.waitFor({ state: 'detached' })
   }
   await page.reload()
@@ -2249,24 +2139,26 @@ async function driveDelegationAndResearch(page, meta) {
   }
   await assertInViewport(endedItem, viewport, 'ended notice in away brief')
   await page.screenshot({ path: join(meta.evidenceDir, 'away-brief-ended.png') })
-  await endedItem.getByRole('button', { name: '查看' }).click()
+  await endedItem.getByRole('button', { exact: true, name: '查看' }).click()
   await awayBrief.waitFor({ state: 'detached' })
 
   await page.getByRole('button', { name: '委托与产物', exact: true }).click()
   const endedCard = page.locator('.agreement').filter({ hasText: '模拟简报' })
   await endedCard.getByText('已结束', { exact: true }).waitFor()
-  await page.getByRole('button', { name: /^已暂停、取消或完成 \(\d+\)$/ }).click()
+  const catalog = await (await page.request.get(meta.url + '/api/private/delegations')).json()
+  const inactiveCount = catalog.filter((entry) => entry.state !== 'Active' || entry.schedule?.status === 'expired').length
+  await page.getByRole('button', { name: '已暂停、取消或完成 (' + inactiveCount + ')', exact: true }).click()
   await endedCard.waitFor()
-  await page.getByRole('button', { name: /^全部 \(\d+\)$/ }).click()
+  await page.getByRole('button', { name: '全部 (' + catalog.length + ')', exact: true }).click()
 
-  await endedCard.getByRole('button', { name: '删除委托' }).click()
+  await endedCard.getByRole('button', { exact: true, name: '删除委托' }).click()
   await page
-    .getByRole('dialog', { name: '删除委托确认' })
-    .getByRole('button', { name: '确认删除' })
+    .getByRole('dialog', { exact: true, name: '删除委托确认' })
+    .getByRole('button', { exact: true, name: '确认删除' })
     .click()
   await endedCard.waitFor({ state: 'detached' })
 
-  const library = page.getByRole('region', { name: '产物库' })
+  const library = page.getByRole('region', { exact: true, name: '产物库' })
   await library.getByText('开源模型动态周报').first().waitFor()
   await library.getByText('v2 · 最新').first().waitFor()
 
@@ -2318,106 +2210,75 @@ async function driveMaterialsAndMemory(page, meta) {
   })
 
   await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-  const matSection = page.locator('#settings-materials')
-  const allowCheckbox = matSection.getByLabel('允许已授权模型处理').first()
-  await allowCheckbox.waitFor()
-  if (!(await allowCheckbox.isChecked())) {
-    throw new Error('Expected 允许已授权模型处理 to be checked by default in v2.0')
-  }
-
-  await matSection.locator('input[type="file"]').setInputFiles({
-    name: 'candidate-profile.md',
-    mimeType: 'text/markdown',
-    buffer: Buffer.from('熟悉 TypeScript、SQLite 与 Agent Loop 运行时工程（上海）'),
+  const library = page.getByRole('region', { exact: true, name: '个人资料库' })
+  const attachmentsUrl = meta.url + '/api/private/attachments'
+  const listFiles = async () => (await page.request.get(attachmentsUrl)).json()
+  const profileBytes = Buffer.from('# 候选人资料\n熟悉 TypeScript、SQLite 与 Agent 工程')
+  await library.getByLabel('选择资料文件', { exact: true }).setInputFiles({
+    name: 'candidate-profile.md', mimeType: 'text/markdown', buffer: profileBytes,
   })
-  await matSection.getByLabel('用途').first().fill('了解我的技术背景')
-  const content = page.getByPlaceholder('粘贴资料正文…')
-  const imported = await content.inputValue()
-  const oversized = ('a'.repeat(511) + '\n').repeat(1024) + '末'
-  await content.fill(oversized)
-  const saveMaterial = page.getByRole('button', { name: '保存个人资料' })
-  await saveMaterial.click()
-  const limitWarning = page
-    .getByRole('alert')
-    .filter({ hasText: '资料正文过长，请分段保存' })
-  const materialLimitBox = await assertInViewport(
-    limitWarning,
-    viewport,
-    '个人资料正文超限提示',
-  )
-  if ((await content.inputValue()) !== oversized) {
-    throw new Error('资料超限后正文发生变化')
-  }
-  const current = await (
-    await page.request.get(meta.url + '/api/private/materials')
-  ).json()
-  if (current.some((item) => item.name === 'candidate-profile')) {
-    throw new Error('超限资料被保存')
-  }
-  await page.screenshot({ path: join(meta.evidenceDir, 'material-limit.png') })
+  const profileCard = library.getByRole('region', { exact: true, name: '资料 candidate-profile.md' })
+  await profileCard.getByRole('button', { exact: true, name: '预览' }).click()
+  await profileCard.getByText(/熟悉 TypeScript、SQLite 与 Agent 工程/).waitFor()
+  const profileFile = (await listFiles()).find((item) => item.name === 'candidate-profile.md')
+  if (!profileFile?.inLibrary) throw Error('上传的文件没有加入资料库')
+  const downloadHref = await profileCard.getByRole('link', { exact: true, name: '下载' }).getAttribute('href')
+  const download = await page.request.get(new URL(downloadHref, meta.url).href)
+  if (!download.ok() || !(await download.body()).equals(profileBytes)) throw Error('下载的文件与原件不符')
+  await library.getByRole('button', { exact: true, name: '新建笔记' }).click()
+  await library.getByLabel('笔记标题', { exact: true }).fill('面试笔记')
+  await library.getByLabel('笔记正文', { exact: true }).fill('整理 SQLite 的隔离级别')
+  await library.getByLabel('备注（可选）', { exact: true }).fill('第一版')
+  await library.getByRole('button', { exact: true, name: '保存笔记' }).click()
+  const noteCard = library.getByRole('region', { exact: true, name: '资料 面试笔记' })
+  await noteCard.getByRole('button', { exact: true, name: '编辑' }).click()
+  await noteCard.getByLabel('显示名称', { exact: true }).fill('面试复习')
+  await noteCard.getByLabel('备注', { exact: true }).fill('数据库专题')
+  await noteCard.getByRole('button', { exact: true, name: '保存修改' }).click()
+  const updatedNote = library.getByRole('region', { exact: true, name: '资料 面试复习' })
+  await updatedNote.getByText('数据库专题', { exact: true }).waitFor()
+  const noteFile = (await listFiles()).find((file) => file.title === '面试复习')
+  if (!noteFile?.inLibrary || noteFile.note !== '数据库专题') throw Error('笔记修改未持久化')
+  await updatedNote.scrollIntoViewIfNeeded()
+  const noteBox = await assertInViewport(updatedNote, viewport, '资料库笔记')
+  await page.screenshot({ path: join(meta.evidenceDir, 'library-note.png') })
+  page.once('dialog', (dialog) => dialog.accept())
+  await updatedNote.getByRole('button', { exact: true, name: '删除' }).click()
+  await updatedNote.waitFor({ state: 'detached' })
+  const deletedStatus = (await page.request.get(attachmentsUrl + '/' + noteFile.id)).status()
+  if (deletedStatus !== 404) throw Error('删除后仍然可以下载笔记')
 
-  await content.fill(imported)
-  await saveMaterial.click()
-  await page.getByText('已保存个人资料新版本，助手可按需直接读取').waitFor()
-  if ((await page.getByLabel('资料名称').inputValue()) !== '') {
-    throw new Error('Material form did not reset after save')
-  }
-
-  const card = page.getByRole('region', { name: '资料 candidate-profile' })
-  await card.getByText('更新为新版本').click()
-  const updateForm = card.locator('details form')
-  await updateForm
-    .getByLabel('新内容')
-    .fill('熟悉 TypeScript、SQLite 与 Agent Loop 运行时工程 v2（上海）')
-  await updateForm.getByLabel('来源').fill('candidate-profile-v2.md')
-  await updateForm.getByLabel('用途').fill('求职匹配')
-  await updateForm.getByLabel('允许已授权模型处理').check()
-  await updateForm.getByRole('button', { name: '创建新版本' }).click()
-  await card.getByText(/当前版本 v2/).waitFor()
-
-  // 一键切换模型处理权限（生成 v3 仅本地 -> v4 允许模型处理），并撤权最早的 v1
-  await card.getByRole('button', { name: '改为仅本地' }).click()
-  await card.getByText('已生成 v3，助手不再读取这份资料').waitFor()
-  await card.getByText(/当前版本 v3 · 仅本地 · 可用/).waitFor()
-  await card.getByRole('button', { name: '允许模型处理' }).click()
-  await card.getByText('已生成 v4，助手可以读取这份资料').waitFor()
-  await card.getByText(/当前版本 v4 · 允许模型处理 · 可用/).waitFor()
-  const v1 = card.locator('.version-item').filter({ hasText: /^v1\b/ })
-  await v1.getByRole('button', { name: '撤权此版本' }).click()
-  await card.getByText('已撤权该版本').waitFor()
-  await v1.getByText(/已撤权/).waitFor()
-  await card.getByText(/当前版本 v4 · 允许模型处理 · 可用/).waitFor()
-
-  // 「了解你」三问引导卡片：写入两条核心画像记忆并更新设置页「回答要求」
+  // 「了解你」分别写入核心画像、近期情景和回答要求
+  const assistant = (await (await page.request.get(meta.url + '/api/session')).json()).profile.name
   await page.getByRole('button', { name: '主对话', exact: true }).click()
-  const intro = page.getByRole('region', { name: '了解你' })
+  const intro = page.getByRole('region', { exact: true, name: '了解你' })
   await intro.waitFor()
   await intro.scrollIntoViewIfNeeded()
-  const start = intro.getByRole('button', { name: '开始' })
+  const start = intro.getByRole('button', { exact: true, name: '开始' })
   await assertInViewport(start, viewport, 'get-to-know start')
   await start.click()
   await intro.getByRole('textbox').fill('做 TypeScript 后端，业余写 Agent')
-  await intro.getByRole('button', { name: '保存并继续' }).click()
+  await intro.getByRole('button', { exact: true, name: '保存并继续' }).click()
   await intro
     .getByText('已记住「我平时主要做：做 TypeScript 后端，业余写 Agent」')
     .waitFor()
   await intro.getByRole('textbox').fill('下个月的面试')
-  await intro.getByRole('button', { name: '保存并继续' }).click()
+  await intro.getByRole('button', { exact: true, name: '保存并继续' }).click()
   await intro.getByText('已记住「我最近最关心：下个月的面试」').waitFor()
   await intro.getByRole('textbox').fill('先给结论，再给理由')
-  await intro.getByRole('button', { name: '保存并继续' }).click()
+  await intro.getByRole('button', { exact: true, name: '保存并继续' }).click()
   const introDone = intro
     .getByRole('status')
     .filter({ hasText: '已记住 2 条，回答要求已更新' })
   await assertInViewport(introDone, viewport, 'get-to-know done')
 
-  const propose = intro.getByRole('button', { name: /提议一项/ })
+  const propose = intro.getByRole('button', { exact: true, name: '让 ' + assistant + ' 提议一项' })
   await assertInViewport(propose, viewport, 'get-to-know propose button')
   await page.screenshot({ path: join(meta.evidenceDir, 'get-to-know-propose.png') })
   const turnsBefore = await page.getByRole('article').count()
   await propose.click()
   await intro.waitFor({ state: 'detached' })
-  const composer = page.getByLabel('输入消息')
+  const composer = page.getByLabel('输入消息', { exact: true })
   const proposal = await composer.inputValue()
   if (
     !proposal.startsWith('我最近最关心：下个月的面试。') ||
@@ -2435,28 +2296,33 @@ async function driveMaterialsAndMemory(page, meta) {
   await composer.fill('')
 
   await page.reload()
-  await page.getByLabel('输入消息').waitFor()
-  if ((await page.getByRole('region', { name: '了解你' }).count()) !== 0) {
+  await page.getByLabel('输入消息', { exact: true }).waitFor()
+  if ((await page.getByRole('region', { exact: true, name: '了解你' }).count()) !== 0) {
     throw new Error('Get-to-know card reappeared after reload')
   }
 
   await page.getByRole('button', { name: '设置', exact: true }).click()
   if (
-    !(await page.getByLabel('回答要求').inputValue()).endsWith('先给结论，再给理由')
+    !(await page.getByLabel('回答要求', { exact: true }).inputValue()).endsWith('先给结论，再给理由')
   ) {
     throw new Error('Get-to-know answer was not appended to 回答要求')
   }
 
   await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-  const coreGroup = page.getByRole('region', { name: '核心画像' })
-  const workCard = coreGroup.getByRole('region', {
+  const coreGroup = page.getByRole('region', { exact: true, name: '核心画像' })
+  const workCard = coreGroup.getByRole('region', { exact: true,
     name: '记忆 我平时主要做：做 TypeScript 后端，业余写 Agent',
   })
-  const focusCard = coreGroup.getByRole('region', {
+  const recentGroup = page.getByRole('region', { exact: true, name: '情景与外部线索' })
+  const focusCard = recentGroup.getByRole('region', { exact: true,
     name: '记忆 我最近最关心：下个月的面试',
   })
   await workCard.waitFor()
   await focusCard.waitFor()
+  const captured = await (await page.request.get(meta.url + '/api/private/memories/all')).json()
+  const tiers = ['我平时主要做：做 TypeScript 后端，业余写 Agent', '我最近最关心：下个月的面试']
+    .map((text) => captured.find((memory) => memory.text === text)?.tier)
+  if (tiers[0] !== 'core' || tiers[1] !== 'episodic') throw Error('引导问题记忆分层错误')
   if (!(await workCard.innerText()).includes('你手动添加')) {
     throw new Error('Get-to-know memory source label is not 你手动添加')
   }
@@ -2481,7 +2347,7 @@ async function driveMaterialsAndMemory(page, meta) {
     .getByRole('article')
     .filter({ hasText: backgroundQuestion })
     .last()
-  const cited = citedTurn.getByRole('group', { name: '这一轮的记忆' })
+  const cited = citedTurn.getByRole('group', { exact: true, name: '这一轮的记忆' })
   try {
     await cited.locator('summary').click()
   } catch (error) {
@@ -2525,22 +2391,22 @@ async function driveMaterialsAndMemory(page, meta) {
   await page.screenshot({ path: join(meta.evidenceDir, 'used-memories-390.png') })
   await page.setViewportSize(viewport)
 
-  await usedMemory.getByRole('button', { name: '忘掉' }).click()
+  await usedMemory.getByRole('button', { exact: true, name: '忘掉' }).click()
   await assertInViewport(
     usedMemory.getByText(/已忘掉/),
     viewport,
     'used memory forgotten',
   )
-  await usedMemory.getByRole('button', { name: '恢复' }).click()
+  await usedMemory.getByRole('button', { exact: true, name: '恢复' }).click()
   await usedMemory.getByRole('button', { name: '更正', exact: true }).waitFor()
-  await usedMemory.getByRole('button', { name: '忘掉' }).click()
+  await usedMemory.getByRole('button', { exact: true, name: '忘掉' }).click()
   await usedMemory.getByText(/已忘掉/).waitFor()
 
   const vimQuestion = '记住我习惯用 Vim'
   await composer.fill(vimQuestion)
   await composer.press('Enter')
   const vimTurn = page.getByRole('article').filter({ hasText: vimQuestion }).last()
-  const vimGroup = vimTurn.getByRole('group', { name: '这一轮的记忆' })
+  const vimGroup = vimTurn.getByRole('group', { exact: true, name: '这一轮的记忆' })
   await vimGroup.locator('summary').waitFor({ timeout: 10000 })
   if ((await vimGroup.locator('summary').innerText()).trim() !== '记忆：新增 1') {
     throw new Error(
@@ -2551,7 +2417,7 @@ async function driveMaterialsAndMemory(page, meta) {
   const vimItem = vimGroup
     .getByRole('listitem')
     .filter({ hasText: '用户习惯用 Vim' })
-  await vimItem.getByRole('button', { name: '撤销' }).click()
+  await vimItem.getByRole('button', { exact: true, name: '撤销' }).click()
   await vimItem.getByText(/已撤销/).waitFor()
   await vimItem.scrollIntoViewIfNeeded()
   await assertInViewport(vimItem, viewport, 'undone memory item')
@@ -2565,46 +2431,46 @@ async function driveMaterialsAndMemory(page, meta) {
   if ((await vimStatus()) !== 'forgotten') {
     throw new Error('Undone memory is not archived: ' + (await vimStatus()))
   }
-  await vimItem.getByRole('button', { name: '恢复' }).click()
-  await vimItem.getByRole('button', { name: '撤销' }).waitFor()
+  await vimItem.getByRole('button', { exact: true, name: '恢复' }).click()
+  await vimItem.getByRole('button', { exact: true, name: '撤销' }).waitFor()
   if ((await vimStatus()) !== 'active') {
     throw new Error('Restored memory is not active: ' + (await vimStatus()))
   }
 
   // 回到「资料与记忆」：核对情景记忆提升为核心画像、限期记忆、内联编辑、纠正、遗忘撤销提示与单条删除
   await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-  const forgottenHistory = page.getByRole('group', { name: '记忆历史' })
+  const forgottenHistory = page.getByRole('group', { exact: true, name: '记忆历史' })
   if (!(await forgottenHistory.evaluate((el) => el.open))) {
     await forgottenHistory.locator('summary').click()
   }
   await page
-    .getByRole('region', { name: '记忆 ' + learned })
+    .getByRole('region', { exact: true, name: '记忆 ' + learned })
     .getByText(/已遗忘/)
     .waitFor()
 
   // 新增情景记忆并提升为核心画像
   await page.getByLabel('记忆内容', { exact: true }).fill('本周五下午有系统架构评审')
-  await page.getByLabel('记忆层级').selectOption('episodic')
+  await page.getByRole('combobox', { name: '记忆层级', exact: true }).selectOption('episodic')
   await page.getByRole('button', { name: '记住', exact: true }).click()
   await page.getByText('已记住', { exact: true }).first().waitFor()
-  const episodicRegion = page.getByRole('region', { name: '情景与外部线索' })
-  const episodicCard = episodicRegion.getByRole('region', {
+  const episodicRegion = page.getByRole('region', { exact: true, name: '情景与外部线索' })
+  const episodicCard = episodicRegion.getByRole('region', { exact: true,
     name: '记忆 本周五下午有系统架构评审',
   })
   await episodicCard.waitFor()
-  await episodicCard.getByRole('button', { name: '提升为核心画像' }).click()
+  await episodicCard.getByRole('button', { exact: true, name: '提升为核心画像' }).click()
   await page
-    .getByRole('status', { name: '操作提示' })
+    .getByRole('status', { exact: true, name: '操作提示' })
     .getByText('已提升为核心画像「本周五下午有系统架构评审」')
     .waitFor()
   await page
-    .getByRole('region', { name: '核心画像' })
-    .getByRole('region', { name: '记忆 本周五下午有系统架构评审' })
+    .getByRole('region', { exact: true, name: '核心画像' })
+    .getByRole('region', { exact: true, name: '记忆 本周五下午有系统架构评审' })
     .waitFor()
 
   // 限期记忆：有效至、编辑、纠正、遗忘 + 8 秒撤销提示，以及单条「删除此条」（不影响同级生效记忆）
   await page.getByLabel('记忆内容', { exact: true }).fill('只关注上海自托管 Agent 岗位')
-  const deadlineField = page.getByLabel('有效至（可选，含当天）')
+  const deadlineField = page.getByLabel('有效至（可选，含当天）', { exact: true })
   const deadline = await page.evaluate(() => {
     const day = new Date()
     day.setDate(day.getDate() + 7)
@@ -2620,7 +2486,7 @@ async function driveMaterialsAndMemory(page, meta) {
     throw Error('保存后有效期没有清空')
   }
 
-  const memCard = page.getByRole('region', {
+  const memCard = page.getByRole('region', { exact: true,
     name: '记忆 只关注上海自托管 Agent 岗位',
   })
   const deadlineNote = memCard.getByText(/起失效/)
@@ -2630,34 +2496,34 @@ async function driveMaterialsAndMemory(page, meta) {
 
   await memCard.getByRole('button', { name: '编辑', exact: true }).click()
   await memCard
-    .getByLabel('编辑记忆内容')
+    .getByRole('textbox', { name: '编辑记忆内容', exact: true })
     .fill('只关注上海本地自托管 Agent 岗位')
-  await memCard.getByRole('button', { name: '保存编辑' }).click()
-  const editedCard = page.getByRole('region', {
+  await memCard.getByRole('button', { exact: true, name: '保存编辑' }).click()
+  const editedCard = page.getByRole('region', { exact: true,
     name: '记忆 只关注上海本地自托管 Agent 岗位',
   })
   await editedCard.waitFor()
 
   await editedCard.getByRole('button', { name: '纠正', exact: true }).click()
   await editedCard
-    .getByLabel('纠正后的记忆内容')
+    .getByLabel('纠正后的记忆内容', { exact: true })
     .fill('关注上海与杭州自托管 Agent 岗位')
-  await editedCard.getByRole('button', { name: '保存纠正' }).click()
-  const corrected = page.getByRole('region', {
+  await editedCard.getByRole('button', { exact: true, name: '保存纠正' }).click()
+  const corrected = page.getByRole('region', { exact: true,
     name: '记忆 关注上海与杭州自托管 Agent 岗位',
   })
   await corrected.waitFor()
 
   await corrected.getByRole('button', { name: '遗忘', exact: true }).click()
-  const toast = page.getByRole('status', { name: '操作提示' })
+  const toast = page.getByRole('status', { exact: true, name: '操作提示' })
   await toast.getByText('已遗忘「关注上海与杭州自托管 Agent 岗位」').waitFor()
   await assertInViewport(
-    toast.getByRole('button', { name: '撤销' }),
+    toast.getByRole('button', { exact: true, name: '撤销' }),
     viewport,
     'memory undo toast',
   )
   await page.screenshot({ path: join(meta.evidenceDir, 'memory-undo-toast.png') })
-  await toast.getByRole('button', { name: '撤销' }).click()
+  await toast.getByRole('button', { exact: true, name: '撤销' }).click()
   await toast.getByText('已恢复「关注上海与杭州自托管 Agent 岗位」').waitFor()
   await corrected.getByText(/生效中/).waitFor()
 
@@ -2675,7 +2541,7 @@ async function driveMaterialsAndMemory(page, meta) {
     throw Error('编辑、纠正与撤销遗忘后记忆有效期不符')
   }
 
-  await corrected.getByRole('button', { name: '删除此条' }).click()
+  await corrected.getByRole('button', { exact: true, name: '删除此条' }).click()
   await toast.getByText('已删除「关注上海与杭州自托管 Agent 岗位」').waitFor()
   await corrected.waitFor({ state: 'detached' })
 
@@ -2705,13 +2571,11 @@ async function driveMaterialsAndMemory(page, meta) {
   })
   return {
     feature: 'materials-and-memory',
-    defaultAllowModelChecked: true,
-    materialLimitBox,
+    library: { bytes: profileFile.bytes, noteBox, deletedStatus },
+    tiers,
     deadlineBox,
     selectedDeadline: deadline.end,
     restoredDeadline: restored.validUntil,
-    materialVersionsCreated: 4,
-    materialV1Revoked: true,
     getToKnowSavedMemoryAndInstructions: true,
     episodicPromotedToCore: true,
     usedMemoryShownAndForgottenUnderAnswer: true,
@@ -2731,21 +2595,21 @@ async function driveContinuousAndResponsive(page, meta) {
   await notifToggle.click()
   const notifDrawer = page.locator('.notifications-drawer')
   await notifDrawer.waitFor({ state: 'visible' })
-  const markAllInitial = notifDrawer.getByRole('button', { name: '全部标为已读' })
+  const markAllInitial = notifDrawer.getByRole('button', { exact: true, name: '全部标为已读' })
   if (await markAllInitial.isVisible().catch(() => false)) {
     await markAllInitial.click()
   }
-  await notifDrawer.getByText('免打扰与摘要合并设置').click()
-  await notifDrawer.getByLabel('免打扰开始').fill('00:00')
-  await notifDrawer.getByLabel('免打扰结束').fill('00:00')
-  await notifDrawer.getByRole('button', { name: '保存通知设置' }).click()
+  await notifDrawer.getByText('免打扰与摘要合并设置', { exact: true }).click()
+  await notifDrawer.getByLabel('免打扰开始', { exact: true }).fill('00:00')
+  await notifDrawer.getByLabel('免打扰结束', { exact: true }).fill('00:00')
+  await notifDrawer.getByRole('button', { exact: true, name: '保存通知设置' }).click()
   await notifDrawer.getByText('通知设置已保存').waitFor()
-  await notifDrawer.getByRole('button', { name: '收起' }).click()
+  await notifDrawer.getByRole('button', { exact: true, name: '收起' }).click()
   await notifDrawer.waitFor({ state: 'hidden' })
 
   // 2. 在主对话建立「开源版本巡检」，在「委托与产物」配置固定间隔 60 分钟持续运行计划
   await page.getByRole('button', { name: '主对话', exact: true }).click()
-  const input = page.getByLabel('输入消息')
+  const input = page.getByLabel('输入消息', { exact: true })
   await input.fill('每天帮我做开源版本巡检，无新变化时静默')
   await input.press('Enter')
   await page.getByText('已建立巡检委托：开源版本巡检。').first().waitFor()
@@ -2757,9 +2621,9 @@ async function driveContinuousAndResponsive(page, meta) {
     .first()
   await patrolCard.waitFor()
   await patrolCard.getByText('设置持续运行计划', { exact: true }).click()
-  await patrolCard.getByLabel('执行方式').selectOption('fixed_interval')
-  await patrolCard.getByLabel('间隔（分钟）').fill('60')
-  const saveScheduleBtn = patrolCard.getByRole('button', { name: '保存计划' })
+  await patrolCard.getByRole('combobox', { name: '执行方式', exact: true }).selectOption('fixed_interval')
+  await patrolCard.getByLabel('间隔（分钟）', { exact: true }).fill('60')
+  const saveScheduleBtn = patrolCard.getByRole('button', { exact: true, name: '保存计划' })
   await saveScheduleBtn.scrollIntoViewIfNeeded()
   await saveScheduleBtn.click()
   const scheduleSaved = patrolCard.getByText('计划已保存')
@@ -2779,8 +2643,8 @@ async function driveContinuousAndResponsive(page, meta) {
   const unreadBeforeSilent = (
     await (await page.request.get(meta.url + '/api/private/notifications')).json()
   ).unread
-  await patrolCard.getByRole('button', { name: '立即执行' }).click()
-  const healthBadge = patrolCard.getByLabel('巡检健康状态')
+  await patrolCard.getByRole('button', { exact: true, name: '立即执行' }).click()
+  const healthBadge = patrolCard.getByLabel('巡检健康状态', { exact: true })
   await healthBadge
     .getByText(/检查正常，暂无新变化（已静默检查 1 次）/)
     .waitFor({ timeout: 12000 })
@@ -2807,10 +2671,10 @@ async function driveContinuousAndResponsive(page, meta) {
 
   // 4. 有新变化时立即执行 -> 产出《开源版本巡检简报》并主动通知
   await fetch(meta.mockOrigin + '/fixtures/patrol/bump', { method: 'POST' })
-  await patrolCard.getByRole('button', { name: '立即执行' }).click()
+  await patrolCard.getByRole('button', { exact: true, name: '立即执行' }).click()
   await healthBadge.getByText(/最近交付/).waitFor({ timeout: 12000 })
   await patrolCard
-    .getByRole('button', { name: '打开产物 开源版本巡检简报' })
+    .getByRole('button', { exact: true, name: '打开产物 开源版本巡检简报' })
     .waitFor({ timeout: 12000 })
 
   // 5. 等待调度器将队列通知派发为未读角标，再验证打开站内通知抽屉是非破坏性的（不会自动清零未读）
@@ -2836,20 +2700,22 @@ async function driveContinuousAndResponsive(page, meta) {
     throw new Error('Opening 站内通知 destructively cleared unread notifications')
   }
   await notifDrawer.getByText(/\d+ 条未读/).waitFor()
-  await notifDrawer.getByRole('button', { name: '全部标为已读' }).waitFor()
+  await notifDrawer.getByRole('button', { exact: true, name: '全部标为已读' }).waitFor()
   const patrolNotice = notifDrawer
-    .getByRole('region', { name: '站内通知项' })
+    .getByRole('region', { exact: true, name: '站内通知项' })
     .filter({ hasText: '开源版本巡检 已完成' })
     .first()
   await patrolNotice.waitFor()
-  await patrolNotice.getByRole('button', { name: '查看结果' }).click()
+  await patrolNotice.getByRole('button', { exact: true, name: '查看结果' }).click()
   await page
     .getByRole('article')
     .filter({ hasText: '检测到 v2.0 正式发布，已生成巡检简报。' })
     .waitFor()
 
   // 6. 外观循环切换（auto -> light -> dark -> auto）与桌面侧边栏折叠/展开
-  const themeButton = page.getByRole('button', { name: /^外观：/ })
+  const themeButton = page.getByRole('button', { name: '外观：自动', exact: true })
+    .or(page.getByRole('button', { name: '外观：浅色', exact: true }))
+    .or(page.getByRole('button', { name: '外观：深色', exact: true }))
   for (let i = 0; i < 3; i++) {
     if ((await page.evaluate(() => document.documentElement.dataset.theme)) === 'auto') {
       break
@@ -2861,7 +2727,7 @@ async function driveContinuousAndResponsive(page, meta) {
   ]
   for (const expected of ['外观：浅色', '外观：深色']) {
     await themeButton.click()
-    await page.getByRole('button', { name: expected }).waitFor()
+    await page.getByRole('button', { exact: true, name: expected }).waitFor()
     themes.push(
       await page.evaluate(() => document.documentElement.dataset.theme),
     )
@@ -2870,12 +2736,12 @@ async function driveContinuousAndResponsive(page, meta) {
     throw new Error(`Theme cycle mismatch: ${themes.join(',')}`)
   }
   await themeButton.click()
-  await page.getByRole('button', { name: '外观：自动' }).waitFor()
+  await page.getByRole('button', { exact: true, name: '外观：自动' }).waitFor()
 
-  await page.getByRole('button', { name: '折叠侧边栏' }).click()
+  await page.getByRole('button', { exact: true, name: '折叠侧边栏' }).click()
   await page.locator('.workspace-shell.sidebar-collapsed').waitFor()
   await assertNoHorizontalOverflow(page, 'sidebar-collapsed-1280')
-  await page.getByRole('button', { name: '展开侧边栏' }).click()
+  await page.getByRole('button', { exact: true, name: '展开侧边栏' }).click()
   await page
     .locator('.workspace-shell.sidebar-collapsed')
     .waitFor({ state: 'detached' })
@@ -2883,33 +2749,33 @@ async function driveContinuousAndResponsive(page, meta) {
   // 7. ArtifactDrawer 在 1280×900 与 390×844 下打开/关闭均零横向溢出
   await page.getByRole('button', { name: '委托与产物', exact: true }).click()
   await page
-    .getByRole('region', { name: '产物库' })
-    .getByRole('button', { name: '预览 开源版本巡检简报' })
+    .getByRole('region', { exact: true, name: '产物库' })
+    .getByRole('button', { exact: true, name: '预览 开源版本巡检简报' })
     .first()
     .click()
-  const drawer = page.getByRole('complementary', { name: '产物预览' })
+  const drawer = page.getByRole('complementary', { exact: true, name: '产物预览' })
   await drawer.waitFor({ state: 'visible' })
   await assertNoHorizontalOverflow(page, 'artifact-drawer-1280')
   await page.setViewportSize({ width: 390, height: 844 })
   await drawer.waitFor({ state: 'visible' })
   await assertNoHorizontalOverflow(page, 'artifact-drawer-390')
-  await drawer.getByRole('button', { name: '关闭产物预览' }).click()
+  await drawer.getByRole('button', { exact: true, name: '关闭产物预览' }).click()
   await drawer.waitFor({ state: 'detached' })
   await assertNoHorizontalOverflow(page, 'artifact-drawer-closed-390')
   await page.setViewportSize(viewport)
 
   // 清理巡检委托（产物库仍保留简报）
-  await patrolCard.getByRole('button', { name: '删除委托' }).click()
+  await patrolCard.getByRole('button', { exact: true, name: '删除委托' }).click()
   await page
-    .getByRole('dialog', { name: '删除委托确认' })
-    .getByRole('button', { name: '确认删除' })
+    .getByRole('dialog', { exact: true, name: '删除委托确认' })
+    .getByRole('button', { exact: true, name: '确认删除' })
     .click()
   await patrolCard.waitFor({ state: 'detached' })
 
   // 8. 开发诊断：从设置目录直达自动展开且不泄露任何测试密钥
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await page
-    .getByRole('complementary', { name: '设置目录' })
+    .getByRole('complementary', { exact: true, name: '设置目录' })
     .getByRole('button', { name: '诊断', exact: true })
     .click()
   const diagnostics = page.locator('#settings-diagnostics details')
@@ -2978,10 +2844,22 @@ async function cmdDrive(flags) {
   try {
     const context = await browser.newContext()
     const page = await context.newPage()
+    page.setDefaultTimeout(12000)
     const pageErrors = []
     page.on('pageerror', (err) => pageErrors.push(err.message))
     for (const name of selected) {
       const outcome = await drivers[name](page, meta)
+      if (target === 'all' && name === 'continuous-and-responsive') {
+        const audited = new Set(outcome.layouts.map(({ width, scheme, view }) => `${width}/${scheme}/${view}`))
+        for (const width of [1280, 900, 390, 320]) {
+          for (const scheme of ['light', 'dark']) {
+            for (const view of ['主对话', '主对话+产物抽屉', '独立话题', '委托与产物', '资料与记忆', '设置']) {
+              const key = `${width}/${scheme}/${view}`
+              if (!audited.has(key)) throw new Error(`缺少界面检查 ${key}`)
+            }
+          }
+        }
+      }
       const logs = readFileSync(join(meta.home, 'server.log'), 'utf8')
       if (leaksSecret(logs)) {
         throw new Error(`Secret leaked to server.log during ${name}`)
@@ -3152,7 +3030,6 @@ async function cmdCleanup(flags) {
   }
   await new Promise((r) => setTimeout(r, 250))
   rmSync(p.home, { recursive: true, force: true })
-  rmSync(p.sourceRoot, { recursive: true, force: true })
   const surviving = existsSync(evidenceDir) ? readdirSync(evidenceDir) : []
   console.log(
     JSON.stringify(
@@ -3160,7 +3037,6 @@ async function cmdCleanup(flags) {
         status: 'cleaned',
         killedPids: killed,
         homeRemoved: !existsSync(p.home),
-        sourceRootRemoved: !existsSync(p.sourceRoot),
         evidenceDir,
         survivingArtifacts: surviving,
       },
@@ -3176,10 +3052,28 @@ try {
   else if (subcommand === 'doctor') await cmdDoctor(flags)
   else if (subcommand === 'drive') await cmdDrive(flags)
   else if (subcommand === 'tour') await cmdTour(flags)
-  else if (subcommand === 'cleanup') await cmdCleanup(flags)
+  else if (subcommand === 'smoke-kernels') {
+    const p = pathsFor(flags['run-id'] ?? 'kernels', flags['evidence-dir'])
+    const ledger = await runSmokeKernels({ repoRoot, evidenceDir: p.evidenceDir })
+    console.log(JSON.stringify({ status: 'smoke-kernels-passed', ledger }, null, 2))
+  } else if (subcommand === 'monkey') {
+    const meta = await cmdDoctor(flags)
+    if (!process.exitCode) {
+      const browser = await chromium.launch()
+      try {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+        const page = await context.newPage()
+        await ensureAuthenticatedAndConfigured(page, meta)
+        const report = await runMonkeyPass(page, meta, auditLayout)
+        console.log(JSON.stringify({ status: 'monkey-passed', report }, null, 2))
+      } finally {
+        await browser.close()
+      }
+    }
+  } else if (subcommand === 'cleanup') await cmdCleanup(flags)
   else {
     console.error(
-      'Usage: control-aide.mjs <launch|doctor|drive|tour|cleanup> --run-id <id> [--evidence-dir <dir>] [--feature <name|all>]',
+      'Usage: control-aide.mjs <launch|doctor|drive|tour|smoke-kernels|monkey|cleanup> --run-id <id> [--evidence-dir <dir>] [--feature <name|all>]',
     )
     process.exitCode = 2
   }

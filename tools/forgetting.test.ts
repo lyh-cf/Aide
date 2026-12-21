@@ -8,10 +8,9 @@ import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
-import { openMaterials } from '../apps/server/src/modules/materials/index.js'
 import { openChat } from '../apps/server/src/modules/chat/index.js'
 
-test('遗忘阻止迟到重建，撤权资料和临时交流不进入后续模型输入', async () => {
+test('遗忘阻止迟到重建，临时交流不进入后续模型输入', async () => {
   const mock = await scriptedServer(() => undefined)
   mock.answer = '普通聊天回答'
   vi.stubEnv('AIDE_MODEL_BASE', mock.base)
@@ -19,8 +18,7 @@ test('遗忘阻止迟到重建，撤权资料和临时交流不进入后续模�
   const db = openDatabase(home)
   const account = openAccount(home, db)
   const tasks = openDelegations(db)
-  const materials = openMaterials(db, home)
-  const memory = openMemory(db, materials.isAvailable)
+  const memory = openMemory(db)
   const chat = openChat(db, account.model, tasks, memory)
   try {
     await account.model.verify({ key: 'sample', model: 'test' }, () => true)
@@ -48,7 +46,7 @@ test('遗忘阻止迟到重建，撤权资料和临时交流不进入后续模�
         scope: 'global',
       }),
     ).toMatchObject({ status: 'rejected', memory: null })
-    const correctedContext = memory.rebuild().memories
+    const correctedContext = memory.contextForModel().memories
     expect(correctedContext.map((item) => item.id)).toContain(correction.id)
     expect(correctedContext.map((item) => item.id)).not.toContain(old.id)
 
@@ -61,7 +59,7 @@ test('遗忘阻止迟到重建，撤权资料和临时交流不进入后续模�
         scope: 'global',
       }),
     ).toMatchObject({ status: 'rejected', memory: null })
-    expect(memory.rebuild().memories).toEqual([])
+    expect(memory.contextForModel().memories).toEqual([])
     const afterForgetId = randomUUID()
     chat.ask({ id: afterForgetId, question: '再推荐一个岗位' })
     await expect.poll(() => chat.get(afterForgetId)?.state).toBe('done')
@@ -102,51 +100,6 @@ test('遗忘阻止迟到重建，撤权资料和临时交流不进入后续模�
     })
     expect(memory.list().map((item) => item.text)).not.toContain('只找外包岗位')
 
-    const material = materials.create({
-      name: '简历版本',
-      text: '脱敏简历：专长 Agent 工具',
-      source: '粘贴',
-      purpose: '求职',
-      allowModel: true,
-    })
-    const version = materials.list().find((item) => item.id === material)!.current!
-    const derived = memory.consider({
-      text: '长期偏好：Agent 工具岗位',
-      quote: '以后我只看 Agent 工具岗位',
-      source: 'user',
-      scope: 'global',
-      materialVersion: version.id,
-    }).memory!
-    expect(memory.contextForModel().memories.map((item) => item.id)).toContain(
-      derived.id,
-    )
-    expect(materials.revoke(version.id)).toBe(true)
-    expect(memory.contextForModel().memories.map((item) => item.id)).not.toContain(
-      derived.id,
-    )
-    expect(memory.rebuild().memories.map((item) => item.id)).not.toContain(
-      derived.id,
-    )
-    expect(
-      memory.consider({
-        text: '长期偏好：Agent 工具岗位（迟到摘要）',
-        quote: '以后我只看 Agent 工具岗位',
-        source: 'user',
-        scope: 'global',
-        materialVersion: version.id,
-      }),
-    ).toMatchObject({
-      status: 'rejected',
-      memory: null,
-      reason: expect.stringContaining('资料版本已撤权或不可用'),
-    })
-    expect(memory.rebuild().memories.map((item) => item.id)).not.toContain(
-      derived.id,
-    )
-    const afterRevokeId = randomUUID()
-    chat.ask({ id: afterRevokeId, question: '撤权后再推荐一个岗位' })
-    await expect.poll(() => chat.get(afterRevokeId)?.state).toBe('done')
-    expect(mock.requests.at(-1)).not.toContain(derived.text)
     const active = memory.consider({
       text: '长期偏好：偏好上海',
       quote: '以后我只考虑上海',
@@ -161,7 +114,6 @@ test('遗忘阻止迟到重建，撤权资料和临时交流不进入后续模�
     })
     await expect.poll(() => chat.get(tempKnownId)?.state).toBe('done')
     expect(mock.requests.at(-1)).not.toContain(active.text)
-    expect(mock.requests.at(-1)).not.toContain(derived.text)
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })

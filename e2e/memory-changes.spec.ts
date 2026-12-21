@@ -37,18 +37,18 @@ test('每条回答下方的记忆分用到、新增、删除：新增的可以�
   const server = await start('0', { AIDE_MODEL_BASE: provider.base })
   try {
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('mem')
-    await page.getByLabel('API 密钥').fill('fixture')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('mem')
+    await page.getByLabel('API 密钥', { exact: true }).fill('fixture')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · mem')).toBeVisible()
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    const input = page.getByLabel('输入消息')
+    const input = page.getByLabel('输入消息', { exact: true })
     async function ask(text: string) {
       await input.fill(text)
       await input.press('Enter')
       const turn = page.getByRole('article').filter({ hasText: text })
-      await expect(turn.getByRole('button', { name: '复制回答' })).toBeVisible()
-      return turn.getByRole('group', { name: '这一轮的记忆' })
+      await expect(turn.getByRole('button', { exact: true, name: '复制回答' })).toBeVisible()
+      return turn.getByRole('group', { exact: true, name: '这一轮的记忆' })
     }
 
     // 新增：撤销后归档为已忘掉，还能恢复
@@ -57,11 +57,11 @@ test('每条回答下方的记忆分用到、新增、删除：新增的可以�
     await first.locator('summary').click()
     const added = first.getByRole('listitem').filter({ hasText: '用户住在杭州' })
     await expect(added).toBeInViewport()
-    await added.getByRole('button', { name: '撤销' }).click()
+    await added.getByRole('button', { exact: true, name: '撤销' }).click()
     await expect(added).toContainText('已撤销')
     expect(await memoryStatus(page, server.address, '用户住在杭州')).toBe('forgotten')
-    await added.getByRole('button', { name: '恢复' }).click()
-    await expect(added.getByRole('button', { name: '撤销' })).toBeVisible()
+    await added.getByRole('button', { exact: true, name: '恢复' }).click()
+    await expect(added.getByRole('button', { exact: true, name: '撤销' })).toBeVisible()
     expect(await memoryStatus(page, server.address, '用户住在杭州')).toBe('active')
 
     // 删除：在对话里忘掉的，列在这一轮的「删除」里，可以恢复
@@ -70,7 +70,7 @@ test('每条回答下方的记忆分用到、新增、删除：新增的可以�
     expect(await memoryStatus(page, server.address, '用户住在杭州')).toBe('forgotten')
     await second.locator('summary').click()
     const removed = second.getByRole('listitem').filter({ hasText: '用户住在杭州' })
-    await removed.getByRole('button', { name: '恢复' }).click()
+    await removed.getByRole('button', { exact: true, name: '恢复' }).click()
     await expect(removed).toContainText('已恢复')
     expect(await memoryStatus(page, server.address, '用户住在杭州')).toBe('active')
 
@@ -94,7 +94,7 @@ test('每条回答下方的记忆分用到、新增、删除：新增的可以�
     const corrected = third.getByRole('listitem').filter({ hasText: '用户住在上海' })
     await expect(corrected).toContainText('更正了「用户住在杭州」')
     expect(await memoryStatus(page, server.address, '用户住在杭州')).toBe('superseded')
-    await corrected.getByRole('button', { name: '撤销' }).click()
+    await corrected.getByRole('button', { exact: true, name: '撤销' }).click()
     await expect(corrected).toContainText('已撤销')
     expect(await memoryStatus(page, server.address, '用户住在杭州')).toBe('active')
     expect(await memoryStatus(page, server.address, '用户住在上海')).toBe('forgotten')

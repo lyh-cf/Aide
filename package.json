@@ -10,9 +10,9 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b && tsc --noEmit -p tools/tsconfig.json && node tools/build-image.mjs && vite build apps/web",
+    "build": "tsc -b && tsc --noEmit -p tools/tsconfig.json && node tools/build-image.mjs && vite build apps/web && node tools/check-architecture.mjs",
     "start": "node apps/server/dist/main.js",
-    "check": "depcruise --config .dependency-cruiser.cjs apps packages",
+    "check": "depcruise --config .dependency-cruiser.cjs apps packages && node tools/check-architecture.mjs",
     "test": "vitest run && npm run check",
     "smoke": "playwright test e2e",
     "verify": "npm run build && npm test && npm run smoke",
@@ -30,9 +30,6 @@
     "bench:retrieval": "tsx experiments/retrieval/bench.ts",
     "backup": "tsx tools/backup.ts",
     "restore": "tsx tools/restore.ts",
-    "bench:jobs": "tsx experiments/jobs/replay.ts",
-    "bench:tracking": "tsx experiments/tracking/compare.ts",
-    "bench:jobs-real": "tsx experiments/jobs/real-source.ts",
     "eval:memory-capture": "tsx experiments/memory-capture/run.ts",
     "eval:conversation": "tsx experiments/conversation/run.ts",
     "eval:delivery": "tsx experiments/delivery/run.ts"

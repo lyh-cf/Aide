@@ -4,7 +4,7 @@ import { connect } from 'node:net'
 import { once } from 'node:events'
 import { getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 import { useEnvProxy } from '../apps/server/src/proxy.js'
-import { fetchPublicPage } from '../apps/server/src/modules/observations/index.js'
+import { fetchPublicPage } from '../apps/server/src/modules/search/index.js'
 
 const original = getGlobalDispatcher()
 afterEach(() => {
@@ -58,5 +58,44 @@ test('设置了 HTTP_PROXY 时，读取网页经由代理；没有设置时不�
     proxy.close()
     target.closeAllConnections()
     target.close()
+  }
+})
+
+test('域名同时解析到公网和内网时拒绝读取，取消请求不继续解析', async () => {
+  const url = 'https://news.example.test/article'
+  const lookup = vi.fn(async () => [
+    { address: '93.184.216.34', family: 4 },
+    { address: '192.168.0.7', family: 4 },
+  ])
+  await expect(fetchPublicPage(url, { lookup })).rejects.toThrow('解析到本机、内网或保留地址')
+  const reason = new Error('取消读取')
+  await expect(fetchPublicPage(url, { lookup, signal: AbortSignal.abort(reason) })).rejects.toBe(reason)
+  expect(lookup).toHaveBeenCalledTimes(1)
+})
+
+test('重定向逐跳验证地址，正文最多读取 2 MiB 且不保留截断的多字节字符', async () => {
+  const limit = 2 * 1024 * 1024
+  const source = createServer((req, res) => {
+    if (req.url === '/redirect') {
+      res.writeHead(302, { location: 'http://127.0.0.1:1/private' })
+      return res.end()
+    }
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('a'.repeat(limit - 1) + '后续')
+  })
+  source.listen(0, '127.0.0.1')
+  await once(source, 'listening')
+  try {
+    const address = source.address()
+    if (!address || typeof address === 'string') throw Error()
+    const fixtureOrigin = `http://127.0.0.1:${address.port}`
+    await expect(fetchPublicPage(fixtureOrigin + '/redirect', { fixtureOrigin })).rejects.toThrow('不能指向本机')
+    const page = await fetchPublicPage(fixtureOrigin, { fixtureOrigin })
+    expect(page.truncated).toBe(true)
+    expect(page.body.length).toBe(limit - 1)
+    expect(page.body.endsWith('a')).toBe(true)
+  } finally {
+    source.closeAllConnections()
+    source.close()
   }
 })

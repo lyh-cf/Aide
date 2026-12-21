@@ -10,149 +10,71 @@ import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { sessionSearch, syncTurnSearchIndex } from '../apps/server/src/modules/history/index.js'
-import { openMaterials } from '../apps/server/src/modules/materials/index.js'
 import { deserializeEmbedding, openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openDiagnostics } from '../apps/server/src/modules/diagnostics/index.js'
 import { createBackup, restoreBackup, verifyHome } from '../apps/server/src/modules/backup/index.js'
 
-test('一致性快照排除明文密钥，恢复后保留遗忘/撤权/待办且损坏文件明确不可用', () => {
+test('备份保留资料库、遗忘记录和重试状态，排除登录会话与在途写入', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-backup-'))
-  const target = mkdtempSync(join(tmpdir(), 'aide-backup-out-'))
-  const restored = mkdtempSync(join(tmpdir(), 'aide-backup-restored-'))
-  rmSync(restored, { recursive: true, force: true })
   const db = openDatabase(home)
+  const target = join(home, 'snapshot')
+  const restored = join(home, 'restored')
   try {
-    openAccount(home, db)
-    writeFileSync(join(home, 'model.secret'), 'sk-DO_NOT_BACKUP_UP')
-    writeFileSync(join(home, 'embedding.secret'), 'sk-EMBEDDING_SECRET_DO_NOT_BACKUP')
-    const tasks = openDelegations(db)
+    const account = openAccount(home, db)
+    const token = await account.setup('sample-test-password')
+    expect(account.valid(token!)).toBe(true)
+    const file = await openAttachments(db, home).createNote({ title: '合成行程', content: '约在北门', note: '周六' })
+    if (typeof file === 'string') throw Error(file)
+    const memory = openMemory(db)
+    const old = memory.consider({ text: '住在河边', quote: '我住在河边', scope: 'global', source: 'user' }).memory!
+    expect(memory.forget(old.id)).toBe(true)
     const origin = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 backup 的源码', Date.now())
-    tasks.draft(origin, 'research', '请研究项目 backup 的源码', '')
-    const draft = tasks.list()[0]!
-    tasks.confirm(draft.id, { ...draft.terms, source: 'backup@1' })
-    const materials = openMaterials(db, home)
-    const material = materials.create({
-      name: '简历',
-      text: '可恢复资料',
-      source: '粘贴',
-      purpose: '测试',
-      allowModel: true,
+    db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'每天整理','done')").run(origin)
+    const task = openDelegations(db).createScheduled(origin, {
+      goal: '整理', deliverable: '摘要', acceptance: '附链接', source: '对话', budget: 0, stop: '随时取消',
+    }, { kind: 'calendar', timeOfDay: '09:00' })!
+    const run = randomUUID()
+    db.prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES(?,?,1,'queued',1)").run(run, task.id)
+    db.prepare("UPDATE task_runs SET state='running',attempts=1 WHERE id=?").run(run)
+    db.prepare('UPDATE task_runs SET calls=1,inputTokens=31,outputTokens=7 WHERE id=?').run(run)
+    openNotifications(db).enqueue({ delegation: task.id, title: '待处理', body: '摘要', kind: 'task', dedupeKey: run })
+    createBackup(db, home, target)
+    expect(restoreBackup(target, restored)).toMatchObject({
+      libraryItems: 1, memorySuppressions: 1, pendingRuns: 1, missingAttachments: [],
     })
-    const current = materials.list().find((item) => item.id === material)!.current!
-    const memory = openMemory(db, materials.isAvailable)
-    const remembered = memory.consider({
-      text: '长期偏好：可恢复记忆',
-      quote: '以后记住可恢复记忆',
-      source: 'user',
-      scope: 'global',
-    }).memory!
-    memory.forget(remembered.id)
-    const notifications = openNotifications(db)
-    notifications.enqueue({
-      delegation: draft.id,
-      kind: 'test',
-      title: '待恢复通知',
-      body: '只恢复一次',
-      dedupeKey: 'backup:test',
-    }, 1000)
-    notifications.dispatch(1000)
-
-    const sourceText = '已授权来源快照'
-    const sourceDigest = createHash('sha256').update(sourceText).digest('hex')
-    mkdirSync(join(home, 'sources', 'grant-1'), { recursive: true })
-    writeFileSync(join(home, 'sources', 'grant-1', sourceDigest), sourceText)
-    db.prepare(
-      'INSERT INTO grants(id,delegation,scope,label,recipient) VALUES(?,?,?,?,NULL)',
-    ).run('grant-1', draft.id, 'delegation', '来源快照')
-    db.prepare('INSERT INTO sources VALUES(?,?,?)').run(
-      'grant-1',
-      'snapshot.txt',
-      sourceDigest,
-    )
-    mkdirSync(join(home, 'reports'), { recursive: true })
-    const reportId = randomUUID()
-    const reportText = '# 研究报告\n可恢复正文'
-    writeFileSync(join(home, 'reports', reportId + '.md'), reportText)
-    db.prepare(
-      "UPDATE runs SET report=?,digest=?,draft=?,state='queued',lastError=? WHERE delegation=?",
-    ).run(reportId, createHash('sha256').update(reportText).digest('hex'), reportText, 'Bearer sk-leak-check', draft.id)
-    const runId = db.prepare('SELECT id FROM runs WHERE delegation=?').pluck().get(draft.id) as string
-    db.prepare(
-      "INSERT INTO decisions(id,delegation,run,reason,needed,options,status,created) VALUES(?,?,?,?,?,?,'pending',?)",
-    ).run(randomUUID(), draft.id, runId, '缺少资料', '补充授权', '[]', 1000)
-    db.prepare(
-      "INSERT INTO run_events(run,attempt,kind,payload,at) VALUES(?, 'attempt-1', 'context', ?, 1000)",
-    ).run(runId, JSON.stringify({ offloaded: 2, reason: 'threshold', beforeChars: 9000, afterChars: 4000 }))
-
-    const manifest = createBackup(db, home, target)
-    expect(existsSync(join(target, 'model.secret'))).toBe(false)
-    expect(existsSync(join(target, 'embedding.secret'))).toBe(false)
-    expect(manifest.files.some((file) => file.path.includes('model.secret'))).toBe(false)
-    expect(manifest.files.some((file) => file.path.includes('embedding.secret'))).toBe(false)
-    expect(manifest.excluded).toContain('model.secret')
-    expect(manifest.excluded).toContain('embedding.secret')
-    const diagnostics = openDiagnostics(db).overview()
-    expect(JSON.stringify(diagnostics)).not.toContain('sk-leak-check')
-    expect(JSON.stringify(diagnostics)).toContain('[redacted]')
-    expect(JSON.stringify(diagnostics)).toContain('threshold')
-    expect(JSON.stringify(diagnostics)).toContain('offloaded')
-    expect(diagnostics.runs[0]).toMatchObject({ state: 'queued', attempt: null })
-    expect(diagnostics.eventCounts).toContainEqual({ kind: 'context', count: 1 })
-
-    const summary = restoreBackup(target, restored)
-    expect(summary).toMatchObject({
-      databaseVersion: 51,
-      missingMaterials: [],
-      missingReports: [],
-      missingSources: [],
-      pendingRuns: 1,
-      pendingDecisions: 1,
-      memorySuppressions: 1,
-      inboxNotifications: 1,
-    })
-    expect(summary.revokedMaterials).toBe(0)
-    expect(existsSync(join(restored, 'model.secret'))).toBe(false)
-    expect(existsSync(join(restored, 'sources', 'grant-1', sourceDigest))).toBe(true)
-    const restoredDb = openDatabase(restored)
+    const copy = openDatabase(restored)
     try {
-      const notificationsAfter = openNotifications(restoredDb)
-      expect(notificationsAfter.dispatch(100000)).toBe(0)
-      expect(notificationsAfter.overview().items).toHaveLength(1)
-    } finally {
-      restoredDb.close()
-    }
-    writeFileSync(join(restored, 'reports', reportId + '.md'), '损坏')
-    writeFileSync(join(restored, 'sources', 'grant-1', sourceDigest), '损坏来源')
-    expect(verifyHome(restored).missingReports).toEqual([reportId])
-    expect(verifyHome(restored).missingSources).toEqual([
-      { grant: 'grant-1', name: 'snapshot.txt' },
-    ])
-    expect(current.id).toBeTruthy()
+      expect(openAccount(restored, copy).valid(token!)).toBe(false)
+      expect(openMemory(copy).suppressed(old.text)).toBe(true)
+      expect(openAttachments(copy, restored).listLibrary()).toEqual([file])
+      expect(openDiagnostics(copy).overview().runs[0]).toMatchObject({ state: 'retry', attempts: 1 })
+      expect(copy.prepare('SELECT state,calls,inputTokens,outputTokens FROM delegation_attempts WHERE run=?').all(run))
+        .toEqual([{ state: 'retry', calls: 1, inputTokens: 31, outputTokens: 7 }])
+      expect(copy.prepare('SELECT kind FROM chat_topics').pluck().all()).toEqual(['main'])
+      expect(copy.prepare('SELECT id FROM turns').pluck().all()).toEqual([origin])
+      expect(openNotifications(copy).overview().pending).toBe(1)
+      expect(copy.pragma('foreign_key_check')).toEqual([])
+    } finally { copy.close() }
+    expect(account.valid(token!)).toBe(true)
+    expect(openDiagnostics(db).overview().runs[0]).toMatchObject({ state: 'running' })
+    writeFileSync(join(restored, 'attachments', file.id), '损坏')
+    expect(verifyHome(restored).missingAttachments).toEqual([file.id])
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })
-    rmSync(target, { recursive: true, force: true })
-    rmSync(restored, { recursive: true, force: true })
   }
 })
 
-
-test('备份恢复会从旧 schema 迁移，并实际执行备份与恢复 CLI 演练命令', () => {
+test('备份与恢复 CLI 在独立目录中保留会话全文索引', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-backup-cli-'))
   const backupDir = join(mkdtempSync(join(tmpdir(), 'aide-backup-cli-out-')), 'snapshot')
   const restored = join(mkdtempSync(join(tmpdir(), 'aide-backup-cli-restore-')), 'home')
   const db = openDatabase(home)
   try {
     openAccount(home, db)
-    const tasks = openDelegations(db)
     const origin = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 legacy 的源码', Date.now())
-    tasks.draft(origin, 'research', '请研究项目 legacy 的源码', '')
-    const draft = tasks.list()[0]!
-    tasks.confirm(draft.id, { ...draft.terms, source: 'legacy@1' })
-    db.exec('DROP TABLE chat_topics; ALTER TABLE turns DROP COLUMN image; DROP INDEX turns_topic_window; DROP INDEX turns_topic_time; DROP INDEX observation_live; DROP TABLE attachment_upload; DROP TABLE attachments; DROP TABLE tracking_continues; ALTER TABLE turns DROP COLUMN activity; DROP TABLE task_runs; ALTER TABLE turns DROP COLUMN stopped; ALTER TABLE turns DROP COLUMN suggestions; ALTER TABLE turns DROP COLUMN failure; ALTER TABLE turns DROP COLUMN memories; DROP TRIGGER progress_inbox_read; ALTER TABLE inbox_notifications DROP COLUMN readAt; ALTER TABLE memories DROP COLUMN reviewAt; ALTER TABLE memories DROP COLUMN forgottenTurn; ALTER TABLE memories DROP COLUMN expiresAt; PRAGMA user_version=25;')
+    db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'蓝色帐篷','done')").run(origin)
     db.close()
 
     const saved = spawnSync(
@@ -167,20 +89,11 @@ test('备份恢复会从旧 schema 迁移，并实际执行备份与恢复 CLI �
       { encoding: 'utf8' },
     )
     expect(restoredRun.status, restoredRun.stderr).toBe(0)
-    expect(restoredRun.stdout).toContain('"databaseVersion": 51')
-
-    const migrated = openDatabase(restored)
+    expect(restoredRun.stdout).toContain('"topics": 1')
+    const copy = openDatabase(restored)
     try {
-      expect(
-        migrated
-          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='chat_topics'")
-          .pluck()
-          .get(),
-      ).toBe('chat_topics')
-      expect(migrated.pragma('user_version', { simple: true })).toBe(51)
-    } finally {
-      migrated.close()
-    }
+      expect(sessionSearch(copy, { query: '帐篷' }).hits.map(item => item.turnId)).toEqual([origin])
+    } finally { copy.close() }
   } finally {
     try { db.close() } catch {}
     rmSync(home, { recursive: true, force: true })
@@ -190,21 +103,14 @@ test('备份恢复会从旧 schema 迁移，并实际执行备份与恢复 CLI �
 })
 
 
-test('恢复清单拒绝越界、缺失或损坏文件，且失败不留下阻塞数据库', () => {
+test('恢复清单拒绝越界、缺失或损坏文件，且失败不留下阻塞数据库', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-backup-safe-home-'))
   const work = mkdtempSync(join(tmpdir(), 'aide-backup-safe-work-'))
   const snapshot = join(work, 'snapshot')
   const db = openDatabase(home)
   try {
     openAccount(home, db)
-    const materials = openMaterials(db, home)
-    materials.create({
-      name: '合成资料',
-      text: '仅用于恢复边界测试',
-      source: '粘贴',
-      purpose: '测试',
-      allowModel: true,
-    })
+    await openAttachments(db, home).createNote({ title: '合成资料', content: '仅用于恢复边界测试' })
     const manifest = createBackup(db, home, snapshot)
 
     const escaped = structuredClone(manifest)
@@ -221,33 +127,32 @@ test('恢复清单拒绝越界、缺失或损坏文件，且失败不留下阻�
     expect(existsSync(join(escapedTarget, 'aide.sqlite'))).toBe(false)
 
     writeFileSync(join(snapshot, 'manifest.json'), JSON.stringify(manifest))
-    const materialFile = manifest.files.find((file) =>
-      file.path.startsWith('materials/'),
+    const attachmentFile = manifest.files.find((file) =>
+      file.path.startsWith('attachments/'),
     )!
     const corrupt = join(work, 'corrupt-snapshot')
     cpSync(snapshot, corrupt, { recursive: true })
-    writeFileSync(join(corrupt, materialFile.path), 'corrupted')
+    writeFileSync(join(corrupt, attachmentFile.path), 'corrupted')
     const corruptTarget = join(work, 'corrupt-restore')
     expect(() => restoreBackup(corrupt, corruptTarget)).toThrow(/校验失败/)
     expect(existsSync(join(corruptTarget, 'aide.sqlite'))).toBe(false)
 
     const missing = join(work, 'missing-snapshot')
     cpSync(snapshot, missing, { recursive: true })
-    rmSync(join(missing, materialFile.path))
+    rmSync(join(missing, attachmentFile.path))
     const missingTarget = join(work, 'missing-restore')
     expect(() => restoreBackup(missing, missingTarget)).toThrow(/缺失/)
     expect(existsSync(join(missingTarget, 'aide.sqlite'))).toBe(false)
 
     const restored = restoreBackup(snapshot, join(work, 'ok-restore'))
-    expect(restored.missingMaterials).toEqual([])
-    expect(restored.missingReports).toEqual([])
-    expect(restored.missingSources).toEqual([])
+    expect(restored.missingAttachments).toEqual([])
+    expect(restored.libraryItems).toBe(1)
 
     const outside = join(work, 'outside')
     const symlinkTarget = join(work, 'symlink-target')
     mkdirSync(outside)
     mkdirSync(symlinkTarget)
-    symlinkSync(outside, join(symlinkTarget, 'materials'))
+    symlinkSync(outside, join(symlinkTarget, 'attachments'))
     expect(() => restoreBackup(snapshot, symlinkTarget)).toThrow(/符号链接/)
     expect(existsSync(join(outside, 'aide.sqlite'))).toBe(false)
   } finally {
@@ -306,9 +211,9 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
     mkdirSync(join(home, 'cache', 'frames'), { recursive: true, mode: 0o700 })
     writeFileSync(join(home, 'cache', 'frames', 'sheet.jpg'), 'FRAMES_CACHE_TRANSIENT')
     writeFileSync(join(home, `${randomUUID()}.part`), 'IN_FLIGHT_UPLOAD_PART_BYTES')
-    mkdirSync(join(home, 'materials'), { recursive: true, mode: 0o700 })
-    writeFileSync(join(home, 'materials', 'stray.secret'), 'sk-STRAY-SUBDIR-SECRET')
-    writeFileSync(join(home, 'materials', 'stray.secret.bak'), 'sk-STRAY-SUBDIR-SECRET-BAK')
+    mkdirSync(join(home, 'attachments'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(home, 'attachments', 'stray.secret'), 'sk-STRAY-SUBDIR-SECRET')
+    writeFileSync(join(home, 'attachments', 'stray.secret.bak'), 'sk-STRAY-SUBDIR-SECRET-BAK')
     mkdirSync(join(home, 'artifacts'), { recursive: true, mode: 0o700 })
     writeFileSync(join(home, 'artifacts', 'orphan-unreferenced-file'), 'ORPHAN_ARTIFACT_BYTES')
 
@@ -336,7 +241,7 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
     )
     const threadRes = db
       .prepare(
-        "INSERT INTO chat_topics(kind, title, customTitle, created, updated, checkpoint_summary, compaction_count) VALUES('thread', '专项预算核对', 1, ?, ?, '独立话题检查点摘要', 1)",
+        "INSERT INTO chat_topics(kind, title, created, updated, checkpoint_summary, compaction_count) VALUES('thread', '专项预算核对', ?, ?, '独立话题检查点摘要', 1)",
       )
       .run(now, now)
     const threadTopicId = Number(threadRes.lastInsertRowid)
@@ -470,11 +375,11 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
       "UPDATE browser_sites SET status='logged_in', cookieCount=4 WHERE siteKey='xiaohongshu'",
     ).run()
     db.prepare(
-      `INSERT INTO channel_inbox(id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt)
+      `INSERT INTO channel_inbound_dedup(id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt)
        VALUES('in-writing', 'feishu', 'om_writing_1', 'ou_1', 'oc_1', '{"text":"半截消息","media":[]}', 'running', ?, ?)`,
     ).run(writingTurnId, now - 900)
     db.prepare(
-      `INSERT INTO channel_inbox(id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt)
+      `INSERT INTO channel_inbound_dedup(id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt)
        VALUES('in-done-undelivered', 'telegram', 'tg_done_1', '1001', '1001', '{"text":"已完成待投递","media":[]}', 'running', ?, ?)`,
     ).run(tgDoneTurnId, now - 800)
 
@@ -518,8 +423,8 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
     )
 
     const poisoned = structuredClone(manifest)
-    const leakedRel = 'materials/injected.secret'
-    mkdirSync(join(backupDir, 'materials'), { recursive: true })
+    const leakedRel = 'attachments/injected.secret'
+    mkdirSync(join(backupDir, 'attachments'), { recursive: true })
     writeFileSync(join(backupDir, leakedRel), 'sk-POISON')
     poisoned.files.push({
       path: leakedRel,
@@ -536,12 +441,9 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
 
     const summary = restoreBackup(backupDir, restoredHome)
     expect(summary).toMatchObject({
-      databaseVersion: 51,
+      libraryItems: 0,
       missingAttachments: [],
       missingArtifacts: [],
-      missingMaterials: [],
-      missingReports: [],
-      missingSources: [],
       topics: 2,
       compactedTurns: 1,
       artifacts: 2,
@@ -641,7 +543,7 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
       expect(restoredArtifacts.get(csvArt.artifact.id)?.kind).toBe('data')
 
       const inboxRows = restoredDb
-        .prepare('SELECT id, state, turnId FROM channel_inbox ORDER BY id ASC')
+        .prepare('SELECT id, state, turnId FROM channel_inbound_dedup ORDER BY id ASC')
         .all() as { id: string; state: string; turnId: string | null }[]
       expect(inboxRows).toEqual([
         { id: 'in-done-undelivered', state: 'queued', turnId: tgDoneTurnId },

@@ -4,7 +4,7 @@ import { streamSSE } from 'hono/streaming'
 import { z } from 'zod'
 import {
   Ask, ChatTopic, ChatTopics, CreateTopicInput, EditTurn, MemoryTurnTimes, RateDelivery, RenameTopicInput,
-  SuggestionAction, TimelineMatches, TimelinePage, TimelineQuery, TimelineSearch,
+  TimelineMatches, TimelinePage, TimelineQuery, TimelineSearch,
 } from '@aide/contracts'
 import type { Chat } from '../modules/chat/index.js'
 
@@ -63,14 +63,6 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     return c.body(null, chat.edit(c.req.param('id'), input.data.question))
   })
   routes.post('/:id/stop', (c) => c.body(null, chat.stop(c.req.param('id'))))
-  routes.post('/:id/suggestions/:index', async (c) => {
-    const input = SuggestionAction.safeParse(await c.req.json().catch(() => null))
-    const index = Number(c.req.param('index'))
-    if (!input.success || !Number.isInteger(index) || index < 0) return c.body(null, 400)
-    const result = chat.resolveSuggestion(c.req.param('id'), index, input.data.action, input.data.text)
-    if (!result) return c.body(null, 409)
-    return c.json(result, result.status === 'stored' || result.status === 'dismissed' ? 200 : 422)
-  })
   routes.post('/:id/feedback', async (c) => {
     const input = RateDelivery.safeParse(await c.req.json().catch(() => null))
     if (!input.success) return c.body(null, 400)

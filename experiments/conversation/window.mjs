@@ -23,7 +23,9 @@ function seed(home, mode) {
     const target = randomUUID()
     const at = Date.UTC(2026, 0, 2, 1)
     db.transaction(() => {
-      const old = (n) => add.run(randomUUID(), `旧记录 ${n}`, answer(n), 'done', 1, 'chat', at - 86400000)
+      const otherTopic = db.prepare("INSERT INTO chat_topics(kind,title,created,updated) VALUES('thread','旧记录',?,?)")
+        .run(at - 86400000, at - 86400000).lastInsertRowid
+      const old = (n) => add.run(randomUUID(), `旧记录 ${n}`, answer(n), 'done', otherTopic, 'chat', at - 86400000)
       if (mode !== 'short' && mode !== 'retry') {
         for (let n = 0; n < size - 20; n++) old(n)
       }
@@ -33,12 +35,10 @@ function seed(home, mode) {
       if (mode === 'retry') {
         add.run(target, question, '未完成', 'interrupted', 1, 'chat', at + 20 * 60000)
         for (let n = 0; n < size - 20; n++) old(n)
-        db.exec('UPDATE current_topic SET topic=2')
       } else if (mode !== 'new') {
         add.run(randomUUID(), '合成提案', '', 'done', 1, 'proposal', Date.now())
       }
     }).immediate()
-    if (mode === 'upgrade') db.exec('ALTER TABLE turns DROP COLUMN image; DROP INDEX turns_topic_window; DROP INDEX turns_topic_time; PRAGMA user_version=41;')
     return target
   } finally {
     db.close()
@@ -46,22 +46,6 @@ function seed(home, mode) {
 }
 
 async function measure(home, mode, id) {
-  if (mode === 'upgrade') {
-    const times = []
-    for (let n = 0; n < 2; n++) {
-      const start = performance.now()
-      const db = openDatabase(home)
-      try {
-        times.push(performance.now() - start)
-        assert.equal(db.pragma('user_version', { simple: true }), 43)
-        assert.equal(db.prepare("SELECT COUNT(*) FROM turns WHERE kind='chat' OR kind='task'").pluck().get(), size)
-      } finally {
-        db.close()
-      }
-    }
-    console.log(JSON.stringify({ mode, upgradeMs: times[0], reopenMs: times[1] }))
-    return
-  }
   const db = openDatabase(home)
   const requests = []
   const server = createServer(async (req, res) => {
@@ -80,7 +64,8 @@ async function measure(home, mode, id) {
     const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
     const beforeKiB = process.resourceUsage().maxRSS
     const started = performance.now()
-    const status = mode === 'retry' ? chat.retry(id) : chat.ask({ id, question })
+    const topic = mode === 'new' ? chat.createTopic().id : 1
+    const status = mode === 'retry' ? chat.retry(id) : chat.ask({ id, question, topic })
     const elapsedMs = performance.now() - started
     const afterKiB = process.resourceUsage().maxRSS
     assert.equal(status, 202)
@@ -89,7 +74,7 @@ async function measure(home, mode, id) {
     const turn = chat.get(id)
     assert.equal(turn.state, 'done')
     assert.equal(turn.answer, '已收到')
-    assert.equal(turn.topic, mode === 'new' ? 2 : 1)
+    assert.equal(turn.topic, topic)
     assert.equal(requests.length, 1)
     const messages = requests[0]
     const pairs = mode === 'new' ? 0 : 20
@@ -114,7 +99,7 @@ if (process.argv[2] === 'measure') {
   await measure(...process.argv.slice(3))
 } else {
   for (let trial = 0; trial < 5; trial++) {
-    for (const mode of process.argv.includes('--upgrade') ? ['upgrade'] : ['short', 'long', 'new', 'retry']) {
+    for (const mode of ['short', 'long', 'new', 'retry']) {
       const home = mkdtempSync(join(tmpdir(), 'aide-turn-window-'))
       try {
         const id = seed(home, mode)

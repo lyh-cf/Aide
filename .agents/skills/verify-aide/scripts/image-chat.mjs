@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { randomInt } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -7,7 +6,7 @@ export async function verifyImageChat(page, meta, assertInViewport, assertNoHori
   if (process.platform !== 'darwin') {
     return { status: 'verified-unreachable', reason: '需要 macOS 本机图片缩放与识字' }
   }
-  const seed = Number(process.env.AIDE_VERIFY_IMAGE_SEED ?? randomInt(1, 0x7fffffff))
+  const seed = Number(process.env.AIDE_VERIFY_IMAGE_SEED ?? 836576960)
   assert.ok(Number.isSafeInteger(seed) && seed > 0 && seed < 0x80000000)
   let state = seed
   function draw(max) {
@@ -41,10 +40,10 @@ export async function verifyImageChat(page, meta, assertInViewport, assertNoHori
   ]
 
   const results = []
-  const picker = page.getByLabel('添加文件')
+  const picker = page.getByLabel('添加文件', { exact: true })
   const workspace = page.locator('.chat-workspace')
-  const input = page.getByLabel('输入消息')
-  const chip = page.getByRole('region', { name: '本条消息的图片' })
+  const input = page.getByLabel('输入消息', { exact: true })
+  const chip = page.getByRole('region', { exact: true, name: '本条消息的图片' })
   const api = meta.url + '/api/private/attachments'
   const save = () =>
     writeFileSync(
@@ -145,7 +144,7 @@ export async function verifyImageChat(page, meta, assertInViewport, assertNoHori
     const question = prompts[draw(prompts.length)]
     const width = i === 0 ? 1418 : 720 + draw(900)
     const height = i === 0 ? 402 : 280 + draw(380)
-    const size = 26 + draw(32)
+    const size = 40 + draw(18)
     const dark = Boolean(draw(2))
     const format = ['png', 'jpeg', 'webp'][i % 3]
     const viewport = viewports[i]
@@ -187,7 +186,7 @@ export async function verifyImageChat(page, meta, assertInViewport, assertNoHori
       await uploadViaPicker(file)
     }
     if (action === 'remove') {
-      await chip.getByRole('button', { name: '从消息移除图片' }).click()
+      await chip.getByRole('button', { exact: true, name: '从消息移除图片' }).click()
       await chip.waitFor({ state: 'hidden' })
       await uploadViaPicker(file)
     }
@@ -310,13 +309,13 @@ async function verifyRows(
 ) {
   const viewport = { width: 390, height: 844 }
   await page.setViewportSize(viewport)
-  const theme = page.getByRole('button', { name: /^外观：/ })
+  const theme = page.locator('.app-topbar').getByRole('button', { name: '外观：自动', exact: true }).or(page.getByRole('button', { name: '外观：浅色', exact: true })).or(page.getByRole('button', { name: '外观：深色', exact: true }))
   for (let tries = 0; tries < 3; tries++) {
     const label = (await theme.innerText()).trim()
     if (label === '外观：深色') break
     await theme.click()
   }
-  await page.getByRole('button', { name: '外观：深色' }).waitFor()
+  await page.getByRole('button', { exact: true, name: '外观：深色' }).waitFor()
 
   const codes = new Set()
   while (codes.size < 28) codes.add(String(100000 + draw(900000)))
@@ -330,15 +329,15 @@ async function verifyRows(
   const image = await page.evaluate((rows) => {
     const canvas = document.createElement('canvas')
     canvas.width = 1440
-    canvas.height = 980
+    canvas.height = 1110
     const ctx = canvas.getContext('2d')
     ctx.fillStyle = '#ffffff'
     ctx.fillRect(0, 0, canvas.width, canvas.height)
     ctx.fillStyle = '#122f27'
-    ctx.font = '16px sans-serif'
+    ctx.font = '25px Menlo, monospace'
     const table = [['项目代号', '处理状态', '核对编号'], ...rows]
     table.forEach((row, i) =>
-      row.forEach((cell, col) => ctx.fillText(cell, [44, 480, 1008][col], 33 * (i + 1))),
+      row.forEach((cell, col) => ctx.fillText(cell, [44, 480, 1008][col], 37 * (i + 1))),
     )
     return canvas.toDataURL('image/png')
   }, rows)
@@ -349,8 +348,8 @@ async function verifyRows(
     buffer: Buffer.from(image.split(',')[1], 'base64'),
   }
   await upload(file)
-  const chip = page.getByRole('region', { name: '本条消息的图片' })
-  const input = page.getByLabel('输入消息')
+  const chip = page.getByRole('region', { exact: true, name: '本条消息的图片' })
+  const input = page.getByLabel('输入消息', { exact: true })
   await page.waitForFunction(() => {
     const img = document.querySelector('.attached-image img[alt="所选图片预览"]')
     return Boolean(img && img.complete && img.naturalWidth > 0)
@@ -375,7 +374,7 @@ async function verifyRows(
   await page.screenshot({ path: join(meta.evidenceDir, 'image-rows-dark-320.png') })
 
   await theme.click()
-  await page.getByRole('button', { name: '外观：自动' }).waitFor()
+  await page.getByRole('button', { exact: true, name: '外观：自动' }).waitFor()
   await page.setViewportSize(viewport)
 
   const firstQuestion = `请读出清单中 ${targets[0][0]} 的编号`

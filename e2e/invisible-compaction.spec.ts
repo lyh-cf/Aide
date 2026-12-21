@@ -137,13 +137,13 @@ test('长对话触发无感压缩后网页无打断且可平滑上滚浏览全�
 
   try {
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('sample')
-    await page.getByLabel('API 密钥').fill('sk-test')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('sample')
+    await page.getByLabel('API 密钥', { exact: true }).fill('sk-test')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
 
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    const input = page.getByLabel('输入消息')
+    const input = page.getByLabel('输入消息', { exact: true })
 
     async function sendTurn(text: string, expectedSnippet: string) {
       const beforeCount = await page.locator('.chat-turn').count()
@@ -152,7 +152,7 @@ test('长对话触发无感压缩后网页无打断且可平滑上滚浏览全�
       await expect(page.locator('.chat-turn')).toHaveCount(beforeCount + 1, { timeout: 10_000 })
       const currentTurn = page.locator('.chat-turn').nth(beforeCount)
       await expect(currentTurn).toContainText(expectedSnippet, { timeout: 10_000 })
-      await expect(currentTurn.getByRole('button', { name: '复制回答' })).toBeVisible()
+      await expect(currentTurn.getByRole('button', { exact: true, name: '复制回答' })).toBeVisible()
     }
 
     await sendTurn(

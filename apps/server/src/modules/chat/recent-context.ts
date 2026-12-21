@@ -2,37 +2,35 @@ import type Database from 'better-sqlite3'
 import { Turn, type MediaRef } from '@aide/contracts'
 import type { ConverseHistoryMessage } from '../../adapters/pi/index.js'
 import type { Picture } from '../attachments/index.js'
-import {
-  DEFAULT_TAIL_TOKENS,
-  MIN_RECENT_TURNS,
-  condenseOlderAssistantContent,
-  selectRecentTailCount,
-} from './compaction.js'
+import { estimateTextTokens, resolveTopicContextBudget } from './compaction.js'
+export const ACTIVE_MEDIA_TURNS = 3
+export const ARCHIVED_REPLAY_MAX_BYTES = 64 * 1024
 
-export const IMAGE_EVICTION_BATCH = 8
-export const MAX_INLINE_IMAGES = 20
-export const MAX_INLINE_IMAGE_BYTES = 16 * 1024 * 1024
+export function renderedMessageBytes(msg: ConverseHistoryMessage): number {
+  return (
+    Buffer.byteLength(msg.content) +
+    (msg.image ? Buffer.byteLength(msg.image.data) + Buffer.byteLength(msg.image.mimeType ?? '') : 0)
+  )
+}
+
+export function isArchivedReplayTurn(db: Database.Database, topic: number, id?: string): boolean {
+  if (id === undefined) return false
+  const row = db.prepare('SELECT rowid, compacted FROM turns WHERE topic=? AND id=?').get(topic, id) as
+    | { rowid: number; compacted: number }
+    | undefined
+  if (!row) return false
+  if (row.compacted === 1) return true
+  const compactedThrough =
+    (db.prepare('SELECT compacted_through_rowid FROM chat_topics WHERE id=?').pluck().get(topic) as number | undefined) ?? 0
+  return row.rowid <= compactedThrough
+}
 
 export type RecentMessage = {
   role: 'user' | 'assistant'
   content: string
   image?: { id: string; mode: 'text' | 'vision' }
   files?: MediaRef[]
-  olderOutsideTail?: boolean
 }
-
-export type RecentContextOptions = {
-  stage1Prune?: boolean
-  tailBudgetTokens?: number
-  customBudget?: boolean
-}
-
-const budget = 96000
-const preview = 512
-const maxUtf8BytesPerUnit = 3
-const minExcerpt = 8
-const gap = '\n（回答中段已省略。如可查历史，按关键词核对原文。缺少依据时请说明，不要推测。）\n'
-const earlier = '（更早的问答已省略，涉及先前约束时请先核对。）\n'
 
 const clock = (ms: number) =>
   new Date(ms).toLocaleString('zh-CN', {
@@ -45,73 +43,37 @@ const clock = (ms: number) =>
     hour12: false,
   })
 
-function excerpt(start: string, end: string, limit: number) {
-  const chars = limit - gap.length
-  const head = start.slice(0, Math.floor(chars / 2)).replace(/[\uD800-\uDBFF]$/, '')
-  const tail = end.slice(-Math.ceil(chars / 2)).replace(/^[\uDC00-\uDFFF]/, '')
-  return head + gap + tail
+export function archivedImageMarker(id: string, name = id, mime = 'image/jpeg') {
+  return (
+    '[历史媒体已归档: ' +
+    name +
+    ' (attachment_id=' +
+    id +
+    ', mime=' +
+    mime +
+    ')，如需重新查看画面细节请调用 view_media 或 inspect_media]'
+  )
 }
 
-function pair(t: typeof Turn._output, large: boolean) {
-  const source = t.kind === 'task' ? '，后台委托到点执行，这不是用户发来的消息' : ''
-  const question = `（${clock(t.created)}${source}）${t.question}`
-  const answer = t.state === 'done' ? t.answer : t.answer.trim()
-  const artifactNote = t.artifacts.length
-    ? '\n' +
-      t.artifacts
-        .map(
-          (a) =>
-            `[本轮已生成产物: ${a.title} | artifact_id=${a.id} | version=v${a.version} | kind=${a.kind}]`,
-        )
-        .join('\n')
-    : ''
-  const note =
-    (t.state === 'done'
-      ? t.suggestions
-          .filter((s) => s.state === 'pending')
-          .map(
-            (s) =>
-              `\n（回答下方有一条待用户确认的记忆建议：「${s.text}」；由用户自己点选，回答里不要再提这条建议）`,
-          )
-          .join('')
-      : answer || large
-        ? `\n（${t.stopped ? '这次回答被用户停止，以上是停止前写出的部分' : '这次回答没有完成，以上是中断前写出的部分'}）`
-        : '（这次回答没有完成）') + artifactNote
-  const image = t.image ? { id: t.image.id, mode: t.image.mode } : undefined
-  const files = t.files.length ? t.files : undefined
-  const toolNames = t.activity.map((a) => a.tool)
-  return {
-    id: t.id,
-    question,
-    answer,
-    note,
-    large,
-    image,
-    files,
-    toolNames,
-    reserved: large ? preview : Math.min(answer.length, preview),
+async function resolveSingleUserMessage(
+  msg: RecentMessage,
+  loadPicture: ((id: string, mode: 'text' | 'vision', signal: AbortSignal) => Promise<Picture | string>) | undefined,
+  signal: AbortSignal,
+  forceText: boolean,
+): Promise<ConverseHistoryMessage> {
+  if (!msg.image || msg.role !== 'user') {
+    return { role: msg.role, content: msg.content }
   }
-}
-
-export function archivedImageMarker(id: string) {
-  return `[历史图片已归档: ${id}]`
-}
-
-export function computeEvictedImageCount(byteSizes: readonly number[]) {
-  const total = byteSizes.length
-  let evicted = 0
-  const bytesFrom = (start: number) => {
-    let sum = 0
-    for (let i = start; i < total; i++) sum += byteSizes[i]!
-    return sum
+  const mode = forceText ? 'text' : msg.image.mode
+  const pic = await loadPicture?.(msg.image.id, mode, signal)
+  if (!pic || typeof pic === 'string') {
+    return { role: 'user', content: msg.content + '\n' + archivedImageMarker(msg.image.id) }
   }
-  while (
-    evicted < total &&
-    (total - evicted > MAX_INLINE_IMAGES || bytesFrom(evicted) > MAX_INLINE_IMAGE_BYTES)
-  ) {
-    evicted += IMAGE_EVICTION_BATCH
+  if (pic.mode === 'text') {
+    const header = `图片识别文字${pic.truncated ? '（仅前 12000 码元，后文未提供）' : ''}：\n${JSON.stringify(pic.text)}`
+    return { role: 'user', content: header + '\n\n' + msg.content }
   }
-  return Math.min(evicted, total)
+  return { role: 'user', content: msg.content, image: { data: pic.jpeg, mimeType: pic.mimeType ?? 'image/jpeg' } }
 }
 
 export async function resolveRecentImages(
@@ -119,227 +81,187 @@ export async function resolveRecentImages(
   loadPicture: ((id: string, mode: 'text' | 'vision', signal: AbortSignal) => Promise<Picture | string>) | undefined,
   signal: AbortSignal,
   forceText = false,
+  maxBytes?: number,
 ): Promise<ConverseHistoryMessage[]> {
-  const imageIndices: number[] = []
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i]!.role === 'user' && messages[i]!.image) imageIndices.push(i)
+  if (maxBytes !== undefined && messages.length % 2 === 0) {
+    let remaining = maxBytes
+    const kept: ConverseHistoryMessage[] = []
+    for (let i = messages.length - 2; i >= 0; i -= 2) {
+      if (signal.aborted) break
+      const rawUser = messages[i]!
+      const rawAssistant = messages[i + 1]!
+      const minPairBytes = Buffer.byteLength(rawUser.content) + Buffer.byteLength(rawAssistant.content)
+      if (minPairBytes > remaining) break
+      const userMsg = await resolveSingleUserMessage(rawUser, loadPicture, signal, forceText)
+      if (signal.aborted) break
+      const assistantMsg: ConverseHistoryMessage = { role: rawAssistant.role, content: rawAssistant.content }
+      const fullBytes = renderedMessageBytes(userMsg) + renderedMessageBytes(assistantMsg)
+      if (fullBytes <= remaining) {
+        remaining -= fullBytes
+        kept.unshift(userMsg, assistantMsg)
+        continue
+      }
+      if (rawUser.image && rawUser.role === 'user') {
+        const demotedUser: ConverseHistoryMessage = {
+          role: 'user',
+          content: rawUser.content + '\n' + archivedImageMarker(rawUser.image.id),
+        }
+        const demotedBytes = renderedMessageBytes(demotedUser) + renderedMessageBytes(assistantMsg)
+        if (demotedBytes <= remaining) {
+          remaining -= demotedBytes
+          kept.unshift(demotedUser, assistantMsg)
+          continue
+        }
+      }
+      break
+    }
+    return kept
   }
-  if (!imageIndices.length) {
-    return messages.map(({ role, content }) => ({ role, content }))
-  }
-  const total = imageIndices.length
-  let countEvicted = 0
-  while (total - countEvicted > MAX_INLINE_IMAGES) countEvicted += IMAGE_EVICTION_BATCH
-
-  const resolved = new Array<Picture | string>(total).fill('evicted')
-  const byteSizes = new Array<number>(total).fill(0)
-
-  for (let j = countEvicted; j < total; j++) {
+  const history: ConverseHistoryMessage[] = []
+  for (const msg of messages) {
     if (signal.aborted) break
-    const img = messages[imageIndices[j]!]!.image!
-    const targetMode = forceText || img.mode === 'text' ? 'text' : 'vision'
-    const result = loadPicture ? await loadPicture(img.id, targetMode, signal) : '不可用'
-    resolved[j] = result
-    if (typeof result !== 'string' && result.mode === 'vision') {
-      byteSizes[j] = Buffer.byteLength(result.jpeg, 'base64')
-    }
+    history.push(await resolveSingleUserMessage(msg, loadPicture, signal, forceText))
   }
-
-  const evicted = computeEvictedImageCount(byteSizes)
-  const indexToRank = new Map(imageIndices.map((msgIdx, rank) => [msgIdx, rank]))
-
-  return messages.map((msg, msgIdx): ConverseHistoryMessage => {
-    const rank = indexToRank.get(msgIdx)
-    if (rank === undefined || !msg.image) return { role: msg.role, content: msg.content }
-    if (rank < evicted) {
-      return { role: 'user', content: `${msg.content}\n${archivedImageMarker(msg.image.id)}` }
-    }
-    const pic = resolved[rank]!
-    if (typeof pic === 'string') {
-      return { role: 'user', content: `${msg.content}\n${archivedImageMarker(msg.image.id)}` }
-    }
-    if (pic.mode === 'text') {
-      const header = `图片识别文字${pic.truncated ? '（仅前 12000 码元，后文未提供）' : ''}：\n${JSON.stringify(pic.text)}`
-      return { role: 'user', content: `${header}\n\n${msg.content}` }
-    }
-    return {
-      role: 'user',
-      content: msg.content,
-      image: { data: pic.jpeg, mimeType: pic.mimeType ?? 'image/jpeg' },
-    }
-  })
+  return history
 }
 
-export function recentContext(
-  db: Database.Database,
-  topic: number,
-  id: string,
-  options: RecentContextOptions = {},
-): RecentMessage[] {
-  const targetRowid = db.prepare('SELECT rowid FROM turns WHERE id=?').pluck().get(id) as
-    | number
-    | undefined
-  if (targetRowid === undefined) return []
-
-  const topicMeta = db
-    .prepare(
-      'SELECT checkpoint_summary, compacted_through_rowid, compaction_count FROM chat_topics WHERE id=?',
-    )
-    .get(topic) as
-    | { checkpoint_summary: string; compacted_through_rowid: number; compaction_count: number }
-    | undefined
-
-  const useCompactedView = Boolean(
-    topicMeta &&
-      topicMeta.compacted_through_rowid > 0 &&
-      targetRowid > topicMeta.compacted_through_rowid,
-  )
-  const floorRowid = useCompactedView ? topicMeta!.compacted_through_rowid : 0
-
-  const hasImages = Boolean(
-    db
-      .prepare(
-        `SELECT 1 FROM turns
-         WHERE topic=? AND rowid > ? AND rowid < ?
-           AND (? = 0 OR compacted = 0)
-           AND kind IN ('chat','task') AND state!='writing' AND image IS NOT NULL
-           AND (history IS NULL OR (json_valid(history) AND json_extract(history,'$.request') IS NULL))
-         LIMIT 1`,
-      )
-      .pluck()
-      .get(topic, floorRowid, targetRowid, useCompactedView ? 1 : 0),
-  )
-
-  const turnLimit =
-    hasImages || useCompactedView || options.customBudget || (topicMeta?.compaction_count ?? 0) > 0
-      ? 200
-      : 20
-
+function retireMedia(db: Database.Database, topic: number, cutoff: number, raw: string) {
+  const historical =
+    cutoff !== Number.MAX_SAFE_INTEGER &&
+    Boolean(db.prepare('SELECT 1 FROM turns WHERE topic=? AND rowid>? LIMIT 1').pluck().get(topic, cutoff))
+  const retired = historical ? new Set<string>() : new Set<string>(JSON.parse(raw))
+  const initialSize = retired.size
   const rows = db
     .prepare(
-      `SELECT id,question,kind,topic,created,state,stopped,suggestions,image,files,artifacts,activity,
-         CASE WHEN octet_length(answer) <= CASE WHEN state='interrupted' THEN ? ELSE ? END
-           THEN answer END AS answer FROM turns
-       WHERE topic=? AND rowid > ? AND rowid < ?
-         AND (? = 0 OR compacted = 0)
-         AND kind IN ('chat','task') AND state!='writing'
-         AND (history IS NULL OR (json_valid(history) AND json_extract(history,'$.request') IS NULL))
-       ORDER BY rowid DESC LIMIT ?`,
+      "SELECT id, image, files FROM turns WHERE topic=? AND rowid<=? AND (image IS NOT NULL OR files!='[]') ORDER BY rowid DESC",
     )
-    .all(
-      budget * maxUtf8BytesPerUnit,
-      preview * maxUtf8BytesPerUnit,
-      topic,
-      floorRowid,
-      targetRowid,
-      useCompactedView ? 1 : 0,
-      turnLimit,
-    ) as {
-    answer: string | null
-    image: string | null
-    files: string | null
-    artifacts: string | null
-    activity: string | null
-  }[]
-
-  const pairs = rows.map((row) =>
-    pair(
-      Turn.parse({
-        ...row,
-        answer: row.answer ?? '',
-        image: row.image ? JSON.parse(row.image) : undefined,
-        files: row.files ? JSON.parse(row.files) : [],
-        artifacts: row.artifacts ? JSON.parse(row.artifacts) : [],
-        activity: row.activity ? JSON.parse(row.activity) : [],
-      }),
-      row.answer === null,
-    ),
-  )
-
-  const checkpointSummary = useCompactedView ? (topicMeta?.checkpoint_summary ?? '').trim() : ''
-  const checkpointPair: RecentMessage[] = checkpointSummary
-    ? [
-        {
-          role: 'user',
-          content: `[历史对话压缩检查点 | 同一话题早期对话结构化摘要]\n\n${checkpointSummary}`,
-        },
-        {
-          role: 'assistant',
-          content:
-            '已载入本话题的历史检查点、已确认约束与精确锚点。后续回答将严格遵循上述目标与禁忌约束；若需核实早期逐字原话或未列出的细节，将调用 session_search 回查原文。',
-        },
-      ]
-    : []
-  const checkpointChars = checkpointPair.reduce((sum, m) => sum + m.content.length, 0)
-
-  let free = Math.max(preview * 2, budget - checkpointChars)
-  for (const item of pairs) free -= item.question.length + item.note.length + item.reserved
-  for (let i = pairs.length - 1; i >= 0 && free < 0; i--) {
-    const item = pairs[i]!
-    const saved = Math.min(-free, Math.max(0, item.reserved - gap.length - minExcerpt))
-    item.reserved -= saved
-    free += saved
+    .iterate(topic, cutoff) as Iterable<{ id: string; image: string | null; files: string }>
+  let mediaTurns = 0
+  for (const row of rows) {
+    const ids = (JSON.parse(row.files) as MediaRef[])
+      .filter((file) => /^(image|video|audio)\//.test(file.mime))
+      .map((file) => file.id)
+    if (row.image) ids.push(JSON.parse(row.image).id)
+    if (ids.length && ++mediaTurns > ACTIVE_MEDIA_TURNS) ids.forEach((id) => retired.add(row.id + ':' + id))
   }
-  if (free < 0) {
-    free -= earlier.length
-    while (free < 0 && pairs.length) {
-      const item = pairs.pop()!
-      free += item.question.length + item.note.length + item.reserved
+  if (!historical && initialSize !== retired.size)
+    db.prepare('UPDATE chat_topics SET retired_media_ids=? WHERE id=?').run(JSON.stringify([...retired]), topic)
+  return retired
+}
+
+// No id means the latest settled history, including the turn that launched a background job.
+export function recentContext(db: Database.Database, topic: number, id?: string): RecentMessage[] {
+  const selfRow =
+    id === undefined
+      ? undefined
+      : (db.prepare('SELECT rowid, compacted FROM turns WHERE topic=? AND id=?').get(topic, id) as
+          | { rowid: number; compacted: number }
+          | undefined)
+  const cutoff = id === undefined ? Number.MAX_SAFE_INTEGER : selfRow?.rowid
+  if (cutoff === undefined) return []
+  const meta = db
+    .prepare('SELECT checkpoint_summary, compacted_through_rowid, retired_media_ids FROM chat_topics WHERE id=?')
+    .get(topic) as { checkpoint_summary: string; compacted_through_rowid: number; retired_media_ids: string } | undefined
+  if (!meta) return []
+  const retired = retireMedia(db, topic, cutoff, meta.retired_media_ids)
+  const floor = cutoff > meta.compacted_through_rowid ? meta.compacted_through_rowid : 0
+  const messages: RecentMessage[] = []
+  if (floor && meta.checkpoint_summary) {
+    messages.push(
+      { role: 'user', content: '[历史对话压缩检查点 | 同一话题早期对话结构化摘要]\n\n' + meta.checkpoint_summary },
+      { role: 'assistant', content: '已载入历史检查点。摘要仅供参考，必要时调用 session_search 核实原文。' },
+    )
+  }
+  // The current checkpoint can contain answers from the future of an archived edit.
+  const replay = cutoff <= meta.compacted_through_rowid || selfRow?.compacted === 1
+  let remaining = ARCHIVED_REPLAY_MAX_BYTES
+  const rows = db
+    .prepare(
+      'SELECT id,question,kind,topic,created,state,stopped,image,files,artifacts,answer FROM turns ' +
+        "WHERE topic=? AND rowid>? AND rowid<? AND (?=0 OR compacted=0) AND kind IN ('chat','task') AND state!='writing' ORDER BY rowid" +
+        (replay ? ' DESC LIMIT 20' : ''),
+    )
+    .iterate(topic, floor, cutoff, floor) as Iterable<{ image: string | null }>
+  const metadata = db.prepare('SELECT name,type FROM attachments WHERE id=?')
+  for (const row of rows) {
+    const t = Turn.parse({ ...row, image: row.image ? JSON.parse(row.image) : undefined })
+    const source = t.kind === 'task' ? '，后台委托到点执行，这不是用户发来的消息' : ''
+    const user: RecentMessage = { role: 'user', content: '（' + clock(t.created) + source + '）' + t.question }
+    const archived = new Set<string>()
+    if (t.image && retired.has(t.id + ':' + t.image.id)) {
+      const file = metadata.get(t.image.id) as { name: string; type: string } | undefined
+      user.content += '\n' + archivedImageMarker(t.image.id, file?.name, file?.type)
+      archived.add(t.image.id)
+    } else if (t.image) user.image = t.image
+    for (const file of t.files) {
+      if (retired.has(t.id + ':' + file.id)) {
+        if (!archived.has(file.id)) user.content += '\n' + archivedImageMarker(file.id, file.name, file.mime)
+      } else (user.files ??= []).push(file)
     }
-    if (pairs.length) pairs.at(-1)!.question = earlier + pairs.at(-1)!.question
-  }
-  const read = db.prepare(`SELECT substr(CAST(answer AS BLOB),1,@bytes) AS head,
-    CASE WHEN octet_length(answer)>@bytes THEN substr(CAST(answer AS BLOB),-@tail) END AS tail
-    FROM turns WHERE id=@id`)
-  for (const item of pairs) {
-    const limit = free + item.reserved
-    if (item.large) {
-      const { head, tail } = read.get({
-        id: item.id,
-        bytes: limit * maxUtf8BytesPerUnit,
-        tail: Math.ceil(limit / 2) * maxUtf8BytesPerUnit,
-      }) as { head: Buffer; tail: Buffer | null }
-      item.answer = tail ? excerpt(head.toString(), tail.toString(), limit) : head.toString()
+    let answer = t.state === 'done' ? t.answer : t.answer.trim()
+    if (t.state !== 'done') {
+      answer += answer
+        ? '\n（' +
+          (t.stopped ? '这次回答被用户停止，以上是停止前写出的部分' : '这次回答没有完成，以上是中断前写出的部分') +
+          '）'
+        : '（这次回答没有完成）'
     }
-    if (item.answer.length > limit) item.answer = excerpt(item.answer, item.answer, limit)
-    free = limit - item.answer.length
+    for (const a of t.artifacts) {
+      answer +=
+        '\n[本轮已生成产物: ' +
+        a.title +
+        ' | artifact_id=' +
+        a.id +
+        ' | version=v' +
+        a.version +
+        ' | kind=' +
+        a.kind +
+        (a.attachmentId ? ' | attachment_id=' + a.attachmentId : '') +
+        ']'
+    }
+    const assistant: RecentMessage = { role: 'assistant', content: answer }
+    if (replay) {
+      remaining -= Buffer.byteLength(user.content) + Buffer.byteLength(answer) + Buffer.byteLength(JSON.stringify(t.files))
+      if (remaining < 0) break
+      messages.unshift(user, assistant)
+    } else messages.push(user, assistant)
   }
-
-  const chronological = pairs.reverse()
-  const tailCount = options.stage1Prune
-    ? selectRecentTailCount(
-        chronological.map((item) => ({
-          question: item.question,
-          answer: item.answer + item.note,
-          image: item.image,
-          files: item.files,
-        })),
-        options.tailBudgetTokens ?? DEFAULT_TAIL_TOKENS,
-        MIN_RECENT_TURNS,
-      )
-    : chronological.length
-  const olderCutoff = Math.max(0, chronological.length - tailCount)
-
-  const recentMessages = chronological.flatMap((item, index): RecentMessage[] => {
-    const olderOutsideTail = options.stage1Prune === true && index < olderCutoff
-    const answerText = olderOutsideTail
-      ? condenseOlderAssistantContent({
-          turnId: item.id,
-          content: item.answer,
-          toolNames: item.toolNames,
-        })
-      : item.answer
-    return [
-      {
-        role: 'user',
-        content: item.question,
-        ...(item.image ? { image: item.image } : {}),
-        ...(item.files ? { files: item.files } : {}),
-        ...(olderOutsideTail ? { olderOutsideTail: true } : {}),
-      },
-      { role: 'assistant', content: answerText + item.note },
-    ]
-  })
-
-  return [...checkpointPair, ...recentMessages]
+  if (!replay && messages.length > 0) {
+    // Fallback safety bound when <= MIN_RECENT_TURNS uncompacted turns alone exceed the topic context budget.
+    const maxActiveTokens = Math.max(240, resolveTopicContextBudget())
+    const pairTokens = (u: RecentMessage, a: RecentMessage) =>
+      12 + estimateTextTokens(u.content) + estimateTextTokens(a.content) + (u.files?.length ?? 0) * 32
+    const checkpointOffset = floor && meta.checkpoint_summary ? 2 : 0
+    let totalTokens = 0
+    for (let i = 0; i < messages.length; i += 2) {
+      totalTokens += pairTokens(messages[i]!, messages[i + 1]!)
+    }
+    while (totalTokens > maxActiveTokens && messages.length - checkpointOffset > 2) {
+      totalTokens -= pairTokens(messages[checkpointOffset]!, messages[checkpointOffset + 1]!)
+      messages.splice(checkpointOffset, 2)
+    }
+    if (totalTokens > maxActiveTokens && messages.length >= 2) {
+      const lastUser = messages[messages.length - 2]!
+      const lastAssistant = messages[messages.length - 1]!
+      const suffix = '\n[该轮历史回答超出上下文窗口上限，调用 session_search 查看完整原文]'
+      const reserved =
+        (checkpointOffset ? pairTokens(messages[0]!, messages[1]!) : 0) +
+        12 +
+        estimateTextTokens(lastUser.content) +
+        (lastUser.files?.length ?? 0) * 32 +
+        estimateTextTokens(suffix)
+      const remainingTokens = Math.max(64, maxActiveTokens - reserved)
+      if (estimateTextTokens(lastAssistant.content) > remainingTokens) {
+        let lo = 0
+        let hi = lastAssistant.content.length
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2)
+          if (estimateTextTokens(lastAssistant.content.slice(0, mid)) <= remainingTokens) lo = mid
+          else hi = mid - 1
+        }
+        lastAssistant.content = lastAssistant.content.slice(0, lo) + suffix
+      }
+    }
+  }
+  return messages
 }

@@ -17,11 +17,7 @@ import { openAccount } from '../../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../../apps/server/src/modules/delegation/index.js'
 import { openChat } from '../../apps/server/src/modules/chat/index.js'
 import { openScheduler } from '../../apps/server/src/modules/scheduler/index.js'
-import { openResources } from '../../apps/server/src/modules/resources/index.js'
-import { openResearch } from '../../apps/server/src/modules/research/index.js'
-import { openMaterials } from '../../apps/server/src/modules/materials/index.js'
 import { openMemory } from '../../apps/server/src/modules/memory/index.js'
-import { openHistory } from '../../apps/server/src/modules/history/index.js'
 
 const runs = Number(process.argv[2] ?? 2)
 const label = process.argv[3] ?? 'run'
@@ -38,16 +34,11 @@ type Scenario = 'stale' | 'keyword' | 'vague'
 type Step = { question: string; tools: string[]; answer: string }
 type Outcome = { scenario: Scenario; steps: Step[]; delegationChanged: boolean; isolated: boolean }
 
-/** 按 6 小时规则给合成历史编话题号，与服务端自动分话题一致。 */
 function seed(db: Database.Database) {
-  let topic = 1
-  let last: number | null = null
   return (question: string, answer: string, created: number, kind = 'chat') => {
-    if (last !== null && created - last >= 6 * H) topic++
-    last = created
     const id = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',?,?,?)").run(id, question, answer, topic, kind, created)
-    db.prepare('UPDATE current_topic SET topic=?').run(topic)
+    db.prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,?,?)")
+      .run(id, question, answer, kind, created)
     return id
   }
 }
@@ -59,13 +50,9 @@ async function once(scenario: Scenario): Promise<Outcome> {
   try {
     const account = openAccount(home, db)
     const delegations = openDelegations(db)
-    const research = openResearch(db, openResources(db, home, account.model.info), account.model, delegations)
-    const materials = openMaterials(db, home)
-    const memory = openMemory(db, materials.isAvailable)
-    const history = openHistory(db, { delegations, materials, research, memory })
+    const memory = openMemory(db)
     const scheduler = openScheduler(db)
-    const chat = openChat(db, account.model, delegations, memory, history, () => ({ name: 'Aide', avatar: '🌿', nickname: '' }), {
-      control: (id, action) => research.control(id, action),
+    const chat = openChat(db, account.model, delegations, memory, () => ({ name: 'Aide', avatar: '🌿', nickname: '' }), {
       configureSchedule: (id, plan) => scheduler.configure(id, plan),
     })
     const turn = seed(db)
@@ -93,7 +80,7 @@ async function once(scenario: Scenario): Promise<Outcome> {
       )
       questions = ['1+2', '1+4']
     } else {
-      // 前一天的晚上（北京时间），且距现在至少 8 小时：凌晨跑评测时也落在前一个话题里
+      // 清单留在主对话中，后续提问单独新建话题。
       const today = Date.parse(new Date(now).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }) + 'T00:00:00+08:00')
       const evening = Math.min(today - 3 * H, now - 8 * H - 12 * 60_000)
       turn('下周六搬家，帮我列个打包清单，分客厅、厨房、卧室', PACKING, evening)
@@ -102,10 +89,11 @@ async function once(scenario: Scenario): Promise<Outcome> {
     }
     const revision = () => (task ? db.prepare('SELECT revision FROM delegations WHERE id=?').pluck().get(task) : null)
     const before = revision()
+    const topic = scenario === 'stale' ? 1 : chat.createTopic().id
     const steps: Step[] = []
     for (const question of questions) {
       const id = randomUUID()
-      chat.ask({ id, question })
+      chat.ask({ id, question, topic })
       for (let i = 0; i < 2400 && chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 100))
       const result = chat.get(id)!
       steps.push({ question, tools: result.activity.map((a) => a.tool), answer: result.answer })

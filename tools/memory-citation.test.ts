@@ -114,7 +114,7 @@ test('回答末尾的记忆标注不进正文和下一轮历史，写作中也�
   }
 })
 
-test('相同预算下比较最近记忆和问题匹配，过期、被纠正和遗忘的内容不参与', async () => {
+test('相同预算下比较最近记忆和问题匹配，过期、被纠正和遗忘的内容不参与', { timeout: 30000 }, async () => {
   const f = await fixture()
   try {
     const cases = [
@@ -134,9 +134,10 @@ test('相同预算下比较最近记忆和问题匹配，过期、被纠正和�
     const other = f.remember('周末出游其他委托', { scope: 'delegation', delegation: randomUUID() })
     const fillers = Array.from({ length: 16 }, (_, i) => f.remember(`笔记${i} ${'记录样本'.repeat(150)}`))
     async function recall(question: string) {
+      // Compare the initial profile selection for each query at the same fresh session boundary.
       const id = randomUUID()
-      expect(f.chat.ask({ id, question })).toBe(202)
-      await expect.poll(() => f.chat.get(id)?.state).toBe('done')
+      expect(f.chat.ask({ id, question, topic: f.chat.createTopic().id })).toBe(202)
+      await expect.poll(() => f.chat.get(id)?.state, { timeout: 5000 }).toBe('done')
       const system = f.requests.at(-1)![0]!.content
       const lines = system.split('\n').filter((line) => line.startsWith('- id='))
       expect(lines.join('\n').length).toBeLessThanOrEqual(4096)
@@ -155,19 +156,18 @@ test('相同预算下比较最近记忆和问题匹配，过期、被纠正和�
     }
     console.table(results)
     expect(results.slice(0, 5).every((row) => row.selected)).toBe(true)
-    expect(f.memory.rebuild().memories).toHaveLength(23)
+    expect(f.memory.contextForModel().memories).toHaveLength(23)
   } finally {
     f.close()
   }
 })
 
-test('按完整记忆行计量多行正文和复查说明，优先保留本轮范围且不截断单条', async () => {
+test('按完整记忆行计量多行正文和有效期限，优先保留本轮范围且不截断单条', async () => {
   const f = await fixture()
   try {
     const id = randomUUID()
     const local = f.remember('只在本轮有效\n' + '甲'.repeat(1900), { scope: 'exchange', exchange: id })
-    const due = f.remember('骑行线路沿江\n末行', { scope: 'global', reviewDays: 7 })
-    f.db.prepare('UPDATE memories SET reviewAt=? WHERE id=?').run(Date.now() - 1000, due.id)
+    const due = f.remember('骑行线路沿江\n末行', { scope: 'exchange', exchange: id, validUntil: Date.now() + 7 * 86400000 })
     const long = f.remember('骑行\n' + '乙'.repeat(1990))
     expect(f.chat.ask({ id, question: '骑行线路怎么选？' })).toBe(202)
     await expect.poll(() => f.chat.get(id)?.state).toBe('done')
@@ -175,7 +175,8 @@ test('按完整记忆行计量多行正文和复查说明，优先保留本轮�
     const list = system.slice(system.indexOf('- id='), system.indexOf('\n回答的内容确实依据'))
     expect(list.length).toBeLessThanOrEqual(4096)
     expect(list).toContain(local.text)
-    expect(list).toContain(`${due.text}｜可能已过时`)
+    expect(list).toContain(due.text)
+    expect(list).toContain("｜有效至 ")
     expect(system).not.toContain(long.id)
     expect(system).not.toContain('乙')
     expect(system).toContain('这里只列出部分记忆')

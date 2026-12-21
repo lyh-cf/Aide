@@ -1,20 +1,20 @@
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  MAX_ATTACHMENT_BYTES,
-  type ArtifactRef,
-  type ChannelRuntimeState,
+MAX_ATTACHMENT_BYTES,
+type ArtifactRef,
+type ChannelRuntimeState,
 } from '@aide/contracts'
 import type { ArtifactService } from '../artifacts/index.js'
 import {
-  ChannelAuthError,
-  ChannelUpstreamError,
-  chunkOutboundText,
-  readArtifactPayloadBytes,
-  streamResponseToTempFile,
-  type ChannelInboxPayload,
-  type InboundMediaDescriptor,
-  type StreamedDownloadFile,
+ChannelAuthError,
+ChannelUpstreamError,
+chunkOutboundText,
+readArtifactPayloadBytes,
+streamResponseToTempFile,
+type ChannelInboxPayload,
+type InboundMediaDescriptor,
+type StreamedDownloadFile,
 } from './shared.js'
 
 type TelegramApiEnvelope<T> = {

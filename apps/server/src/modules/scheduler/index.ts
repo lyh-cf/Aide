@@ -1,5 +1,4 @@
 import type Database from 'better-sqlite3'
-import { randomUUID } from 'node:crypto'
 import { SchedulePlan, ScheduleState } from '@aide/contracts'
 
 type Plan = typeof SchedulePlan._output
@@ -164,31 +163,42 @@ export function openScheduler(
   function configure(delegation: string, input: Plan, at = clock()) {
     const parsed = SchedulePlan.safeParse(input)
     if (!parsed.success) return false
-    const plan = parsed.data
+    const plan = parsed.data.kind === 'once' ? { ...parsed.data, immediate: false } : parsed.data
     const state = db
       .prepare('SELECT state FROM delegations WHERE id=?')
       .pluck()
       .get(delegation) as string | undefined
-    if (!state || state === 'Draft') return false
+    if (!state || state === 'Cancelled') return false
     try {
       nextRunFor(plan, at, false)
     } catch {
       return false
     }
+    const hasPriorOrLiveRun = Boolean(
+      db.prepare('SELECT 1 FROM task_runs WHERE delegation=? LIMIT 1').pluck().get(delegation),
+    )
+    const computedNext = nextRunFor(plan, at, false)
+    if (plan.kind === 'at' && computedNext === null) return false
+    if (state === 'Completed' && plan.kind === 'once') return false
     const nextRun =
-      plan.kind === 'after_completion' ? null : nextRunFor(plan, at, false)
-    const status =
-      state === 'Cancelled'
-        ? 'cancelled'
-        : state === 'Paused'
-          ? 'paused'
-          : 'active'
-    db.prepare(
-      `INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed)
-       VALUES(?,COALESCE((SELECT revision FROM delegations WHERE id=?),0),?,?,?,NULL,0)
-       ON CONFLICT(delegation) DO UPDATE SET
-         status=excluded.status,plan=excluded.plan,nextRun=excluded.nextRun,missed=0`,
-    ).run(delegation, delegation, status, JSON.stringify(plan), nextRun)
+      plan.kind === 'after_completion'
+        ? !hasPriorOrLiveRun || state === 'Completed'
+          ? at
+          : null
+        : computedNext
+    const status = state === 'Paused' ? 'paused' : 'active'
+    db.transaction(() => {
+      if (state === 'Completed') {
+        db.prepare("UPDATE delegations SET state='Active' WHERE id=? AND state='Completed'").run(delegation)
+      }
+      db.prepare(
+        `INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed,schedule_version)
+         VALUES(?,COALESCE((SELECT revision FROM delegations WHERE id=?),0),?,?,?,NULL,0,1)
+         ON CONFLICT(delegation) DO UPDATE SET
+           status=excluded.status,plan=excluded.plan,nextRun=excluded.nextRun,missed=0,
+           schedule_version=schedules.schedule_version+1`,
+      ).run(delegation, delegation, status, JSON.stringify(plan), nextRun)
+    }).immediate()
     return true
   }
 
@@ -204,10 +214,10 @@ export function openScheduler(
       if (plan.kind !== 'after_completion' || !plan.everyMs) continue
       const latest = db
         .prepare(
-          "SELECT state,finished FROM runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1",
+          "SELECT state,finished FROM task_runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1",
         )
         .get(row.delegation) as { state: string; finished: number | null } | undefined
-      if (latest?.state === 'succeeded' && latest.finished) {
+      if ((latest?.state === 'succeeded' || latest?.state === 'failed') && latest.finished) {
         db.prepare(
           "UPDATE schedules SET nextRun=? WHERE delegation=? AND status='active' AND nextRun IS NULL",
         ).run(latest.finished + plan.everyMs, row.delegation)
@@ -216,7 +226,7 @@ export function openScheduler(
     for (const row of db
       .prepare(
         `SELECT s.delegation,s.plan FROM schedules s JOIN delegations d ON d.id=s.delegation
-         WHERE s.status IN ('active','awaiting_access') AND s.plan IS NOT NULL`,
+         WHERE s.status='active' AND s.plan IS NOT NULL`,
       )
       .all() as { delegation: string; plan: string }[]) {
       const plan = SchedulePlan.parse(JSON.parse(row.plan))
@@ -225,7 +235,7 @@ export function openScheduler(
         plan.expiresAt <= at &&
         db
           .prepare(
-            "UPDATE schedules SET status='expired',nextRun=NULL WHERE delegation=? AND status IN ('active','awaiting_access')",
+            "UPDATE schedules SET status='expired',nextRun=NULL WHERE delegation=? AND status='active'",
           )
           .run(row.delegation).changes
       ) {
@@ -246,10 +256,7 @@ export function openScheduler(
          FROM schedules s JOIN delegations d ON d.id=s.delegation
          WHERE s.status='active' AND d.state='Active' AND s.plan IS NOT NULL
            AND s.nextRun IS NOT NULL AND s.nextRun<=?
-           AND NOT EXISTS (
-             SELECT 1 FROM runs r WHERE r.delegation=s.delegation
-               AND r.control IN ('pause','cancel')
-           )`,
+`,
       )
       .all(at) as {
       delegation: string
@@ -258,11 +265,11 @@ export function openScheduler(
       missed: number
       revision: number
     }[]
-    const triggered: { delegation: string; kind: string; run?: string }[] = []
+    const triggered: { delegation: string; kind: Purpose }[] = []
     for (const row of due) {
       const plan = SchedulePlan.parse(JSON.parse(row.plan))
       const handler = handlers.get(plan.purpose)
-      if (plan.purpose !== 'research' && !handler) continue
+      if (!handler) continue
       const next = advance(plan, row.nextRun, at)
       const claimed = db.transaction(() => {
         const current = scheduleRow(row.delegation)
@@ -272,40 +279,14 @@ export function openScheduler(
           current.nextRun !== row.nextRun
         )
           return null
-        const stopping = db
-          .prepare(
-            "SELECT 1 FROM runs WHERE delegation=? AND control IN ('pause','cancel') LIMIT 1",
-          )
-          .get(row.delegation)
-        if (stopping) return null
-        if (plan.purpose === 'research') {
-          const live = db
-            .prepare(
-              "SELECT 1 FROM runs WHERE delegation=? AND state NOT IN ('succeeded','cancelled','failed') LIMIT 1",
-            )
-            .get(row.delegation)
-          if (live) return null
-          const run = randomUUID()
-          db.prepare(
-            "INSERT INTO runs(id,delegation,revision,state,reserved,created) VALUES(?,?,?,'queued',0,?)",
-          ).run(run, row.delegation, row.revision, at)
-          db.prepare(
-            'UPDATE schedules SET nextRun=?,lastRun=?,missed=missed+? WHERE delegation=? AND nextRun=?',
-          ).run(next.nextRun, at, next.missed, row.delegation, row.nextRun)
-          return { kind: 'research', run }
-        }
         db.prepare(
           'UPDATE schedules SET nextRun=?,lastRun=?,missed=missed+? WHERE delegation=? AND nextRun=?',
         ).run(next.nextRun, at, next.missed, row.delegation, row.nextRun)
         return { kind: plan.purpose }
       }).immediate()
       if (!claimed) continue
-      if (claimed.kind === 'research') {
-        triggered.push({ delegation: row.delegation, kind: claimed.kind, run: claimed.run })
-        continue
-      }
       try {
-        const handled = await handler!(row.delegation, at)
+        const handled = await handler(row.delegation, at)
         if (handled) triggered.push({ delegation: row.delegation, kind: claimed.kind })
       } catch {
         // The purpose handler owns failure coverage and backoff. The slot is

@@ -10,7 +10,8 @@ import { openDatabase } from '../../apps/server/dist/database.js'
 import { openAccount } from '../../apps/server/dist/modules/account/index.js'
 import { openChat } from '../../apps/server/dist/modules/chat/index.js'
 import { openDelegations } from '../../apps/server/dist/modules/delegation/index.js'
-import { openMemory } from '../../apps/server/dist/modules/memory/index.js'
+import { openAttachments } from '../../apps/server/dist/modules/attachments/index.js'
+import { openMemory, shutdownLocalEmbedder } from '../../apps/server/dist/modules/memory/index.js'
 
 const samples = {
   english: 'Compare the two scheduled trains and keep the source. ',
@@ -19,7 +20,6 @@ const samples = {
   emoji: '🌊🪶🚲🌳 🏔️ ',
   dense: '甲乙丙丁 戊己庚辛 壬癸 ',
 }
-const id = '12345678-1234-4234-8234-123456789abc'
 const prompt = '核对合成记录，不要发送。'
 const preference = '长期偏好只给草稿'
 const fill = (pattern, size) => pattern.repeat(Math.ceil(size / pattern.length)).slice(0, size).replace(/[\uD800-\uDBFF]$/, ' ')
@@ -28,6 +28,10 @@ async function capture(mode, pattern, background) {
   const home = mkdtempSync(join(tmpdir(), 'aide-model-budget-'))
   const db = openDatabase(home)
   const turns = []
+  const attachments = openAttachments(db, home)
+  const text = Array.from({ length: 7 }, (_, n) => `证据${n} ` + fill(pattern, 7996)).join('')
+  const file = await attachments.createNote({ title: '合成资料', content: text })
+  assert.equal(typeof file, 'object')
   const provider = createServer(async (req, res) => {
     req.setEncoding('utf8')
     let raw = ''
@@ -37,7 +41,7 @@ async function capture(mode, pattern, background) {
     turns.push({ mode, background, step, raw })
     const call = step < 7
     const delta = call ? { role: 'assistant', tool_calls: [{ index: 0, id: `c${step}`, type: 'function',
-      function: { name: 'read_material', arguments: JSON.stringify({ id, offset: step * 8000 }) } }] }
+      function: { name: 'file_read', arguments: JSON.stringify({ attachment_id: file.id, offset: step * 8000, limit: 8000 }) } }] }
       : { role: 'assistant', content: '合成回放完成' }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: call ? 'tool_calls' : 'stop' }] }) + '\n\ndata: [DONE]\n\n')
@@ -51,10 +55,7 @@ async function capture(mode, pattern, background) {
     const delegations = openDelegations(db)
     const memory = openMemory(db)
     assert.equal(memory.consider({ text: preference, quote: preference, source: 'user', scope: 'global' }).status, 'stored')
-    const text = Array.from({ length: 7 }, (_, n) => `证据${n} ` + fill(pattern, 7996)).join('')
-    const chat = openChat(db, account.model, delegations, memory, undefined, undefined, {
-      materials: { list: () => [], read: (key) => key === id ? { name: '合成资料', version: 1, text } : null },
-    })
+    const chat = openChat(db, account.model, delegations, memory, undefined, { attachments })
     const add = db.prepare("INSERT INTO turns(id,question,answer,state,created) VALUES(?,?,?,'done',?)")
     const now = Date.now()
     const target = randomUUID()
@@ -79,7 +80,7 @@ async function capture(mode, pattern, background) {
       const { messages, tools, max_completion_tokens, max_tokens } = JSON.parse(row.raw)
       assert.equal(max_completion_tokens ?? max_tokens, 16384)
       assert.ok(messages[0].content.includes(preference))
-      assert.ok(tools.some((t) => t.function.name === 'read_material'))
+      assert.ok(tools.some((t) => t.function.name === 'file_read'))
       const current = messages.findIndex((m) => m.role === 'user' && m.content.includes(prompt))
       assert.equal(current, background ? 1 : 41)
       if (!background) for (let n = 0; n < 20; n++) {
@@ -100,8 +101,12 @@ async function capture(mode, pattern, background) {
   }
 }
 
-for (const [mode, text] of Object.entries(samples)) {
-  await capture(mode, text, false)
-  await capture(mode, text, true)
+try {
+  for (const [mode, text] of Object.entries(samples)) {
+    await capture(mode, text, false)
+    await capture(mode, text, true)
+  }
+  await capture('longQuestions', samples.dense, false)
+} finally {
+  shutdownLocalEmbedder()
 }
-await capture('longQuestions', samples.dense, false)

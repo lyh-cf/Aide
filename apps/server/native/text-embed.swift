@@ -13,6 +13,9 @@ struct EncodedItem: Encodable {
     let weights: [Float]
     let langs: [UInt8]
     let vecs: String
+    let latin: String
+    let isPlace: Bool
+    let isPerson: Bool
 }
 
 struct ResponsePayload: Encodable {
@@ -80,6 +83,88 @@ func computeMean(_ model: NLEmbedding?, _ words: [String], _ dimension: Int) -> 
 
 let meanZh = computeMean(zhWord, zhAnchors, dim)
 let meanEn = computeMean(enWord, enAnchors, dim)
+
+let cityPrototypeWords: [String] = [
+    "北京", "上海", "深圳", "广州", "杭州", "成都", "武汉", "南京", "西安", "厦门", "青岛", "伦敦", "东京", "新加坡", "纽约"
+]
+
+func normalizeUnit(_ raw: [Double]) -> [Double]? {
+    var normSq = 0.0
+    for x in raw { normSq += x * x }
+    guard normSq > 1e-12 else { return nil }
+    let inv = 1.0 / normSq.squareRoot()
+    return raw.map { $0 * inv }
+}
+
+let cityPrototypeVecs: [[Double]] = cityPrototypeWords.compactMap { w in
+    guard let v = zhWord?.vector(for: w) else { return nil }
+    return normalizeUnit(v)
+}
+var cachedPlaceTagger: NLTagger? = nil
+var cachedPersonTagger: NLTagger? = nil
+
+func getPlaceTagger() -> NLTagger {
+    if let existing = cachedPlaceTagger { return existing }
+    let created = NLTagger(tagSchemes: [.nameType])
+    cachedPlaceTagger = created
+    return created
+}
+
+func getPersonTagger() -> NLTagger {
+    if let existing = cachedPersonTagger { return existing }
+    let created = NLTagger(tagSchemes: [.nameTypeOrLexicalClass])
+    cachedPersonTagger = created
+    return created
+}
+
+func detectLatinPersonalName(_ rawText: String) -> Bool {
+    let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 2 && trimmed.count <= 40 && !containsCjk(trimmed) else { return false }
+    guard let first = trimmed.unicodeScalars.first, CharacterSet.uppercaseLetters.contains(first) else { return false }
+    if trimmed.contains("\n") || trimmed.contains(".") || trimmed.contains(",") { return false }
+    let prefix = "My name is "
+    let probe = prefix + trimmed
+    let tagger = getPersonTagger()
+    tagger.string = probe
+    tagger.setLanguage(.english, range: probe.startIndex..<probe.endIndex)
+    let targetStart = probe.index(probe.startIndex, offsetBy: prefix.count)
+    var wordCount = 0
+    var allPerson = true
+    tagger.enumerateTags(in: targetStart..<probe.endIndex, unit: .word, scheme: .nameTypeOrLexicalClass, options: [.omitWhitespace, .omitPunctuation]) { tag, _ in
+        wordCount += 1
+        if tag != .personalName { allPerson = false }
+        return true
+    }
+    return wordCount > 0 && wordCount <= 4 && allPerson
+}
+
+func detectGeographicCity(_ rawText: String) -> Bool {
+    let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 2 && trimmed.count <= 6 && !trimmed.contains(" ") && containsCjk(trimmed) else { return false }
+    if trimmed.hasSuffix("市") && trimmed.count >= 3 { return true }
+    let clean = (trimmed.hasSuffix("市") && trimmed.count > 2) ? String(trimmed.dropLast()) : trimmed
+    if let v = zhWord?.vector(for: clean), let u = normalizeUnit(v) {
+        var maxCos = -1.0
+        for proto in cityPrototypeVecs {
+            var dot = 0.0
+            for i in 0..<min(u.count, proto.count) { dot += u[i] * proto[i] }
+            if dot > maxCos { maxCos = dot }
+        }
+        if maxCos >= 0.40 { return true }
+    }
+    let probe = "我住在" + clean
+    let tagger = getPlaceTagger()
+    tagger.string = probe
+    var matchedPlace = false
+    let prefix2 = String(clean.prefix(2))
+    tagger.enumerateTags(in: probe.startIndex..<probe.endIndex, unit: .word, scheme: .nameType, options: [.omitWhitespace, .omitPunctuation]) { tag, range in
+        if tag == .placeName && probe[range].contains(prefix2) {
+            matchedPlace = true
+        }
+        return true
+    }
+    return matchedPlace
+}
 
 func normalizeCentered(_ raw: [Double], mean: [Double]) -> [Float]? {
     guard raw.count == mean.count else { return nil }
@@ -234,12 +319,18 @@ func encodeOne(_ text: String) -> EncodedItem {
         langs.append(item.lang)
         flatVecs.append(contentsOf: item.vec)
     }
+    let latin = (text.applyingTransform(.toLatin, reverse: false)?
+        .applyingTransform(.stripCombiningMarks, reverse: false) ?? text)
+        .lowercased()
     return EncodedItem(
         dense: floatsToBase64(dense),
         tokens: tokens,
         weights: weights,
         langs: langs,
-        vecs: floatsToBase64(flatVecs)
+        vecs: floatsToBase64(flatVecs),
+        latin: latin,
+        isPlace: detectGeographicCity(text),
+        isPerson: detectLatinPersonalName(text)
     )
 }
 

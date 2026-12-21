@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -12,7 +12,7 @@ import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { createBackup, restoreBackup, verifyHome } from '../apps/server/src/modules/backup/index.js'
 import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
-import { openSandbox, type DockerRunner } from '../apps/server/src/modules/sandbox/index.js'
+import { openSandbox } from '../apps/server/src/modules/sandbox/index.js'
 
 const TINY_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
@@ -158,7 +158,7 @@ test('对话中 create_artifact 与跨轮 update_artifact 生成 v1 -> v2，并�
     const account = openAccount(home, db)
     const attachments = openAttachments(db, home)
     const artifacts = openArtifacts(db, home, { model: account.model, attachments })
-    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, undefined, {
+    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, {
       home,
       attachments,
       artifacts,
@@ -253,7 +253,7 @@ test('后台委托 runDelegation 支持 create_artifact 与跨周期 update_arti
     const attachments = openAttachments(db, home)
     const artifacts = openArtifacts(db, home, { model: account.model, attachments })
     const delegations = openDelegations(db)
-    const chat = openChat(db, account.model, delegations, undefined, undefined, undefined, {
+    const chat = openChat(db, account.model, delegations, undefined, undefined, {
       home,
       attachments,
       artifacts,
@@ -303,96 +303,47 @@ test('后台委托 runDelegation 支持 create_artifact 与跨周期 update_arti
   }
 })
 
-test('sandbox_exec /outputs 输出文件自动注册为版本化 Artifact 并挂载到当前轮次', async () => {
+test('sandbox_exec /outputs 输出文件自动注册为版本化 Artifact 并挂载到当前轮次', { timeout: 45000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-artifacts-sandbox-'))
   const stagingRoot = mkdtempSync(join(tmpdir(), 'aide-artifacts-staging-'))
   const db = openDatabase(home)
-  let currentOutputsDir = ''
-  let execCalls = 0
-
-  const fakeDocker: DockerRunner = async (args) => {
-    if (args[0] === 'info') {
-      return {
-        code: 0,
-        stdout: JSON.stringify({ ServerVersion: '27.1.0', OperatingSystem: 'OrbStack' }),
-        stderr: '',
-        timedOut: false,
-      }
-    }
-    if (args[0] === 'image' && args[1] === 'inspect') {
-      return { code: 0, stdout: 'sha256:fake', stderr: '', timedOut: false }
-    }
-    if (args[0] === 'create') {
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === '--mount' && args[i + 1]?.includes('dst=/outputs')) {
-          const m = /src=([^,]+)/.exec(args[i + 1]!)
-          if (m) currentOutputsDir = m[1]!
-        }
-      }
-      return { code: 0, stdout: 'aabbccddeeff001122334455', stderr: '', timedOut: false }
-    }
-    if (args[0] === 'inspect') {
-      if (args.includes('{{.State.Running}}')) {
-        return { code: 0, stdout: 'true', stderr: '', timedOut: false }
-      }
-      const inputsDir = currentOutputsDir.replace(/\/outputs$/, '/inputs')
-      return {
-        code: 0,
-        stdout: JSON.stringify({
-          NetworkMode: 'none',
-          Privileged: false,
-          ReadonlyRootfs: true,
-          CapDrop: ['ALL'],
-          SecurityOpt: ['no-new-privileges'],
-          Binds: [],
-          Mounts: [
-            { Type: 'bind', Source: inputsDir, Target: '/inputs', ReadOnly: true },
-            { Type: 'bind', Source: currentOutputsDir, Target: '/outputs', ReadOnly: false },
-          ],
-        }),
-        stderr: '',
-        timedOut: false,
-      }
-    }
-    if (args[0] === 'start' || args[0] === 'container') {
-      return { code: 0, stdout: '', stderr: '', timedOut: false }
-    }
-    if (args[0] === 'exec') {
-      execCalls++
-      if (execCalls === 1) {
-        writeFileSync(join(currentOutputsDir, 'trend.png'), TINY_PNG)
-        writeFileSync(join(currentOutputsDir, 'metrics.csv'), '月份,销量\n1月,120\n2月,185\n')
-      } else {
-        writeFileSync(join(currentOutputsDir, 'metrics.csv'), '月份,销量\n1月,120\n2月,185\n3月,240\n')
-      }
-      return { code: 0, stdout: 'done\n', stderr: '', timedOut: false }
-    }
-    return { code: 0, stdout: '', stderr: '', timedOut: false }
-  }
+  const attachments = openAttachments(db, home)
+  const sandbox = openSandbox(db, home, attachments, { stagingRoot })
+  await attachments.createNote({ title: 'input', content: 'library-source' })
+  const chart =
+    "assert open('/inputs/input.md').read() == 'library-source'\nimport base64\nopen('/outputs/trend.png','wb').write(base64.b64decode('" +
+    TINY_PNG.toString('base64') +
+    "'))"
+  const table = "open('/outputs/metrics.csv','w').write('月份,销量\\n1月,120\\n2月,185\\n')"
 
   const model = await startMockModel(({ messages }) => {
     const toolMsgs = messages.filter((m) => m.role === 'tool').map((m) => String(m.content))
     if (toolMsgs.length === 0) {
-      return { tool: { name: 'sandbox_exec', args: { language: 'python', code: 'print(1)' } } }
+      return { tool: { name: 'sandbox_exec', args: { language: 'python', code: chart + '\n' + table } } }
     }
     if (toolMsgs.length === 1) {
-      expect(toolMsgs[0]).toContain('artifact_id=')
-      return { tool: { name: 'sandbox_exec', args: { language: 'python', code: 'print(2)' } } }
+      if (!toolMsgs[0]?.includes('artifact_id=')) return { answer: toolMsgs[0] }
+      return {
+        tool: {
+          name: 'sandbox_exec',
+          args: { language: 'python', code: "open('/outputs/metrics.csv','a').write('3月,240\\n')" },
+        },
+      }
+    }
+    if (toolMsgs.length === 2) {
+      const attachment_id = /metrics\.csv[^\n]+attachment_id=([\w-]+)/.exec(toolMsgs[1]!)?.[1]
+      return { tool: { name: 'file_read', args: { attachment_id } } }
     }
     return { answer: '沙盒图表与数据表已生成并更新。' }
   })
 
   try {
-    writeFileSync(
-      join(home, 'model.secret'),
-      JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }),
-      { mode: 0o600 },
-    )
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }), {
+      mode: 0o600,
+    })
     const account = openAccount(home, db)
-    const attachments = openAttachments(db, home)
-    const sandbox = openSandbox(db, home, attachments, { runner: fakeDocker, stagingRoot })
     const artifacts = openArtifacts(db, home, { model: account.model, attachments })
-    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, undefined, {
+    const chat = openChat(db, account.model, openDelegations(db), undefined, undefined, {
       home,
       attachments,
       sandbox,
@@ -403,7 +354,8 @@ test('sandbox_exec /outputs 输出文件自动注册为版本化 Artifact 并挂
     expect(chat.ask({ id: turnId, question: '用沙盒统计销量并画趋势图' })).toBe(202)
     const done = await waitForTurnDone(chat, turnId)
     expect(done.state).toBe('done')
-    expect(done.artifacts).toHaveLength(2)
+    expect(done.artifacts, done.answer).toHaveLength(2)
+    expect(String(model.requests.at(-1)?.messages.at(-1)?.content)).toContain('3月,240')
 
     const chartRef = done.artifacts.find((a) => a.title === 'trend.png')!
     const csvRef = done.artifacts.find((a) => a.title === 'metrics.csv')!
@@ -414,9 +366,8 @@ test('sandbox_exec /outputs 输出文件自动注册为版本化 Artifact 并挂
     expect(csvArtifact.versions).toHaveLength(2)
     expect(csvArtifact.versions[0]!.content).not.toContain('3月,240')
     expect(csvArtifact.versions[1]!.content).toContain('3月,240')
-
-    await sandbox.shutdown()
   } finally {
+    await sandbox.shutdown()
     await model.close()
     db.close()
     rmSync(stagingRoot, { recursive: true, force: true })
@@ -445,11 +396,9 @@ test('无需选区即可自由多轮追问与修订生成 v2（保留 v1），�
   })
 
   try {
-    writeFileSync(
-      join(home, 'model.secret'),
-      JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }),
-      { mode: 0o600 },
-    )
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'sample', key: 'sk-test' }), {
+      mode: 0o600,
+    })
     const account = openAccount(home, db)
     const attachments = openAttachments(db, home)
     const artifacts = openArtifacts(db, home, { model: account.model, attachments })
@@ -507,7 +456,7 @@ test('无需选区即可自由多轮追问与修订生成 v2（保留 v1），�
     expect(existsSync(join(backupDir, 'model.secret'))).toBe(false)
 
     const verifySummary = restoreBackup(backupDir, restoredHome)
-    expect(verifySummary.databaseVersion).toBe(51)
+    expect(verifySummary.missingArtifacts).toEqual([])
     expect(verifySummary.missingArtifacts).toEqual([])
     expect(verifySummary.missingAttachments).toEqual([])
 
@@ -535,5 +484,188 @@ test('无需选区即可自由多轮追问与修订生成 v2（保留 v1），�
     rmSync(home, { recursive: true, force: true })
     rmSync(backupDir, { recursive: true, force: true })
     rmSync(join(restoredHome, '..'), { recursive: true, force: true })
+  }
+})
+
+test('仅存于资料库的图片支持在独立话题用 view_media 和 file_read 查看，跨话题私有附件被拒绝', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-library-vision-'))
+  const db = openDatabase(home)
+  const attachments = openAttachments(db, home)
+  const source = join(home, 'sample.png')
+  writeFileSync(source, TINY_PNG)
+  const image = (await attachments.saveFromPath(source, 'sample.png'))!
+  attachments.updateLibraryMeta(image.id, { inLibrary: true })
+  const hidden = (await attachments.saveFromPath(source, 'hidden.png'))!
+  db.prepare("INSERT INTO turns(id,question,state,topic,image) VALUES(?,?,'done',1,?)").run(
+    randomUUID(),
+    'private',
+    JSON.stringify({ id: hidden.id, mode: 'vision' }),
+  )
+  let target = image.id
+  let tool = 'view_media'
+  const model = await startMockModel(({ messages, raw }) => {
+    if (!messages.some((m) => m.role === 'tool')) return { tool: { name: tool, args: { attachment_id: target } } }
+    return { answer: raw.includes('image_url') ? '看到了' : '无画面' }
+  })
+  try {
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'vision', key: 'local' }), {
+      mode: 0o600,
+    })
+    const chat = openChat({ db, account: openAccount(home, db), delegations: openDelegations(db), attachments })
+    const topic = chat.createTopic().id
+    for (tool of ['view_media', 'file_read']) {
+      expect((await chat.ask({ topic, question: '看图库' })).answer).toBe('看到了')
+    }
+    target = hidden.id
+    expect((await chat.ask({ topic, question: '检查未授权图片' })).answer).toBe('无画面')
+    expect(model.requests.at(-1)!.raw).toContain('未找到该文件')
+  } finally {
+    await model.close()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test(
+  '真实沙盒回到主话题与支线时保留问题格式；支线委托读取话题输入、资料库与刚生成的文件后仅在主话题交付',
+  { timeout: 60000 },
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), 'aide-wake-'))
+    const stagingRoot = mkdtempSync(join(tmpdir(), 'aide-wake-staging-'))
+    const db = openDatabase(home)
+    const attachments = openAttachments(db, home)
+    const artifacts = openArtifacts(db, home, { attachments })
+    const sandbox = openSandbox(db, home, attachments, { stagingRoot })
+    const delegations = openDelegations(db)
+    const wakeHistory: string[] = []
+    const model = await startMockModel(({ messages }) => {
+      const last = messages.map((m) => m.role).lastIndexOf('user')
+      const question = String(messages[last]?.content)
+      const results = messages
+        .slice(last)
+        .filter((m) => m.role === 'tool')
+        .map((m) => String(m.content))
+      if (question.includes('之前转为后台继续运行')) {
+        const history = JSON.stringify(messages.slice(1, last))
+        wakeHistory.push(history)
+        return { answer: history.includes('格式甲') ? '甲 42' : history.includes('格式乙') ? '乙 42' : '丢失问题' }
+      }
+      if (question.includes('现在执行委托')) {
+        if (!results.length)
+          return {
+            tool: {
+              name: 'sandbox_exec',
+              args: {
+                language: 'python',
+                code: "a=open('/inputs/topic.txt').read()\nb=open('/inputs/library.md').read()\nopen('/outputs/out.csv','w').write(a+'-'+b)",
+              },
+            },
+          }
+        if (results.length === 1)
+          return { tool: { name: 'file_read', args: { attachment_id: /attachment_id=([\w-]+)/.exec(results[0]!)?.[1] } } }
+        return { answer: results[1] }
+      }
+      if (!results.length)
+        return { tool: { name: 'sandbox_exec', args: { language: 'python', code: 'print(42)', background: true } } }
+      return { answer: '已转到后台' }
+    })
+    try {
+      writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'sample', key: 'local' }), {
+        mode: 0o600,
+      })
+      const chat = openChat({ db, account: openAccount(home, db), attachments, artifacts, sandbox, delegations })
+      await attachments.createNote({ title: 'library', content: 'LIB' })
+      const path = join(home, 'topic.txt')
+      writeFileSync(path, 'TOPIC')
+      const file = (await attachments.saveFromPath(path, 'topic.txt'))!
+      const side = chat.createTopic().id
+      let origin = ''
+      for (const [topic, format] of [
+        [1, '甲'],
+        [side, '乙'],
+      ] as const) {
+        const files = topic === side ? [{ id: file.id, name: file.name, size: file.bytes, mime: file.type }] : []
+        const launch = await chat.ask({ topic, files, question: '运行脚本，按格式' + format + '回复' })
+        origin = launch.id
+        expect(launch.answer).toBe('已转到后台')
+        await expect
+          .poll(() => chat.timeline(topic).find((t) => t.kind === 'task')?.answer, { timeout: 10000 })
+          .toBe(format + ' 42')
+      }
+      expect(wakeHistory).toHaveLength(2)
+      expect(wakeHistory[1]).not.toContain('格式甲')
+      const created = delegations.createScheduled(
+        origin,
+        { goal: '合并输入', source: '附件', budget: 0, deliverable: '生成 CSV', acceptance: '核对内容', stop: '手动停止' },
+        { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+        1000,
+      )!
+      expect(await chat.runDelegation(created.id, 10000)).toBe(true)
+      const delivery = chat.timeline(1).at(-1)!
+      expect(delivery.answer).toContain('TOPIC-LIB')
+      expect(delivery.artifacts).toHaveLength(1)
+      expect(artifacts.get(delivery.artifacts[0]!.id)?.turnId).toBe(delivery.id)
+      expect(chat.listTopics()).toHaveLength(2)
+    } finally {
+      await sandbox.shutdown()
+      await model.close()
+      db.close()
+      rmSync(stagingRoot, { recursive: true, force: true })
+      rmSync(home, { recursive: true, force: true })
+    }
+  },
+)
+
+test.each(['pause', 'cancel', 'delivery_error'] as const)('后台委托在 %s 时不会发布草稿或留下悬空产物', async (action) => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-attempt-'))
+  const db = openDatabase(home)
+  const artifacts = openArtifacts(db, home)
+  const delegations = openDelegations(db)
+  let beforeDelivery = () => {}
+  let unpublished = false
+  const model = await startMockModel(({ messages }) => {
+    if (!messages.some((m) => m.role === 'tool'))
+      return { tool: { name: 'create_artifact', args: { title: '测试草稿', content: '草稿正文' } } }
+    unpublished = artifacts.list().length === 0
+    beforeDelivery()
+    return { answer: '准备交付' }
+  })
+  try {
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.base, model: 'sample', key: 'local' }), {
+      mode: 0o600,
+    })
+    const chat = openChat({
+      db,
+      account: openAccount(home, db),
+      artifacts,
+      delegations,
+      notify: () => {
+        if (action === 'delivery_error') throw Error('模拟交付事务失败')
+      },
+    })
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '生成日报', 1000)
+    const created = delegations.createScheduled(
+      origin,
+      { goal: '生成日报', source: '附件', budget: 0, deliverable: '日报', acceptance: '提供摘要', stop: '手动停止' },
+      { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'notify' },
+      1000,
+    )!
+    beforeDelivery = () => {
+      if (action !== 'delivery_error') chat.controlTask(created.id, action)
+    }
+    expect(await chat.runDelegation(created.id, 10000)).toBe(false)
+    expect(unpublished).toBe(true)
+    expect(artifacts.list()).toHaveLength(0)
+    expect(db.prepare('SELECT count(*) FROM artifact_versions').pluck().get()).toBe(0)
+    expect(readdirSync(join(home, 'artifacts'))).toEqual([])
+    expect(chat.timeline().filter((turn) => turn.kind === 'task')).toHaveLength(0)
+    expect(db.prepare('SELECT state FROM task_runs').pluck().get()).toBe(
+      { delivery_error: 'retry', pause: 'paused', cancel: 'cancelled' }[action],
+    )
+  } finally {
+    await model.close()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
   }
 })

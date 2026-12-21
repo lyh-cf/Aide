@@ -54,16 +54,16 @@ async function boot(page: Page) {
   const model = await scriptedModel()
   const server = await start('0', { AIDE_MODEL_BASE: model.origin + '/v1' })
   await setup(page, server.address)
-  await page.getByLabel('模型名称').fill('sample')
-  await page.getByLabel('API 密钥').fill('test-secret')
-  await page.getByText('验证并保存').click()
+  await page.getByLabel('模型名称', { exact: true }).fill('sample')
+  await page.getByLabel('API 密钥', { exact: true }).fill('test-secret')
+  await page.getByRole('button', { name: '验证并保存', exact: true }).click()
   await expect(page.getByText('已验证 · sample')).toBeVisible()
   return {
     model,
     server,
     async ask(question: string) {
       await page.getByRole('button', { name: '主对话', exact: true }).click()
-      await page.getByLabel('输入消息').fill(question)
+      await page.getByLabel('输入消息', { exact: true }).fill(question)
       await page.getByRole('button', { name: '发送', exact: true }).click()
     },
     /** 让这项每天的委托一秒后执行一次，不用等到明早 9 点。 */
@@ -91,23 +91,23 @@ test('后台交付下方可以说有用或没用并补一句说明，下一次�
     await expect(chatAnswer).toBeVisible()
     await app.runSoon('开源模型简报')
     const first = page.getByRole('article').filter({ hasText: '简报第 1 期' })
-    const rating = first.getByRole('group', { name: '评价这次交付' })
+    const rating = first.getByRole('group', { exact: true, name: '评价这次交付' })
     await expect(rating).toBeVisible({ timeout: 10000 })
-    await expect(chatAnswer.getByRole('group', { name: '评价这次交付' })).toHaveCount(0)
+    await expect(chatAnswer.getByRole('group', { exact: true, name: '评价这次交付' })).toHaveCount(0)
 
     const notUseful = rating.getByRole('button', { name: '没用', exact: true })
     await notUseful.click()
     await expect(notUseful).toHaveAttribute('aria-pressed', 'true')
     await expect(rating.getByRole('button', { name: '有用', exact: true })).toHaveAttribute('aria-pressed', 'false')
     await expect(rating.getByText('下次执行会参考：没用')).toBeInViewport()
-    await rating.getByLabel('补一句说明').fill('太长了，只要三条')
-    await rating.getByRole('button', { name: '保存说明' }).click()
+    await rating.getByLabel('补一句说明', { exact: true }).fill('太长了，只要三条')
+    await rating.getByRole('button', { exact: true, name: '保存说明' }).click()
     await expect(rating.getByText('下次执行会参考：没用 · 太长了，只要三条')).toBeInViewport()
 
     await page.reload()
     await expect(rating.getByText('下次执行会参考：没用 · 太长了，只要三条')).toBeVisible()
     await expect(notUseful).toHaveAttribute('aria-pressed', 'true')
-    await expect(rating.getByLabel('补一句说明')).toHaveValue('太长了，只要三条')
+    await expect(rating.getByLabel('补一句说明', { exact: true })).toHaveValue('太长了，只要三条')
 
     await app.runSoon('开源模型简报')
     const second = page.getByRole('article').filter({ hasText: '简报第 2 期' })
@@ -117,14 +117,14 @@ test('后台交付下方可以说有用或没用并补一句说明，下一次�
     expect(app.model.prompts[0]).not.toContain('那次交付的评价')
     expect(app.model.prompts[1]).toContain('那次交付的评价：没用。说明：太长了，只要三条。')
 
-    const secondRating = second.getByRole('group', { name: '评价这次交付' })
+    const secondRating = second.getByRole('group', { exact: true, name: '评价这次交付' })
     const useful = secondRating.getByRole('button', { name: '有用', exact: true })
     await useful.click()
     await expect(secondRating.getByText('下次执行会参考：有用')).toBeInViewport()
     await useful.click()
     await expect(useful).toHaveAttribute('aria-pressed', 'false')
     await expect(secondRating.getByText(/下次执行会参考/)).toHaveCount(0)
-    await expect(secondRating.getByLabel('补一句说明')).toHaveCount(0)
+    await expect(secondRating.getByLabel('补一句说明', { exact: true })).toHaveCount(0)
     await page.reload()
     await expect(secondRating.getByRole('button', { name: '有用', exact: true })).toHaveAttribute('aria-pressed', 'false')
     await expect(rating.getByText('下次执行会参考：没用 · 太长了，只要三条')).toBeVisible()
@@ -147,7 +147,7 @@ test('后台交付下方可以说有用或没用并补一句说明，下一次�
     await app.ask('睡前把今天讨论的要点交给你整理，明早我来看')
     const once = page.getByRole('article').filter({ hasText: '后台交付：已整理完三条要点。' })
     await expect(once).toBeVisible({ timeout: 10000 })
-    await expect(once.getByRole('group', { name: '评价这次交付' })).toHaveCount(0)
+    await expect(once.getByRole('group', { exact: true, name: '评价这次交付' })).toHaveCount(0)
   } finally {
     await app.close()
   }

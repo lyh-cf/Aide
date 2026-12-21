@@ -1,7 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { createServer } from 'node:http'
-import Database from 'better-sqlite3'
-import { join } from 'node:path'
+import { openDatabase } from '../apps/server/src/database.js'
 import { once } from 'node:events'
 import { start, setup } from './fixture.js'
 
@@ -51,14 +50,14 @@ async function boot(page: Page) {
   const model = await scriptedModel()
   const server = await start('0', { AIDE_MODEL_BASE: model.origin + '/v1' })
   await setup(page, server.address)
-  await page.getByLabel('模型名称').fill('sample')
-  await page.getByLabel('API 密钥').fill('test-secret')
-  await page.getByText('验证并保存').click()
+  await page.getByLabel('模型名称', { exact: true }).fill('sample')
+  await page.getByLabel('API 密钥', { exact: true }).fill('test-secret')
+  await page.getByRole('button', { name: '验证并保存', exact: true }).click()
   await expect(page.getByText('已验证 · sample')).toBeVisible()
   await page.getByRole('button', { name: '主对话', exact: true }).click()
   return {
     async extendHistory(batch: string) {
-      const db = new Database(join(server.dir, 'aide.sqlite'))
+      const db = openDatabase(server.dir)
       try {
         const insert = db.prepare(`INSERT INTO turns(id,question,answer,state,kind,created)
           VALUES(?,?,?,'done','chat',?)`)
@@ -72,7 +71,7 @@ async function boot(page: Page) {
       await expect(page.locator('.chat-turn').last()).toContainText(`${batch}第179轮`)
     },
     async ask(question: string, expected: string) {
-      await page.getByLabel('输入消息').fill(question)
+      await page.getByLabel('输入消息', { exact: true }).fill(question)
       await page.getByRole('button', { name: '发送', exact: true }).click()
       await expect(page.locator('.chat-turn').filter({ hasText: question }).getByText(expected).last()).toBeVisible()
     },
@@ -103,9 +102,9 @@ test('长历史保留旧委托，翻阅时接收交付，可从站内通知反�
     await expect(turns.first().locator('.agreement')).toHaveCount(1)
     const area = page.locator('.conversation-scroll')
     await area.evaluate((el) => { el.scrollTop = 0 })
-    await expect(page.getByRole('button', { name: '回到最新' })).toBeVisible()
+    await expect(page.getByRole('button', { exact: true, name: '回到最新' })).toBeVisible()
     await app.runSoon()
-    const pill = page.getByRole('button', { name: '1 条新消息' })
+    const pill = page.getByRole('button', { exact: true, name: '1 条新消息' })
     await expect(pill).toBeVisible({ timeout: 10000 })
     expect(await area.evaluate((el) => el.scrollTop)).toBe(0)
     await pill.click()
@@ -116,12 +115,12 @@ test('长历史保留旧委托，翻阅时接收交付，可从站内通知反�
     await page.getByRole('button', { name: '设置', exact: true }).click()
     for (let n = 0; n < 2; n++) {
       await page.getByText('站内通知', { exact: true }).click()
-      await page.getByRole('region', { name: '站内通知项' }).filter({ hasText: '简报第 1 期' })
-        .getByRole('button', { name: '查看结果' }).click()
+      await page.getByRole('region', { exact: true, name: '站内通知项' }).filter({ hasText: '简报第 1 期' })
+        .getByRole('button', { exact: true, name: '查看结果' }).click()
       await expect(delivery).toBeFocused()
       await expect(delivery).toBeInViewport()
       expect(await turns.count()).toBeLessThanOrEqual(121)
-      await page.getByRole('button', { name: '回到最新' }).click()
+      await page.getByRole('button', { exact: true, name: '回到最新' }).click()
       await expect(turns.last()).toBeInViewport()
     }
     await app.ask('继续说说', '第 40 段')
@@ -140,25 +139,27 @@ test('往上翻看时后台交付不把页面拉走，底部提示有新消息�
     await app.ask('再讲一段长的', '第 40 段')
 
     await scroller.evaluate((el) => (el.scrollTop = 0))
-    const backToLatest = page.getByRole('button', { name: '回到最新' })
+    const backToLatest = page.getByRole('button', { exact: true, name: '回到最新' })
     await expect(backToLatest).toBeVisible()
 
     await app.runSoon()
     const first = page.locator('.chat-turn').filter({ hasText: '简报第 1 期' })
     await expect(first).toHaveCount(1, { timeout: 10000 })
-    const pill = page.getByRole('button', { name: '1 条新消息' })
+    const pill = page.getByRole('button', { exact: true, name: '1 条新消息' })
     await expect(pill).toBeVisible()
-    // 按钮保持自身高度，整个落在对话区里、不被输入框挡住
+    // 跳转按钮独占对话区和输入区之间的一行，不遮挡消息和发送按钮
     const box = (await pill.boundingBox())!
     const area = (await scroller.boundingBox())!
     expect(box.height).toBeGreaterThanOrEqual(28)
-    expect(box.y + box.height).toBeLessThanOrEqual(area.y + area.height)
+    const composer = (await page.locator('.chat-composer').boundingBox())!
+    expect(box.y).toBeGreaterThanOrEqual(area.y + area.height)
+    expect(box.y + box.height).toBeLessThanOrEqual(composer.y)
     expect(await scroller.evaluate((el) => el.scrollTop)).toBe(0)
     await expect(first).not.toBeInViewport()
 
     await pill.click()
     await expect(first).toBeInViewport()
-    await expect(page.getByRole('button', { name: /条新消息/ })).toHaveCount(0)
+    await expect(pill).toHaveCount(0)
     // 等跳转的平滑滚动停下来（连续两次读到同一位置），否则它会在下面滚到底之后又把页面带回交付处
     await expect
       .poll(async () => {
@@ -181,13 +182,13 @@ test('往上翻看时后台交付不把页面拉走，底部提示有新消息�
     await app.runSoon()
     const second = page.locator('.chat-turn').filter({ hasText: '简报第 2 期' })
     await expect(second).toBeInViewport({ timeout: 10000 })
-    await expect(page.getByRole('button', { name: /条新消息/ })).toHaveCount(0)
+    await expect(pill).toHaveCount(0)
 
     await scroller.evaluate((el) => (el.scrollTop = 0))
-    await page.getByLabel('输入消息').fill('第三段长的')
+    await page.getByLabel('输入消息', { exact: true }).fill('第三段长的')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.locator('.chat-turn').filter({ hasText: '第三段长的' }).locator('.turn-user-row')).toBeInViewport()
-    await expect(page.getByRole('button', { name: /条新消息/ })).toHaveCount(0)
+    await expect(pill).toHaveCount(0)
   } finally {
     await app.close()
   }

@@ -1,0 +1,195 @@
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+  --focus: var(--accent);
+  --bg: #f4f3ee;
+  --surface: #ffffff;
+  --surface-subtle: #edece6;
+  --surface-elevated: #ffffff;
+  --surface-tint: #e2ebe4;
+  --user-bubble: #e3eee5;
+  --border: #d3dad3;
+  --border-strong: #aebcb2;
+  --text: #152822;
+  --text-muted: #495e56;
+  --accent: #183d33;
+  --accent-hover: #1f4f42;
+  --accent-fg: #ffffff;
+  --quiet-bg: #edf3ee;
+  --quiet-hover: #dfeae2;
+  --quiet-fg: #26483e;
+  --ok-bg: #e6f3eb;
+  --ok-border: #84bf9d;
+  --ok-fg: #165938;
+  --warn-bg: #fef7e6;
+  --warn-border: #dfb860;
+  --warn-fg: #734c0a;
+  --err-bg: #fdf0ed;
+  --err-border: #dfa093;
+  --err-fg: #8c2b19;
+  --code-bg: #132a24;
+  --code-fg: #edf5f0;
+  --shadow-sm: 0 1px 3px rgba(18, 42, 35, 0.05);
+  --shadow-md: 0 8px 28px rgba(18, 42, 35, 0.09);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --focus: #9ee2c0;
+  --bg: #0d1714;
+  --surface: #14231e;
+  --surface-subtle: #1b2e28;
+  --surface-elevated: #1f352e;
+  --surface-tint: #233d35;
+  --user-bubble: #214338;
+  --border: #2d4a40;
+  --border-strong: #41685b;
+  --text: #eaf2ee;
+  --text-muted: #a9c0b7;
+  --accent: #236951;
+  --accent-hover: #1d5944;
+  --accent-fg: #ffffff;
+  --quiet-bg: #1d352e;
+  --quiet-hover: #27463d;
+  --quiet-fg: #d9eae3;
+  --ok-bg: #153528;
+  --ok-border: #2e7556;
+  --ok-fg: #9ee2c0;
+  --warn-bg: #312611;
+  --warn-border: #8a6c28;
+  --warn-fg: #f5d792;
+  --err-bg: #381c18;
+  --err-border: #8c3f33;
+  --err-fg: #f6b6aa;
+  --code-bg: #0a1411;
+  --code-fg: #e7f0ec;
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --focus: #9ee2c0;
+    --bg: #0d1714;
+    --surface: #14231e;
+    --surface-subtle: #1b2e28;
+    --surface-elevated: #1f352e;
+    --surface-tint: #233d35;
+    --user-bubble: #214338;
+    --border: #2d4a40;
+    --border-strong: #41685b;
+    --text: #eaf2ee;
+    --text-muted: #a9c0b7;
+    --accent: #236951;
+    --accent-hover: #1d5944;
+    --accent-fg: #ffffff;
+    --quiet-bg: #1d352e;
+    --quiet-hover: #27463d;
+    --quiet-fg: #d9eae3;
+    --ok-bg: #153528;
+    --ok-border: #2e7556;
+    --ok-fg: #9ee2c0;
+    --warn-bg: #312611;
+    --warn-border: #8a6c28;
+    --warn-fg: #f5d792;
+    --err-bg: #381c18;
+    --err-border: #8c3f33;
+    --err-fg: #f6b6aa;
+    --code-bg: #0a1411;
+    --code-fg: #e7f0ec;
+    --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.25);
+    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+}
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font:
+    15px/1.6 -apple-system,
+    BlinkMacSystemFont,
+    'PingFang SC',
+    'Hiragino Sans GB',
+    'Segoe UI',
+    system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+p {
+  margin: 0.4rem 0;
+  line-height: 1.65;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  margin: 0;
+  line-height: 1.35;
+}
+
+code,
+pre {
+  font-family: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
+}
+
+:root {
+  --target: 28px;
+}
+@media (max-width: 680px) {
+  :root {
+    --target: 32px;
+  }
+}
+
+:where(a[href]) {
+  color: var(--text);
+  text-underline-offset: 3px;
+}
+:where(input, textarea)::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+summary {
+  cursor: pointer;
+}
+:is(button, input, textarea, select, summary, a[href]):is(:focus, :focus-visible),
+label:has(input.pill-checkbox-overlay:focus) {
+  outline: 2px solid var(--focus) !important;
+  outline-offset: 2px;
+}
+:is(button, input, textarea, select, summary, a):is(:disabled, [aria-disabled='true']) {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+:is(button, summary, a[href], input:not([type='file']):not([type='hidden']), textarea, select) {
+  min-height: var(--target) !important;
+  min-width: var(--target) !important;
+}
+a[href] {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+:is(h1, h2, h3, h4, .welcome-hero strong) {
+  text-wrap: pretty;
+  letter-spacing: 0.01em;
+}
+.auth-brand h1,
+.brand-meta h1,
+.welcome-hero strong,
+.workspace-section-intro h2,
+.settings-card h2,
+.artifact-drawer-title-row h2 {
+  font-family: Georgia, 'Songti SC', 'Noto Serif CJK SC', serif;
+  letter-spacing: 0.025em;
+}

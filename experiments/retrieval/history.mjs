@@ -4,15 +4,11 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { sessionSearch } from '../../apps/server/dist/modules/history/index.js'
 import { openDatabase } from '../../apps/server/dist/database.js'
 import { openAccount } from '../../apps/server/dist/modules/account/index.js'
 import { openChat } from '../../apps/server/dist/modules/chat/index.js'
 import { openDelegations } from '../../apps/server/dist/modules/delegation/index.js'
-import { openHistory } from '../../apps/server/dist/modules/history/index.js'
-import { openMaterials } from '../../apps/server/dist/modules/materials/index.js'
-import { openMemory } from '../../apps/server/dist/modules/memory/index.js'
-import { openResearch } from '../../apps/server/dist/modules/research/index.js'
-import { openResources } from '../../apps/server/dist/modules/resources/index.js'
 
 const count = 27000
 const query = '松林公告'
@@ -40,15 +36,11 @@ function measure(home, mode, first) {
   try {
     const account = openAccount(home, db)
     const delegations = openDelegations(db)
-    const materials = openMaterials(db, home)
-    const memory = openMemory(db, materials.isAvailable)
-    const research = openResearch(db, openResources(db, home, account.model.info), account.model, delegations)
-    const history = openHistory(db, { delegations, materials, research, memory })
-    const chat = openChat(db, account.model, delegations, memory, history)
+    const chat = openChat(db, account.model, delegations)
     const beforeKiB = process.resourceUsage().maxRSS
     const start = performance.now()
     const result = mode === 'web' ? chat.searchTimeline({ term: query, skip: 0 })
-      : history.ask({ question: mode === 'common' ? '合成记录' : query, auto: true })
+      : sessionSearch(db, { query: mode === 'common' ? '合成记录' : query, limit: 5 })
     const elapsedMs = performance.now() - start
     const afterKiB = process.resourceUsage().maxRSS
     if (mode === 'web') {
@@ -56,13 +48,13 @@ function measure(home, mode, first) {
       assert.equal(result.items[1].id, first)
       assert.ok(result.items.every((r) => r.answer.endsWith(query)))
     } else if (mode === 'common') {
-      assert.deepEqual(result.evidence.map((e) => e.at), Array.from({ length: 5 }, (_, i) => 1700000000000 + count - 2 - i))
+      assert.deepEqual(result.hits.map((e) => e.created), Array.from({ length: 5 }, (_, i) => 1700000000000 + count - 2 - i))
     } else {
-      assert.equal(result.evidence.length, 1)
-      assert.equal(result.evidence[0].objectId, first)
-      assert.ok(result.evidence[0].snippet.endsWith(query))
+      assert.equal(result.hits.length, 1)
+      assert.equal(result.hits[0].turnId, first)
+      assert.ok(result.hits[0].answerSnippet.endsWith(query))
     }
-    console.log(JSON.stringify({ mode, count, elapsedMs, beforeKiB, afterKiB, hits: result.total ?? result.evidence.length }))
+    console.log(JSON.stringify({ mode, count, elapsedMs, beforeKiB, afterKiB, hits: result.total ?? result.hits.length }))
   } finally {
     db.close()
   }

@@ -14,6 +14,7 @@ export const UPLOAD_ACCEPT = [
   'image/png',
   'image/jpeg',
   'image/webp',
+  'image/bmp', 'image/tiff', 'image/heic', 'image/gif', '.bmp', '.tif', '.tiff', '.heic', '.gif',
   'video/mp4',
   'video/webm',
   'video/quicktime',
@@ -104,8 +105,6 @@ export function useUpload(
       }
       if (response.status === 413) {
         setError('本机附件最多 200 件、合计 512 MiB。请先清理不需要的附件。')
-      } else if (response.status === 409) {
-        setError('另一个附件正在上传，请稍后重试。')
       } else if (!response.ok) {
         setError('上传失败，请重试。')
       } else {

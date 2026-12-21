@@ -1,106 +1,165 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import type { FileHandle } from 'node:fs/promises'
+import { createReadStream, existsSync } from 'node:fs'
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Attachment, ChatImage } from '@aide/contracts'
-import { readImageHeader } from './image-header.js'
+import { promisify } from 'node:util'
+import { MAX_ATTACHMENT_BYTES, type Attachment } from '@aide/contracts'
 
 const executable = fileURLToPath(new URL('../../../dist/image-input', import.meta.url))
-const unavailable = '本机没有可用的图片识字程序，请在 macOS 上构建并启动服务。'
-const invalid = '图片已损坏或格式不受支持，请改用静态 PNG、JPEG 或 WebP。'
+const unavailable = '本机没有可用的图片识字程序。'
+const invalid = '图片已损坏或格式不受支持，请尝试其他图片。'
 const maxVisionBytes = 2 * 1024 * 1024
+const run = promisify(execFile)
 
 export type ImageMime = 'image/jpeg' | 'image/png' | 'image/webp'
 export type Picture =
-  | { mode: 'text'; text: string; truncated: boolean }
-  | { mode: 'vision'; jpeg: string; mimeType?: ImageMime }
+  { mode: 'text'; text: string; truncated: boolean } | { mode: 'vision'; jpeg: string; mimeType?: ImageMime }
+
+async function convert(
+  path: string,
+  mode: Picture['mode'] | 'thumbnail',
+  signal: AbortSignal,
+  platform: NodeJS.Platform,
+): Promise<Buffer> {
+  const native = platform === 'darwin' && existsSync(executable)
+  const edge = mode === 'thumbnail' ? 320 : 1568
+  const args = native
+    ? mode === 'text'
+      ? ['text', path]
+      : ['vision', path, String(edge)]
+    : [
+        '-nostdin',
+        '-v',
+        'error',
+        '-threads',
+        '1',
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'bmp_pipe,gif,gif_pipe,tiff_pipe,png_pipe,jpeg_pipe,webp_pipe,mov',
+        '-i',
+        path,
+        '-frames:v',
+        '1',
+        '-an',
+        '-sn',
+        '-vf',
+        `scale=w='min(iw,${edge})':h='min(ih,${edge})':force_original_aspect_ratio=decrease`,
+        '-c:v',
+        'mjpeg',
+        '-q:v',
+        '4',
+        '-f',
+        'image2pipe',
+        'pipe:1',
+      ]
+  const { stdout } = await run(native ? executable : 'ffmpeg', args, {
+    signal,
+    timeout: 20_000,
+    killSignal: 'SIGKILL',
+    maxBuffer: maxVisionBytes,
+    encoding: 'buffer',
+    env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
+  })
+  return stdout
+}
+
+function decode(bytes: Buffer, text: boolean): Picture | string {
+  if (text) {
+    const raw = bytes.toString('utf8').trim()
+    if (!raw) return '没有识别到文字。'
+    return { mode: 'text', text: raw.slice(0, 12000).replace(/[\uD800-\uDBFF]$/, ''), truncated: raw.length > 12000 }
+  }
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) return invalid
+  return { mode: 'vision', jpeg: bytes.toString('base64'), mimeType: 'image/jpeg' }
+}
 
 export async function prepareImage(
-  handle: FileHandle,
+  path: string,
   file: typeof Attachment._output,
-  mode: typeof ChatImage._output['mode'] | 'thumbnail',
+  mode: Picture['mode'] | 'thumbnail',
   signal: AbortSignal,
   options: { cacheDir?: string; platform?: NodeJS.Platform } = {},
 ): Promise<Picture | string> {
-  const platform = options.platform ?? process.platform
-  if (file.bytes > 12 * 1024 * 1024) return '图片提问最多支持 12 MiB，请缩小后再试。'
-  const header = await readImageHeader(handle, file.bytes)
-  if (!header || header === 'unknown') return invalid
-  if (header.width > 16384 || header.height > 16384 || header.width * header.height > 16777216)
-    return '图片像素过多，请裁剪后再提问。'
-  const data = Buffer.alloc(file.bytes)
-  for (let offset = 0; offset < data.length;) {
-    signal.throwIfAborted()
-    const { bytesRead } = await handle.read(data, offset, data.length - offset, offset)
-    if (!bytesRead) return invalid
-    offset += bytesRead
-  }
-  if (createHash('sha256').update(data).digest('hex') !== file.digest) return '原件已变化，请重新选择图片。'
   signal.throwIfAborted()
-
-  if (platform !== 'darwin') {
-    if (mode === 'text') return unavailable
-    if (data.length > maxVisionBytes) return '缩放后的图片仍超过 2 MiB，请裁剪后再试。'
-    return { mode: 'vision', jpeg: data.toString('base64'), mimeType: header.type }
+  const platform = options.platform ?? process.platform
+  const text = mode === 'text'
+  if (text && (platform !== 'darwin' || !existsSync(executable))) return unavailable
+  const stat = await lstat(path).catch(() => null)
+  if (
+    !file.type.startsWith('image/') ||
+    !stat?.isFile() ||
+    stat.size <= 0 ||
+    stat.size !== file.bytes ||
+    stat.size > MAX_ATTACHMENT_BYTES ||
+    !/^[0-9a-f]{64}$/.test(file.digest)
+  )
+    return invalid
+  const cache = options.cacheDir && join(options.cacheDir, `${file.digest}-${mode}.${text ? 'txt' : 'jpg'}`)
+  if (cache) {
+    const entry = await lstat(cache).catch(() => null)
+    if (entry?.isFile() && entry.size <= maxVisionBytes) {
+      const bytes = await readFile(cache).catch(() => null)
+      const cached = bytes && decode(bytes, text)
+      if (cached && typeof cached !== 'string') return cached
+    }
   }
-
-  const cacheFile = options.cacheDir
-    ? join(options.cacheDir, `${file.digest}-${mode}.${mode === 'text' ? 'json' : 'jpg'}`)
-    : null
-  if (cacheFile && existsSync(cacheFile)) {
-    try {
-      if (mode === 'text') {
-        const cached = JSON.parse(readFileSync(cacheFile, 'utf8')) as { text: string; truncated: boolean }
-        if (typeof cached.text === 'string' && cached.text.length > 0)
-          return { mode: 'text', text: cached.text, truncated: Boolean(cached.truncated) }
-      } else {
-        const bytes = readFileSync(cacheFile)
-        if (bytes.length > 0 && bytes.length <= maxVisionBytes)
-          return { mode: 'vision', jpeg: bytes.toString('base64'), mimeType: 'image/jpeg' }
-      }
-    } catch {}
+  try {
+    const hash = createHash('sha256')
+    for await (const chunk of createReadStream(path, { highWaterMark: 64 * 1024, signal, end: stat.size - 1 })) {
+      hash.update(chunk)
+      // ReadStream owns each unpooled block. Release its backing store after the synchronous
+      // hash update instead of retaining tens of MiB until V8 next collects external memory.
+      if (chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength)
+        chunk.buffer.transfer?.(0)
+    }
+    if (hash.digest('hex') !== file.digest) return invalid
+    const bytes = await convert(path, mode, signal, platform)
+    const result = decode(bytes, text)
+    if (cache && options.cacheDir && typeof result !== 'string') {
+      await mkdir(options.cacheDir, { recursive: true, mode: 0o700 })
+        .then(() => writeFile(cache, bytes, { mode: 0o600, flag: 'wx' }))
+        .catch(() => {})
+    }
+    return result
+  } catch (cause) {
+    signal.throwIfAborted()
+    const code = (cause as { code?: number | string }).code
+    if (code === 4) return '没有识别到文字。'
+    if (code === 3 || code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return '缩放后的图片仍超过 2 MiB。'
+    if (code === 'ENOENT') return '本机未安装 ffmpeg，无法缩放图片。'
+    return invalid
   }
+}
 
-  return new Promise<Picture | string>((resolve) => {
-    const child = execFile(executable, [mode], {
-      signal, timeout: 15000, killSignal: 'SIGKILL', maxBuffer: maxVisionBytes,
-      encoding: 'buffer', env: { PATH: '/usr/bin:/bin' },
-    }, (error, output) => {
-      if (error?.code === 'ENOENT') {
-        if (mode !== 'text' && data.length <= maxVisionBytes)
-          return resolve({ mode: 'vision', jpeg: data.toString('base64'), mimeType: header.type })
-        return resolve(unavailable)
-      }
-      if (error?.code === 4) return resolve('没有识别到文字。')
-      if (error?.code === 3) return resolve('缩放后的图片仍超过 2 MiB，请裁剪后再试。')
-      if (error?.code === 2) return resolve(invalid)
-      if (error || !output.length) return resolve('本机处理图片失败或超时，请裁剪后重试。')
-      if (mode !== 'text') {
-        if (cacheFile) {
-          try {
-            mkdirSync(options.cacheDir!, { recursive: true, mode: 0o700 })
-            writeFileSync(cacheFile, output, { mode: 0o600 })
-          } catch {}
-        }
-        return resolve({ mode: 'vision', jpeg: output.toString('base64'), mimeType: 'image/jpeg' })
-      }
-      const raw = output.toString('utf8')
-      const result: Picture = {
-        mode: 'text',
-        text: raw.slice(0, 12000).replace(/[\uD800-\uDBFF]$/, ''),
-        truncated: raw.length > 12000,
-      }
-      if (cacheFile) {
-        try {
-          mkdirSync(options.cacheDir!, { recursive: true, mode: 0o700 })
-          writeFileSync(cacheFile, JSON.stringify({ text: result.text, truncated: result.truncated }), { mode: 0o600 })
-        } catch {}
-      }
-      resolve(result)
-    })
-    child.stdin?.on('error', () => child.kill('SIGKILL'))
-    child.stdin?.end(data)
-  })
+// The model payload only contains a bounded derivative, including for video tool results.
+export async function recognizeImagePart(data: string, signal: AbortSignal): Promise<string> {
+  if (process.platform !== 'darwin' || !existsSync(executable)) return unavailable
+  if (data.length > Math.ceil(maxVisionBytes / 3) * 4) return invalid
+  const dir = await mkdtemp(join(tmpdir(), 'aide-ocr-'))
+  try {
+    const path = join(dir, 'frame')
+    await writeFile(path, data, { encoding: 'base64', mode: 0o600 })
+    const result = decode(await convert(path, 'text', signal, process.platform), true)
+    return typeof result === 'object' && result.mode === 'text' ? result.text : '没有识别到文字。'
+  } catch {
+    signal.throwIfAborted()
+    return '未能从图片中识别文字。'
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+export async function prepareVisionImageInput(
+  attachments: { picture(id: string, mode: 'vision', signal: AbortSignal): Promise<Picture | string> },
+  id: string,
+  signal = new AbortController().signal,
+) {
+  const picture = await attachments.picture(id, 'vision', signal)
+  if (typeof picture === 'string' || picture.mode !== 'vision')
+    throw Error(typeof picture === 'string' ? picture : invalid)
+  return { ...picture, dataUrl: `data:image/jpeg;base64,${picture.jpeg}` }
 }

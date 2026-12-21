@@ -1,72 +1,17 @@
 import './delegation-ux.css'
 import { ARTIFACT_KIND_LABELS, openArtifactDrawer, useArtifacts } from './ArtifactDrawer.js'
-import { formatFileSize } from './AttachedImage.js'
+import { ArtifactsLibrarySection } from './ArtifactsLibrarySection.js'
+import { useDelegations } from './useDelegations.js'
+export { useDelegations }
 import { SchedulePanel } from './Schedule.js'
 import React, { useState } from 'react'
-import { Delegation, Delegations, DeletionImpact, describeCadence } from '@aide/contracts'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Delegation, DeletionImpact, describeCadence } from '@aide/contracts'
+import { useQueryClient } from '@tanstack/react-query'
 import { formatTime } from './time.js'
 import { flash } from './locate.js'
 
 const base = '/api/private/delegations'
 const maxClause = 16000
-
-const progressStreams = new WeakMap<
-  ReturnType<typeof useQueryClient>,
-  { events: EventSource; refs: number }
->()
-
-export function useDelegations(enabled = true) {
-  const client = useQueryClient()
-  React.useEffect(() => {
-    if (!enabled) return
-    let entry = progressStreams.get(client)
-    if (!entry) {
-      const events = new EventSource('/api/private/progress')
-      let last = -1
-      events.onopen = () => {
-        last = -1
-      }
-      events.onmessage = (event) => {
-        const version = Number(event.data)
-        if (!Number.isSafeInteger(version) || version <= last) return
-        last = version
-        for (const key of [
-          'delegations',
-          'artifacts',
-          'browser-sites',
-          'channels',
-          'notifications',
-          'chat',
-          'chat-topics',
-        ]) {
-          const filter = { queryKey: [key] }
-          void client
-            .cancelQueries(filter)
-            .then(() => client.invalidateQueries(filter))
-        }
-      }
-      entry = { events, refs: 0 }
-      progressStreams.set(client, entry)
-    }
-    entry.refs += 1
-    return () => {
-      const current = progressStreams.get(client)
-      if (!current) return
-      current.refs -= 1
-      if (current.refs <= 0) {
-        current.events.close()
-        progressStreams.delete(client)
-      }
-    }
-  }, [client, enabled])
-  return useQuery({
-    queryKey: ['delegations'],
-    enabled,
-    gcTime: 0,
-    queryFn: async () => Delegations.parse(await (await fetch(base)).json()),
-  })
-}
 
 function OriginButton({ onLocate }: { onLocate: () => void }) {
   return (
@@ -86,15 +31,12 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
   const [busy, setBusy] = useState(false)
   const [taskOpen, setTaskOpen] = useState(false)
   const [saved, setSaved] = useState('')
-  const longTask =
-    item.terms.deliverable.length > 140 || item.terms.deliverable.split('\n').length > 3
+  const longTask = item.terms.deliverable.length > 140 || item.terms.deliverable.split('\n').length > 3
 
   React.useEffect(() => setRevTerms(item.terms), [item.terms])
 
-  const background = item.schedule.purpose === 'agent'
-  const { data: allArtifacts = [] } = useArtifacts(background)
+  const { data: allArtifacts = [] } = useArtifacts(true)
   const producedArtifacts = React.useMemo(() => {
-    if (!background) return []
     const matched = allArtifacts
       .filter((art) => art.delegationId === item.id)
       .map((art) => ({
@@ -115,16 +57,13 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
       ]
     }
     return []
-  }, [allArtifacts, background, item.id, item.latestArtifact])
+  }, [allArtifacts, item.id, item.latestArtifact])
 
   const checkHealth = React.useMemo(() => {
-    if (!background || !item.lastCheckAt || !item.lastCheckOutcome) return null
+    if (!item.lastCheckAt || !item.lastCheckOutcome) return null
     const when = formatTime(item.lastCheckAt, item.schedule.timezone)
     if (item.lastCheckOutcome === 'no_change') {
-      const silentSuffix =
-        item.silentChecksCount > 0
-          ? `（已静默检查 ${item.silentChecksCount} 次）`
-          : ''
+      const silentSuffix = item.silentChecksCount > 0 ? `（已静默检查 ${item.silentChecksCount} 次）` : ''
       return {
         tone: 'badge-muted',
         text: `最近巡检 ${when} · 检查正常，暂无新变化${silentSuffix}`,
@@ -146,47 +85,27 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
       tone: 'badge-warn',
       text: `最近巡检 ${when} · 执行失败，请检查模型或网络后重试`,
     }
-  }, [
-    background,
-    item.lastCheckAt,
-    item.lastCheckOutcome,
-    item.schedule.timezone,
-    item.silentChecksCount,
-  ])
+  }, [item.lastCheckAt, item.lastCheckOutcome, item.schedule.timezone, item.silentChecksCount])
 
-  const liveRun =
-    !!item.runState &&
-    ['queued', 'running', 'waiting_for_input', 'retry_scheduled'].includes(
-      item.runState,
-    )
-  const hasFuture =
-    liveRun ||
-    (item.schedule.status === 'active' && item.schedule.nextRun !== null)
+  const liveRun = !!item.runState && ['queued', 'running', 'retry'].includes(item.runState)
+  const hasFuture = liveRun || (item.schedule.status === 'active' && item.schedule.nextRun !== null)
   const status =
-    item.control === 'pause'
-      ? '正在暂停'
-      : item.control === 'cancel'
-        ? '正在取消'
-        : item.control === 'resume'
-          ? '正在恢复'
-          : item.control === 'stop_future'
-            ? '正在停止未来'
-            : item.state === 'Paused'
-              ? '已暂停'
-              : item.state === 'Completed'
-                ? '已完成'
-                : item.state === 'Cancelled'
-                  ? '已取消'
-                  : ended(item)
-                    ? '已结束'
-                    : item.futureStopped
-                      ? '约定已生效 · 仅未来已停止'
-                      : '约定已生效'
+    item.state === 'Paused'
+      ? '已暂停'
+      : item.state === 'Completed'
+        ? '已完成'
+        : item.state === 'Cancelled'
+          ? '已取消'
+          : ended(item)
+            ? '已结束'
+            : item.futureStopped
+              ? '已停止后续执行'
+              : '约定已生效'
 
   const statusTone =
     item.state === 'Cancelled' || item.state === 'Completed' || ended(item)
       ? 'badge-muted'
-      : item.state === 'Paused' || item.control
+      : item.state === 'Paused'
         ? 'badge-warn'
         : 'badge-ok'
 
@@ -245,9 +164,7 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
 
   async function openDelete() {
     setError('')
-    const response = await fetch(base + '/' + item.id + '/delete-impact').catch(
-      () => null,
-    )
+    const response = await fetch(base + '/' + item.id + '/delete-impact').catch(() => null)
     if (!response?.ok) return setError('无法读取删除影响')
     setImpact(DeletionImpact.parse(await response.json()))
     dialog.current?.showModal()
@@ -309,20 +226,14 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
           {onLocate && <OriginButton onLocate={onLocate} />}
         </div>
         <div className="agreement-meta-chips">
-          <span className="status-badge badge-muted">
-            {background ? '后台委托' : item.schedule.purpose === 'research' ? '源码研究' : '来源观察'}
-          </span>{' '}
-          · 约定 v{item.revision}
+          <span className="status-badge badge-muted">后台委托</span> · 约定 v{item.revision}
         </div>
       </div>
 
       <h3>{item.terms.goal}</h3>
       <div className="muted-hint">
         <strong aria-label="执行规律">{describeCadence(item.schedule)}</strong>
-        <p
-          aria-label="每次要做的事"
-          className={'delegation-task' + (longTask && !taskOpen ? ' clamped' : '')}
-        >
+        <p aria-label="每次要做的事" className={'delegation-task' + (longTask && !taskOpen ? ' clamped' : '')}>
           {item.terms.deliverable}
         </p>
         {longTask && (
@@ -336,14 +247,12 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
           </button>
         )}
       </div>
-      {background && checkHealth && (
+      {checkHealth && (
         <div className="delegation-health-row" aria-label="巡检健康状态">
-          <span className={'status-badge ' + checkHealth.tone}>
-            {checkHealth.text}
-          </span>
+          <span className={'status-badge ' + checkHealth.tone}>{checkHealth.text}</span>
         </div>
       )}
-      {background && (item.latestTurn || producedArtifacts.length > 0) && (
+      {(item.latestTurn || producedArtifacts.length > 0) && (
         <div className="controls delegation-deliverables-row">
           {item.latestTurn && (
             <button
@@ -368,9 +277,7 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
               aria-label={`打开产物 ${art.title}`}
               onClick={() => openArtifactDrawer(art.id)}
             >
-              <span className="status-badge badge-ok">
-                {ARTIFACT_KIND_LABELS[art.kind]}
-              </span>
+              <span className="status-badge badge-ok">{ARTIFACT_KIND_LABELS[art.kind]}</span>
               <span>{art.title}</span>
               <small>v{art.version}</small>
             </button>
@@ -384,78 +291,44 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
       )}
 
       <div className="controls agreement-controls">
-        {background &&
-          (item.state === 'Active' || item.state === 'Paused') &&
-          !ended(item) && (
-            <button
-              type="button"
-              className="btn-sm"
-              disabled={busy || liveRun}
-              onClick={() => void runNow()}
-            >
-              {liveRun ? '执行中…' : '立即执行'}
-            </button>
-          )}
-        {background &&
-          (item.state === 'Active' || item.state === 'Paused') &&
-          !editing && (
-            <button
-              type="button"
-              className="quiet btn-sm"
-              onClick={() => {
-                setSaved('')
-                setEditing(true)
-              }}
-            >
-              修改
-            </button>
-          )}
-        {item.state === 'Active' && (liveRun || (background && hasFuture)) && !item.control && (
+        {(item.state === 'Active' || item.state === 'Paused') && !ended(item) && (
+          <button type="button" className="btn-sm" disabled={busy || liveRun} onClick={() => void runNow()}>
+            {liveRun ? '执行中…' : '立即执行'}
+          </button>
+        )}
+        {(item.state === 'Active' || item.state === 'Paused') && !editing && (
           <button
             type="button"
             className="quiet btn-sm"
-            disabled={busy}
-            onClick={() => void act('pause')}
+            onClick={() => {
+              setSaved('')
+              setEditing(true)
+            }}
           >
+            修改
+          </button>
+        )}
+        {item.state === 'Active' && hasFuture && (
+          <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void act('pause')}>
             暂停
           </button>
         )}
-        {item.state === 'Paused' && !item.control && (
-          <button
-            type="button"
-            className="btn-sm"
-            disabled={busy}
-            onClick={() => void act('resume')}
-          >
+        {item.state === 'Paused' && (
+          <button type="button" className="btn-sm" disabled={busy} onClick={() => void act('resume')}>
             恢复
           </button>
         )}
-        {item.state !== 'Cancelled' && item.control !== 'cancel' && (
-          <button
-            type="button"
-            className="quiet btn-sm"
-            disabled={busy}
-            onClick={() => void act('cancel')}
-          >
+        {item.state !== 'Cancelled' && (
+          <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void act('cancel')}>
             取消委托
           </button>
         )}
-        {!item.futureStopped && !item.control && hasFuture && (
-          <button
-            type="button"
-            className="quiet btn-sm"
-            disabled={busy}
-            onClick={() => void act('stop_future')}
-          >
+        {!item.futureStopped && hasFuture && (
+          <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => void act('stop_future')}>
             只停未来
           </button>
         )}
-        <button
-          type="button"
-          className="quiet btn-sm danger-quiet"
-          disabled={busy}
-          onClick={() => void openDelete()}
-        >
+        <button type="button" className="quiet btn-sm danger-quiet" disabled={busy} onClick={() => void openDelete()}>
           删除委托
         </button>
       </div>
@@ -505,7 +378,7 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
         </details>
       </div>
 
-      {editing && background && (
+      {editing && (
         <form className="revision-form compact-form" onSubmit={reviseTask}>
           <h3>修改这项委托</h3>
           <label>
@@ -557,11 +430,7 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
         </form>
       )}
 
-      {background && (
-        <p className="muted-hint">
-          执行时可读取「资料与记忆」中允许外部模型处理的资料，并可联网搜索和读取公开网页。
-        </p>
-      )}
+      <p className="muted-hint">执行时可以查阅资料库、联网搜索和读取公开网页。</p>
       <SchedulePanel delegation={item.id} schedule={item.schedule} />
 
       <dialog ref={dialog} aria-label="删除委托确认" className="confirm-dialog">
@@ -580,18 +449,10 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
               </div>
             )}
             <div className="controls">
-              <button
-                type="button"
-                disabled={!impact.canDelete}
-                onClick={() => void confirmDelete()}
-              >
+              <button type="button" disabled={!impact.canDelete} onClick={() => void confirmDelete()}>
                 确认删除
               </button>
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => dialog.current?.close()}
-              >
+              <button type="button" className="quiet" onClick={() => dialog.current?.close()}>
                 保留
               </button>
             </div>
@@ -603,7 +464,7 @@ export function Agreement({ item, onLocate }: { item: typeof Delegation._output;
 }
 
 function ended(item: typeof Delegation._output) {
-  return item.state === 'Active' && item.schedule.purpose === 'agent' && item.schedule.status === 'expired'
+  return item.state === 'Active' && item.schedule.status === 'expired'
 }
 
 function indexLine(item: typeof Delegation._output) {
@@ -612,19 +473,16 @@ function indexLine(item: typeof Delegation._output) {
 }
 
 function workLabel(item: typeof Delegation._output) {
-  if (item.control) return '处理操作中'
   if (item.state === 'Cancelled') return '已取消'
   if (item.state === 'Completed') return '已完成'
   if (item.state === 'Paused') return '已暂停'
   if (ended(item)) return '已结束'
   switch (item.runState) {
-    case 'waiting_for_input':
-      return '等你补充'
     case 'queued':
       return '排队中'
     case 'running':
       return '执行中'
-    case 'retry_scheduled':
+    case 'retry':
       return '等待重试'
     case 'cancelled':
       return '本次已取消'
@@ -650,9 +508,7 @@ export function DelegationList({
 }) {
   const { data, isError, refetch } = useDelegations()
   const [search, setSearch] = useState('')
-  const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>(
-    'all',
-  )
+  const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('all')
 
   const items = data ?? []
   const filtered = items.filter((item) => {
@@ -663,9 +519,7 @@ export function DelegationList({
 
   const query = items.length > 1 ? search.trim().toLowerCase() : ''
   const matches = filtered.filter(({ terms }) =>
-    [terms.goal, terms.deliverable, terms.source].some((value) =>
-      value.toLowerCase().includes(query),
-    ),
+    [terms.goal, terms.deliverable, terms.source].some((value) => value.toLowerCase().includes(query)),
   )
   const matchingIds = new Set(matches.map((item) => item.id))
   const showIndex = items.length > 1
@@ -679,9 +533,7 @@ export function DelegationList({
       <p role="status">正在读取委托…</p>
     )
 
-  const filterOptions: ReadonlyArray<
-    readonly ['all' | 'active' | 'inactive', string]
-  > = [
+  const filterOptions: ReadonlyArray<readonly ['all' | 'active' | 'inactive', string]> = [
     ['all', `全部 (${items.length})`],
     ['active', `执行与待处理 (${items.filter(live).length})`],
     ['inactive', `已暂停、取消或完成 (${items.filter(inactive).length})`],
@@ -697,9 +549,7 @@ export function DelegationList({
                 <button
                   key={key}
                   type="button"
-                  className={
-                    filter === key ? 'preset-chip active' : 'quiet preset-chip'
-                  }
+                  className={filter === key ? 'preset-chip active' : 'quiet preset-chip'}
                   aria-pressed={key === filter}
                   onClick={() => setFilter(key)}
                 >
@@ -719,18 +569,14 @@ export function DelegationList({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
-            {filtered.length > 0 && !matches.length && (
-              <small role="status">没有匹配的委托</small>
-            )}
+            {filtered.length > 0 && !matches.length && <small role="status">没有匹配的委托</small>}
             <div className="delegation-links">
               {matches.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   className="quiet"
-                  aria-label={
-                    '打开委托 ' + item.terms.goal + ' ' + indexLine(item)
-                  }
+                  aria-label={'打开委托 ' + item.terms.goal}
                   onClick={() => {
                     const el = document.getElementById('delegation-' + item.id)
                     el?.focus({ preventScroll: true })
@@ -751,9 +597,7 @@ export function DelegationList({
           <div className="empty-welcome">
             <div>
               <strong>还没有委托。在主对话里说说想交给我的事。</strong>
-              <span>
-                比如每天定时推送、到点提醒，或者需要查很多资料的调研，关掉网页也会继续做。
-              </span>
+              <span>比如每天定时推送、到点提醒，或者需要查很多资料的调研，关掉网页也会继续做。</span>
             </div>
             {onStartInChat && (
               <div className="form-actions">
@@ -772,103 +616,13 @@ export function DelegationList({
         )}
 
         {items.map((item) => (
-          <div
-            key={item.id}
-            hidden={!matchingIds.has(item.id)}
-            className="delegation-item-wrap"
-          >
+          <div key={item.id} hidden={!matchingIds.has(item.id)} className="delegation-item-wrap">
             <Agreement item={item} onLocate={() => locate(item.origin)} />
           </div>
         ))}
 
         <ArtifactsLibrarySection locate={locate} />
       </div>
-    </section>
-  )
-}
-
-function ArtifactsLibrarySection({ locate }: { locate: (id: string) => void }) {
-  const { data: artifacts = [], isError, refetch } = useArtifacts()
-
-  return (
-    <section className="artifacts-library-section" aria-label="产物库">
-      <div className="card-header-row">
-        <div>
-          <h2>产物库</h2>
-          <span className="card-desc">
-            集中保存对话、后台委托与容器沙盒生成的正式文档、图表与数据成果。
-          </span>
-        </div>
-        {artifacts.length > 0 && (
-          <span className="status-badge badge-muted">{artifacts.length} 份产物</span>
-        )}
-      </div>
-
-      {isError && (
-        <div role="alert" className="inline-feedback error">
-          产物库读取失败{' '}
-          <button type="button" className="quiet btn-sm" onClick={() => void refetch()}>
-            重试
-          </button>
-        </div>
-      )}
-
-      {!isError && artifacts.length === 0 && (
-        <p className="muted-hint">
-          暂无正式产物。在对话或后台委托中生成的深度报告、出行攻略、沙盒图表与数据表格会自动沉淀到这里。
-        </p>
-      )}
-
-      {artifacts.length > 0 && (
-        <div className="artifacts-library-grid">
-          {artifacts.map((art) => (
-            <article key={art.id} className="artifact-library-card">
-              <div className="artifact-library-meta">
-                <div className="artifact-library-badges">
-                  <span className="status-badge badge-ok">
-                    {ARTIFACT_KIND_LABELS[art.kind]}
-                  </span>
-                  <span className="status-badge badge-muted">
-                    v{art.currentVersion}
-                    {art.currentVersion > 1 ? ' · 最新' : ''}
-                  </span>
-                  <small className="muted-hint">
-                    {formatFileSize(art.size)} · {formatTime(art.updatedAt)}
-                  </small>
-                </div>
-                <h3>{art.title}</h3>
-                {art.summary && <p className="artifact-library-summary">{art.summary}</p>}
-              </div>
-              <div className="controls">
-                <button
-                  type="button"
-                  className="btn-sm"
-                  aria-label={`预览 ${art.title}`}
-                  onClick={() => openArtifactDrawer(art.id)}
-                >
-                  预览
-                </button>
-                <a
-                  className="quiet btn-sm download-link-btn"
-                  href={`/api/private/artifacts/${art.id}/download`}
-                  download
-                >
-                  下载
-                </a>
-                {art.turnId && (
-                  <button
-                    type="button"
-                    className="quiet btn-sm"
-                    onClick={() => locate(art.turnId!)}
-                  >
-                    定位对话
-                  </button>
-                )}
-              </div>
-            </article>
-          ))}
-        </div>
-      )}
     </section>
   )
 }

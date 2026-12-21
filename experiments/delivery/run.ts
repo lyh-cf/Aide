@@ -15,10 +15,6 @@ import { openAccount } from '../../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../../apps/server/src/modules/delegation/index.js'
 import { openChat } from '../../apps/server/src/modules/chat/index.js'
 import { openMemory } from '../../apps/server/src/modules/memory/index.js'
-import { openMaterials } from '../../apps/server/src/modules/materials/index.js'
-import { openHistory } from '../../apps/server/src/modules/history/index.js'
-import { openResources } from '../../apps/server/src/modules/resources/index.js'
-import { openResearch } from '../../apps/server/src/modules/research/index.js'
 import type { SearchHit, SearchService } from '../../apps/server/src/modules/search/index.js'
 
 const runs = Number(process.argv[2] ?? 2)
@@ -90,11 +86,8 @@ async function once(scenario: Scenario): Promise<Outcome> {
   try {
     const account = openAccount(home, db)
     const delegations = openDelegations(db)
-    const research = openResearch(db, openResources(db, home, account.model.info), account.model, delegations)
-    const materials = openMaterials(db, home)
-    const memory = openMemory(db, materials.isAvailable)
-    const history = openHistory(db, { delegations, materials, research, memory })
-    const chat = openChat(db, account.model, delegations, memory, history, () => ({ name: 'Aide', avatar: '🌿', nickname: '' }), { search, fetchPage })
+    const memory = openMemory(db)
+    const chat = openChat(db, account.model, delegations, memory, () => ({ name: 'Aide', avatar: '🌿', nickname: '' }), { search, fetchPage })
     const now = Date.now()
     const origin = randomUUID()
     db.prepare("INSERT INTO turns(id,question,answer,state,topic,kind,created) VALUES(?,?,?,'done',1,'chat',?)").run(

@@ -1,0 +1,377 @@
+import { MAIN_TOPIC_ID } from '@aide/contracts'
+import { openSpillover, type Picture } from '../attachments/index.js'
+import {
+  converse,
+  describeModelFailure,
+  type ConverseHistoryMessage,
+  type ConverseTool,
+  type ConverseUsage,
+} from '../../adapters/pi/index.js'
+import type { RunTrace } from '../../adapters/langfuse/index.js'
+import { buildCoreProfileSnapshot, memoryContext, recallEpisodicContext } from './memory-context.js'
+
+import { type ChatRuntime, type ActivityItem, LIMITS, controlLabels } from './runtime.js'
+import {
+  historyPermission,
+  type TurnTaint,
+  EXTERNAL_TAINT_TOOL_NAMES,
+  wrapToolsWithSpillover,
+  guardTools,
+} from './tool-guardrails.js'
+import {
+  buildSystemPrompt,
+  collectRuntimeCapabilities,
+  resolveActiveTools,
+  buildTurnContext,
+  capabilityConfiguration,
+  type RuntimeCapabilitySnapshot,
+} from './capability-registry.js'
+
+function activityLabel(tool: string, args: unknown) {
+  const value = (args ?? {}) as Record<string, unknown>
+  if (tool === 'web_search') return `联网搜索：${String(value.query ?? '').slice(0, 60)}`
+  if (tool === 'browser') {
+    const act = String(value.action ?? '')
+    if (act === 'open') return `受控浏览器：${String(value.url ?? '').slice(0, 70)}`
+    if (act === 'click') return `受控浏览器点击：${String(value.ref ?? '').slice(0, 20)}`
+    if (act === 'type') return `受控浏览器输入：${String(value.text ?? '').slice(0, 32)}`
+    if (act === 'scroll') return `受控浏览器滚动：${value.direction === 'up' ? '向上' : '向下'}`
+    if (act === 'screenshot') return '受控浏览器截图'
+    return '受控浏览器快照'
+  }
+  if (tool === 'create_delegation') return `建立委托：${String(value.title ?? '').slice(0, 40)}`
+  if (tool === 'fetch_page') return `读取网页：${String(value.url ?? '').slice(0, 80)}`
+  if (tool === 'list_delegations') return '查看我的委托'
+  if (tool === 'list_library') return '查看个人资料'
+  if (tool === 'control_delegation') return `${controlLabels[String(value.action)] ?? '控制'}委托`
+  if (tool === 'session_search')
+    return value.around_turn_id ? '展开历史对话原文' : `回查会话原文：${String(value.query ?? '').slice(0, 40)}`
+  if (tool === 'update_delegation') return '修改委托'
+  if (tool === 'remember') return `记住：${String(value.text ?? '').slice(0, 40)}`
+  if (tool === 'forget_memory') return '忘记一条记忆'
+  if (tool === 'notify_user')
+    return `${value.worth_notifying === false ? '无需提醒' : '需要提醒'}：${String(value.headline ?? '').slice(0, 40)}`
+  if (tool === 'view_media') return '查看媒体'
+  if (tool === 'file_read') return '读取文件'
+  if (tool === 'view_media') return '查看图片与关键帧'
+  if (tool === 'inspect_media') return '拆解音视频'
+  if (tool === 'sandbox_exec') return `沙盒执行（${value.language === 'sh' ? 'Shell' : 'Python'}）`
+  if (tool === 'create_artifact') return `生成产物：${String(value.title ?? '').slice(0, 40)}`
+  if (tool === 'update_artifact') return value.title ? `更新产物：${String(value.title).slice(0, 40)}` : '更新产物'
+  return tool
+}
+
+const CITATION = /\s*⟦记忆[:：][^⟦⟧]*(⟧|$)/g
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+
+/** 拆出回答里的记忆标注：返回去掉标注的正文与标注里的 id；还在写时，末尾没写完的标注也先藏起来。 */
+function splitCitation(raw: string, writing: boolean) {
+  const ids = [...raw.matchAll(CITATION)].flatMap((match) => match[0].match(UUID) ?? [])
+  let text = raw.replace(CITATION, '')
+  const open = text.lastIndexOf('⟦')
+  if (writing && open > text.lastIndexOf('⟧')) text = text.slice(0, open)
+  return { text, ids: ids.map((id) => id.toLowerCase()) }
+}
+
+export function openResponder(runtime: ChatRuntime) {
+  const { db, model, memory, getProfile, options, chatClock } = runtime
+  const nonVisionModels = new Set<string>()
+  function setActivity(id: string, activity: ActivityItem[]) {
+    db.prepare('UPDATE turns SET activity=?,tool_trace=?,tainted=MAX(tainted,?) WHERE id=?').run(
+      JSON.stringify(activity.map(({ tool, label, status }) => ({ tool, label, status }))),
+      JSON.stringify(activity),
+      Number(activity.some((item) => EXTERNAL_TAINT_TOOL_NAMES.has(item.tool))),
+      id,
+    )
+  }
+
+  function failureFor(cause: unknown, name: string, mode?: Picture['mode']) {
+    const failure = describeModelFailure(cause, name)
+    if (mode && failure.kind === 'other') {
+      failure.message =
+        mode === 'vision' ? '图片请求失败，请检查模型服务后重试。' : '识别文字发送失败，请检查模型服务后重试。'
+    }
+    return failure
+  }
+
+  const spilloverStore =
+    options.spillover ?? options.attachments?.spillover ?? (options.home ? openSpillover(options.home) : undefined)
+
+  const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
+  const MAX_TOPIC_PREFIX_CACHE = 32
+  const topicPrefixCache = new Map<
+    string,
+    {
+      signature: string
+      system: string
+      frozen: RuntimeCapabilitySnapshot
+      knownCore: Set<string>
+      recalled: ReturnType<typeof memoryContext>
+    }
+  >()
+  let lastCachedRevocation = memory?.revocationVersion() ?? 0
+  memory?.onRevoke?.(() => {
+    topicPrefixCache.clear()
+    lastCachedRevocation = memory?.revocationVersion() ?? 0
+  })
+
+  function evictTopicPrefix(topicId?: number) {
+    if (topicId === undefined) {
+      topicPrefixCache.clear()
+      return
+    }
+    topicPrefixCache.delete(`${topicId}:memory`)
+    topicPrefixCache.delete(`${topicId}:private`)
+  }
+
+  async function resolveStableSystemPrefix(input: {
+    topic: number
+    prompt: string
+    memoryScope: { exchange: string } | { delegation: string; query: string } | null
+    toolNames: string[]
+    background: boolean
+    turnId?: string
+    now: number
+  }) {
+    const currentRevocation = memory?.revocationVersion() ?? 0
+    if (currentRevocation !== lastCachedRevocation) {
+      topicPrefixCache.clear()
+      lastCachedRevocation = currentRevocation
+    }
+    const sourceChannel =
+      input.turnId && !input.background
+        ? db.prepare('SELECT sourceChannel FROM turns WHERE id=?').pluck().get(input.turnId)
+        : 'web'
+    const snapshot = await collectRuntimeCapabilities({
+      ...options,
+      memory: Boolean(memory),
+      sourceChannel: sourceChannel === 'telegram' || sourceChannel === 'feishu' ? sourceChannel : 'web',
+    })
+    const profile = getProfile?.()
+    const context = {
+      name: profile?.name.trim() || 'Aide',
+      nickname: profile?.nickname?.trim(),
+      instructions: profile?.instructions?.trim(),
+      background: input.background,
+      memoryDisabled: !input.memoryScope,
+      toolNames: input.toolNames,
+      prefixOnly: true,
+    }
+    const names = resolveActiveTools(snapshot, context)
+    const key = input.topic + (input.memoryScope ? ':memory' : ':private')
+    const epoch = db.prepare('SELECT compaction_count FROM chat_topics WHERE id=?').pluck().get(input.topic)
+    // Never include the turn source, live queue length, timestamps, or the episodic query in the prefix.
+    const signature = JSON.stringify([epoch, currentRevocation, context, names, capabilityConfiguration(snapshot)])
+    // Exchange-scoped overrides belong only to that question and must never enter the next turn.
+    const exchange = input.memoryScope && 'exchange' in input.memoryScope ? input.memoryScope.exchange : undefined
+    const privateExchange =
+      exchange &&
+      db.prepare("SELECT 1 FROM memories WHERE scope='exchange' AND scopeRef=? AND status='active' LIMIT 1").get(exchange)
+    const cacheable = !input.background && !privateExchange && epoch !== undefined
+    const previous = cacheable && topicPrefixCache.get(key)
+    if (previous && previous.signature === signature) {
+      topicPrefixCache.delete(key)
+      topicPrefixCache.set(key, previous)
+      return { ...previous, snapshot, names, reused: true }
+    }
+
+    const items = memory && input.memoryScope ? [...memory.modelCandidates({ ...input.memoryScope, at: input.now })] : []
+    const candidates = () => items
+    const query = input.memoryScope && 'query' in input.memoryScope ? input.memoryScope.query : input.prompt
+    const recalled = input.background
+      ? memoryContext(candidates, query, input.now, memory)
+      : buildCoreProfileSnapshot(candidates, query, input.now, memory)
+    const knownCore = new Set(recalled.entries.map((entry) => entry.id))
+    const system = buildSystemPrompt(snapshot, {
+      ...context,
+      memories: recalled,
+    })
+    if (cacheable) {
+      if (topicPrefixCache.has(key)) topicPrefixCache.delete(key)
+      topicPrefixCache.set(key, { signature, system, recalled, knownCore, frozen: snapshot })
+      while (topicPrefixCache.size > MAX_TOPIC_PREFIX_CACHE) {
+        const oldestKey = topicPrefixCache.keys().next().value
+        if (oldestKey === undefined) break
+        topicPrefixCache.delete(oldestKey)
+      }
+    }
+    return { system, recalled, snapshot, names, knownCore, frozen: snapshot, reused: false }
+  }
+
+  async function respond(
+    id: string,
+    prompt: string,
+    history: ConverseHistoryMessage[],
+    memoryScope: { exchange: string } | { delegation: string; query: string } | null,
+    tools: ConverseTool[],
+    limits: (typeof LIMITS)[keyof typeof LIMITS],
+    signal: AbortSignal,
+    onUsage?: (usage: ConverseUsage) => void,
+    trace?: RunTrace,
+    picture?: Picture,
+    reportFailure = true,
+    disableVision = false,
+    onVisionToolResult?: () => void,
+    topic = MAIN_TOPIC_ID,
+    streamSink?: {
+      onText: (delta: string) => void
+      onActivity?: (activity: ActivityItem[]) => void
+    },
+    turnTaint?: TurnTaint,
+  ) {
+    const config = model.connection()
+    if (!config) throw Error('模型未配置')
+    const background = streamSink !== undefined
+    const queryForMemory = memoryScope && 'query' in memoryScope ? memoryScope.query : prompt
+    if (memory && memoryScope) {
+      await memory.prepareQueryEmbedding(queryForMemory, signal)
+    }
+    const now = chatClock()
+    const activity: ActivityItem[] = []
+    const cite = !background
+    let raw = ''
+    const wrappedTools = wrapToolsWithSpillover(tools, spilloverStore)
+    const { system, recalled, snapshot, names, knownCore, frozen, reused } = await resolveStableSystemPrefix({
+      topic,
+      turnId: id,
+      prompt,
+      memoryScope,
+      toolNames: wrappedTools.map((tool) => tool.name),
+      background,
+      now,
+    })
+    const currentCandidates =
+      reused && memory && memoryScope && !background ? [...memory.modelCandidates({ ...memoryScope, at: now })] : []
+    const activeCandidateIds = new Set(currentCandidates.map((item) => item.id))
+    const staleFrozenIds =
+      reused && memory && memoryScope && !background ? [...knownCore].filter((cid) => !activeCandidateIds.has(cid)) : []
+    const changes =
+      reused && memory && memoryScope && !background
+        ? buildCoreProfileSnapshot(
+            () => currentCandidates.filter((item) => !knownCore.has(item.id)),
+            queryForMemory,
+            now,
+            memory,
+          ).entries
+        : []
+    const alreadyRenderedIds = new Set([...knownCore, ...changes.map((entry) => entry.id)])
+    const episodic =
+      !background && memory && memoryScope
+        ? recallEpisodicContext(() => memory.modelCandidates({ ...memoryScope, at: now }), prompt, now, memory, {
+            includeCitationHint: recalled.entries.length === 0 && changes.length === 0,
+            excludeIds: alreadyRenderedIds,
+          })
+        : null
+    const basePrompt =
+      picture?.mode === 'text'
+        ? `图片识别文字${picture.truncated ? '（仅前 12000 码元，后文未提供）' : ''}：\n${JSON.stringify(picture.text)}\n\n用户问题：${prompt}`
+        : prompt
+    const hasRecalledExternal = Boolean(
+      ('externalEntries' in recalled && recalled.externalEntries?.length) || episodic?.externalEntries.length,
+    )
+    if (turnTaint && hasRecalledExternal) {
+      if (background) {
+        turnTaint.taintedByExternal = true
+      } else {
+        const question = db.prepare('UPDATE turns SET tainted=1 WHERE id=? RETURNING question').pluck().get(id)
+        if (typeof question === 'string') turnTaint.history ??= historyPermission(question)
+      }
+    }
+    const updates =
+      changes.length || staleFrozenIds.length
+        ? [
+            staleFrozenIds.length
+              ? `系统提示中以下旧记忆已被取代或遗忘，请忽略：${staleFrozenIds.map((sid) => `id=${sid}`).join('、')}。`
+              : '',
+            changes.length
+              ? '最新个人记忆（更新优先，仅作背景）：\n' +
+                changes.map((c) => c.line).join('\n') +
+                (recalled.entries.length ? '' : '\n依据记忆回答时请在末尾标注 ⟦记忆：id⟧。')
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : ''
+    const turnContext = buildTurnContext(snapshot, {
+      day: shanghaiDay.format(now),
+      background,
+      frozen,
+      episodic: [updates, episodic?.formattedBlock].filter(Boolean).join('\n'),
+    })
+    const effectivePrompt = [turnContext, basePrompt].filter(Boolean).join('\n\n')
+    const staleSet = new Set(staleFrozenIds)
+    const citableIds = new Set<string>([
+      ...changes.map((c) => c.id),
+      ...recalled.entries.map((item) => item.id).filter((cid) => !staleSet.has(cid)),
+      ...(episodic ? episodic.allEntries.map((item) => item.id) : []),
+    ])
+    return converse({
+      system,
+      ...(background ? {} : { sessionId: `topic-${topic}` }),
+      history,
+      prompt: effectivePrompt,
+      image: picture?.mode === 'vision' ? { data: picture.jpeg, mimeType: picture.mimeType ?? 'image/jpeg' } : undefined,
+      disableVision: disableVision || nonVisionModels.has(config.base + '|' + config.model),
+      onVisionDowngraded: () => {
+        nonVisionModels.add(config.base + '|' + config.model)
+      },
+      onVisionToolResult,
+      tools: guardTools(wrappedTools.filter((tool) => names.includes(tool.name))),
+      config,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(limits.hardMs)]),
+      limits,
+      onUsage,
+      trace,
+      onText: (delta) => {
+        if (signal.aborted) return
+        if (streamSink) return streamSink.onText(delta)
+        raw += delta
+        db.prepare("UPDATE turns SET answer=? WHERE id=? AND state='writing'").run(splitCitation(raw, true).text, id)
+      },
+      onTool: (event) => {
+        const existing = activity.find((item) => item.id === event.id)
+        if (existing) existing.status = event.status
+        else
+          activity.push({
+            id: event.id,
+            tool: event.tool,
+            label: activityLabel(event.tool, event.args),
+            status: event.status,
+          })
+        if (streamSink) streamSink.onActivity?.(activity)
+        else setActivity(id, activity)
+      },
+    }).then(
+      (result) => {
+        if (signal.aborted) return result
+        model.report(null)
+        if (cite) {
+          const { text, ids } = splitCitation(raw, false)
+          const used = [...citableIds].filter((cid) => ids.includes(cid))
+          db.prepare("UPDATE turns SET answer=?,memories=? WHERE id=? AND state='writing'").run(
+            text,
+            JSON.stringify(used),
+            id,
+          )
+        }
+        return result
+      },
+      (cause) => {
+        if (reportFailure) model.report(failureFor(cause, config.model, picture?.mode))
+        throw cause
+      },
+    )
+  }
+
+  return {
+    respond,
+    nonVisionModels,
+    failureFor,
+    resolveStableSystemPrefix,
+    evictTopicPrefix,
+    cachedTopicPrefixCount: () => topicPrefixCache.size,
+    spilloverStore,
+  }
+}
+
+export type Responder = ReturnType<typeof openResponder>

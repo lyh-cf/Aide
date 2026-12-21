@@ -109,7 +109,6 @@ export function openNotifications(db: Database.Database) {
   function enqueue(
     input: {
       delegation: string
-      changeId?: string | null
       kind: string
       title: string
       body: string
@@ -134,13 +133,12 @@ export function openNotifications(db: Database.Database) {
     const result = db
       .prepare(
         `INSERT OR IGNORE INTO notification_queue
-         (id,delegation,changeId,kind,title,body,dedupeKey,digestGroup,created,visibleAt,deliveredAt,action)
-         VALUES(?,?,?,?,?,?,?,?,?,?,NULL,?)`,
+         (id,delegation,kind,title,body,dedupeKey,digestGroup,created,visibleAt,deliveredAt,action)
+         VALUES(?,?,?,?,?,?,?,?,?,NULL,?)`,
       )
       .run(
         id,
         input.delegation,
-        input.changeId ?? null,
         input.kind,
         input.title,
         input.body,
@@ -159,7 +157,7 @@ export function openNotifications(db: Database.Database) {
     return db.transaction(() => {
       const rows = db
         .prepare(
-          `SELECT id,delegation,changeId,kind,title,body,dedupeKey,digestGroup,created,action
+          `SELECT id,delegation,kind,title,body,dedupeKey,digestGroup,created,action
            FROM notification_queue
            WHERE deliveredAt IS NULL AND visibleAt<=?
            ORDER BY created,rowid`,
@@ -167,7 +165,6 @@ export function openNotifications(db: Database.Database) {
         .all(now) as {
         id: string
         delegation: string
-        changeId: string | null
         kind: string
         title: string
         body: string
@@ -178,8 +175,6 @@ export function openNotifications(db: Database.Database) {
       }[]
       const groups = new Map<string, typeof rows>()
       for (const row of rows) {
-        // Actionable notifications must keep their own changeId so that the
-        // continue-research draft can recover the exact evidence.
         const key = row.action ? `action:${row.id}` : row.digestGroup ?? row.id
         groups.set(key, [...(groups.get(key) ?? []), row])
       }
@@ -196,13 +191,12 @@ export function openNotifications(db: Database.Database) {
         const inserted = db
           .prepare(
             `INSERT OR IGNORE INTO inbox_notifications
-             (id,delegation,changeId,kind,title,body,dedupeKey,created,action)
-             VALUES(?,?,?,?,?,?,?,?,?)`,
+             (id,delegation,kind,title,body,dedupeKey,created,action)
+             VALUES(?,?,?,?,?,?,?,?)`,
           )
           .run(
             randomUUID(),
             first.delegation,
-            items.length === 1 ? first.changeId : null,
             items.length === 1 ? first.kind : 'digest',
             title,
             body,
@@ -223,13 +217,12 @@ export function openNotifications(db: Database.Database) {
     return db.transaction(() => {
       const rows = db
         .prepare(
-          `SELECT id,delegation,changeId,kind,title,body,dedupeKey,created,action
+          `SELECT id,delegation,kind,title,body,dedupeKey,created,action
            FROM notification_queue WHERE deliveredAt IS NULL ORDER BY created,rowid`,
         )
         .all() as {
         id: string
         delegation: string
-        changeId: string | null
         kind: string
         title: string
         body: string
@@ -264,13 +257,12 @@ export function openNotifications(db: Database.Database) {
         const inserted = db
           .prepare(
             `INSERT OR IGNORE INTO inbox_notifications
-             (id,delegation,changeId,kind,title,body,dedupeKey,created,action)
-             VALUES(?,?,?,?,?,?,?,?,?)`,
+             (id,delegation,kind,title,body,dedupeKey,created,action)
+             VALUES(?,?,?,?,?,?,?,?)`,
           )
           .run(
             randomUUID(),
             first.delegation,
-            keepAction ? first.changeId : null,
             keepAction ? first.kind : 'summary',
             title,
             body,
@@ -290,7 +282,7 @@ export function openNotifications(db: Database.Database) {
   function overview() {
     const items = db
       .prepare(
-        `SELECT id,delegation,kind,title,body,changeId,action,created,readAt IS NOT NULL AS read
+        `SELECT id,delegation,kind,title,body,action,created,readAt IS NOT NULL AS read
          FROM inbox_notifications ORDER BY created DESC, rowid DESC LIMIT 100`,
       )
       .all()

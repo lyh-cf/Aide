@@ -11,7 +11,7 @@
 - `bidirectional-channels` 设置目录「双向消息通道」展示 6 位数字「通道配对码」，点击「刷新配对码」立即轮换。在「Telegram Bot 配置」表单填写服务地址与 Bot Token，错误 Token 点击「测试 Telegram 连接」在视口内显示错误提示；有效 Token 测试通过后点击「启用并保存 Telegram」，视口内提示「Telegram 长轮询已启用并保存」，「Telegram 通道状态」变为包含「轮询在线」，输入框清空，`channels.secret` 权限为 `0600`。点击「停用 Telegram 通道」后提示「Telegram 通道已停用」，状态回到「未启用」。
 - `search-keyless-and-tavily` 设置目录「联网搜索」在未配置外部密钥时默认显示「默认就绪 · 免配置搜索」，开箱即可走内置公开网页搜索。填入无效 Tavily 密钥提示「密钥无效，请检查后重试」；填入有效密钥点击「保存搜索密钥」后，视口内显示「已验证并保存 Tavily 增强密钥」，徽标变为「已启用 · Tavily」，展示「最近一次搜索：M月D日 HH:MM 成功」与「停用联网搜索」，输入框清空，`search.secret` 权限为 `0600`。
 - `memory-embedding-and-sandbox` `#settings-embedding` 默认显示「默认就绪 · 本机免配置语义向量」。勾选「复用主模型服务的地址与密钥」并填写「Embedding 模型标识」后点击「验证并启用云端向量」，视口内提示「云端向量模型已验证并启用」，徽标变为「云端向量 · 模型名」，写入 `0600` 的 `embedding.secret`；点击「切回本机语义向量」提示「已切回本机免配置语义向量」并恢复默认徽标。`#settings-sandbox` 展示「已就绪 · OrbStack」「已就绪 · Docker」或「未启动 · 优雅降级」徽标，支持点击「重新检测」即时刷新。
-- `controlled-browser-profiles` 主导航「资料与记忆」下的「受控浏览器登录态」区域预置「小红书」「Bilibili」「知乎」「GitHub」四个站点，并支持填写「添加自定义站点域名」与「自定义站点名称」后点击「添加站点」。对站点点击「打开窗口扫码登录」后显示「我已完成登录」，确认后状态变为「已保存登录态」；点击「清除站点 Cookie」恢复「未登录」；自定义站点支持点击「移除站点」从列表删除。
+- `controlled-browser-profiles` 「资料与记忆」下的「受控浏览器登录态」提供四个预置站点，也支持添加自定义域名、名称、刷新状态、清除站点 Cookie 和移除。匿名 Cookie 无法证明登录成功。
 
 ## How to get to it (user POV)
 
@@ -23,7 +23,7 @@
 
 Preconditions:
 
-- `doctor` 通过。`launch` 已为隔离实例注入 `AIDE_SEARCH_BASE`、`AIDE_KEYLESS_SEARCH_URL`、`AIDE_TELEGRAM_POLL_TIMEOUT_SECONDS=0` 与 `AIDE_BROWSER_HANDOFF_MODE=mock`。
+- `doctor` 通过。`launch` 已为隔离实例注入 `AIDE_SEARCH_BASE`、`AIDE_KEYLESS_SEARCH_URL`、`AIDE_TELEGRAM_POLL_TIMEOUT_SECONDS=0` 与 `AIDE_TEST_PAGE_ORIGIN`。
 - 脚本先查 `GET /api/session`：未初始化时完整走空白密码拦截与建号；已初始化时直接登录或继续。
 
 脚本依次执行:
@@ -33,7 +33,7 @@ Preconditions:
 - **模型目录筛选、密钥复用与换地址重填。** 点「获取模型」，在「筛选模型」填 `a2`，下拉选中 `model-a2`，截图 `model-selection.png`，留空密钥保存并等待「已验证 · model-a2」。接着向 `POST /api/private/model` 提交 `mockBaseB` 与空密钥断言返回 400，再在页面填 `mockBaseB`、`verify-model-b` 与 `verify-key-b` 保存，断言「配置已保存」在视口内且 `model.secret` 权限为 `0600`。
 - **双向消息通道。** 在「设置目录」点「双向消息通道」，读取 6 位「通道配对码」并点「刷新配对码」核对轮换生效。在 Telegram 表单填 `mockOrigin + '/telegram'` 与错误 Token 点「测试 Telegram 连接」，断言错误提示在视口内；换填 `verify-tg-token` 测试通过后点「启用并保存 Telegram」，断言「Telegram 长轮询已启用并保存」在视口内、「Telegram 通道状态」含「轮询在线」、输入框已清空且 `channels.secret` 权限为 `0600`。随后点「停用 Telegram 通道」恢复「未启用」，避免空闲轮询干扰后续旅程。
 - **联网搜索、语义向量与容器沙盒。** 点「联网搜索」，未配置时核对「默认就绪 · 免配置搜索」；填错误密钥断言「密钥无效，请检查后重试」在视口内；填 `verify-tavily-key` 保存，断言「已验证并保存 Tavily 增强密钥」在视口内、徽标变为「已启用 · Tavily」且 `search.secret` 为 `0600`。滚到 `#settings-embedding` 核对默认「默认就绪 · 本机免配置语义向量」，勾选复用主模型密钥并填 `text-embedding-3-small` 启用云端向量，断言「云端向量模型已验证并启用」在视口内、`embedding.secret` 为 `0600`，再点「切回本机语义向量」恢复默认。滚到 `#settings-sandbox` 核对状态徽标并点击「重新检测」。
-- **受控浏览器登录态。** 点主导航「资料与记忆」并进入「受控浏览器登录态」，核对「小红书」「Bilibili」「知乎」「GitHub」四个预置站点；添加 `douban.com`（名称「豆瓣」），依次点击「打开窗口扫码登录」「我已完成登录」核对变为「已保存登录态」，再点击「清除站点 Cookie」核对回到「未登录」，最后点击「移除站点」确认条目移除。
+- **受控浏览器站点。** 在「资料与记忆」中核对小红书、Bilibili、知乎、GitHub。添加 `douban.com` 并命名为「豆瓣」，点击「刷新状态」后确认仍显示「未登录」。点击「清除站点 Cookie」核对成功反馈，移除站点后复查界面和私有接口均已删除。
 - **退出、重登与持久化。** 回到「设置」点击「退出登录」，输入错误密码断言「密码不正确」在视口内；用正确密码重新登录并重载页面，核对配置持久保留、无横向溢出，截图 `account-and-model.png`。
 - **执行命令。** `./.agents/skills/verify-aide/scripts/control-aide.mjs drive --run-id <id> --feature account-and-model`
 
@@ -41,7 +41,7 @@ Preconditions:
 
 - 「单次调用费用上界（美元）」输入边界校验、除 DeepSeek 外的其他预设按钮，以及「尚未切换，仍在使用 X」和「恢复当前配置」提示。
 - 联网搜索的二次点击确认停用（「停用联网搜索」后点「再点一次确认停用」），驱动保留已启用状态供后续对话工具预算测试使用。
-- 真实宿主机桌面弹出 Chromium 扫码窗口（驱动在隔离环境使用 `AIDE_BROWSER_HANDOFF_MODE=mock` 验证状态机闭环）。
+- 真实外站二维码登录和授权。独立浏览器测试使用本机站点验证接管流程。
 
 ## Gotchas
 

@@ -2,18 +2,18 @@ import {test, expect} from 'vitest'
 import {mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {openStore, seedV1} from './store.js'
+import {openStore, seedStore} from './store.js'
 
 for (const mode of ['sql','drizzle'] as const) {
-  test(mode + ' 升级和重启保留历史，并拒绝无主或重复的交付', ({onTestFinished}) => {
+  test(mode + ' 重启保留历史，并拒绝无主或重复的交付', ({onTestFinished}) => {
     const dir = mkdtempSync(join(tmpdir(),'aide-db-'))
     onTestFinished(() => rmSync(dir,{recursive:true,force:true}))
     const path = join(dir,'db')
-    seedV1(path)
+    seedStore(path)
     openStore(path,mode).close()
     const db = openStore(path,mode)
     try {
-      expect(db.inspect()).toMatchObject({version:2, pendingIndex:true, foreignKeys:true})
+      expect(db.inspect()).toMatchObject({pendingIndex:true, foreignKeys:true})
       expect(db.read(1)).toEqual({id:1,state:'done',owner:null,result:'历史'})
       expect(() => db.record(99,'孤立')).toThrow(/FOREIGN KEY/)
       expect(() => db.record(1,'重复')).toThrow(/UNIQUE/)
@@ -27,7 +27,7 @@ for (const mode of ['sql','drizzle'] as const) {
     const dir=mkdtempSync(join(tmpdir(),'aide-race-'))
     onTestFinished(()=>rmSync(dir,{recursive:true,force:true}))
     const path=join(dir,'db')
-    seedV1(path)
+    seedStore(path)
     const winners=(await race(path,mode)).filter(r=>r.won)
     expect(winners).toHaveLength(1)
     const db=openStore(path,mode)
@@ -42,7 +42,7 @@ for (const mode of ['sql','drizzle'] as const) {
     const dir=mkdtempSync(join(tmpdir(),'aide-commit-'))
     onTestFinished(()=>rmSync(dir,{recursive:true,force:true}))
     const path=join(dir,'db')
-    seedV1(path)
+    seedStore(path)
     const db=openStore(path,mode)
     try {
       db.claim(2,'A')

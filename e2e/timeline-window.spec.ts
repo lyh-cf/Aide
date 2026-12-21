@@ -1,13 +1,12 @@
 import { test, expect, type Page } from '@playwright/test'
-import Database from 'better-sqlite3'
-import { join } from 'node:path'
-import { setup, start } from './fixture.js'
+import { openDatabase } from '../apps/server/src/database.js'
+import { setup, start, sourceTime } from './fixture.js'
 import { scriptedServer } from './model-fixture.js'
 
 async function longChat(page: Page, writing = false) {
   const mock = await scriptedServer((results, raw) =>
     !results.length && raw.includes('当时的原话是什么')
-      ? { name: 'search_history', args: { query: '早期松鼠' } }
+      ? { name: 'session_search', args: { query: '早期松鼠' } }
       : undefined,
   )
   mock.answer = '窗口外的消息也可以继续追问。'
@@ -18,11 +17,11 @@ async function longChat(page: Page, writing = false) {
   }
   try {
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('test')
-    await page.getByLabel('API 密钥').fill('test-secret')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('test')
+    await page.getByLabel('API 密钥', { exact: true }).fill('test-secret')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · test')).toBeVisible()
-    const db = new Database(join(server.dir, 'aide.sqlite'))
+    const db = openDatabase(server.dir)
     const ids = Array.from({ length: 240 }, () => crypto.randomUUID())
     try {
       const add = db.prepare(`INSERT INTO turns(id,question,answer,state,kind,topic,created)
@@ -45,7 +44,7 @@ async function longChat(page: Page, writing = false) {
   }
 }
 
-test('设置和助手不下载全部问答，旧正文按需获取，引用面板打开后才读取选项', async ({ page }) => {
+test('设置和助手不下载全部问答，旧正文按需获取', async ({ page }) => {
   const requests: string[] = []
   page.on('request', (request) => {
     if (request.method() === 'GET') requests.push(new URL(request.url()).pathname)
@@ -54,7 +53,6 @@ test('设置和助手不下载全部问答，旧正文按需获取，引用面�
   try {
     const api = app.address + '/api/private/chat'
     expect(requests).not.toContain('/api/private/chat')
-    expect(requests).not.toContain('/api/private/history/references')
     expect(requests).toContain('/api/private/chat/page')
     const first = await (await page.request.get(api + '/page')).json()
     expect(first.total).toBe(240)
@@ -73,13 +71,13 @@ test('设置和助手不下载全部问答，旧正文按需获取，引用面�
     const near = await (await page.request.get(api + '/page?around=' + app.ids[3])).json()
     expect(near.entries[3]).toMatchObject({ index: 3, turn: { id: app.ids[3] } })
     const query = page.waitForRequest((r) => r.url() === api + '/search' && r.method() === 'POST', { timeout: 5000 })
-    await page.getByLabel('搜索记录').fill('早期松鼠')
+    await page.getByLabel('搜索记录', { exact: true }).fill('早期松鼠')
     expect((await query).postDataJSON().term).toBe('早期松鼠')
-    await page.getByRole('button', { name: '定位消息' }).click()
+    await page.getByRole('button', { exact: true, name: '定位消息' }).click()
     const old = page.locator(`[id="${app.ids[3]}"]`)
     await expect(old).toBeFocused()
     await expect(old).toBeInViewport()
-    await expect(old.getByRole('button', { name: '重新生成' })).toBeVisible()
+    await expect(old.getByRole('button', { exact: true, name: '重新生成' })).toBeVisible()
   } finally {
     await app.close()
   }
@@ -96,17 +94,17 @@ test('资料与记忆只取来源时间，点击早期来源按编号返回原�
     expect((await saved.json()).status).toBe('stored')
     // 先离开主对话，避免把切换页面前的定时刷新算作资料页发出的请求。
     await page.getByRole('button', { name: '设置', exact: true }).click()
-    await expect(page.getByLabel('助手名称')).toBeVisible()
+    await expect(page.getByLabel('助手名称', { exact: true })).toBeVisible()
     const requests: string[] = []
     page.on('request', (request) => requests.push(new URL(request.url()).pathname))
     const timeResponse = page.waitForResponse((r) => r.url() === app.address + '/api/private/chat/memory-times')
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-    const button = page.getByRole('button', { name: /来自 .* 的对话/ })
+    const times = await (await timeResponse).text()
+    const button = page.getByRole('button', { name: '来自 ' + sourceTime(JSON.parse(times)[0].created) + ' 的对话', exact: true })
     await expect(button).toBeVisible()
     expect(requests).toContain('/api/private/chat/memory-times')
     expect(requests).not.toContain('/api/private/chat')
     expect(requests).not.toContain('/api/private/chat/page')
-    const times = await (await timeResponse).text()
     expect(JSON.parse(times)).toEqual([{ id: sourceTurn, created: expect.any(Number) }])
     console.log('合成历史 240 轮，设置页一条记忆来源时间响应字节数', Buffer.byteLength(times))
     await button.click()
@@ -122,12 +120,12 @@ test('资料与记忆只取来源时间，点击早期来源按编号返回原�
 test('匹配结果分页保持倒序，关闭搜索再输入同一词时从第一页开始', async ({ page }) => {
   const app = await longChat(page)
   try {
-    const search = page.getByLabel('搜索记录')
-    const hits = page.getByRole('button', { name: '定位消息' })
+    const search = page.getByLabel('搜索记录', { exact: true })
+    const hits = page.getByRole('button', { exact: true, name: '定位消息' })
     await search.fill('旧问题')
     await expect(hits).toHaveCount(60)
     await expect(hits.first()).toContainText('旧问题第239轮')
-    await page.getByRole('button', { name: '下一页匹配' }).click()
+    await page.getByRole('button', { exact: true, name: '下一页匹配' }).click()
     await expect(hits.first()).toContainText('旧问题第179轮')
     await hits.first().click()
     await expect(page.locator('article:focus')).toContainText('旧问题第179轮')
@@ -143,7 +141,7 @@ test('长时间线上翻分段展开，锚点、输入草稿和话题分隔保�
   try {
     await expect(app.turns).toHaveCount(60)
     await expect(app.turns.last()).toBeInViewport()
-    await page.getByLabel('输入消息').fill('未发送的草稿')
+    await page.getByLabel('输入消息', { exact: true }).fill('未发送的草稿')
     const area = page.locator('.conversation-scroll')
     for (const total of [120, 180, 240]) {
       const anchor = page.locator(`[id="${app.ids[300 - total]}"]`)
@@ -154,7 +152,7 @@ test('长时间线上翻分段展开，锚点、输入草稿和话题分隔保�
     }
     await expect(page.locator('.timeline-gap')).toHaveCount(0)
     await expect(page.locator('.topic-divider')).toHaveCount(1)
-    await expect(page.getByLabel('输入消息')).toHaveValue('未发送的草稿')
+    await expect(page.getByLabel('输入消息', { exact: true })).toHaveValue('未发送的草稿')
     expect(await app.turns.evaluateAll((rows) => rows.map((el) => el.id))).toEqual(app.ids)
   } finally {
     await app.close()
@@ -169,7 +167,7 @@ test('已展开旧页刷新失败时仍显示新回答，原位置可再次展�
     await expect(app.turns).toHaveCount(120)
     await area.evaluate((el) => { el.scrollTop = el.scrollHeight })
     await page.route('**/api/private/chat/page?start=*', (route) => route.abort())
-    await page.getByLabel('输入消息').fill('请继续说')
+    await page.getByLabel('输入消息', { exact: true }).fill('请继续说')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(app.turns.last()).toContainText('窗口外的消息也可以继续追问。')
     await expect(page.getByText('早期对话刷新失败，已保留上次内容')).toBeVisible()
@@ -177,7 +175,7 @@ test('已展开旧页刷新失败时仍显示新回答，原位置可再次展�
     await expect(app.turns.first()).toHaveAttribute('id', app.ids[120]!)
     await expect(app.turns.first()).toContainText('消息正文 120')
     await page.unroute('**/api/private/chat/page?start=*')
-    await page.getByRole('button', { name: '重新刷新对话' }).click()
+    await page.getByRole('button', { exact: true, name: '重新刷新对话' }).click()
     await expect(page.getByText('早期对话刷新失败，已保留上次内容')).toHaveCount(0)
     await expect(app.turns).toHaveCount(121)
   } finally {
@@ -191,7 +189,7 @@ test('窗口外仍在生成的轮次结束后留在原位', async ({ page }) => 
     const old = page.locator(`[id="${app.ids[3]}"]`)
     await expect(old.locator('.answer-markdown')).toContainText('早期松鼠')
     await old.scrollIntoViewIfNeeded()
-    const db = new Database(join(app.dir, 'aide.sqlite'))
+    const db = openDatabase(app.dir)
     try {
       db.prepare("UPDATE turns SET state='done',answer='合成完整答复' WHERE id=?").run(app.ids[3])
     } finally {
@@ -204,33 +202,27 @@ test('窗口外仍在生成的轮次结束后留在原位', async ({ page }) => 
   }
 })
 
-test('390 像素宽搜索和引用跨过未展开的消息，刷新后证据仍能定位原轮次', async ({ page }) => {
+test('390 像素宽搜索和会话回查跨过未展开的消息，刷新后保留工具记录', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   expect(await page.evaluate(() => innerWidth)).toBe(390)
   const app = await longChat(page)
   try {
     const old = page.locator(`[id="${app.ids[3]}"]`)
     await expect(old).toHaveCount(0)
-    await page.getByLabel('搜索记录').fill('早期松鼠')
-    await page.getByRole('button', { name: '定位消息' }).click()
+    await page.getByLabel('搜索记录', { exact: true }).fill('早期松鼠')
+    await page.getByRole('button', { exact: true, name: '定位消息' }).click()
     await expect(old).toBeFocused()
     await expect(old).toBeInViewport()
     expect(await app.turns.count()).toBeLessThanOrEqual(120)
     await page.locator('.timeline-gap').last().scrollIntoViewIfNeeded()
     await expect.poll(() => app.turns.count()).toBeGreaterThanOrEqual(120)
     await expect(app.turns.nth(60)).toContainText('旧问题第60轮')
-    await page.getByLabel('输入消息').fill('早期松鼠当时的原话是什么？')
+    await page.getByLabel('输入消息', { exact: true }).fill('早期松鼠当时的原话是什么？')
     await page.getByRole('button', { name: '发送', exact: true }).click()
-    const locate = page.getByRole('button', { name: '定位原消息' }).first()
-    await expect(locate).toBeVisible()
+    await expect(app.turns.last()).toContainText('回查会话原文：早期松鼠')
+    await expect(app.turns.last()).toContainText('窗口外的消息也可以继续追问。')
     await page.reload()
-    await expect(locate).toBeVisible()
-    expect(await page.evaluate(() => innerWidth)).toBe(390)
-    await expect(old).toHaveCount(0)
-    await locate.click()
-    await expect(old).toBeFocused()
-    await expect(old).toBeInViewport()
-    await page.getByRole('button', { name: '回到最新' }).click()
+    await expect(app.turns.last()).toContainText('回查会话原文：早期松鼠')
     await expect(app.turns.last()).toBeInViewport()
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
   } finally {

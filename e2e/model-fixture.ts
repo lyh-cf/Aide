@@ -39,19 +39,9 @@ export async function scriptedServer(
       (m: { role: string }) => m.role === 'tool',
     )
     const lastQuestion = String(lastUserIdx >= 0 ? input.messages[lastUserIdx]?.content ?? '' : '')
-    const last = results.at(-1)?.content ?? ''
-    const path =
-      results.length === 0
-        ? 'package-lock.json'
-        : last.match(/ENTRY=([a-z-]+\.ts)/)?.[1]
-    const planned =
-      input.tool_choice === 'none'
-        ? undefined
-        : plan
-          ? plan(results.map((m: { content: string }) => m.content), raw, lastQuestion)
-          : path && toolNames.has('read_source')
-            ? { name: 'read_source', args: { path, line: 1 } }
-            : undefined
+      .replace(/^(?:\[sourceChannel=\w+\]\n)?会话日期：[^\n]+\n+/u, '')
+    const planned = input.tool_choice === 'none' ? undefined
+      : plan?.(results.map((m: { content: string }) => m.content), raw, lastQuestion)
     const validPlanned =
       planned && (toolNames.size === 0 || toolNames.has(planned.name)) ? planned : undefined
     const tool = input.tool_choice === 'none' ? undefined : validPlanned
@@ -91,7 +81,7 @@ export async function scriptedServer(
   const address = server.address()
   if (!address || typeof address === 'string') throw Error()
   const control = {
-    answer:'研究草稿，应用调用 SDK，SDK 负责执行。',
+    answer: '已完成。',
     gate: Promise.resolve(),
     beforeResponse: () => {},
     gateFor: null as null | ((raw: string) => Promise<void>),

@@ -33,18 +33,6 @@ test('记忆区分交流、委托与长期范围，只接受可核验用户事�
     expect(memory.resolve({ exchange: 'job-1' }).memories).toHaveLength(1)
     expect(memory.resolve({ exchange: 'job-2' }).memories).toHaveLength(0)
 
-    expect(
-      memory.consider({ text: '不考虑外包', quote: '不要推荐外包', source: 'user' }),
-    ).toMatchObject({ status: 'clarify', memory: null })
-    expect(
-      memory.consider({
-        text: '不考虑外包',
-        quote: '这个不感兴趣',
-        source: 'user',
-        scope: 'global',
-      }),
-    ).toMatchObject({ status: 'clarify', memory: null })
-
     const turn = randomUUID()
     db.prepare(
       "INSERT INTO turns(id,question,answer,state,kind,topic) VALUES(?,?,?,'done','chat',1)",
@@ -182,7 +170,6 @@ test('删除按范围清除原始记忆和取代链，说明引用与备份影�
       active: 1,
       superseded: 1,
       sourceTurns: 1,
-      materials: 0,
     })
     const effects = impact.effects.join('\n')
     expect(effects).toContain('永久删除 2 条长期记忆')
@@ -207,12 +194,12 @@ test('删除按范围清除原始记忆和取代链，说明引用与备份影�
         scope: 'global',
       }),
     ).toMatchObject({ status: 'rejected', memory: null })
-    expect(memory.rebuild().memories).toEqual([])
+    expect(memory.contextForModel().memories).toEqual([])
     expect(
-      memory.rebuild({ delegation }).memories.map((item) => item.scope),
+      memory.contextForModel({ delegation }).memories.map((item) => item.scope),
     ).toEqual(['delegation'])
     expect(
-      memory.rebuild({ exchange: 'job-1' }).memories.map((item) => item.scope),
+      memory.contextForModel({ exchange: 'job-1' }).memories.map((item) => item.scope),
     ).toEqual(['exchange'])
     expect(memory.remove({ scope: 'delegation', scopeRef: delegation }, true)).toBe(204)
     expect(memory.resolve({ exchange: 'job-1' }).memories).toHaveLength(1)
@@ -265,6 +252,25 @@ test('忘掉只是归档，可以恢复；恢复一次更正前后的任意一�
     expect(memory.restore(moved.id)).toMatchObject({ status: 'active' })
     expect(status(again.id)).toBe('forgotten')
     expect(active()).toEqual(['我住在上海'])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('明确给定的记忆作用域不再由岗位、否定词或长期关键词改写', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-scope-'))
+  const db = openDatabase(home)
+  try {
+    const memory = openMemory(db)
+    expect(memory.consider({ text: '不考虑外包', quote: '不要推荐外包', source: 'user' })).toMatchObject({
+      status: 'stored',
+      memory: { scope: 'global', tier: 'core' },
+    })
+    expect(memory.consider({ text: '这个不感兴趣', quote: '这个不感兴趣', source: 'user', scope: 'global' })).toMatchObject({
+      status: 'stored',
+      memory: { scope: 'global', tier: 'core' },
+    })
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })

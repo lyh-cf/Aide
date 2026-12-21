@@ -11,10 +11,6 @@ import type { DelegationService } from '../modules/delegation/index.js'
 export function delegationRoutes(
   delegations: Pick<DelegationService, 'listScheduled' | 'reviseTask' | 'impact' | 'remove'>,
   chat: Pick<Chat, 'controlTask' | 'triggerDelegationNow'>,
-  researchControl: (
-    id: string,
-    action: 'pause' | 'resume' | 'cancel' | 'stop_future',
-  ) => 202 | 204 | 404 | 409,
 ) {
   const routes = new Hono()
 
@@ -32,7 +28,7 @@ export function delegationRoutes(
     const id = c.req.param('id')
     return c.body(
       null,
-      chat.controlTask(id, body.data.action) ?? researchControl(id, body.data.action),
+      chat.controlTask(id, body.data.action) ?? 404,
     )
   })
 

@@ -1,12 +1,12 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { test, expect } from '@playwright/test'
-import { Materials } from '@aide/contracts'
+import { Attachment } from '@aide/contracts'
 import { start, setup } from './fixture.js'
 
 function mockProvider(expectedKey: string, answerText: string) {
   const requests: { auth: string; body: { stream?: boolean; messages: { role: string; content: unknown }[] } }[] = []
-  let version: string | undefined
+  let fileId: string | undefined
   const server = createServer(async (req, res) => {
     let raw = ''
     for await (const chunk of req) raw += chunk
@@ -29,7 +29,7 @@ function mockProvider(expectedKey: string, answerText: string) {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     const messages: { role: string }[] = body.messages
     const lastUser = messages.map((m) => m.role).lastIndexOf('user')
-    if (version && !messages.slice(lastUser).some((m) => m.role === 'tool')) {
+    if (fileId && !messages.slice(lastUser).some((m) => m.role === 'tool')) {
       res.write(
         `data: ${JSON.stringify({
           choices: [
@@ -40,11 +40,11 @@ function mockProvider(expectedKey: string, answerText: string) {
                 tool_calls: [
                   {
                     index: 0,
-                    id: 'read_version',
+                    id: 'read_fileId',
                     type: 'function',
                     function: {
-                      name: 'read_material',
-                      arguments: JSON.stringify({ id: version }),
+                      name: 'file_read',
+                      arguments: JSON.stringify({ attachment_id: fileId }),
                     },
                   },
                 ],
@@ -72,8 +72,8 @@ function mockProvider(expectedKey: string, answerText: string) {
   })
   return {
     requests,
-    readMaterial(id: string) {
-      version = id
+    readFile(id: string) {
+      fileId = id
     },
     async listen() {
       server.listen(0, '127.0.0.1')
@@ -89,7 +89,7 @@ function mockProvider(expectedKey: string, answerText: string) {
   }
 }
 
-test('切换模型服务须使用新密钥，改为仅本地的资料不能凭旧版本编号读取', async ({
+test('切换模型服务须使用新密钥，移出资料库后新话题不能凭旧编号读取', async ({
   page,
 }) => {
   const providerA = mockProvider('key-alpha', '来自服务 A 的答复')
@@ -108,41 +108,42 @@ test('切换模型服务须使用新密钥，改为仅本地的资料不能凭�
 
     // 改为本机测试服务 A 并验证
     await page.getByLabel('服务地址', { exact: true }).fill(baseA)
-    await page.getByLabel('模型名称').fill('alpha-model')
-    await page.getByLabel('API 密钥').fill('key-alpha')
-    await page.getByRole('button', { name: '验证并保存' }).click()
+    await page.getByLabel('模型名称', { exact: true }).fill('alpha-model')
+    await page.getByLabel('API 密钥', { exact: true }).fill('key-alpha')
+    await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
     await expect(page.getByText('已验证 · alpha-model')).toBeVisible()
 
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     const marker = 'LOCAL_NOTE_735'
-    await page.getByLabel('资料名称').fill('行程笔记')
-    await page.getByLabel('内容', { exact: true }).fill(marker)
-    await page.getByRole('button', { name: '保存个人资料' }).click()
-    const card = page.getByRole('region', { name: '资料 行程笔记' })
-    await expect(card).toContainText('当前版本 v1 · 允许模型处理')
-    const materials = Materials.parse(
-      await (await page.request.get(server.address + '/api/private/materials')).json(),
+    await page.getByRole('button', { exact: true, name: '新建笔记' }).click()
+    await page.getByLabel('笔记标题', { exact: true }).fill('行程笔记')
+    await page.getByLabel('笔记正文', { exact: true }).fill(marker)
+    await page.getByRole('button', { exact: true, name: '保存笔记' }).click()
+    const card = page.getByRole('region', { name: '资料 行程笔记', exact: true })
+    await expect(card).toBeVisible()
+    const files = Attachment.array().parse(
+      await (await page.request.get(server.address + '/api/private/attachments?library=1')).json(),
     )
-    const version = materials[0]!.current!.id
-    providerA.readMaterial(version)
+    const fileId = files[0]!.id
+    providerA.readFile(fileId)
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    const input = page.getByLabel('输入消息')
+    const input = page.getByLabel('输入消息', { exact: true })
     await input.fill('请读一下这份笔记')
     await input.press('Enter')
     await expect(page.getByText('来自服务 A 的答复')).toBeVisible()
     expect(JSON.stringify(providerA.requests)).toContain(marker)
 
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-    await card.getByRole('button', { name: '改为仅本地' }).click()
-    await expect(card).toContainText('当前版本 v2 · 仅本地')
+    await card.getByRole('button', { exact: true, name: '移出资料库' }).click()
+    await expect(card.getByRole('button', { exact: true, name: '加入资料库' })).toBeVisible()
 
     // 切换到服务 B 但不填密钥：前端立即拦截且不向服务 B 发送任何请求
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await page.getByLabel('服务地址', { exact: true }).fill(baseB)
-    await page.getByLabel('模型名称').fill('beta-model')
-    await page.getByLabel('API 密钥').fill('')
+    await page.getByLabel('模型名称', { exact: true }).fill('beta-model')
+    await page.getByLabel('API 密钥', { exact: true }).fill('')
     // 绕过原生 required 验证直接尝试提交或点击：检查 required 生效且后端同样拒绝空密钥
-    await expect(page.getByLabel('API 密钥')).toHaveAttribute('required', '')
+    await expect(page.getByLabel('API 密钥', { exact: true })).toHaveAttribute('required', '')
     const rawAttempt = await page.request.post(
       server.address + '/api/private/model',
       {
@@ -154,19 +155,19 @@ test('切换模型服务须使用新密钥，改为仅本地的资料不能凭�
     expect(providerB.requests).toHaveLength(0)
 
     // 填入服务 B 的新密钥后成功切换
-    await page.getByLabel('API 密钥').fill('key-beta')
-    await page.getByRole('button', { name: '验证并保存' }).click()
+    await page.getByLabel('API 密钥', { exact: true }).fill('key-beta')
+    await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
     await expect(page.getByText('已验证 · beta-model')).toBeVisible()
 
-    providerB.readMaterial(version)
-    await page.getByRole('button', { name: '+ 新话题', exact: true }).click()
+    providerB.readFile(fileId)
+    await page.getByRole('button', { name: '新话题', exact: true }).click()
     await input.fill('再读一次刚才的笔记')
     await input.press('Enter')
     await expect(page.getByText('来自服务 B 的答复')).toBeVisible()
     const toolResults = providerB.requests.flatMap(({ body }) =>
       body.messages.filter((message) => message.role === 'tool'),
     )
-    expect(JSON.stringify(toolResults)).toContain('不允许外部模型处理')
+    expect(JSON.stringify(toolResults)).toContain('未找到该文件')
     expect(JSON.stringify(providerB.requests)).not.toContain(marker)
     expect(providerB.requests.every(({ auth }) => auth === 'Bearer key-beta')).toBe(true)
   } finally {
@@ -192,40 +193,32 @@ test('工作台体验：未连接引导、快捷键发送与换行、Markdown �
     // 未配置模型时进入助手页展示清晰引导横幅并可一键跳转配置
     await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(page.getByText('当前尚未配置模型服务')).toBeVisible()
-    await page.getByRole('button', { name: '前往配置模型' }).click()
+    await page.getByRole('button', { exact: true, name: '前往配置模型' }).click()
     await expect(page.getByLabel('服务地址', { exact: true })).toBeVisible()
 
     // 配置模型服务
     await page.getByLabel('服务地址', { exact: true }).fill(base)
-    await page.getByLabel('模型名称').fill('ux-model')
-    await page.getByLabel('API 密钥').fill('key-ux')
-    await page.getByRole('button', { name: '验证并保存' }).click()
+    await page.getByLabel('模型名称', { exact: true }).fill('ux-model')
+    await page.getByLabel('API 密钥', { exact: true }).fill('key-ux')
+    await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
     await expect(page.getByText('已验证 · ux-model')).toBeVisible()
-    await expect(page.getByLabel('输入消息')).toBeVisible()
+    await expect(page.getByLabel('输入消息', { exact: true })).toBeVisible()
 
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
     await page
-      .locator('#settings-materials input[type="file"]')
+      .locator('#settings-library input[type="file"]')
       .setInputFiles({
         name: 'resume-sample.md',
         mimeType: 'text/markdown',
         buffer: Buffer.from('# 脱敏简历\n熟悉 TypeScript 与 Agent 架构'),
       })
-    await expect(page.getByLabel('资料名称')).toHaveValue('resume-sample')
-    await expect(page.getByLabel('来源')).toHaveValue('resume-sample.md')
-    await expect(page.getByLabel('用途')).toHaveValue('')
-    await expect(page.getByLabel('允许已授权模型处理')).toBeChecked()
-    await page.getByRole('button', { name: '保存个人资料' }).click()
-    await expect(page.getByText('已保存个人资料新版本')).toBeVisible()
-    await expect(page.getByRole('region', { name: '资料 resume-sample' })).toContainText('允许模型处理')
-    await expect(page.getByLabel('资料名称')).toHaveValue('')
-    await expect(page.getByLabel('内容', { exact: true })).toHaveValue('')
+    await expect(page.getByRole('region', { exact: true, name: '资料 resume-sample.md' })).toBeVisible()
 
     // 个人记忆只需填一句话，保存成功后自动清空表单
-    await page.getByLabel('记忆内容').fill('偏好单进程模块化单体')
+    await page.getByLabel('记忆内容', { exact: true }).fill('偏好单进程模块化单体')
     await page.getByRole('button', { name: '记住', exact: true }).click()
     await expect(page.getByText('已记住')).toBeVisible()
-    await expect(page.getByLabel('记忆内容')).toHaveValue('')
+    await expect(page.getByLabel('记忆内容', { exact: true })).toHaveValue('')
 
     // 回到助手页：验证欢迎示例卡片、Shift+Enter 换行与 Enter 直接发送、Markdown 结构化渲染
     await page.getByRole('button', { name: '主对话', exact: true }).click()
@@ -233,12 +226,14 @@ test('工作台体验：未连接引导、快捷键发送与换行、Markdown �
     const welcome = page.locator('.empty-welcome')
     const welcomeText = await welcome.innerText()
     expect(welcomeText).not.toMatch(/场景 [ABC]|Stripe|Pi SDK|简历|岗位|源码行号/)
-    await expect(welcome.getByRole('button', { name: /^示例：/ })).toHaveCount(4)
-    await page.getByRole('button', { name: '示例：每天定时推送' }).click()
-    await expect(page.getByLabel('输入消息')).toHaveValue(/每天早上/)
-    await page.getByLabel('输入消息').fill('')
-    await page.getByRole('button', { name: /示例：直接问我/ }).click()
-    const input = page.getByLabel('输入消息')
+    for (const name of ['示例：每天定时推送', '示例：交给我慢慢做', '示例：记住关于我的事', '示例：直接问我']) {
+      await expect(welcome.getByRole('button', { name, exact: true })).toBeVisible()
+    }
+    await page.getByRole('button', { exact: true, name: '示例：每天定时推送' }).click()
+    await expect(page.getByLabel('输入消息', { exact: true })).toHaveValue(/每天早上/)
+    await page.getByLabel('输入消息', { exact: true }).fill('')
+    await page.getByRole('button', { exact: true, name: '示例：直接问我' }).click()
+    const input = page.getByLabel('输入消息', { exact: true })
     await input.fill('第一行问题')
     await input.press('Shift+Enter')
     await input.type('第二行补充')
@@ -252,27 +247,27 @@ test('工作台体验：未连接引导、快捷键发送与换行、Markdown �
     await expect(turn.locator('h3', { hasText: '核心结论' })).toBeVisible()
     await expect(turn.locator('strong', { hasText: '模块化边界' })).toBeVisible()
     await expect(turn.locator('pre code')).toContainText('const ok = true')
-    await expect(turn.getByRole('button', { name: '复制回答' })).toBeVisible()
-    await expect(turn.getByRole('button', { name: '重新生成' })).toBeVisible()
-    await expect(turn.getByRole('button', { name: '编辑提问' })).toBeVisible()
+    await expect(turn.getByRole('button', { exact: true, name: '复制回答' })).toBeVisible()
+    await expect(turn.getByRole('button', { exact: true, name: '重新生成' })).toBeVisible()
+    await expect(turn.getByRole('button', { exact: true, name: '编辑提问' })).toBeVisible()
 
     // 手动切换浅色 / 深色主题（即使系统为 light 也可强制切到 dark）
     const lightBg = await page.evaluate(
       () => getComputedStyle(document.body).backgroundColor,
     )
-    expect(lightBg).toBe('rgb(246, 247, 243)')
-    await page.getByRole('button', { name: '外观：自动' }).click()
+    expect(lightBg).toBe('rgb(244, 243, 238)')
+    await page.getByRole('button', { exact: true, name: '外观：自动' }).click()
     await expect(
-      page.getByRole('button', { name: '外观：浅色' }),
+      page.getByRole('button', { exact: true, name: '外观：浅色' }),
     ).toBeVisible()
-    await page.getByRole('button', { name: '外观：浅色' }).click()
+    await page.getByRole('button', { exact: true, name: '外观：浅色' }).click()
     await expect(
-      page.getByRole('button', { name: '外观：深色' }),
+      page.getByRole('button', { exact: true, name: '外观：深色' }),
     ).toBeVisible()
     const forcedDarkBg = await page.evaluate(
       () => getComputedStyle(document.body).backgroundColor,
     )
-    expect(forcedDarkBg).not.toBe('rgb(246, 247, 243)')
+    expect(forcedDarkBg).toBe('rgb(13, 23, 20)')
   } finally {
     await server.stop()
     provider.close()

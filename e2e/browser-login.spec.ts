@@ -272,14 +272,13 @@ test('免配置联网搜索、受控浏览器登录态管理接管与跨动态�
     AIDE_MODEL_BASE: `${model.origin}/v1`,
     AIDE_KEYLESS_SEARCH_URL: `${fixture.origin}/keyless`,
     AIDE_BROWSER_ALLOW_LOOPBACK_TEST: '1',
-    AIDE_BROWSER_HANDOFF_MODE: 'mock',
   })
 
   try {
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('sample')
-    await page.getByLabel('API 密钥').fill('sk-test-secret')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('sample')
+    await page.getByLabel('API 密钥', { exact: true }).fill('sk-test-secret')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
 
     expect(existsSync(join(server.dir, 'search.secret'))).toBe(false)
@@ -290,14 +289,14 @@ test('免配置联网搜索、受控浏览器登录态管理接管与跨动态�
     ).toBeVisible()
 
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    await page.getByLabel('输入消息').fill('帮我搜一下杭州周末最新户外天气与路线')
+    await page.getByLabel('输入消息', { exact: true }).fill('帮我搜一下杭州周末最新户外天气与路线')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(
-      page.getByRole('link', { name: 'https://outdoor.example/hangzhou-weekend' }),
+      page.getByRole('link', { exact: true, name: 'https://outdoor.example/hangzhou-weekend' }),
     ).toBeVisible()
 
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-    const browserSection = page.getByRole('region', { name: '受控浏览器登录态' })
+    const browserSection = page.getByRole('region', { exact: true, name: '受控浏览器登录态' })
     await expect(browserSection).toBeVisible()
     for (const [name, domain] of [
       ['小红书', 'xiaohongshu.com'],
@@ -305,48 +304,51 @@ test('免配置联网搜索、受控浏览器登录态管理接管与跨动态�
       ['知乎', 'zhihu.com'],
       ['GitHub', 'github.com'],
     ] as const) {
-      const item = browserSection.getByRole('listitem', { name: `站点 ${name}` })
+      const item = browserSection.getByRole('listitem', { exact: true, name: `站点 ${name}` })
       await expect(item).toContainText(domain)
       await expect(item.getByText('未登录', { exact: true })).toBeVisible()
     }
 
-    await browserSection.getByLabel('添加自定义站点域名').fill('douban.com')
-    await browserSection.getByLabel('自定义站点名称').fill('豆瓣')
-    await browserSection.getByRole('button', { name: '添加站点' }).click()
+    await browserSection.getByLabel('添加自定义站点域名', { exact: true }).fill('douban.com')
+    await browserSection.getByLabel('自定义站点名称', { exact: true }).fill('豆瓣')
+    await browserSection.getByRole('button', { exact: true, name: '添加站点' }).click()
     await expect(
-      browserSection.getByRole('listitem', { name: '站点 豆瓣' }),
+      browserSection.getByRole('listitem', { exact: true, name: '站点 豆瓣' }),
     ).toContainText('douban.com')
 
     await page.getByRole('button', { name: '主对话', exact: true }).click()
     await page
-      .getByLabel('输入消息')
+      .getByLabel('输入消息', { exact: true })
       .fill('记住，我平时喜欢人少安静的竹林徒步与精品手冲咖啡')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(
       page.getByText(/已记住（长期）：平时喜欢人少安静的竹林徒步与精品手冲咖啡/),
     ).toBeVisible()
 
-    await page.getByLabel('输入消息').fill('去小红书帮我看看这周末杭州周边去哪玩')
+    await page.getByLabel('输入消息', { exact: true }).fill('去小红书帮我看看这周末杭州周边去哪玩')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText(/小红书当前需要扫码登录/)).toBeVisible()
 
-    const handoffBanner = page.getByRole('region', {
+    const handoffBanner = page.getByRole('region', { exact: true,
       name: '受控浏览器登录接管提示',
     })
-    await expect(handoffBanner).toContainText('待回电脑重新登录 小红书')
+    const localSite = new URL(fixture.origin).host
+    await expect(handoffBanner).toContainText('待回电脑重新登录 ' + localSite)
 
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-    const xhsItem = browserSection.getByRole('listitem', { name: '站点 小红书' })
+    const xhsItem = browserSection.getByRole('listitem', { exact: true, name: '站点 ' + localSite })
     await expect(
       xhsItem.getByText('需重新扫码或验证', { exact: true }),
     ).toBeVisible()
     await expect(
-      browserSection.getByRole('status', { name: '待重新登录提醒' }),
-    ).toContainText('小红书')
+      browserSection.getByRole('status', { exact: true, name: '待重新登录提醒' }),
+    ).toContainText(localSite)
 
-    await xhsItem.getByRole('button', { name: '打开窗口扫码登录' }).click()
+    const handoff = page.waitForResponse((res) => res.url().endsWith('/browser/handoff'))
+    await xhsItem.getByRole('button', { exact: true, name: '打开窗口扫码登录' }).click()
+    expect(await (await handoff).json()).toMatchObject({ mode: 'headed', handoffActive: true })
     fixture.state.xhsLoggedIn = true
-    await xhsItem.getByRole('button', { name: '我已完成登录' }).click()
+    await xhsItem.getByRole('button', { exact: true, name: '我已完成登录' }).click()
     await expect(
       xhsItem.getByText('已保存登录态', { exact: true }),
     ).toBeVisible()
@@ -354,7 +356,7 @@ test('免配置联网搜索、受控浏览器登录态管理接管与跨动态�
     await page.getByRole('button', { name: '主对话', exact: true }).click()
     await expect(handoffBanner).toHaveCount(0)
     await page
-      .getByLabel('输入消息')
+      .getByLabel('输入消息', { exact: true })
       .fill('小红书已经登录好了，结合我平时喜好采集周末攻略并生成一份方案')
     await page.getByRole('button', { name: '发送', exact: true }).click()
 
@@ -366,12 +368,12 @@ test('免配置联网搜索、受控浏览器登录态管理接管与跨动态�
       .filter({ hasText: '杭州周边周末竹林徒步与手冲咖啡方案' })
     await expect(artifactBtn).toBeVisible()
     await artifactBtn.click()
-    const drawer = page.getByRole('complementary', { name: '产物预览' })
+    const drawer = page.getByRole('complementary', { exact: true, name: '产物预览' })
     await expect(drawer).toContainText('莫干山庾村竹林秘境步道')
     await expect(drawer).toContainText('山谷精品手冲咖啡馆')
 
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-    await xhsItem.getByRole('button', { name: '清除站点 Cookie' }).click()
+    await xhsItem.getByRole('button', { exact: true, name: '清除站点 Cookie' }).click()
     await expect(xhsItem.getByText('未登录', { exact: true })).toBeVisible()
   } finally {
     await server.stop()

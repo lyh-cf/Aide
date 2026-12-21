@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,13 +13,8 @@ import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { openBrowserPool } from '../apps/server/src/modules/browser/index.js'
-import {
-  isNoReplyToken,
-  openChat,
-  type MainDeliveryEvent,
-} from '../apps/server/src/modules/chat/index.js'
+import { isNoReplyToken, openChat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
-import { openMaterials } from '../apps/server/src/modules/materials/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
@@ -28,146 +22,7 @@ import { openSearch } from '../apps/server/src/modules/search/index.js'
 import { accountRoutes } from '../apps/server/src/routes/account.js'
 import { chatRoutes } from '../apps/server/src/routes/chat.js'
 import { delegationRoutes } from '../apps/server/src/routes/delegations.js'
-
-type ScriptedStep =
-  | { tool: string; args: Record<string, unknown>; say?: string }
-  | { answer: (toolOutputs: string[]) => string }
-
-function resolveChromeBinary(): string | undefined {
-  const bundled = chromium.executablePath()
-  if (bundled && existsSync(bundled)) return bundled
-  const candidates =
-    process.platform === 'darwin'
-      ? [
-          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-          '/Applications/Chromium.app/Contents/MacOS/Chromium',
-        ]
-      : [
-          '/usr/bin/chromium',
-          '/usr/bin/chromium-browser',
-          '/usr/bin/google-chrome',
-          '/usr/bin/google-chrome-stable',
-        ]
-  return candidates.find((item) => existsSync(item))
-}
-
-async function startHttpServer(
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
-) {
-  const server = createServer((req, res) => {
-    void Promise.resolve(handler(req, res)).catch((err) => {
-      if (!res.headersSent) res.writeHead(500)
-      res.end(String(err))
-    })
-  })
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const addr = server.address()
-  if (!addr || typeof addr === 'string') throw Error('failed to bind server')
-  return {
-    origin: `http://127.0.0.1:${addr.port}`,
-    async close() {
-      server.closeAllConnections()
-      server.close()
-      await once(server, 'close').catch(() => {})
-    },
-  }
-}
-
-async function startScriptedSseModel(
-  decide: (ctx: {
-    prompt: string
-    system: string
-    tools: string[]
-    toolOutputs: string[]
-    messages: { role: string; content: unknown }[]
-  }) => ScriptedStep,
-) {
-  const requests: {
-    prompt: string
-    system: string
-    tools: string[]
-    messages: { role: string; content: unknown }[]
-  }[] = []
-
-  const srv = await startHttpServer(async (req, res) => {
-    req.setEncoding('utf8')
-    let raw = ''
-    for await (const chunk of req) raw += chunk
-    const body = JSON.parse(raw || '{}')
-    if (!body.stream) {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }))
-      return
-    }
-    const messages = (body.messages ?? []) as { role: string; content: unknown }[]
-    const tools = (body.tools ?? []).map(
-      (item: { function: { name: string } }) => item.function.name,
-    )
-    const system = String(messages.find((m) => m.role === 'system')?.content ?? '')
-    const lastUserIdx = messages.map((m) => m.role).lastIndexOf('user')
-    const prompt = String(lastUserIdx >= 0 ? messages[lastUserIdx]?.content ?? '' : '')
-    const toolOutputs = (lastUserIdx >= 0 ? messages.slice(lastUserIdx + 1) : messages)
-      .filter((m) => m.role === 'tool')
-      .map((m) => String(m.content ?? ''))
-
-    requests.push({ prompt, system, tools, messages })
-
-    const step =
-      body.tool_choice === 'none'
-        ? { answer: (outs: string[]) => `收尾：${outs.length}` }
-        : decide({ prompt, system, tools, toolOutputs, messages })
-
-    const delta =
-      'tool' in step
-        ? {
-            role: 'assistant',
-            ...(step.say ? { content: step.say } : {}),
-            tool_calls: [
-              {
-                index: 0,
-                id: `call_${requests.length}_${toolOutputs.length}`,
-                type: 'function',
-                function: {
-                  name: step.tool,
-                  arguments: JSON.stringify(step.args),
-                },
-              },
-            ],
-          }
-        : {
-            role: 'assistant',
-            content: step.answer(toolOutputs),
-          }
-
-    res.writeHead(200, { 'content-type': 'text/event-stream' })
-    res.end(
-      'data: ' +
-        JSON.stringify({
-          choices: [
-            {
-              index: 0,
-              delta,
-              finish_reason: 'tool' in step ? 'tool_calls' : 'stop',
-            },
-          ],
-        }) +
-        '\n\n' +
-        'data: ' +
-        JSON.stringify({
-          choices: [],
-          usage: {
-            prompt_tokens: 800,
-            completion_tokens: 120,
-            prompt_cache_hit_tokens: 200,
-          },
-        }) +
-        '\n\ndata: [DONE]\n\n',
-    )
-  })
-
-  return { ...srv, requests }
-}
+import { resolveChromeBinary, startHttpServer, startScriptedSseModel } from './proactive-fixture.js'
 
 test('isNoReplyToken 识别空白与标点包裹的精确 NO_REPLY 且不误伤正常正文', () => {
   expect(isNoReplyToken('NO_REPLY')).toBe(true)
@@ -254,6 +109,9 @@ test(
           args: { query: '莫干山 清静 溪边徒步 新路线', time_range: 'day' },
         }
       }
+      if (toolOutputs.length === 1) return { tool: 'create_artifact', args: { title: '未交付草稿', content: '待核实' } }
+      if (toolOutputs.length === 2)
+        return { tool: 'update_artifact', args: { id: mainDeliveries[0]!.artifacts[0]!.id, content: '未确认的新版本' } }
       return {
         answer: () => '  NO_REPLY.  ',
       }
@@ -269,16 +127,15 @@ test(
     const account = openAccount(home, db)
     const delegations = openDelegations(db)
     const notifications = openNotifications(db)
-    const materials = openMaterials(db, home)
     const attachments = openAttachments(db, home)
     const artifacts = openArtifacts(db, home, { model: account.model, attachments })
     const browser = openBrowserPool(db, home, { allowLoopbackTest: true })
-    const memory = openMemory(db, materials.isAvailable)
+    const memory = openMemory(db)
     const search = openSearch(home)
     const scheduler = openScheduler(db, { clock: () => clock.now })
     const mainDeliveries: MainDeliveryEvent[] = []
 
-    const chat = openChat(db, account.model, delegations, memory, undefined, () => null, {
+    const chat = openChat(db, account.model, delegations, memory, () => null, {
       home,
       clock: () => clock.now,
       search,
@@ -291,11 +148,6 @@ test(
         body: '莫干山徒步公开详情',
         truncated: false,
       }),
-      materials: {
-        list: () => materials.forModel(),
-        read: (id) => materials.readForModel(id),
-        withheld: () => materials.withheld(),
-      },
       notify: (input) => notifications.enqueue(input),
       configureSchedule: (d, p) => scheduler.configure(d, p),
       onMainDelivery: (event) => {
@@ -350,9 +202,10 @@ test(
         'web_search',
         'fetch_page',
         'browser',
-        'list_materials',
-        'read_material',
+        'list_library',
         'file_read',
+        'inspect_media',
+        'view_media',
         'create_artifact',
         'update_artifact',
         'remember',
@@ -399,7 +252,7 @@ test(
         },
       ])
 
-      const delAfterRun1 = delegations.list().find((d) => d.id === subscription.id)!
+      const delAfterRun1 = delegations.listScheduled().find((d) => d.id === subscription.id)!
       expect(delAfterRun1).toMatchObject({
         lastCheckAt: clock.now,
         lastCheckOutcome: 'delivered',
@@ -416,6 +269,16 @@ test(
 
       const taskTurnsAfterRun2 = chat.timeline().filter((t) => t.kind === 'task')
       expect(taskTurnsAfterRun2).toHaveLength(1)
+      expect(artifacts.list()).toHaveLength(1)
+      expect(artifacts.get(mainDeliveries[0]!.artifacts[0]!.id)?.versions).toHaveLength(1)
+      expect(db.prepare("SELECT count(*) FROM chat_topics WHERE kind='thread'").pluck().get()).toBe(0)
+      for (const table of ['artifacts', 'artifact_versions'])
+        expect(
+          db
+            .prepare('SELECT count(*) FROM ' + table + ' WHERE turnId NOT IN (SELECT id FROM turns)')
+            .pluck()
+            .get(),
+        ).toBe(0)
       expect(
         chat.timeline().some((t) => t.answer.includes('NO_REPLY') || t.answer.includes('无新变化')),
       ).toBe(false)
@@ -426,7 +289,7 @@ test(
       expect(noticesAfterRun2).toHaveLength(1)
       expect(mainDeliveries).toHaveLength(1)
 
-      const delAfterRun2 = delegations.list().find((d) => d.id === subscription.id)!
+      const delAfterRun2 = delegations.listScheduled().find((d) => d.id === subscription.id)!
       expect(delAfterRun2).toMatchObject({
         lastCheckAt: clock.now,
         lastCheckOutcome: 'no_change',
@@ -474,7 +337,7 @@ test(
     const delegations = openDelegations(db)
     const notifications = openNotifications(db)
     const scheduler = openScheduler(db, { clock: () => clock.now })
-    const chat = openChat(db, account.model, delegations, undefined, undefined, () => null, {
+    const chat = openChat(db, account.model, delegations, undefined, () => null, {
       home,
       clock: () => clock.now,
       notify: (input) => notifications.enqueue(input),
@@ -517,7 +380,7 @@ test(
       clock.now += intervalMs + 100
       await scheduler.tick()
       expect(model.requests).toHaveLength(2)
-      expect(delegations.list().find((d) => d.id === created.id)).toMatchObject({
+      expect(delegations.listScheduled().find((d) => d.id === created.id)).toMatchObject({
         state: 'Active',
         lastCheckOutcome: 'no_change',
         silentChecksCount: 1,
@@ -527,7 +390,7 @@ test(
       await scheduler.tick()
       expect(model.requests).toHaveLength(2)
 
-      const paused = delegations.list().find((d) => d.id === created.id)!
+      const paused = delegations.listScheduled().find((d) => d.id === created.id)!
       expect(paused).toMatchObject({
         state: 'Paused',
         lastCheckOutcome: 'cap_paused',
@@ -551,7 +414,7 @@ test(
       ])
 
       expect(chat.controlTask(created.id, 'resume', clock.now)).toBe(202)
-      const resumed = delegations.list().find((d) => d.id === created.id)!
+      const resumed = delegations.listScheduled().find((d) => d.id === created.id)!
       expect(resumed).toMatchObject({
         state: 'Active',
         lastCheckOutcome: 'no_change',
@@ -562,7 +425,7 @@ test(
       const tickAfterResume = await scheduler.tick()
       expect(tickAfterResume.triggered).toEqual([{ delegation: created.id, kind: 'agent' }])
       expect(model.requests).toHaveLength(3)
-      expect(delegations.list().find((d) => d.id === created.id)!.lastCheckOutcome).toBe('delivered')
+      expect(delegations.listScheduled().find((d) => d.id === created.id)!.lastCheckOutcome).toBe('delivered')
     } finally {
       if (prevCap === undefined) delete process.env.AIDE_DAILY_BG_CALL_CAP
       else process.env.AIDE_DAILY_BG_CALL_CAP = prevCap
@@ -598,7 +461,7 @@ test(
     const account = openAccount(home, db)
     const delegations = openDelegations(db)
     const scheduler = openScheduler(db)
-    const chat = openChat(db, account.model, delegations, undefined, undefined, () => null, {
+    const chat = openChat(db, account.model, delegations, undefined, () => null, {
       home,
       configureSchedule: (d, p) => scheduler.configure(d, p),
     })
@@ -606,7 +469,7 @@ test(
     const app = new Hono()
     app.route('/api', accountRoutes(account))
     app.route('/api/private/chat', chatRoutes(chat, account.valid))
-    app.route('/api/private/delegations', delegationRoutes(delegations, chat, () => 404))
+    app.route('/api/private/delegations', delegationRoutes(delegations, chat))
 
     try {
       const setupRes = await app.request('http://127.0.0.1/api/setup', {
@@ -661,7 +524,7 @@ test(
       expect(run1Res.status).toBe(200)
       expect(callNo).toBe(1)
       expect(chat.timeline().filter((t) => t.kind === 'task')).toHaveLength(1)
-      expect(delegations.list()[0]).toMatchObject({
+      expect(delegations.listScheduled()[0]).toMatchObject({
         state: 'Active',
         lastCheckOutcome: 'delivered',
         silentChecksCount: 0,
@@ -695,10 +558,10 @@ test(
       )
       expect(run2Res.status).toBe(202)
       await expect
-        .poll(() => delegations.list()[0]?.silentChecksCount, { timeout: 3_000 })
+        .poll(() => delegations.listScheduled()[0]?.silentChecksCount, { timeout: 3_000 })
         .toBe(1)
       expect(callNo).toBe(2)
-      expect(delegations.list()[0]).toMatchObject({
+      expect(delegations.listScheduled()[0]).toMatchObject({
         state: 'Paused',
         lastCheckOutcome: 'no_change',
         silentChecksCount: 1,

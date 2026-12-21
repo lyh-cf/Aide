@@ -21,22 +21,22 @@ test('移动宽度在深色与浅色主题下覆盖主对话、独立话题、�
     const darkBackground = await page.evaluate(
       () => getComputedStyle(document.body).backgroundColor,
     )
-    expect(darkBackground).not.toBe('rgb(246, 247, 243)')
+    expect(darkBackground).toBe('rgb(13, 23, 20)')
     await noOverflow(page)
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    await expect(page.getByLabel('输入消息')).toBeVisible()
+    await expect(page.getByLabel('输入消息', { exact: true })).toBeVisible()
     await expect(page.locator('.composer-upload-pill')).toBeVisible()
-    await expect(page.getByLabel('临时交流（禁止写入记忆）')).toBeVisible()
+    await expect(page.getByLabel('临时交流（禁止写入记忆）', { exact: true })).toBeVisible()
     await noOverflow(page)
 
-    await page.getByRole('button', { name: '+ 新话题', exact: true }).click()
+    await page.getByRole('button', { name: '新话题', exact: true }).click()
     await expect(page.locator('.topic-context-pill')).toContainText('独立话题')
     await noOverflow(page)
     await page.getByRole('button', { name: '主对话', exact: true }).click()
     await noOverflow(page)
 
     const request = '每天早上九点整理本周末的徒步路线'
-    const input = page.getByLabel('输入消息')
+    const input = page.getByLabel('输入消息', { exact: true })
     await input.fill(request)
     await input.press('Enter')
     await expect(page.getByText('约定已生效', { exact: true })).toBeVisible()
@@ -48,29 +48,29 @@ test('移动宽度在深色与浅色主题下覆盖主对话、独立话题、�
     await noOverflow(page)
     await card.getByRole('button', { name: '恢复', exact: true }).click()
     await expect(pause).toBeVisible()
-    await expect(card.getByRole('button', { name: '取消委托' })).toBeVisible()
-    await expect(card.getByRole('button', { name: '删除委托' })).toBeVisible()
+    await expect(card.getByRole('button', { exact: true, name: '取消委托' })).toBeVisible()
+    await expect(card.getByRole('button', { exact: true, name: '删除委托' })).toBeVisible()
     await noOverflow(page)
 
     await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
-    await expect(page.getByLabel('记忆内容')).toBeVisible()
+    await expect(page.getByLabel('记忆内容', { exact: true })).toBeVisible()
     await noOverflow(page)
 
     await page.getByRole('button', { name: '设置', exact: true }).click()
-    await expect(page.getByLabel('模型名称')).toBeVisible()
+    await expect(page.getByLabel('模型名称', { exact: true })).toBeVisible()
     await noOverflow(page)
 
     await page.emulateMedia({ colorScheme: 'light' })
     const lightBackground = await page.evaluate(
       () => getComputedStyle(document.body).backgroundColor,
     )
-    expect(lightBackground).toBe('rgb(246, 247, 243)')
+    expect(lightBackground).toBe('rgb(244, 243, 238)')
     await noOverflow(page)
 
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    await expect(page.getByLabel('输入消息')).toBeVisible()
+    await expect(page.getByLabel('输入消息', { exact: true })).toBeVisible()
     await expect(page.locator('.composer-upload-pill')).toBeVisible()
-    await expect(page.getByLabel('临时交流（禁止写入记忆）')).toBeVisible()
+    await expect(page.getByLabel('临时交流（禁止写入记忆）', { exact: true })).toBeVisible()
     await noOverflow(page)
     expect(pageErrors).toEqual([])
   } finally {

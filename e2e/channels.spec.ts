@@ -242,22 +242,22 @@ test('设置页配置飞书长连接与 Telegram 长轮询后，手机端发消�
 
   try {
     await setup(page, appServer.address)
-    await page.getByRole('button', { name: '双向消息通道' }).click()
+    await page.getByRole('button', { exact: true, name: '双向消息通道' }).click()
 
-    const fsForm = page.getByRole('form', { name: '飞书机器人配置' })
-    await fsForm.getByLabel('飞书服务地址').fill(feishuOrigin)
-    await fsForm.getByLabel('飞书 App ID').fill('cli_e2e_01')
-    await fsForm.getByLabel('飞书 App Secret').fill('sec_e2e_01')
-    await fsForm.getByRole('button', { name: '启用并保存飞书' }).click()
-    await expect(fsForm.getByLabel('飞书通道状态')).toContainText('长连接在线')
+    const fsForm = page.getByRole('form', { exact: true, name: '飞书机器人配置' })
+    await fsForm.getByLabel('飞书服务地址', { exact: true }).fill(feishuOrigin)
+    await fsForm.getByLabel('飞书 App ID', { exact: true }).fill('cli_e2e_01')
+    await fsForm.getByLabel('飞书 App Secret', { exact: true }).fill('sec_e2e_01')
+    await fsForm.getByRole('button', { exact: true, name: '启用并保存飞书' }).click()
+    await expect(fsForm.getByLabel('飞书通道状态', { exact: true })).toContainText('长连接在线')
 
-    const tgForm = page.getByRole('form', { name: 'Telegram Bot 配置' })
-    await tgForm.getByLabel('Telegram 服务地址').fill(tgOrigin)
-    await tgForm.getByLabel('Telegram Bot Token').fill('999:E2E_TOKEN')
-    await tgForm.getByRole('button', { name: '启用并保存 Telegram' }).click()
-    await expect(tgForm.getByLabel('Telegram 通道状态')).toContainText('轮询在线 (@aide_e2e_bot)')
+    const tgForm = page.getByRole('form', { exact: true, name: 'Telegram Bot 配置' })
+    await tgForm.getByLabel('Telegram 服务地址', { exact: true }).fill(tgOrigin)
+    await tgForm.getByLabel('Telegram Bot Token', { exact: true }).fill('999:E2E_TOKEN')
+    await tgForm.getByRole('button', { exact: true, name: '启用并保存 Telegram' }).click()
+    await expect(tgForm.getByLabel('Telegram 通道状态', { exact: true })).toContainText('轮询在线 (@aide_e2e_bot)')
 
-    const pairingCode = ((await page.getByLabel('通道配对码').textContent()) ?? '').trim()
+    const pairingCode = ((await page.getByLabel('通道配对码', { exact: true }).textContent()) ?? '').trim()
     expect(pairingCode).toMatch(/^\d{6}$/)
 
     await page.getByRole('button', { name: '主对话', exact: true }).click()
@@ -303,7 +303,7 @@ test('设置页配置飞书长连接与 Telegram 长轮询后，手机端发消�
     await expect(tgArticle).toBeVisible()
     await expect(tgArticle.getByText('来自 Telegram')).toBeVisible()
     await expect(
-      tgArticle.getByRole('button', { name: '打开产物 跨端出行清单.md' }),
+      tgArticle.getByRole('button', { exact: true, name: '打开产物 跨端出行清单.md' }),
     ).toBeVisible()
   } finally {
     await appServer.stop()

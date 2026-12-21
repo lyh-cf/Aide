@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
 import { Attachment } from '@aide/contracts'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -10,7 +10,6 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -18,7 +17,7 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { openDatabase } from '../../database.js'
 import { cjkBigrams } from '../../keywords.js'
-import { ensureTurnsFtsIndex } from '../history/index.js'
+import { rebuildTurnSearchIndex } from '../history/index.js'
 import { embedLocalBatchSync, serializeEmbedding } from '../memory/index.js'
 
 function digest(path: string) {
@@ -36,10 +35,10 @@ function digest(path: string) {
   }
 }
 
-const copyRoots = ['materials', 'sources', 'reports', 'attachments', 'artifacts']
+const copyRoots = ['attachments', 'artifacts']
 
 function attachments(db: Database.Database) {
-  return Attachment.array().parse(db.prepare('SELECT * FROM attachments ORDER BY id').all())
+  return Attachment.array().parse(db.prepare('SELECT id,name,type,bytes,digest,created,in_library AS inLibrary,title,note FROM attachments ORDER BY id').all())
 }
 
 function isSecretFileName(name: string) {
@@ -134,25 +133,6 @@ function containedPath(root: string, path: string, allowedRoots: readonly string
   return destination
 }
 
-function filesUnder(root: string, directory: string, output: BackupFile[]) {
-  const full = join(root, directory)
-  if (!existsSync(full)) return
-  for (const entry of readdirSync(full, { withFileTypes: true })) {
-    if (excluded(entry.name)) continue
-    const path = join(full, entry.name)
-    const info = lstatSync(path)
-    if (info.isSymbolicLink()) continue
-    if (info.isDirectory()) filesUnder(root, join(directory, entry.name), output)
-    else if (info.isFile()) {
-      output.push({
-        path: join(directory, entry.name),
-        digest: digest(path),
-        size: info.size,
-      })
-    }
-  }
-}
-
 function syncMemoriesFtsIfNeeded(db: Database.Database) {
   const memCount = Number(db.prepare('SELECT COUNT(*) FROM memories').pluck().get() ?? 0)
   const ftsCount = Number(db.prepare('SELECT COUNT(*) FROM memories_fts').pluck().get() ?? 0)
@@ -212,21 +192,18 @@ export function createBackup(db: Database.Database, home: string, target: string
   const database = join(target, 'aide.sqlite')
   db.prepare('VACUUM INTO ?').run(database)
   const files: { path: string; digest: string; size: number }[] = []
-  for (const root of copyRoots) {
-    if (root !== 'attachments' && root !== 'artifacts') filesUnder(home, root, files)
-  }
-  const snapshot = new Database(database, { fileMustExist: true })
+  const snapshot = openDatabase(target)
   try {
-    snapshot.prepare('DELETE FROM attachment_upload').run()
+    snapshot.exec('DELETE FROM media_uploads; DELETE FROM sessions;')
     snapshot.prepare('DELETE FROM sandbox_runs').run()
     snapshot.prepare("UPDATE turns SET state='interrupted' WHERE state='writing'").run()
     snapshot
       .prepare(
-        `UPDATE channel_inbox
+        `UPDATE channel_inbound_dedup
          SET state = 'queued',
              turnId = CASE
                WHEN turnId IS NOT NULL AND EXISTS (
-                 SELECT 1 FROM turns WHERE turns.id = channel_inbox.turnId AND turns.state = 'done'
+                 SELECT 1 FROM turns WHERE turns.id = channel_inbound_dedup.turnId AND turns.state = 'done'
                )
                THEN turnId
                ELSE NULL
@@ -240,14 +217,9 @@ export function createBackup(db: Database.Database, home: string, target: string
       )
       .run()
     snapshot
-      .prepare(
-        "UPDATE observation_checks SET state='unknown', finished=COALESCE(finished, started) WHERE state='running'",
-      )
-      .run()
-    snapshot
       .prepare("UPDATE browser_sites SET status='needs_login', cookieCount=0 WHERE status='logged_in'")
       .run()
-    ensureTurnsFtsIndex(snapshot)
+    rebuildTurnSearchIndex(snapshot)
     syncMemoriesFtsIfNeeded(snapshot)
     syncMemoriesEmbeddingsIfNeeded(snapshot)
 
@@ -291,7 +263,7 @@ export function createBackup(db: Database.Database, home: string, target: string
     if (digest(destination) !== file.digest) throw Error('备份文件校验失败：' + file.path)
   }
   const manifest = {
-    version: 1,
+    version: 2,
     createdAt: new Date().toISOString(),
     database: {
       path: 'aide.sqlite',
@@ -309,7 +281,7 @@ export function createBackup(db: Database.Database, home: string, target: string
 export function verifyHome(home: string) {
   const db = openDatabase(home)
   try {
-    ensureTurnsFtsIndex(db)
+    rebuildTurnSearchIndex(db)
     syncMemoriesFtsIfNeeded(db)
     db.prepare("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')").run()
     db.prepare("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')").run()
@@ -320,49 +292,6 @@ export function verifyHome(home: string) {
         return true
       }
     })
-    const missingMaterials = (
-      db
-        .prepare(
-          'SELECT id,digest FROM material_versions WHERE revoked IS NULL ORDER BY id',
-        )
-        .all() as { id: string; digest: string }[]
-    ).filter((version) => {
-      try {
-        return digest(join(home, 'materials', version.id)) !== version.digest
-      } catch {
-        return true
-      }
-    })
-    const missingReports = (
-      db
-        .prepare(
-          "SELECT report,digest FROM runs WHERE report IS NOT NULL AND digest IS NOT NULL ORDER BY id",
-        )
-        .all() as { report: string; digest: string }[]
-    ).filter((row) => {
-      try {
-        return digest(join(home, 'reports', row.report + '.md')) !== row.digest
-      } catch {
-        return true
-      }
-    })
-    const missingSources = (
-      db
-        .prepare(
-          `SELECT s.grantId AS grant,s.name,s.digest FROM sources s
-           JOIN grants g ON g.id=s.grantId
-           WHERE g.revoked IS NULL ORDER BY s.grantId,s.name`,
-        )
-        .all() as { grant: string; name: string; digest: string }[]
-    )
-      .filter((row) => {
-        try {
-          return digest(join(home, 'sources', row.grant, row.digest)) !== row.digest
-        } catch {
-          return true
-        }
-      })
-      .map(({ grant, name }) => ({ grant, name }))
     const missingArtifacts = (
       db
         .prepare(
@@ -381,19 +310,13 @@ export function verifyHome(home: string) {
     })
     const count = (sql: string) => Number(db.prepare(sql).pluck().get())
     return {
-      databaseVersion: Number(db.pragma('user_version', { simple: true })),
+      libraryItems: count('SELECT COUNT(*) FROM attachments WHERE in_library=1'),
       missingAttachments: missingAttachments.map((item) => item.id),
-      missingMaterials: missingMaterials.map((item) => item.id),
-      missingReports: missingReports.map((item) => item.report),
-      missingSources,
       missingArtifacts: missingArtifacts.map((item) => item.id),
       pendingRuns: count(
-        "SELECT COUNT(*) FROM runs WHERE state IN ('queued','running','waiting_for_input','paused','retry_scheduled')",
+        "SELECT COUNT(*) FROM task_runs WHERE state IN ('queued','running','paused','retry')",
       ),
-      pendingDecisions: count("SELECT COUNT(*) FROM decisions WHERE status='pending'"),
       memorySuppressions: count('SELECT COUNT(*) FROM memory_suppressions'),
-      revokedMaterials: count('SELECT COUNT(*) FROM material_versions WHERE revoked IS NOT NULL'),
-      revokedGrants: count('SELECT COUNT(*) FROM grants WHERE revoked IS NOT NULL'),
       inboxNotifications: count('SELECT COUNT(*) FROM inbox_notifications'),
       topics: count('SELECT COUNT(*) FROM chat_topics'),
       turns: count('SELECT COUNT(*) FROM turns'),
@@ -403,7 +326,7 @@ export function verifyHome(home: string) {
       artifacts: count('SELECT COUNT(*) FROM artifacts'),
       delegations: count('SELECT COUNT(*) FROM delegations'),
       schedules: count('SELECT COUNT(*) FROM schedules'),
-      queuedChannelInbox: count("SELECT COUNT(*) FROM channel_inbox WHERE state = 'queued'"),
+      queuedChannelInbox: count("SELECT COUNT(*) FROM channel_inbound_dedup WHERE state = 'queued'"),
     }
   } finally {
     db.close()
@@ -422,7 +345,7 @@ export function restoreBackup(source: string, targetHome: string) {
   }
   if (
     !manifest ||
-    manifest.version !== 1 ||
+    manifest.version !== 2 ||
     manifest.database?.path !== 'aide.sqlite' ||
     typeof manifest.database.digest !== 'string' ||
     !Array.isArray(manifest.files)

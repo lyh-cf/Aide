@@ -25,15 +25,8 @@ export function renderMemoryLine(item: Memory, now: number): Entry {
       : item.origin === 'assistant_inferred'
         ? '情景归纳'
         : scopeLabels[item.scope]
-  const ttlNote =
-    item.expiresAt !== null && item.expiresAt > now
-      ? `｜有效至 ${shanghaiDay.format(item.expiresAt)}`
-      : ''
-  const reviewNote =
-    item.reviewAt !== null && item.reviewAt <= now
-      ? `｜可能已过时（${shanghaiDay.format(item.reviewAt)} 起该复查），用户还没确认是否仍然成立；用到时说明这一点或先问用户`
-      : ''
-  const line = `- id=${item.id}｜${originLabel}｜记于 ${shanghaiDay.format(item.validFrom)}${ttlNote}｜${item.text}${reviewNote}`
+  const ttlNote = item.expiresAt !== null && item.expiresAt > now ? `｜有效至 ${shanghaiDay.format(item.expiresAt)}` : ''
+  const line = `- id=${item.id}｜${originLabel}｜记于 ${shanghaiDay.format(item.validFrom)}${ttlNote}｜${item.text}`
   return { id: item.id, line }
 }
 
@@ -49,9 +42,7 @@ function selectRankedEntries(
   },
 ): { selected: { item: Memory; entry: Entry }[]; omitted: boolean } {
   if (!items.length) return { selected: [], omitted: false }
-  const queryEmb = options.memoryService
-    ? options.memoryService.resolveQueryEmbeddingSync(query)
-    : embedLocalTextSync(query)
+  const queryEmb = options.memoryService ? options.memoryService.resolveQueryEmbeddingSync(query) : embedLocalTextSync(query)
   const preferKey = queryEmb.kind === 'cloud_dense' ? queryEmb.modelKey : LOCAL_MODEL_KEY
   const renderedMap = new Map<string, Entry>()
   const prepared = items.map((item) => {
@@ -59,9 +50,7 @@ function selectRankedEntries(
     renderedMap.set(item.id, entry)
     const docEmb = options.memoryService
       ? options.memoryService.resolveDocumentEmbedding(item, preferKey)
-      : embedLocalTextSync(
-          item.triggers.length ? `${item.text}\n${item.triggers.join(' ')}` : item.text,
-        )
+      : embedLocalTextSync(item.triggers.length ? `${item.text}\n${item.triggers.join(' ')}` : item.text)
     return {
       item,
       id: item.id,
@@ -71,8 +60,7 @@ function selectRankedEntries(
       validFrom: item.validFrom,
       importance: item.importance,
       embedding: docEmb,
-      pinnedBoost:
-        item.scope === 'exchange' ? 0.55 : item.scope === 'delegation' ? 0.45 : 0,
+      pinnedBoost: item.scope === 'exchange' ? 0.55 : item.scope === 'delegation' ? 0.45 : 0,
     }
   })
 
@@ -161,7 +149,7 @@ export function recallEpisodicContext(
   query: string,
   now: number,
   memoryService?: MemoryService,
-  options: { includeCitationHint?: boolean } = {},
+  options: { includeCitationHint?: boolean; excludeIds?: ReadonlySet<string> } = {},
 ): {
   trustedEntries: Entry[]
   externalEntries: Entry[]
@@ -171,10 +159,12 @@ export function recallEpisodicContext(
 } {
   const episodicItems: Memory[] = []
   for (const item of candidates()) {
-    const isCoreOwnerGlobal =
-      item.tier === 'core' && item.origin === 'owner' && item.scope === 'global'
-    if (!isCoreOwnerGlobal && item.scope !== 'exchange') {
-      episodicItems.push(item)
+    if (item.scope === 'exchange') continue
+    if (options.excludeIds) {
+      if (!options.excludeIds.has(item.id)) episodicItems.push(item)
+    } else {
+      const isCoreOwnerGlobal = item.tier === 'core' && item.origin === 'owner' && item.scope === 'global'
+      if (!isCoreOwnerGlobal) episodicItems.push(item)
     }
   }
   if (!episodicItems.length) {
@@ -217,8 +207,7 @@ export function recallEpisodicContext(
   const sections: string[] = []
   if (trustedEntries.length > 0) {
     sections.push(
-      '[本轮按需召回的情景与近期记忆（仅作背景参考，不覆盖本轮明确指令）]\n' +
-        trustedEntries.map((e) => e.line).join('\n'),
+      '[本轮按需召回的情景与近期记忆（仅作背景参考，不覆盖本轮明确指令）]\n' + trustedEntries.map((e) => e.line).join('\n'),
     )
   }
   if (externalEntries.length > 0) {
@@ -228,9 +217,7 @@ export function recallEpisodicContext(
     )
   }
   if (options.includeCitationHint) {
-    sections.push(
-      '（若回答确实依据了上述某条记忆，在全文最后另起一行写 ⟦记忆：id⟧，多条用英文逗号隔开；未依据时不写。）',
-    )
+    sections.push('（若回答确实依据了上述某条记忆，在全文最后另起一行写 ⟦记忆：id⟧，多条用英文逗号隔开；未依据时不写。）')
   }
 
   return {
@@ -258,43 +245,52 @@ export function memoryContext(
     else trusted.push(item)
   }
 
-  let totalChars = 0
-  const directEntries: Entry[] = []
+  let trustedChars = 0
+  const directTrusted: Entry[] = []
   for (const item of trusted) {
     const entry = renderMemoryLine(item, now)
-    totalChars += entry.line.length + (directEntries.length ? 1 : 0)
-    directEntries.push(entry)
-  }
-  const directExtEntries: Entry[] = []
-  for (const item of external) {
-    const entry = renderMemoryLine(item, now)
-    totalChars += entry.line.length + (directEntries.length + directExtEntries.length ? 1 : 0)
-    directExtEntries.push(entry)
+    trustedChars += entry.line.length + (directTrusted.length ? 1 : 0)
+    directTrusted.push(entry)
   }
 
-  if (totalChars <= BACKGROUND_MEMORY_BUDGET) {
-    return {
-      entries: directEntries,
-      externalEntries: directExtEntries,
-      omitted: false,
+  let entries: Entry[]
+  let omitted = false
+  let usedChars = 0
+  if (trustedChars <= BACKGROUND_MEMORY_BUDGET) {
+    entries = directTrusted
+    usedChars = trustedChars
+  } else {
+    const rankedTrusted = selectRankedEntries(trusted, query, now, {
+      budgetChars: BACKGROUND_MEMORY_BUDGET,
+      minRelevance: 0,
+      mmrLambda: 0.75,
+      memoryService,
+    })
+    entries = rankedTrusted.selected.map((x) => x.entry)
+    omitted = true
+    for (const entry of entries) {
+      usedChars += entry.line.length + (usedChars > 0 ? 1 : 0)
     }
   }
 
-  const ranked = selectRankedEntries(allItems, query, now, {
-    budgetChars: BACKGROUND_MEMORY_BUDGET,
-    minRelevance: 0,
-    mmrLambda: 0.75,
-    memoryService,
-  })
-  const entries: Entry[] = []
-  const externalEntries: Entry[] = []
-  for (const { item, entry } of ranked.selected) {
-    if (item.origin === 'external_untrusted') externalEntries.push(entry)
-    else entries.push(entry)
+  const remainingBudget = Math.max(0, BACKGROUND_MEMORY_BUDGET - usedChars - (entries.length > 0 ? 1 : 0))
+  let externalEntries: Entry[] = []
+  if (external.length > 0 && remainingBudget > 0) {
+    const rankedExternal = selectRankedEntries(external, query, now, {
+      budgetChars: remainingBudget,
+      minRelevance: MIN_EPISODIC_RELEVANCE,
+      mmrLambda: 0.75,
+      memoryService,
+    })
+    externalEntries = rankedExternal.selected.map((x) => x.entry)
+    if (rankedExternal.omitted) omitted = true
+  } else if (external.length > 0) {
+    omitted = true
   }
+
   return {
     entries,
     externalEntries,
-    omitted: true,
+    omitted,
   }
 }

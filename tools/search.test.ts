@@ -1,8 +1,9 @@
+import { createServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import { openSearch } from '../apps/server/src/modules/search/index.js'
+import { fetchPublicPage, openSearch } from '../apps/server/src/modules/search/index.js'
 
 const config = { key: 'sample-search-key' }
 const limit = 2 * 1024 * 1024
@@ -147,4 +148,42 @@ test('搜索失败时取消错误正文，保留额度和格式错误的区别',
     next = () => new Response('{"results":[]}')
     expect(await search.search('没有匹配')).toEqual([])
   })
+})
+
+test('fetchPublicPage 按响应头或 HTML meta 声明的 GBK 字符集解码中文，未知编码安全回退 UTF-8', async () => {
+  // GBK bytes for "<html><head><meta charset=\"gbk\"></head><body>中文编码正常解码</body></html>"
+  // "中文编码正常解码" in GBK: D6 D0 CE C4 B1 E0 C2 EB D5 FD B3 A3 BD E2 C2 EB
+  const gbkChinese = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xb1, 0xe0, 0xc2, 0xeb, 0xd5, 0xfd, 0xb3, 0xa3, 0xbd, 0xe2, 0xc2, 0xeb])
+  const gbkHtml = Buffer.concat([
+    Buffer.from('<html><head><meta charset="gbk"></head><body>', 'ascii'),
+    gbkChinese,
+    Buffer.from('</body></html>', 'ascii'),
+  ])
+  const server = createServer((req, res) => {
+    if (req.url === '/header-gbk') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=GBK' })
+      res.end(gbkHtml)
+      return
+    }
+    if (req.url === '/meta-gbk') {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end(gbkHtml)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/plain; charset=invalid-unknown-charset' })
+    res.end(Buffer.from('UTF-8 安全回退文本', 'utf8'))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  const origin = `http://127.0.0.1:${port}`
+  try {
+    const byHeader = await fetchPublicPage(`${origin}/header-gbk`, { fixtureOrigin: origin })
+    expect(byHeader.body).toContain('中文编码正常解码')
+    const byMeta = await fetchPublicPage(`${origin}/meta-gbk`, { fixtureOrigin: origin })
+    expect(byMeta.body).toContain('中文编码正常解码')
+    const fallback = await fetchPublicPage(`${origin}/fallback`, { fixtureOrigin: origin })
+    expect(fallback.body).toBe('UTF-8 安全回退文本')
+  } finally {
+    server.close()
+  }
 })

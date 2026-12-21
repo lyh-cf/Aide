@@ -247,7 +247,6 @@ const scheduleStatusLabels: Record<string, string> = {
   cancelled: '已取消',
   future_stopped: '后续已停止',
   expired: '已到期',
-  awaiting_access: '等待授权',
 }
 
 export function SchedulePanel({

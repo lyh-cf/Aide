@@ -1,274 +1,32 @@
-import { spawn, spawnSync, type ChildProcessByStdio } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
-import type { Readable, Writable } from 'node:stream'
-import { fileURLToPath } from 'node:url'
 import { keywordFeatures } from '../../keywords.js'
-
-export type ParsedTokenVector = {
-  token: string
-  weight: number
-  lang: number
-  vec: Float32Array
-}
-
-export type ParsedEmbedding = {
-  kind: 'colbert_local' | 'cloud_dense' | 'ngram_fallback'
-  dim: number
-  dense: Float32Array
-  tokens: ParsedTokenVector[]
-  modelKey: string
-}
+import {
+  invokeNativeAsync,
+  invokeOneShotSync,
+  localAvailability,
+  queryEmbeddingCache,
+  setCachedEmbedding,
+  type ParsedEmbedding,
+  type ParsedTokenVector,
+  type RawNativeResponse,
+} from './native-embed-client.js'
+export {
+  clearQueryEmbeddingCache,
+  getLocalEmbedderPid,
+  invokeNativeAsyncForTest,
+  isLocalSemanticAvailable,
+  shutdownLocalEmbedder,
+  warmLocalSemanticAsync,
+  cacheCloudQueryEmbedding,
+  getCachedCloudQueryEmbedding,
+  type ParsedEmbedding,
+  type ParsedTokenVector,
+} from './native-embed-client.js'
 
 export const LOCAL_MODEL_KEY = 'local:nl300'
 export const FALLBACK_MODEL_KEY = 'fallback:ngram256'
 const FALLBACK_DIM = 256
 const HALF_LIFE_DAYS = 30
 const DAY_MS = 86_400_000
-
-const executablePath = fileURLToPath(new URL('../../../dist/text-embed', import.meta.url))
-
-type RawNativeResponse = {
-  id?: number | null
-  ok: boolean
-  available: boolean
-  dim: number
-  items: {
-    dense: string
-    tokens: string[]
-    weights: number[]
-    langs: number[]
-    vecs: string
-  }[]
-}
-
-type PendingServeJob = {
-  resolve: (parsed: RawNativeResponse | null) => void
-  timer: ReturnType<typeof setTimeout>
-}
-
-let serveChild: ChildProcessByStdio<Writable, Readable, null> | null = null
-let serveRl: ReadlineInterface | null = null
-let nextServeReqId = 0
-const servePending = new Map<number, PendingServeJob>()
-let localAvailability: 'unknown' | 'available' | 'unavailable' = 'unknown'
-
-const queryEmbeddingCache = new Map<string, ParsedEmbedding>()
-const MAX_QUERY_CACHE = 512
-
-function setCachedEmbedding(cacheKey: string, value: ParsedEmbedding) {
-  if (queryEmbeddingCache.has(cacheKey)) queryEmbeddingCache.delete(cacheKey)
-  queryEmbeddingCache.set(cacheKey, value)
-  if (queryEmbeddingCache.size > MAX_QUERY_CACHE) {
-    const oldest = queryEmbeddingCache.keys().next().value
-    if (oldest !== undefined) queryEmbeddingCache.delete(oldest)
-  }
-}
-
-export function clearQueryEmbeddingCache() {
-  queryEmbeddingCache.clear()
-}
-
-export function getLocalEmbedderPid(): number | null {
-  return serveChild?.pid ?? null
-}
-
-export function cacheCloudQueryEmbedding(query: string, modelKey: string, vec: Float32Array) {
-  const emb: ParsedEmbedding = {
-    kind: 'cloud_dense',
-    dim: vec.length,
-    dense: vec,
-    tokens: [],
-    modelKey,
-  }
-  setCachedEmbedding(`${modelKey}::${query.trim()}`, emb)
-  return emb
-}
-
-export function getCachedCloudQueryEmbedding(query: string, modelKey: string): ParsedEmbedding | null {
-  return queryEmbeddingCache.get(`${modelKey}::${query.trim()}`) ?? null
-}
-
-function drainServeQueueWithNull() {
-  for (const job of servePending.values()) {
-    clearTimeout(job.timer)
-    job.resolve(null)
-  }
-  servePending.clear()
-}
-
-function parseRawNativeLine(line: string | null): RawNativeResponse | null {
-  if (!line) return null
-  try {
-    const parsed = JSON.parse(line) as RawNativeResponse
-    if (parsed.available === false) {
-      localAvailability = 'unavailable'
-      return null
-    }
-    localAvailability = 'available'
-    return parsed.ok ? parsed : null
-  } catch {
-    return null
-  }
-}
-
-function ensureServeChild(): ChildProcessByStdio<Writable, Readable, null> | null {
-  if (localAvailability === 'unavailable') return null
-  if (process.platform !== 'darwin' || !existsSync(executablePath)) {
-    localAvailability = 'unavailable'
-    return null
-  }
-  if (serveChild && serveChild.exitCode === null && serveChild.stdin.writable) {
-    return serveChild
-  }
-  try {
-    const child = spawn(executablePath, ['--serve'], {
-      stdio: ['pipe', 'pipe', 'ignore'],
-      env: { PATH: '/usr/bin:/bin' },
-    })
-    child.unref()
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
-    const teardown = () => {
-      if (serveChild === child) {
-        serveChild = null
-        serveRl = null
-        drainServeQueueWithNull()
-      }
-      rl.close()
-    }
-    child.on('error', teardown)
-    child.on('exit', teardown)
-    child.stdin.on('error', () => {})
-    rl.on('line', (line) => {
-      let raw: RawNativeResponse | null = null
-      try {
-        raw = JSON.parse(line) as RawNativeResponse
-      } catch {
-        return
-      }
-      if (typeof raw?.id !== 'number') return
-      const job = servePending.get(raw.id)
-      if (job) {
-        servePending.delete(raw.id)
-        clearTimeout(job.timer)
-        if (raw.available === false) {
-          localAvailability = 'unavailable'
-          job.resolve(null)
-        } else {
-          localAvailability = 'available'
-          job.resolve(raw.ok ? raw : null)
-        }
-      }
-      if (servePending.size === 0) {
-        child.unref()
-      }
-    })
-    serveChild = child
-    serveRl = rl
-    return child
-  } catch {
-    localAvailability = 'unavailable'
-    return null
-  }
-}
-
-export async function invokeNativeAsyncForTest(
-  payload: { ping?: boolean; texts?: string[] },
-  timeoutMs = 2500,
-): Promise<RawNativeResponse | null> {
-  return invokeNativeAsync(payload, timeoutMs)
-}
-
-async function invokeNativeAsync(
-  payload: {
-    ping?: boolean
-    texts?: string[]
-  },
-  timeoutMs = 2500,
-): Promise<RawNativeResponse | null> {
-  const child = ensureServeChild()
-  if (!child || !child.stdin.writable) return null
-  const reqId = ++nextServeReqId
-  return new Promise<RawNativeResponse | null>((resolve) => {
-    const job: PendingServeJob = {
-      resolve,
-      timer: setTimeout(() => {
-        if (!servePending.delete(reqId)) return
-        if (serveChild === child) {
-          shutdownLocalEmbedder()
-        }
-        resolve(null)
-      }, timeoutMs),
-    }
-    job.timer.unref?.()
-    child.ref()
-    servePending.set(reqId, job)
-    try {
-      child.stdin.write(`${JSON.stringify({ id: reqId, ...payload })}\n`)
-    } catch {
-      servePending.delete(reqId)
-      clearTimeout(job.timer)
-      if (servePending.size === 0) child.unref()
-      resolve(null)
-    }
-  })
-}
-
-function invokeOneShotSync(payload: {
-  ping?: boolean
-  texts?: string[]
-}): RawNativeResponse | null {
-  if (localAvailability === 'unavailable') return null
-  if (process.platform !== 'darwin' || !existsSync(executablePath)) {
-    localAvailability = 'unavailable'
-    return null
-  }
-  try {
-    const res = spawnSync(executablePath, [], {
-      input: `${JSON.stringify(payload)}\n`,
-      encoding: 'utf8',
-      timeout: 3000,
-      env: { PATH: '/usr/bin:/bin' },
-    })
-    if (res.status !== 0 || !res.stdout) return null
-    const firstLine = res.stdout.trim().split('\n')[0] ?? null
-    return parseRawNativeLine(firstLine)
-  } catch {
-    return null
-  }
-}
-
-export async function warmLocalSemanticAsync(): Promise<boolean> {
-  if (localAvailability === 'available' && serveChild && serveChild.exitCode === null) {
-    return true
-  }
-  if (localAvailability === 'unavailable') return false
-  const pong = await invokeNativeAsync({ ping: true })
-  return Boolean(pong?.available)
-}
-
-export function shutdownLocalEmbedder() {
-  const child = serveChild
-  serveChild = null
-  if (serveRl) {
-    serveRl.close()
-    serveRl = null
-  }
-  drainServeQueueWithNull()
-  if (child && child.exitCode === null) {
-    try {
-      child.stdin.end()
-    } catch {}
-    child.kill()
-  }
-}
-
-export function isLocalSemanticAvailable(): boolean {
-  if (localAvailability === 'available') return true
-  if (localAvailability === 'unavailable') return false
-  const pong = invokeOneShotSync({ ping: true })
-  return Boolean(pong?.available)
-}
 
 function base64ToFloat32(b64: string, count: number): Float32Array {
   if (!b64 || count <= 0) return new Float32Array(0)
@@ -283,7 +41,11 @@ function base64ToFloat32(b64: string, count: number): Float32Array {
 
 function buildFallbackNgramEmbedding(text: string): ParsedEmbedding {
   const vec = new Float32Array(FALLBACK_DIM)
-  const normalized = text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ' ').trim()
+  const normalized = text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, ' ')
+    .trim()
   const compact = normalized.replace(/\s+/g, '')
   for (let n = 2; n <= 3; n++) {
     for (let i = 0; i + n <= compact.length; i++) {
@@ -313,10 +75,7 @@ function buildFallbackNgramEmbedding(text: string): ParsedEmbedding {
   }
 }
 
-function decodeNativeBatchItems(
-  native: RawNativeResponse | null,
-  uncachedTexts: readonly string[],
-): ParsedEmbedding[] {
+function decodeNativeBatchItems(native: RawNativeResponse | null, uncachedTexts: readonly string[]): ParsedEmbedding[] {
   const decoded: ParsedEmbedding[] = new Array(uncachedTexts.length)
   if (native && native.items.length === uncachedTexts.length) {
     const dim = native.dim
@@ -340,6 +99,9 @@ function decodeNativeBatchItems(
         dense,
         tokens,
         modelKey: LOCAL_MODEL_KEY,
+        ...(raw.latin !== undefined ? { latin: raw.latin } : {}),
+        ...(raw.isPlace !== undefined ? { isPlace: raw.isPlace } : {}),
+        ...(raw.isPerson !== undefined ? { isPerson: raw.isPerson } : {}),
       }
       setCachedEmbedding(`${LOCAL_MODEL_KEY}::${uncachedTexts[k]!}`, parsed)
       decoded[k] = parsed
@@ -434,9 +196,7 @@ export function serializeEmbedding(emb: ParsedEmbedding): Buffer {
   const tokenBufs = tokenCount > 0 ? emb.tokens.map((t) => Buffer.from(t.token, 'utf8')) : []
   const tokenBytesTotal = tokenBufs.reduce((sum, b) => sum + 2 + b.byteLength, 0)
   const totalBytes =
-    8 +
-    dim * 4 +
-    (tokenCount > 0 ? tokenCount * 4 + tokenCount + tokenCount * dim * 4 + tokenBytesTotal : 0)
+    8 + dim * 4 + (tokenCount > 0 ? tokenCount * 4 + tokenCount + tokenCount * dim * 4 + tokenBytesTotal : 0)
 
   const buf = Buffer.allocUnsafe(totalBytes)
   buf[0] = 0x41
@@ -479,7 +239,10 @@ export function serializeEmbedding(emb: ParsedEmbedding): Buffer {
   return buf
 }
 
-export function deserializeEmbedding(blob: Buffer | Uint8Array | null | undefined, modelKey: string | null): ParsedEmbedding | null {
+export function deserializeEmbedding(
+  blob: Buffer | Uint8Array | null | undefined,
+  modelKey: string | null,
+): ParsedEmbedding | null {
   if (!blob || blob.byteLength < 12) return null
   const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob.buffer, blob.byteOffset, blob.byteLength)
   if (buf[0] !== 0x41 || buf[1] !== 0x45 || buf[2] !== 1) return null
@@ -529,10 +292,10 @@ export function deserializeEmbedding(blob: Buffer | Uint8Array | null | undefine
     }
   }
 
-  const kind: ParsedEmbedding['kind'] =
-    kindByte === 1 ? 'colbert_local' : kindByte === 2 ? 'cloud_dense' : 'ngram_fallback'
+  const kind: ParsedEmbedding['kind'] = kindByte === 1 ? 'colbert_local' : kindByte === 2 ? 'cloud_dense' : 'ngram_fallback'
   const resolvedKey =
-    modelKey ?? (kind === 'colbert_local' ? LOCAL_MODEL_KEY : kind === 'ngram_fallback' ? FALLBACK_MODEL_KEY : 'cloud:unknown')
+    modelKey ??
+    (kind === 'colbert_local' ? LOCAL_MODEL_KEY : kind === 'ngram_fallback' ? FALLBACK_MODEL_KEY : 'cloud:unknown')
 
   return {
     kind,
@@ -625,7 +388,10 @@ export function computeRecencyDecay(validFrom: number, now: number, tier: 'core'
 }
 
 export function normalizeSemanticText(text: string): string {
-  return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
 }
 
 export function scorePairwiseSimilarity(
@@ -735,17 +501,10 @@ export function scoreHybridCandidates<T>(
       lexicalScore = Math.min(1, Math.max(lexicalScore, Math.min(0.85, c.ftsBoost / 12)))
     }
 
-    let vectorScore = c.embedding
-      ? scoreVectorSimilarity(queryEmb, c.embedding, tokenDf, nDocs)
-      : 0
-    const docCombinedLower = (
-      c.triggers.length ? `${c.text} ${c.triggers.join(' ')}` : c.text
-    ).toLowerCase()
-    const missedNumbers =
-      queryNumbers.length > 0 && queryNumbers.every((num) => !docCombinedLower.includes(num))
-    const missedLatinLex =
-      queryLatinTokens.length > 0 &&
-      queryLatinTokens.every((tok) => !docCombinedLower.includes(tok))
+    let vectorScore = c.embedding ? scoreVectorSimilarity(queryEmb, c.embedding, tokenDf, nDocs) : 0
+    const docCombinedLower = (c.triggers.length ? `${c.text} ${c.triggers.join(' ')}` : c.text).toLowerCase()
+    const missedNumbers = queryNumbers.length > 0 && queryNumbers.every((num) => !docCombinedLower.includes(num))
+    const missedLatinLex = queryLatinTokens.length > 0 && queryLatinTokens.every((tok) => !docCombinedLower.includes(tok))
     if (missedNumbers) {
       vectorScore *= 0.55
     }
@@ -859,12 +618,7 @@ export function mmrSelectWithBudget<T>(
         const normRel = cand.finalScore / topScore
         let maxDupSim = 0
         for (const prev of chosen) {
-          const sim = scorePairwiseSimilarity(
-            cand.features,
-            cand.embedding,
-            prev.features,
-            prev.embedding,
-          )
+          const sim = scorePairwiseSimilarity(cand.features, cand.embedding, prev.features, prev.embedding)
           if (sim > maxDupSim) maxDupSim = sim
         }
         const mmr = chosen.length === 0 ? normRel : lambda * normRel - (1 - lambda) * maxDupSim

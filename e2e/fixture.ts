@@ -71,7 +71,13 @@ export async function startWithDelegationModel(port = '0', env: NodeJS.ProcessEn
 export const password = 'test-only-passphrase'
 export async function setup(page: Page, address: string) {
   await page.goto(address)
-  await page.getByLabel('密码').fill(password, { timeout: 2500 })
-  await page.getByRole('button', { name: '创建账户' }).click()
-  await expect(page.getByLabel('助手名称')).toBeVisible()
+  await page.getByLabel('密码', { exact: true }).fill(password, { timeout: 2500 })
+  await page.getByRole('button', { exact: true, name: '创建账户' }).click()
+  await expect(page.getByLabel('助手名称', { exact: true })).toBeVisible()
+}
+
+export function sourceTime(created: number) {
+  return new Date(created).toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
 }

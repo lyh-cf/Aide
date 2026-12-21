@@ -6,319 +6,122 @@ import { expect, test } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
-import { openResources } from '../apps/server/src/modules/resources/index.js'
-import { openResearch } from '../apps/server/src/modules/research/index.js'
 import { nextRunFor, openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { SchedulePlan } from '@aide/contracts'
 
-test('确认原子保存计划，指定时间只触发一次且重启不重复', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'aide-schedule-once-'))
+import { openChat } from '../apps/server/src/modules/chat/index.js'
+
+const start = Date.parse('2026-12-17T00:00:00Z')
+const hour = 3600000
+
+function fixture() {
+  const home = mkdtempSync(join(tmpdir(), 'aide-schedules-'))
   const db = openDatabase(home)
-  const account = openAccount(home, db)
   const tasks = openDelegations(db)
-  const resources = openResources(db, home, account.model.info)
-  const research = openResearch(db, resources, account.model, tasks)
+  const chat = openChat(db, openAccount(home, db).model, tasks)
   const scheduler = openScheduler(db)
-  try {
-    const origin = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 alpha 的源码', Date.now())
-    tasks.draft(origin, 'research', '请研究项目 alpha 的源码', '')
-    const draft = tasks.list().find((item) => item.origin === origin)!
-    const due = Date.now() + 3600000
-    const plan = SchedulePlan.parse({
-      kind: 'at',
-      at: due,
-      timezone: 'Asia/Shanghai',
-    })
-    expect(tasks.confirm(draft.id, { ...draft.terms, source: 'alpha@1' }, plan)).toBe(204)
-    const saved = tasks.list().find((item) => item.id === draft.id)!
-    expect(saved.schedule).toMatchObject({
-      kind: 'at',
-      nextRun: due,
-      status: 'active',
-    })
-    expect(db.prepare('SELECT COUNT(*) FROM agreements WHERE delegation=?').pluck().get(draft.id)).toBe(1)
-    expect(db.prepare('SELECT COUNT(*) FROM schedules WHERE delegation=?').pluck().get(draft.id)).toBe(1)
-
-    const initial = db.prepare('SELECT id FROM runs WHERE delegation=?').pluck().get(draft.id) as string
-    db.prepare("UPDATE runs SET state='succeeded',finished=? WHERE id=?").run(due - 10, initial)
-    expect((await scheduler.tick(due - 1)).triggered).toHaveLength(0)
-    const fired = await scheduler.tick(due)
-    expect(fired.triggered).toHaveLength(1)
-    expect(db.prepare("SELECT COUNT(*) FROM runs WHERE delegation=? AND state='queued'").pluck().get(draft.id)).toBe(1)
-    expect(scheduler.state(draft.id)).toMatchObject({ nextRun: null, lastRun: due, status: 'active' })
-    const restarted = openScheduler(db)
-    expect((await restarted.tick(due)).triggered).toHaveLength(0)
-    expect(scheduler.state(draft.id)?.status).toBe('active')
-  } finally {
-    db.close()
-    rmSync(home, { recursive: true, force: true })
-  }
-})
-
-test('固定间隔跳过积压只触发一次，日历按指定时区计算，完成后间隔等待成功', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'aide-schedule-interval-'))
-  const db = openDatabase(home)
-  const account = openAccount(home, db)
-  const tasks = openDelegations(db)
-  const resources = openResources(db, home, account.model.info)
-  openResearch(db, resources, account.model, tasks)
-  let now = Date.parse('2026-12-16T00:00:00Z')
-  const scheduler = openScheduler(db, { clock: () => now })
-  try {
-    const origin = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 beta 的源码', Date.now())
-    tasks.draft(origin, 'research', '请研究项目 beta 的源码', '')
-    const draft = tasks.list().find((item) => item.origin === origin)!
-    tasks.confirm(draft.id, { ...draft.terms, source: 'beta@1' })
-    const initial = db.prepare('SELECT id FROM runs WHERE delegation=?').pluck().get(draft.id) as string
-    db.prepare("UPDATE runs SET state='succeeded',finished=? WHERE id=?").run(now, initial)
-
-    const base = now + 60000
-    expect(
-      scheduler.configure(draft.id, {
-        purpose: 'research',
-        kind: 'fixed_interval',
-        at: base,
-        everyMs: 60000,
-        timezone: 'Asia/Shanghai',
-        firstBehavior: 'baseline',
-      }),
-    ).toBe(true)
-    const first = await scheduler.tick(base + 180000)
-    expect(first.triggered).toHaveLength(1)
-    expect(scheduler.state(draft.id)).toMatchObject({
-      nextRun: base + 240000,
-      missed: 3,
-      lastRun: base + 180000,
-    })
-
-    const calendar = SchedulePlan.parse({
-      kind: 'calendar',
-      timeOfDay: '09:00',
-      weekdays: [1],
-      timezone: 'Asia/Shanghai',
-    })
-    expect(new Date(nextRunFor(calendar, Date.parse('2026-12-16T02:00:00Z'), false)!).toISOString()).toBe(
-      '2026-12-21T01:00:00.000Z',
+  const calls: string[] = []
+  scheduler.register('agent', (id) => {
+    calls.push(id)
+    return true
+  })
+  function create(plan: typeof SchedulePlan._input, origin = randomUUID()) {
+    db.prepare("INSERT OR IGNORE INTO turns(id,question,state,created) VALUES(?,?,'done',?)").run(origin, '安排简报', start)
+    return tasks.createScheduled(origin,
+      { goal: '简报', source: '对话', budget: 0, deliverable: '要闻', acceptance: '附链接', stop: '取消时停止' },
+      plan, start,
     )
-
-    const after = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(after, '请研究项目 gamma 的源码', Date.now())
-    tasks.draft(after, 'research', '请研究项目 gamma 的源码', '')
-    const draftAfter = tasks.list().find((item) => item.origin === after)!
-    tasks.confirm(draftAfter.id, { ...draftAfter.terms, source: 'gamma@1' })
-    const afterRun = db.prepare('SELECT id FROM runs WHERE delegation=?').pluck().get(draftAfter.id) as string
-    db.prepare("UPDATE runs SET state='succeeded',finished=? WHERE id=?").run(now, afterRun)
-    expect(
-      scheduler.configure(draftAfter.id, {
-        purpose: 'research',
-        kind: 'after_completion',
-        everyMs: 60000,
-        timezone: 'Asia/Shanghai',
-        firstBehavior: 'baseline',
-      }),
-    ).toBe(true)
-    expect(scheduler.state(draftAfter.id)?.nextRun).toBeNull()
-    now += 60000
-    expect((await scheduler.tick(now)).triggered).toHaveLength(1)
-    expect(scheduler.state(draftAfter.id)?.lastRun).toBe(now)
-  } finally {
-    db.close()
-    rmSync(home, { recursive: true, force: true })
   }
-})
-
-test('暂停竞争、只停未来和自然到期不会产生未经许可的运行', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'aide-schedule-stop-'))
-  const db = openDatabase(home)
-  const account = openAccount(home, db)
-  const tasks = openDelegations(db)
-  const resources = openResources(db, home, account.model.info)
-  const research = openResearch(db, resources, account.model, tasks)
-  const scheduler = openScheduler(db)
-  try {
-    const due = Date.now() + 3600000
-    const origin = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 stop 的源码', Date.now())
-    tasks.draft(origin, 'research', '请研究项目 stop 的源码', '')
-    const draft = tasks.list().find((item) => item.origin === origin)!
-    tasks.confirm(draft.id, { ...draft.terms, source: 'stop@1' }, {
-      kind: 'at',
-      at: due,
-      timezone: 'Asia/Shanghai',
-      firstBehavior: 'notify',
-    })
-    const first = db.prepare('SELECT id FROM runs WHERE delegation=?').pluck().get(draft.id) as string
-    db.prepare("UPDATE runs SET state='succeeded',finished=? WHERE id=?").run(due - 10, first)
-    expect(research.control(draft.id, 'stop_future')).toBe(202)
-    expect((await scheduler.tick(due)).triggered).toHaveLength(0)
-
-    const expiredOrigin = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(expiredOrigin, '请研究项目 expire 的源码', Date.now())
-    tasks.draft(expiredOrigin, 'research', '请研究项目 expire 的源码', '')
-    const expiredDraft = tasks.list().find((item) => item.origin === expiredOrigin)!
-    tasks.confirm(expiredDraft.id, { ...expiredDraft.terms, source: 'expire@1' }, {
-      kind: 'at',
-      at: due + 5000,
-      expiresAt: due + 1000,
-      timezone: 'Asia/Shanghai',
-    })
-    expect((await scheduler.tick(due + 2000)).triggered).toHaveLength(0)
-    expect(scheduler.state(expiredDraft.id)?.status).toBe('expired')
-    expect((await scheduler.tick(due + 5000)).triggered).toHaveLength(0)
-  } finally {
-    db.close()
-    rmSync(home, { recursive: true, force: true })
-  }
-})
-
-test('非研究用途按计划只调用用途处理器一次，不创建模型 Run', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'aide-schedule-handler-'))
-  const db = openDatabase(home)
-  const tasks = openDelegations(db)
-  let now = 100000
-  const scheduler = openScheduler(db, { clock: () => now })
-  try {
-    const origin = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 observe 的源码', Date.now())
-    tasks.draft(origin, 'research', '请研究项目 observe 的源码', '')
-    const draft = tasks.list()[0]!
-    tasks.confirm(draft.id, { ...draft.terms, source: 'observe@1' })
-    expect(
-      scheduler.configure(draft.id, {
-        purpose: 'observe',
-        kind: 'fixed_interval',
-        everyMs: 10000,
-        timezone: 'Asia/Shanghai',
-        firstBehavior: 'baseline',
-      }, now),
-    ).toBe(true)
-    const runs = db.prepare('SELECT COUNT(*) FROM runs WHERE delegation=?').pluck().get(draft.id)
-    const calls: string[] = []
-    scheduler.register('observe', (delegation) => {
-      calls.push(delegation)
-      return true
-    })
-    now += 10000
-    expect((await scheduler.tick(now)).triggered).toEqual([
-      { delegation: draft.id, kind: 'observe' },
-    ])
-    expect(calls).toEqual([draft.id])
-    expect(db.prepare('SELECT COUNT(*) FROM runs WHERE delegation=?').pluck().get(draft.id)).toBe(runs)
-  } finally {
-    db.close()
-    rmSync(home, { recursive: true, force: true })
-  }
-})
-
-test('非研究用途尊重暂停意图并在恢复后按计划继续', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'aide-schedule-pause-'))
-  const db = openDatabase(home)
-  const account = openAccount(home, db)
-  const tasks = openDelegations(db)
-  const resources = openResources(db, home, account.model.info)
-  const research = openResearch(db, resources, account.model, tasks)
-  let now = Date.now()
-  const scheduler = openScheduler(db, { clock: () => now })
-  try {
-    const origin = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 pause 的源码', Date.now())
-    tasks.draft(origin, 'research', '请研究项目 pause 的源码', '')
-    const draft = tasks.list()[0]!
-    tasks.confirm(draft.id, { ...draft.terms, source: 'pause@1' })
-    scheduler.configure(draft.id, {
-      purpose: 'observe', kind: 'fixed_interval', everyMs: 10000,
-      timezone: 'Asia/Shanghai', firstBehavior: 'baseline',
-    }, now)
-    let calls = 0
-    scheduler.register('observe', () => { calls += 1; return true })
-    expect(research.control(draft.id, 'pause')).toBe(202)
-    now += 20000
-    expect((await scheduler.tick(now)).triggered).toHaveLength(0)
-    expect(calls).toBe(0)
-    await research.scan()
-    now += 10000
-    expect((await scheduler.tick(now)).triggered).toHaveLength(0)
-    expect(research.control(draft.id, 'resume')).toBe(202)
-    await research.scan()
-    now += 10000
-    expect((await scheduler.tick(now)).triggered).toHaveLength(1)
-    expect(calls).toBe(1)
-  } finally {
-    db.close()
-    rmSync(home, { recursive: true, force: true })
-  }
-})
-
-test.each(['pause', 'cancel'] as const)(
-  '两计划异步交错：%s 意图阻止旧快照继续派发',
-  async (action) => {
-    const home = mkdtempSync(join(tmpdir(), `aide-schedule-${action}-interleave-`))
-    const db = openDatabase(home)
-    const account = openAccount(home, db)
-    const tasks = openDelegations(db)
-    const resources = openResources(db, home, account.model.info)
-    const research = openResearch(db, resources, account.model, tasks)
-    let now = 1_000_000
-    const scheduler = openScheduler(db, { clock: () => now })
-    try {
-      const makeDelegation = (label: string) => {
-        const origin = randomUUID()
-        db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, `请研究项目 ${label} 的源码`, Date.now())
-        tasks.draft(origin, 'research', `请研究项目 ${label} 的源码`, '')
-        const draft = tasks.list().find((item) => item.origin === origin)!
-        tasks.confirm(draft.id, { ...draft.terms, source: `${label}@1` })
-        return draft.id
-      }
-      const delegations = [makeDelegation('one'), makeDelegation('two')]
-      const due = now + 10_000
-      for (const delegation of delegations) {
-        scheduler.configure(
-          delegation,
-          {
-            purpose: 'observe',
-            kind: 'fixed_interval',
-            everyMs: 10_000,
-            timezone: 'Asia/Shanghai',
-            firstBehavior: 'baseline',
-          },
-          now,
-        )
-      }
-      let releaseFirst!: () => void
-      const firstGate = new Promise<void>((resolve) => {
-        releaseFirst = resolve
-      })
-      const called: string[] = []
-      scheduler.register('observe', async (delegation) => {
-        called.push(delegation)
-        if (called.length === 1) await firstGate
-        return true
-      })
-
-      now = due + 1_000
-      const ticking = scheduler.tick(now)
-      await Promise.resolve()
-      expect(called).toHaveLength(1)
-      const first = called[0]!
-      const other = delegations.find((delegation) => delegation !== first)!
-      expect(research.control(other, action)).toBe(202)
-      releaseFirst()
-
-      const result = await ticking
-      expect(called).toEqual([first])
-      expect(result.triggered.map((item) => item.delegation)).toEqual([first])
-      expect(scheduler.state(other)).toMatchObject({ nextRun: due, lastRun: null })
-      expect(
-        db
-          .prepare('SELECT control FROM runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1')
-          .pluck()
-          .get(other),
-      ).toBe(action)
-    } finally {
+  return {
+    db, chat, scheduler, create, calls,
+    close() {
       db.close()
       rmSync(home, { recursive: true, force: true })
-    }
-  },
-)
+    },
+  }
+}
+
+test('计划与首版约定只保存一次，并发扫描与重启不会重复派发', async () => {
+  const { db, scheduler, create, calls, close } = fixture()
+  try {
+    const origin = randomUUID()
+    const at = start + hour
+    const task = create({ kind: 'at', at }, origin)!
+    expect(create({ kind: 'at', at }, origin)).toBeNull()
+    expect(db.prepare('SELECT COUNT(*) FROM delegation_revisions').pluck().get()).toBe(1)
+    expect(scheduler.state(task.id)).toMatchObject({ kind: 'at', nextRun: at, status: 'active' })
+    expect((await scheduler.tick(at - 1)).triggered).toEqual([])
+    await Promise.all([scheduler.tick(at), scheduler.tick(at)])
+    expect(calls).toEqual([task.id])
+    expect(openScheduler(db).state(task.id)).toMatchObject({ nextRun: null, lastRun: at })
+    expect((await scheduler.tick(at + hour)).triggered).toEqual([])
+  } finally {
+    close()
+  }
+})
+
+test('重复间隔跳过积压，过期后只通知一次，单次委托立即触发', async () => {
+  const { scheduler, calls, create, close } = fixture()
+  try {
+    const daily = create({ kind: 'fixed_interval', everyMs: hour, expiresAt: start + hour * 5 })!
+    const once = create({ kind: 'once' })!
+    const expired: string[] = []
+    scheduler.onExpire((id) => expired.push(id))
+    await scheduler.tick(start)
+    await scheduler.tick(start + hour * 3 + 1)
+    expect(calls).toEqual([once.id, daily.id])
+    expect(scheduler.state(daily.id)).toMatchObject({ nextRun: start + hour * 4, missed: 2 })
+    await scheduler.tick(start + hour * 5)
+    await scheduler.tick(start + hour * 6)
+    expect(expired).toEqual([daily.id])
+    expect(calls).toHaveLength(2)
+    expect(scheduler.state(daily.id)).toMatchObject({ status: 'expired', nextRun: null })
+  } finally {
+    close()
+  }
+})
+
+test('完成后间隔只从成功结束时刻起算，失败和重试不触发新一轮', async () => {
+  const { scheduler, calls, create, db, close } = fixture()
+  try {
+    const task = create({ kind: 'after_completion', everyMs: hour })!
+    await scheduler.tick(start)
+    const id = randomUUID()
+    db.prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES(?,?,?,'retry',?)")
+      .run(id, task.id, start, start)
+    const finished = start + hour * 2
+    await scheduler.tick(finished)
+    expect(calls).toEqual([task.id])
+    db.prepare("UPDATE task_runs SET state='succeeded',finished=? WHERE id=?").run(finished, id)
+    await scheduler.tick(finished + hour - 1)
+    expect(scheduler.state(task.id)?.nextRun).toBe(finished + hour)
+    await scheduler.tick(finished + hour)
+    expect(calls).toEqual([task.id, task.id])
+  } finally {
+    close()
+  }
+})
+
+test('相同日历计划按时区和星期推算，暂停后跳过旧时刻，只停未来后不再派发', async () => {
+  const { scheduler, chat, calls, create, close } = fixture()
+  try {
+    const plan = SchedulePlan.parse({ kind: 'calendar', timeOfDay: '09:00', weekdays: [4] })
+    expect(nextRunFor({ ...plan, timezone: 'America/New_York' }, start)).toBe(start + 14 * hour)
+    const task = create(plan)!
+    expect(task.nextRun).toBe(start + hour)
+    expect(chat.controlTask(task.id, 'pause', start)).toBe(202)
+    await scheduler.tick(start + hour)
+    expect(calls).toEqual([])
+    expect(chat.controlTask(task.id, 'resume', start + 2 * hour)).toBe(202)
+    const future = task.nextRun + 7 * 24 * hour
+    expect(scheduler.state(task.id)?.nextRun).toBe(future)
+    await scheduler.tick(future)
+    expect(calls).toEqual([task.id])
+    chat.controlTask(task.id, 'stop_future', future + 1)
+    await scheduler.tick(future + 7 * 24 * hour)
+    expect(scheduler.state(task.id)?.status).toBe('future_stopped')
+    expect(calls).toEqual([task.id])
+  } finally {
+    close()
+  }
+})

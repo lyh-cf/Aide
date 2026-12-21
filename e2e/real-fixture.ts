@@ -16,11 +16,11 @@ export async function startReal(port = '0', env: NodeJS.ProcessEnv = {}) {
 }
 
 export async function configureRealModel(page: Page) {
-  await page.getByLabel('模型名称').fill(realModel)
-  await page.getByLabel('API 密钥').fill(modelKey())
-  await page.getByRole('button', { name: '验证并保存' }).click()
+  await page.getByLabel('模型名称', { exact: true }).fill(realModel)
+  await page.getByLabel('API 密钥', { exact: true }).fill(modelKey())
+  await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
   await expect(page.getByText('已验证 · ' + realModel)).toBeVisible({ timeout: 30000 })
-  await expect(page.getByLabel('API 密钥')).toHaveValue('')
+  await expect(page.getByLabel('API 密钥', { exact: true })).toHaveValue('')
 }
 
 export async function setupReal(page: Page, address: string) {
@@ -29,9 +29,9 @@ export async function setupReal(page: Page, address: string) {
 }
 
 export async function logoutAndLogin(page: Page) {
-  await page.getByRole('button', { name: '退出登录' }).click()
-  await expect(page.getByLabel('密码')).toBeVisible()
-  await page.getByLabel('密码').fill(password)
-  await page.getByRole('button', { name: '登录' }).click()
-  await expect(page.getByLabel('助手名称')).toBeVisible()
+  await page.getByRole('button', { exact: true, name: '退出登录' }).click()
+  await expect(page.getByLabel('密码', { exact: true })).toBeVisible()
+  await page.getByLabel('密码', { exact: true }).fill(password)
+  await page.getByRole('button', { exact: true, name: '登录' }).click()
+  await expect(page.getByLabel('助手名称', { exact: true })).toBeVisible()
 }

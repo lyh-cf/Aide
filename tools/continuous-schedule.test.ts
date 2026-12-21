@@ -42,7 +42,7 @@ test('计划表单默认归属后台委托，不暴露已退役的运行用途�
 
 test('计划契约拒绝非法 IANA 时区', () => {
   const base = {
-    purpose: 'observe',
+    purpose: 'agent',
     kind: 'at',
     timezone: 'America/New_York',
     at: Date.parse('2026-12-20T14:00:00Z'),

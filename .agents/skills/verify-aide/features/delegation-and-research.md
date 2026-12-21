@@ -36,12 +36,12 @@ Preconditions:
 
 脚本不覆盖、需要时手动核对:
 
-- 源码研究类委托的只读目录快照授权、`read_source` 源码引用核验与研究报告返工流程（替身保留了 `read_source` 处理分支，专项研究用路由 e2e 用例覆盖）。
+- 在「产物库」中确认删除指定产物以及删除后的接口状态由 `e2e/artifacts.spec.ts` 覆盖。
 - 对话中通过 `list_delegations`、`update_delegation`、`control_delegation` 工具直接用自然语言改期或停用委托。
 - 产物预览分栏从 `v2 · 最新` 切回 `v1` 历史旧版对照正文内容（由 `e2e/artifacts.spec.ts` 覆盖）。
 
 ## Gotchas
 
-- `产物预览` 在桌面端是右侧并列分栏而非模态遮罩对话框，用 `getByRole('complementary', { name: '产物预览' })` 定位，不要按 `dialog` 查找。
+- `产物预览` 在桌面端是右侧并列分栏而非模态遮罩对话框，用 `getByRole('complementary', { name: '产物预览', exact: true })` 定位，不要按 `dialog` 查找。
 - 「N 条新消息」胶囊只统计用户已经滚离底部（距离底边超过 160 像素）之后新到达的后台交付轮次；驱动必须先滚到顶确认「回到最新」出现，再触发定时计划。
 - 替身执行「模拟简报」时会依次调用 `create_artifact` 与 `notify_user`，因此无论是手动点「立即执行」还是定时触发，都会同时生成版本化产物与站内通知。

@@ -7,12 +7,12 @@ type Question = {
   key: string
   question: string
   placeholder: string
-} & ({ target: 'memory'; prefix: string; reviewDays?: number } | { target: 'instructions' })
+} & ({ target: 'memory'; prefix: string; tier: 'core' | 'episodic' } | { target: 'instructions' })
 
-// 每个问题的答案去向：记为长期记忆（带前缀，只在一段时间内成立的带复查天数），或追加到回答要求
 const QUESTIONS: readonly Question[] = [
   {
     key: 'work',
+    tier: 'core',
     question: '你平时主要做什么？（工作、学习或手上的项目）',
     placeholder: '例如：做后端开发，业余在学摄影',
     target: 'memory',
@@ -20,11 +20,11 @@ const QUESTIONS: readonly Question[] = [
   },
   {
     key: 'focus',
+    tier: 'episodic',
     question: '最近最关心或在忙的一件事？',
     placeholder: '例如：准备下个月的面试',
     target: 'memory',
     prefix: '我最近最关心：',
-    reviewDays: 30,
   },
   {
     key: 'style',
@@ -63,7 +63,7 @@ function writeDismissed() {
   } catch {}
 }
 
-/** 还没有长期记忆时，以助手口吻一次问一个问题，把答案存为长期记忆或回答要求。reveal 为真时首次出现会滚进视口。 */
+/** 还没有长期记忆时，以助手口吻一次问一个问题，分别保存身份、近期关注和回答要求。reveal 为真时首次出现会滚进视口。 */
 export function GetToKnow({
   profile,
   memories,
@@ -76,34 +76,24 @@ export function GetToKnow({
   onPropose: (request: string) => void
 }) {
   const client = useQueryClient()
-  const [phase, setPhase] = useState<Phase>(() =>
-    readDismissed() ? { kind: 'closed' } : { kind: 'invite' },
-  )
+  const [phase, setPhase] = useState<Phase>(() => (readDismissed() ? { kind: 'closed' } : { kind: 'invite' }))
   const [answer, setAnswer] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const card = useRef<HTMLElement>(null)
 
-  const knowsUser = (memories ?? []).some(
-    (m) => m.scope === 'global' && m.status === 'active',
-  )
-  const visible =
-    phase.kind === 'ask' ||
-    phase.kind === 'done' ||
-    (phase.kind === 'invite' && !!memories && !knowsUser)
+  const knowsUser = (memories ?? []).some((m) => m.scope === 'global' && m.status === 'active')
+  const visible = phase.kind === 'ask' || phase.kind === 'done' || (phase.kind === 'invite' && !!memories && !knowsUser)
 
   useEffect(() => {
     if (!visible || !reveal) return
     // 等对话页把最新一轮滚到顶部之后再滚，最后一轮很长时卡片也能露出来
-    const frame = requestAnimationFrame(() =>
-      card.current?.scrollIntoView({ block: 'nearest' }),
-    )
+    const frame = requestAnimationFrame(() => card.current?.scrollIntoView({ block: 'nearest' }))
     return () => cancelAnimationFrame(frame)
   }, [visible])
 
   useEffect(() => {
-    if (phase.kind === 'ask' || phase.kind === 'done')
-      card.current?.scrollIntoView({ block: 'nearest' })
+    if (phase.kind === 'ask' || phase.kind === 'done') card.current?.scrollIntoView({ block: 'nearest' })
   }, [phase, error])
 
   if (!visible) return null
@@ -123,17 +113,14 @@ export function GetToKnow({
     setPhase({ kind: 'done', tally })
   }
 
-  async function remember(text: string, quote: string, reviewDays?: number) {
+  async function remember(text: string, quote: string, tier: 'core' | 'episodic') {
     const response = await fetch('/api/private/memories/consider', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, quote, source: 'user', scope: 'global', reviewDays }),
+      body: JSON.stringify({ text, quote, tier, source: 'user', scope: 'global' }),
     }).catch(() => null)
-    const result = response?.ok
-      ? MemoryConsiderResult.parse(await response.json())
-      : null
-    if (result?.status !== 'stored')
-      return result?.reason ?? '保存失败，请检查连接后重试'
+    const result = response?.ok ? MemoryConsiderResult.parse(await response.json()) : null
+    if (result?.status !== 'stored') return result?.reason ?? '保存失败，请检查连接后重试'
     await client.invalidateQueries({ queryKey: ['memories-all'] })
     return null
   }
@@ -164,9 +151,7 @@ export function GetToKnow({
     setBusy(true)
     setError('')
     const problem =
-      question.target === 'memory'
-        ? await remember(question.prefix + text, text, question.reviewDays)
-        : await instruct(text)
+      question.target === 'memory' ? await remember(question.prefix + text, text, question.tier) : await instruct(text)
     setBusy(false)
     if (problem) return setError(problem)
     if (question.target === 'memory')
@@ -182,19 +167,14 @@ export function GetToKnow({
   }
 
   return (
-    <section
-      ref={card}
-      className="turn-assistant-row get-to-know"
-      aria-label="了解你"
-    >
+    <section ref={card} className="turn-assistant-row get-to-know" aria-label="了解你">
       <span className="assistant-mini-avatar" aria-hidden="true">
         {profile.avatar}
       </span>
       <div className="assistant-bubble get-to-know-body">
         <strong>
           让 {profile.name} 了解你
-          {phase.kind === 'ask' &&
-            ` · 第 ${phase.index + 1}/${QUESTIONS.length} 个`}
+          {phase.kind === 'ask' && ` · 第 ${phase.index + 1}/${QUESTIONS.length} 个`}
         </strong>
 
         {phase.kind === 'invite' && (
@@ -265,19 +245,10 @@ export function GetToKnow({
               </div>
             )}
             <div className="controls">
-              <button
-                type="submit"
-                className="btn-sm"
-                disabled={!answer.trim() || busy}
-              >
+              <button type="submit" className="btn-sm" disabled={!answer.trim() || busy}>
                 保存并继续
               </button>
-              <button
-                type="button"
-                className="quiet btn-sm"
-                disabled={busy}
-                onClick={() => advance(phase.tally)}
-              >
+              <button type="button" className="quiet btn-sm" disabled={busy} onClick={() => advance(phase.tally)}>
                 跳过
               </button>
             </div>
@@ -287,7 +258,7 @@ export function GetToKnow({
         {phase.kind === 'done' && (
           <>
             <div role="status" className="inline-feedback ok">
-              {`已记住 ${phase.tally.remembered} 条，回答要求${phase.tally.instructions ? '已更新' : '未改动'}。可以在「设置 → 记忆」和「设置 → 助手身份」里修改。`}
+              {`已记住 ${phase.tally.remembered} 条，回答要求${phase.tally.instructions ? '已更新' : '未改动'}。可以在「资料与记忆」和「设置 → 助手身份」里修改。`}
             </div>
             {phase.tally.focus && (
               <span>{`要我为「${phase.tally.focus}」在后台定期做点什么吗？我先提议，你同意了才会建立。`}</span>

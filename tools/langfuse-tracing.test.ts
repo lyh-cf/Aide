@@ -11,7 +11,8 @@ import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { openObserver } from '../apps/server/src/adapters/langfuse/index.js'
-import { investigate } from '../apps/server/src/adapters/pi/index.js'
+import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
+import { converse } from '../apps/server/src/adapters/pi/index.js'
 
 type Step = { tool: string; args: object } | { answer: string; thinking?: string }
 
@@ -59,7 +60,7 @@ async function fixture(
   const account = openAccount(home, db)
   const delegations = openDelegations(db)
   const observer = openObserver(home, { exporter })
-  const chat = openChat(db, account.model, delegations, undefined, undefined, undefined, { observer })
+  const chat = openChat(db, account.model, delegations, undefined, undefined, { observer })
   async function say(question: string) {
     const id = randomUUID()
     expect(chat.ask({ id, question })).toBe(202)
@@ -200,18 +201,28 @@ test('后台委托的每次执行记成一条 trace，同一委托的执行共�
   }
 })
 
-test('源码研究的每次模型请求与读取源码都交给观测记录，结束时没有遗留未结束的记录', async () => {
-  const model = await scriptedModel([{ tool: 'read_source', args: { path: 'a.ts', line: 1 } }, { answer: '### 结论\n[应用] a.ts:1 main 入口' }])
+test('资料库检索的模型请求与文件读取都能结束观测记录', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-traced-read-'))
+  const db = openDatabase(home)
+  const files = openAttachments(db, home)
+  const note = await files.createNote({ title: '行程', content: '集合地点在北门' })
+  if (typeof note === 'string') throw Error(note)
+  const model = await scriptedModel([{ tool: 'file_read', args: { attachment_id: note.id } }, { answer: '集合地点在北门' }])
   const events: string[] = []
   try {
-    const draft = await investigate({
-      prompt: '研究 a.ts',
+    const answer = await converse({
+      system: '根据资料回答问题。',
+      history: [],
+      prompt: '请读行程。',
       signal: AbortSignal.timeout(5000),
-      check: () => {},
-      authorize: () => ({ model: 'sample-model', key: 'sk-test', base: model.origin + '/v1' }),
-      read: () => '1 export function main() {}',
-      record: () => {},
-      fail: () => {},
+      config: { model: 'sample-model', key: 'sk-test', base: model.origin + '/v1' },
+      tools: [{
+        name: 'file_read', label: '读取文件', description: '读取行程',
+        parameters: { type: 'object', properties: { attachment_id: { type: 'string' } }, required: ['attachment_id'] },
+        execute: (args) => files.readDocument(String(args.attachment_id)),
+      }],
+      onText: () => {},
+      onTool: () => {},
       trace: {
         call: (request) => {
           events.push('call ' + request.model)
@@ -219,20 +230,22 @@ test('源码研究的每次模型请求与读取源码都交给观测记录，�
         },
         tool: (call) => {
           events.push('tool ' + call.name)
-          return (result) => events.push(`tool-end ${result.error} ${result.output.slice(0, 8)}`)
+          return (result) => events.push(`tool-end ${result.error} ${result.output.includes('集合地点在北门')}`)
         },
       },
     })
-    expect(draft).toContain('结论')
+    expect(answer).toContain('集合地点在北门')
     expect(events).toEqual([
       'call sample-model',
       'call-end toolUse 700',
-      'tool read_source',
-      'tool-end false 1 export',
+      'tool file_read',
+      'tool-end false true',
       'call sample-model',
       'call-end stop 700',
     ])
   } finally {
     model.server.close()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
   }
 })

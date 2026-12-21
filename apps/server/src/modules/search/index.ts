@@ -1,3 +1,4 @@
+export { fetchPublicPage } from './fetch-page.js'
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'

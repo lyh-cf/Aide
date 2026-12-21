@@ -1,0 +1,117 @@
+.library-view,
+.library-editor {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.library-view h3,
+.library-view h4 {
+  margin: 0;
+}
+.library-heading,
+.library-file,
+.library-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.library-item,
+.library-heading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.library-item {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+.library-file {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  flex: 1 1 220px;
+}
+.library-file small,
+.library-drop small {
+  display: block;
+  color: var(--text-muted);
+  font-weight: 400;
+  margin-top: 4px;
+}
+.library-download {
+  font-size: 13px;
+  color: var(--text);
+  padding: 6px 10px;
+}
+.library-thumb {
+  flex: none;
+  width: 50px;
+  height: 50px;
+  display: grid;
+  place-items: center;
+  object-fit: cover;
+  background: var(--surface-tint);
+  border-radius: 10px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.library-view .library-drop {
+  width: 100%;
+  padding: 24px 14px;
+  white-space: normal;
+  color: var(--text);
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-subtle);
+  display: block;
+}
+.library-view .library-drop:hover,
+.library-view .library-drop[data-dragging='true'] {
+  background: var(--surface-tint);
+  border-color: var(--text);
+}
+.library-editor,
+.library-preview {
+  flex: 1 0 100%;
+  max-width: 100%;
+}
+.library-view input[hidden] {
+  display: none;
+}
+.library-editor label {
+  display: grid;
+  gap: 5px;
+}
+.library-editor :is(input, textarea),
+.library-view input[type='search'] {
+  width: 100%;
+}
+.library-preview {
+  background: var(--surface-subtle);
+  overflow: auto;
+  max-height: 320px;
+  padding: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.library-view [role='alert'] {
+  color: var(--err-fg);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.library-view .library-drop:hover:not(:disabled) {
+  background: var(--surface-tint);
+}
+.library-file > div,
+.library-item .controls {
+  min-width: 0;
+}
+.library-preview {
+  border-radius: 10px;
+  line-height: 1.65;
+}
+.library-view h4 {
+  padding-block: 0.3rem;
+  border-bottom: 1px solid var(--border);
+}
+.library-view [role='status'] {
+  overflow-wrap: anywhere;
+}

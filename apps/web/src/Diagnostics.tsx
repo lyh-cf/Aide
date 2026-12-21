@@ -22,7 +22,7 @@ export function Diagnostics() {
     >
       <summary>开发诊断</summary>
       <small className="card-desc">
-        仅显示元数据、用量、上下文裁剪和恢复记录；不包含密钥、记忆原文或报告正文。
+        仅显示元数据、用量和恢复记录；不包含密钥、记忆原文或报告正文。
       </small>
       {query.isError ? (
         <span role="alert">读取诊断失败，请稍后重试</span>
@@ -40,8 +40,8 @@ export function Diagnostics() {
               <small>调度计划</small>
             </div>
             <div className="metric-tile">
-              <strong>{data.observations.length}</strong>
-              <small>观察来源</small>
+              <strong>{data.attempts.length}</strong>
+              <small>近期尝试</small>
             </div>
           </div>
           <h4>执行尝试与用量</h4>
@@ -51,9 +51,7 @@ export function Diagnostics() {
             data.runs.map((run: any) => (
               <div key={run.id} className="diagnostic-row">
                 <strong>{run.delegation.slice(0, 8)}</strong> · {run.state} ·
-                尝试 {run.attempt ? run.attempt.slice(0, 8) : '无'} · 预算{' '}
-                {(Number(run.reserved ?? 0) / 1000000).toFixed(2)} USD · 重试{' '}
-                {run.retries}
+                尝试 {run.attempts} 次 · 调用 {run.calls} 次 · 输入 {run.inputTokens} · 输出 {run.outputTokens}
                 {run.lastError && (
                   <div role="alert" className="inline-feedback error">
                     {run.lastError}
@@ -62,18 +60,12 @@ export function Diagnostics() {
               </div>
             ))
           )}
-          <h4>上下文组成与裁剪</h4>
-          {data.context.length === 0 ? (
-            <small className="muted-hint">尚未触发长上下文卸载</small>
-          ) : (
-            data.context.map((event: any, index: number) => (
-              <div key={index} className="diagnostic-row">
-                <small>
-                  {formatTime(event.at)} · {event.payload}
-                </small>
-              </div>
-            ))
-          )}
+          <h4>近期执行尝试</h4>
+          {data.attempts.map((attempt: any) => (
+            <div key={attempt.run + ':' + attempt.attempt} className="diagnostic-row">
+              {formatTime(attempt.started)} · 第 {attempt.attempt} 次 · {attempt.state}
+            </div>
+          ))}
           <h4>事件计数</h4>
           <div className="diagnostic-row">
             {data.eventCounts.length
@@ -93,16 +85,6 @@ export function Diagnostics() {
                   .join(' · ')
               : '暂无计划'}
           </div>
-          {data.observations.length > 0 && (
-            <div className="diagnostic-row">
-              {data.observations
-                .map(
-                  (item: any) =>
-                    `${item.label}:${item.coverage}(失败${item.consecutiveFailures})`,
-                )
-                .join(' · ')}
-            </div>
-          )}
         </>
       )}
     </details>

@@ -271,7 +271,6 @@ export function Memories() {
           ) : (
             '你手动添加'
           )}
-          {item.materialVersion ? ` · 资料版本 ${item.materialVersion}` : ''}
         </small>
         {item.supersedes && (
           <small className="meta-line">

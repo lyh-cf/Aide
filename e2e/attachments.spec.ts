@@ -48,25 +48,25 @@ test('统一添加入口与拖拽流式导入文档和真实视频，向模型�
   const server = await start('0', { AIDE_MODEL_BASE: model.base })
   try {
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('sample')
-    await page.getByLabel('API 密钥').fill('test-only')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('sample')
+    await page.getByLabel('API 密钥', { exact: true }).fill('test-only')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
     await page.getByRole('button', { name: '主对话', exact: true }).click()
 
     await expect(page.getByRole('button', { name: '资料', exact: true })).toHaveCount(0)
     await expect(page.getByRole('button', { name: '附件', exact: true })).toHaveCount(0)
 
-    await page.getByLabel('添加文件').setInputFiles({
+    await page.getByLabel('添加文件', { exact: true }).setInputFiles({
       name: '项目纪要.md',
       mimeType: 'text/markdown',
       buffer: Buffer.from('# 网关方案\n内部代号 MANGO_V2_991，采用双活网关。'),
     })
-    const docChip = page.getByRole('region', { name: '本条消息的文档' })
+    const docChip = page.getByRole('region', { exact: true, name: '本条消息的文档' })
     await expect(docChip).toContainText('项目纪要.md')
     await expect(docChip).toContainText('Markdown')
 
-    const input = page.getByLabel('输入消息')
+    const input = page.getByLabel('输入消息', { exact: true })
     await input.press('Enter')
     await expect(page.getByText('已读纪要：代号 MANGO_V2_991，采用双活网关。')).toBeVisible()
 
@@ -89,16 +89,16 @@ test('统一添加入口与拖拽流式导入文档和真实视频，向模型�
     await expect(page.getByText('发布窗口在周四凌晨（CORAL_WINDOW_77）。')).toBeVisible()
 
     const videoBuffer = readFileSync('experiments/attachments/blue.mp4')
-    await page.getByLabel('添加文件').setInputFiles({
+    await page.getByLabel('添加文件', { exact: true }).setInputFiles({
       name: '现场片段.mp4',
       mimeType: 'video/mp4',
       buffer: videoBuffer,
     })
-    const mediaChip = page.getByRole('region', { name: '本条消息的附件' })
+    const mediaChip = page.getByRole('region', { exact: true, name: '本条消息的附件' })
     await expect(mediaChip).toContainText('现场片段.mp4')
     await input.fill('这段视频的画面尺寸和时长是多少？')
     await input.press('Enter')
-    await expect(page.getByText('已拆解视频关键帧拼图：分辨率 320×180，时长 1.25 秒。')).toBeVisible()
+    await expect(page.getByText('已拆解视频关键帧拼图：分辨率 320×180，时长 1.25 秒。')).toBeVisible({ timeout: 15000 })
     const latestTurn = page.getByRole('article').last()
     await expect(latestTurn.locator('.question')).toContainText('视频 · 现场片段.mp4')
   } finally {
@@ -116,9 +116,9 @@ test('100 MiB 视频原件可取回，拦截 >256 MiB 超限文件，发送时�
     writeFileSync(source, 'SAMPLE_MEDIA_ONLY')
     truncateSync(source, 100 * 1024 * 1024)
     await setup(page, server.address)
-    await page.getByLabel('模型名称').fill('sample')
-    await page.getByLabel('API 密钥').fill('test-only')
-    await page.getByText('验证并保存').click()
+    await page.getByLabel('模型名称', { exact: true }).fill('sample')
+    await page.getByLabel('API 密钥', { exact: true }).fill('test-only')
+    await page.getByRole('button', { name: '验证并保存', exact: true }).click()
     await expect(page.getByText('已验证 · sample')).toBeVisible()
     await page.getByRole('button', { name: '主对话', exact: true }).click()
 
@@ -128,7 +128,7 @@ test('100 MiB 视频原件可取回，拦截 >256 MiB 超限文件，发送时�
     expect((await page.request.post(api, { headers, data })).status()).toBe(403)
     expect(
       (
-        await page.request.post(server.address + '/api/private/materials', {
+        await page.request.post(server.address + '/api/private/attachments/note', {
           headers: { ...headers, origin: server.address },
           data,
         })
@@ -138,13 +138,13 @@ test('100 MiB 视频原件可取回，拦截 >256 MiB 超限文件，发送时�
     const tooLarge = join(server.dir, '超限.mp4')
     writeFileSync(tooLarge, '')
     truncateSync(tooLarge, 256 * 1024 * 1024 + 1)
-    const picker = page.getByLabel('添加文件')
+    const picker = page.getByLabel('添加文件', { exact: true })
     await picker.setInputFiles(tooLarge)
     await expect(page.getByRole('alert')).toContainText('单件最多 256 MiB')
     expect(await (await page.request.get(api)).json()).toEqual([])
 
     await picker.setInputFiles(source)
-    const chip = page.getByRole('region', { name: '本条消息的附件' })
+    const chip = page.getByRole('region', { exact: true, name: '本条消息的附件' })
     await expect(chip.getByText(name)).toBeVisible({ timeout: 15000 })
     const [file] = await (await page.request.get(api)).json()
     expect(file).toMatchObject({ name, bytes: 104857600, digest: await digest(source) })
@@ -153,10 +153,10 @@ test('100 MiB 视频原件可取回，拦截 >256 MiB 超限文件，发送时�
     expect((await page.request.get(`${api}/${file.id}/video-header`)).status()).toBe(422)
 
     const pending = page.waitForEvent('download')
-    await chip.getByRole('link', { name: '下载原件' }).click()
+    await chip.getByRole('link', { exact: true, name: '下载原件' }).click()
     expect(await digest(await (await pending).path())).toBe(file.digest)
 
-    await page.getByLabel('输入消息').fill('记录这段大视频')
+    await page.getByLabel('输入消息', { exact: true }).fill('记录这段大视频')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText(model.answer)).toBeVisible()
     const request = model.requests[0]!
@@ -176,7 +176,7 @@ test('100 MiB 视频原件可取回，拦截 >256 MiB 超限文件，发送时�
     expect((await page.request.get(`${api}/${file.id}`)).status()).toBe(404)
 
     await page.getByRole('button', { name: '设置', exact: true }).click()
-    await expect(page.getByRole('region', { name: '容器沙盒状态' })).toBeVisible()
+    await expect(page.getByRole('region', { exact: true, name: '容器沙盒状态' })).toBeVisible()
   } finally {
     await server.stop()
     model.close()

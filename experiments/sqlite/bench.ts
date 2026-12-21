@@ -3,7 +3,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setImmediate} from 'node:timers/promises'
 import {performance} from 'node:perf_hooks'
-import {openStore,seedV1,type Mode} from './store.js'
+import {openStore,seedStore,type Mode} from './store.js'
 import {race} from './race.js'
 import {strict as assert} from 'node:assert'
 
@@ -11,7 +11,7 @@ async function measure(mode:Mode) {
   const dir=mkdtempSync(join(tmpdir(),'aide-bench-'))
   try {
     const path=join(dir,'db')
-    seedV1(path)
+    seedStore(path)
     const claimants=await race(path,mode)
     const winners=claimants.filter(item=>item.won)
     assert.equal(winners.length,1)

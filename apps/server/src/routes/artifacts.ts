@@ -28,6 +28,11 @@ export function artifactRoutes(artifacts: ArtifactService, valid: (token: string
     return found ? c.json(Artifact.parse(found)) : c.body(null, 404)
   })
 
+  routes.delete('/:id', (c) => {
+    if (!valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
+    return c.body(null, artifacts.remove(c.req.param('id')) ? 204 : 404)
+  })
+
   routes.get('/:id/download', async (c) => {
     const rawVersion = c.req.query('version')
     const parsedVersion = rawVersion === undefined ? undefined : OptionalVersionQuery.safeParse(rawVersion)

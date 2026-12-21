@@ -7,20 +7,22 @@ import { openDatabase } from '../apps/server/src/database.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openDiagnostics } from '../apps/server/src/modules/diagnostics/index.js'
 
-test('诊断脱敏 JSON 密钥、Bearer/Token 并排除原始报告正文', () => {
+test('诊断脱敏 JSON 密钥、Bearer/Token 并排除原始工具记录', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-continuous-diagnostics-'))
   const db = openDatabase(home)
   try {
     const tasks = openDelegations(db)
     const origin = randomUUID()
     db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 diag 的源码', Date.now())
-    tasks.draft(origin, 'research', '请研究项目 diag 的源码', '')
-    const draft = tasks.list().find((item) => item.origin === origin)!
-    tasks.confirm(draft.id, { ...draft.terms, source: 'diag@1' })
-    const run = db
-      .prepare('SELECT id FROM runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1')
-      .get(draft.id) as { id: string }
-    db.prepare('UPDATE runs SET lastError=?, report=? WHERE id=?').run(
+    const task = tasks.createScheduled(origin,
+      { goal: '简报', source: '对话', budget: 0, deliverable: '整理简报', acceptance: '三条', stop: '取消时停止' },
+      { kind: 'calendar', timeOfDay: '09:00' }, Date.now(),
+    )!
+    const run = randomUUID()
+    db.prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES(?,?,?,'queued',?)")
+      .run(run, task.id, task.nextRun, Date.now())
+    db.prepare("UPDATE task_runs SET state='running', attempts=1 WHERE id=?").run(run)
+    db.prepare("UPDATE task_runs SET state='failed',lastError=? WHERE id=?").run(
       JSON.stringify({
         api_key: 'SECRET_PROBE',
         password: 'PASSWORD_PROBE',
@@ -28,20 +30,15 @@ test('诊断脱敏 JSON 密钥、Bearer/Token 并排除原始报告正文', () =
         header: 'Bearer bearer_probe_value',
         prefixed: 'sk-secret-probe',
       }),
-      'DIAG_REPORT_PROBE',
-      run.id,
+      run,
     )
-    db.prepare(
-      "INSERT INTO run_events(run,attempt,kind,payload,at) VALUES(?,?,'context',?,?)",
-    ).run(
-      run.id,
-      'attempt-1',
+    db.prepare('UPDATE delegation_attempts SET tool_trace=? WHERE run=?').run(
       JSON.stringify({
         api_key: 'EVENT_SECRET_PROBE',
         password: 'EVENT_PASSWORD_PROBE',
         threshold: 0.8,
       }),
-      Date.now(),
+      run,
     )
 
     const overview = openDiagnostics(db).overview()
@@ -51,11 +48,11 @@ test('诊断脱敏 JSON 密钥、Bearer/Token 并排除原始报告正文', () =
     expect(serialized).not.toContain('TOKEN_PROBE')
     expect(serialized).not.toContain('bearer_probe_value')
     expect(serialized).not.toContain('sk-secret-probe')
-    expect(serialized).not.toContain('DIAG_REPORT_PROBE')
     expect(serialized).not.toContain('EVENT_SECRET_PROBE')
     expect(serialized).not.toContain('EVENT_PASSWORD_PROBE')
     expect(serialized).toContain('[redacted]')
-    expect(serialized).toContain('threshold')
+    expect(serialized).not.toContain('threshold')
+    expect(overview.attempts[0]).toMatchObject({ run, state: 'failed', attempt: 1 })
     expect(overview.runs[0]).not.toHaveProperty('report')
   } finally {
     db.close()

@@ -38,23 +38,23 @@ test('获取模型只读、可筛选、显式验证；同址复用与换址隔�
   try {
     await setup(page, server.address)
     const url = page.getByLabel('服务地址', { exact: true })
-    const key = page.getByLabel('API 密钥')
+    const key = page.getByLabel('API 密钥', { exact: true })
     const get = page.getByRole('button', { name: '获取模型', exact: true })
     await url.fill(base + '/v1/chat/completions/')
     await key.fill('test-catalog-secret')
     expect(seen).toHaveLength(0)
     await expect(get).toBeEnabled({ timeout: 1500 })
     await get.click()
-    const list = page.getByRole('combobox', { name: '模型名称' })
+    const list = page.getByRole('combobox', { exact: true, name: '模型名称' })
     await expect(list.locator('option')).toHaveCount(3)
     await expect(list).toHaveValue('')
-    await page.getByLabel('筛选模型').fill('CHAT')
+    await page.getByLabel('筛选模型', { exact: true }).fill('CHAT')
     await list.selectOption('org/chat:1')
     expect(seen).toEqual(['GET /v1/models'])
     const info = async () =>
       (await page.request.get(server.address + '/api/private/model')).json()
     expect((await info()).model).toBeNull()
-    await page.getByRole('button', { name: '验证并保存' }).click()
+    await page.getByRole('button', { exact: true, name: '验证并保存' }).click()
     await expect(page.getByText('已验证 · org/chat:1')).toBeVisible()
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await expect(key).toHaveValue('')
@@ -62,11 +62,11 @@ test('获取模型只读、可筛选、显式验证；同址复用与换址隔�
     await get.click()
     await expect(list).toHaveValue('org/chat:1')
     await list.selectOption('other')
-    await page.getByLabel('筛选模型').press('Enter')
+    await page.getByLabel('筛选模型', { exact: true }).press('Enter')
     await expect(list).toHaveValue('other', { timeout: 1000 })
     await expect(page.getByText('尚未切换，仍在使用 org/chat:1')).toBeVisible()
-    await page.getByRole('button', { name: '恢复当前配置' }).click()
-    await expect(page.getByLabel('模型名称')).toHaveValue('org/chat:1')
+    await page.getByRole('button', { exact: true, name: '恢复当前配置' }).click()
+    await expect(page.getByLabel('模型名称', { exact: true })).toHaveValue('org/chat:1')
     await get.click()
     await expect(list).toHaveValue('org/chat:1')
     await key.fill('another-key')
@@ -88,7 +88,7 @@ test('获取模型只读、可筛选、显式验证；同址复用与换址隔�
     await key.fill('test-catalog-secret')
     await get.click()
     await expect(page.getByText(/不支持列出模型/)).toBeVisible()
-    await page.getByLabel('模型名称').fill('custom')
+    await page.getByLabel('模型名称', { exact: true }).fill('custom')
     expect((await info()).model).toBe('org/chat:1')
     expect(server.logs()).not.toContain('test-catalog-secret')
   } finally {
@@ -109,12 +109,12 @@ test('首次配置在手机首屏可找到，诊断按需加载，设置目录�
   try {
     await page.setViewportSize({ width: 390, height: 730 })
     await setup(page, server.address)
-    await expect(page.getByLabel('模型名称')).toBeInViewport({
+    await expect(page.getByLabel('模型名称', { exact: true })).toBeInViewport({
       ratio: 1,
       timeout: 1500,
     })
     await page.getByRole('button', { name: '联网搜索', exact: true }).click()
-    await expect(page.getByLabel('Tavily 搜索密钥')).toBeInViewport()
+    await expect(page.getByLabel('Tavily 搜索密钥', { exact: true })).toBeInViewport()
     expect(calls).toHaveLength(0)
     await page.getByRole('button', { name: '诊断', exact: true }).click()
     await expect(page.getByText('执行尝试与用量')).toBeVisible()
@@ -168,24 +168,24 @@ test('列表为空、格式异常、重定向和迟到答复不覆盖新地址�
       await page
         .getByLabel('服务地址', { exact: true })
         .fill('http://127.0.0.1:' + addr.port + '/' + path)
-      await page.getByLabel('API 密钥').fill('fixture-secret')
+      await page.getByLabel('API 密钥', { exact: true }).fill('fixture-secret')
       await page.getByRole('button', { name: '获取模型', exact: true }).click()
     }
     for (const path of ['empty', 'bad', 'redirect']) {
       await load(path)
       await expect(page.getByRole('alert')).toContainText('手动填写')
-      await page.getByLabel('模型名称').fill('fallback')
+      await page.getByLabel('模型名称', { exact: true }).fill('fallback')
     }
     expect(requests).not.toContain('/wrong')
     await load('slow')
     await slow
     await load('valid')
-    const select = page.getByRole('combobox', { name: '模型名称' })
+    const select = page.getByRole('combobox', { exact: true, name: '模型名称' })
     await select.selectOption('current')
     finish()
-    await page.getByRole('button', { name: '手动输入 ID' }).click()
-    await expect(page.getByLabel('模型名称')).toHaveValue('current')
-    await page.getByRole('button', { name: '从列表选择' }).click()
+    await page.getByRole('button', { exact: true, name: '手动输入 ID' }).click()
+    await expect(page.getByLabel('模型名称', { exact: true })).toHaveValue('current')
+    await page.getByRole('button', { exact: true, name: '从列表选择' }).click()
     await expect(select).toHaveValue('current')
     await expect(select).not.toContainText('obsolete')
   } finally {

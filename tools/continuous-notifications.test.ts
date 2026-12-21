@@ -15,13 +15,14 @@ function setup() {
   const tasks = openDelegations(db)
   const origin = randomUUID()
   db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,?,'done',1,?)").run(origin, '请研究项目 notes 的源码', Date.now())
-  tasks.draft(origin, 'research', '请研究项目 notes 的源码', '')
-  const draft = tasks.list().find((item) => item.origin === origin)!
-  tasks.confirm(draft.id, { ...draft.terms, source: 'notes@1' })
+  const task = tasks.createScheduled(origin,
+      { goal: '简报', source: '对话', budget: 0, deliverable: '整理简报', acceptance: '三条', stop: '取消时停止' },
+      { kind: 'calendar', timeOfDay: '09:00' }, Date.now(),
+    )!
   return {
     home,
     db,
-    delegation: draft.id,
+    delegation: task.id,
     close() {
       db.close()
       rmSync(home, { recursive: true, force: true })
@@ -29,7 +30,7 @@ function setup() {
   }
 }
 
-test('自动摘要与立即汇总不合并可操作通知，保留动作和证据关联', () => {
+test('自动摘要与立即汇总不合并可操作通知，保留每条行动入口', () => {
   const fixture = setup()
   const notifications = openNotifications(fixture.db)
   try {
@@ -40,9 +41,6 @@ test('自动摘要与立即汇总不合并可操作通知，保留动作和证�
       digestMinutes: 60,
     })
     const at = Date.parse('2026-12-16T02:00:00Z')
-    const changeIds = Object.fromEntries(
-      ['a', 'b', 'c', 'd'].map((key) => [key, randomUUID()]),
-    ) as Record<'a' | 'b' | 'c' | 'd', string>
     for (const [key, title] of [
       ['a', '追踪更新 A'],
       ['b', '追踪更新 B'],
@@ -50,7 +48,6 @@ test('自动摘要与立即汇总不合并可操作通知，保留动作和证�
       notifications.enqueue(
         {
           delegation: fixture.delegation,
-          changeId: changeIds[key],
           kind: 'tracking-impact',
           title,
           body: `证据 ${key}`,
@@ -63,13 +60,13 @@ test('自动摘要与立即汇总不合并可操作通知，保留动作和证�
     }
     expect(notifications.dispatch(at + 60 * 60000 + 1)).toBe(2)
     const dispatched = new Map(
-      notifications.overview().items.map((item) => [item.changeId, item]),
+      notifications.overview().items.map((item) => [item.title, item]),
     )
-    expect(dispatched.get(changeIds.a)).toMatchObject({
+    expect(dispatched.get('追踪更新 A')).toMatchObject({
       action: 'continue:track-a',
       kind: 'tracking-impact',
     })
-    expect(dispatched.get(changeIds.b)).toMatchObject({
+    expect(dispatched.get('追踪更新 B')).toMatchObject({
       action: 'continue:track-b',
       kind: 'tracking-impact',
     })
@@ -81,7 +78,6 @@ test('自动摘要与立即汇总不合并可操作通知，保留动作和证�
       notifications.enqueue(
         {
           delegation: fixture.delegation,
-          changeId: changeIds[key],
           kind: 'tracking-impact',
           title,
           body: `证据 ${key}`,
@@ -94,13 +90,13 @@ test('自动摘要与立即汇总不合并可操作通知，保留动作和证�
     }
     expect(notifications.summary(at + 120 * 60000)).toBe(2)
     const summarized = new Map(
-      notifications.overview().items.map((item) => [item.changeId, item]),
+      notifications.overview().items.map((item) => [item.title, item]),
     )
-    expect(summarized.get(changeIds.c)).toMatchObject({
+    expect(summarized.get('追踪更新 C')).toMatchObject({
       action: 'continue:track-c',
       kind: 'tracking-impact',
     })
-    expect(summarized.get(changeIds.d)).toMatchObject({
+    expect(summarized.get('追踪更新 D')).toMatchObject({
       action: 'continue:track-d',
       kind: 'tracking-impact',
     })
