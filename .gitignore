@@ -13,12 +13,19 @@ playwright/.cache/
 .env
 .env.*
 !.env.example
-model.secret
-model.secret.*
+*.secret
+*.secret.*
+*.part
 *.sqlite
 *.sqlite-*
 aide.sqlite
 aide.sqlite-*
+browser-profile/
+spillover/
+
+# Local agent and audit state
+.audit/
+.claude/
 
 # Editor and operating system files
 .idea/

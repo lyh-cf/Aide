@@ -1,0 +1,138 @@
+{
+  "adr": 170,
+  "node": "v22.23.2",
+  "chromium": "145.0.7632.6",
+  "headlessModesAndRss": [
+    {
+      "label": "default-headless-shell",
+      "pluginsCount": 0,
+      "pdfViewerEnabled": false,
+      "outer": [1280, 800],
+      "framesIn800ms": 25
+    },
+    {
+      "label": "bundled-chromium-headless-new",
+      "idleRssMB": 677.5,
+      "screencastRssMB": 663.9,
+      "rssDeltaMB": -13.6,
+      "pluginsCount": 5,
+      "pdfViewerEnabled": true,
+      "outer": [1280, 800],
+      "framesIn800ms": 25,
+      "fps": { "n": 3, "min": 45.66, "median": 46.59, "max": 47.22 },
+      "avgFrameKB": { "n": 3, "min": 39.42, "median": 39.43, "max": 39.44 },
+      "ackLatencyMs": { "n": 3, "min": 0.31, "median": 0.36, "max": 0.4 }
+    },
+    {
+      "label": "system-chrome-headless-new-clean-ua",
+      "idleRssMB": 635.1,
+      "screencastRssMB": 644.5,
+      "rssDeltaMB": 9.4,
+      "pluginsCount": 5,
+      "pdfViewerEnabled": true,
+      "outer": [1280, 800],
+      "framesIn800ms": 26
+    }
+  ],
+  "screencastFormats": {
+    "jpeg-q60-nth2": {
+      "frames": 42,
+      "fps": 46.6,
+      "frameKB": { "n": 42, "min": 32.58, "median": 33.11, "max": 33.71 },
+      "estKBps": 1541.7
+    },
+    "jpeg-q75-nth2": {
+      "frames": 41,
+      "fps": 45.5,
+      "frameKB": { "n": 41, "min": 38.76, "median": 39.48, "max": 40.05 },
+      "estKBps": 1794.5
+    },
+    "jpeg-q85-nth1": {
+      "frames": 84,
+      "fps": 93.3,
+      "frameKB": { "n": 84, "min": 45.92, "median": 47.24, "max": 47.82 },
+      "estKBps": 4405.6
+    },
+    "png-nth2": {
+      "frames": 41,
+      "fps": 45.5,
+      "frameKB": { "n": 41, "min": 53, "median": 54.48, "max": 55.84 },
+      "estKBps": 2477
+    }
+  },
+  "staticPageFirstFrameMs": {
+    "everyNthFrame_2": null,
+    "everyNthFrame_1": 11.05
+  },
+  "canvasInteraction": {
+    "canvasCssWidth": 560,
+    "scaleRatio": 0.4375,
+    "deviceScaleFactor": 2,
+    "clickErrorPx": { "pt1Dx": 2, "pt1Dy": 1, "pt2Dx": 1, "pt2Dy": 2 },
+    "sliderDragMaxPx": 302,
+    "sliderDragSteps": 12,
+    "unlockedSamePageTitle": "软件研发 招聘 - 搜索结果",
+    "cookiePreservedOnSamePage": true,
+    "wheelScrollTopPx": 210,
+    "chineseInputFinalValue": "软件研发 招聘",
+    "keyEventsDelivered": ["Backspace", "Enter"],
+    "activeClientsAfterClose": 0
+  },
+  "suspensionVsAutoWake": {
+    "naiveInToolHoldPoolSlotStarvesOtherTopics": true,
+    "slotYieldingInToolSuspensionStarvesOtherTopics": false,
+    "inToolSuspension": {
+      "llmRoundTripsForGatedTask": 2,
+      "extraUserVisibleTurnsCreated": 0,
+      "abortPropagationOverheadMs": 1.45
+    },
+    "endTurnAutoWake": {
+      "llmRoundTripsForGatedTask": 4,
+      "extraUserVisibleTurnsCreated": 1
+    }
+  },
+  "dualReleasePredicates": [
+    {
+      "name": "1_douyin_captcha_passed_no_login",
+      "pass": true,
+      "released": true,
+      "nextSiteStatus": "needs_login",
+      "reason": "captcha_passed_without_login"
+    },
+    {
+      "name": "2_mid_redirect_transient_blank_200ms",
+      "pass": true,
+      "released": false,
+      "nextSiteStatus": "verification_required",
+      "reason": "not_settled_debounce"
+    },
+    {
+      "name": "3_login_modal_closed_auto_poll_vs_explicit_handback",
+      "pass": true,
+      "released": false,
+      "nextSiteStatus": "needs_login",
+      "reason": "awaiting_login_completion"
+    },
+    {
+      "name": "4_login_modal_dismissed_explicit_handback_continues_public",
+      "pass": true,
+      "released": true,
+      "nextSiteStatus": "needs_login",
+      "reason": "explicit_handback_gate_dismissed_public_readable"
+    },
+    {
+      "name": "5_non_preset_site_login_cookie_delta_and_gate_gone",
+      "pass": true,
+      "released": true,
+      "nextSiteStatus": "logged_in",
+      "reason": "login_established"
+    },
+    {
+      "name": "6_explicit_handback_while_captcha_still_on_screen",
+      "pass": true,
+      "released": false,
+      "nextSiteStatus": "verification_required",
+      "reason": "gate_still_present"
+    }
+  ]
+}

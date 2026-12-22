@@ -26,10 +26,12 @@
     "bench:sandbox-expiry": "node experiments/sandbox/expiry.mjs",
     "bench:browser": "node experiments/browser/bench.mjs",
     "bench:browser-faults": "node experiments/browser/faults.mjs",
+    "bench:browser-live": "node experiments/browser/live-screencast.mjs",
     "bench:pi": "tsx experiments/pi/report.ts",
     "bench:retrieval": "tsx experiments/retrieval/bench.ts",
     "backup": "tsx tools/backup.ts",
     "restore": "tsx tools/restore.ts",
+    "service": "node tools/service.mjs",
     "eval:memory-capture": "tsx experiments/memory-capture/run.ts",
     "eval:conversation": "tsx experiments/conversation/run.ts",
     "eval:delivery": "tsx experiments/delivery/run.ts"

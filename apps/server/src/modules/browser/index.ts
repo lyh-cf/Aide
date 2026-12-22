@@ -190,6 +190,9 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
       await closingContext.catch(() => {})
     }
     if (shuttingDown) throw Error('浏览器池已关闭')
+    if (headlessContext && headlessPid && !isPidAlive(headlessPid)) {
+      await closeHeadlessContext()
+    }
     if (headlessContext) return headlessContext
     if (openingContext) return openingContext
 
@@ -288,7 +291,11 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
           return tab.page.close().catch(() => {})
         }))
       }
-      const tab = new BrowserSession(await ctx.newPage(), {
+      const page = await ctx.newPage().catch(async () => {
+        await closeHeadlessContext()
+        return (await ensureHeadlessContext()).newPage()
+      })
+      const tab = new BrowserSession(page, {
         timeout: Math.min(operationTimeoutMs, 15_000), documentStatus,
         validate: assertAllowedBrowserUrl, findSite: sites.findSite, closed: tabClosed,
       })
