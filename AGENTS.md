@@ -1,6 +1,6 @@
 # Aide 开发约定
 
-先读 [docs/Aide-Spec.md](docs/Aide-Spec.md)（v2.0 通用私人助手产品交互与技术内核规格书）、[docs/Aide-Roadmap.md](docs/Aide-Roadmap.md)（旧包袱清退与 M1–M6 实施路线图）与总纲决策 [docs/adr/165.md](docs/adr/165.md)；早期 v1 三场景文档已归档至 `docs/archive/v1/`，严禁继续沿用非 LLM 硬编码特判或防御式填表交互。保持 OpenDot、Hermes、OpenClaw 参考仓库只读。使用技能前遵循 `~/.codex/rules/skill-usage-must-report-first.mdc`。禁止 Git 暂存、提交和推送。
+先读 [docs/Aide-Spec.md](docs/Aide-Spec.md)（v2.0 通用私人助手产品交互与技术内核规格书）、[docs/Aide-Roadmap.md](docs/Aide-Roadmap.md)（旧包袱清退与 M1–M6 实施路线图）与总纲决策 [docs/adr/165.md](docs/adr/165.md)；早期 v1 三场景文档已归档至 `docs/archive/v1/`，严禁继续沿用非 LLM 硬编码特判或防御式填表交互。保持 OpenDot、Hermes、OpenClaw 参考仓库只读。使用技能前遵循 `~/.codex/rules/skill-usage-must-report-first.mdc`。未经用户明确指示，禁止 Git 暂存、提交和推送；获准提交时，Commit 注释必须使用中文并按改动性质区分前缀：`feat: `（新功能）、`optimize: `（体验、性能或工程配置优化）、`refactor: `（架构或代码重构）、`fix: `（缺陷修复）（纯测试评测可用 `test: `），首行写清核心意图，正文空一行后以 `- ` 分条列出具体变更。
 
 以真实用户视角（Web 端与飞书/Telegram 双向通道）的端到端直觉闭环为第一验收标准，精确故障用应用命令与查询，依赖规则用工程 CLI。每次先复现问题或建立可测基线，再实现最小闭环行为，运行 `npm run verify`。实验使用独立临时目录和脱敏材料。禁止在仓库记录个人原文、令牌或未经授权的真实调用。
 
