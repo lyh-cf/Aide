@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { BrowserActivity } from './browser.js'
 import { ModelConfig, ModelFailure } from './common.js'
 import { ArtifactRef, MediaRef } from './media.js'
 
@@ -47,6 +48,7 @@ export const RateDelivery = z.object({
   note: z.string().trim().max(200).default(''),
 })
 export const ToolActivity = z.object({
+  browser: BrowserActivity.optional(),
   tool: z.string(),
   label: z.string(),
   status: z.enum(['running', 'done', 'error']),

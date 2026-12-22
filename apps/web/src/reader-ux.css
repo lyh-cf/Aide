@@ -88,7 +88,7 @@
   margin: 0.65rem 0;
 }
 
-.artifact-drawer {
+.right-workspace {
   width: clamp(22rem, 40vw, 33rem);
   flex: 0 0 clamp(22rem, 40vw, 33rem);
   height: 100dvh;
@@ -102,6 +102,15 @@
   min-width: 0;
   overflow: hidden;
   box-shadow: var(--shadow-sm);
+}
+
+.workspace-tab-body:not([hidden]),
+.artifact-drawer {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
 }
 
 .artifact-drawer-header {
@@ -459,7 +468,7 @@
 }
 
 @media (max-width: 768px) {
-  .artifact-drawer {
+  .right-workspace {
     position: fixed;
     inset: 0;
     z-index: 60;

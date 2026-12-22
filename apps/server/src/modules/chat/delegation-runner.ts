@@ -361,7 +361,7 @@ export function openDelegationRunner(
             onActivity: (items) => {
               bufferedActivity = items.map((item) => ({ ...item }))
               db.prepare("UPDATE delegation_attempts SET tool_trace=? WHERE run=? AND attempt=? AND state='running'").run(
-                JSON.stringify(bufferedActivity),
+                JSON.stringify(bufferedActivity.map(({ browser, ...item }) => item)),
                 runId,
                 run.attempts,
               )
@@ -476,7 +476,7 @@ export function openDelegationRunner(
           finalAnswer,
           MAIN_TOPIC_ID,
           now,
-          JSON.stringify(bufferedActivity.map(({ tool, label, status }) => ({ tool, label, status }))),
+          JSON.stringify(bufferedActivity.map(({ id, ...item }) => item)),
           JSON.stringify(settledArtifacts),
           Number(taskTaint.taintedByExternal),
           Number(originMemoryDisabled),

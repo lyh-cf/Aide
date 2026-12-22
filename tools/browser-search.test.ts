@@ -687,12 +687,16 @@ test('浏览器手动关闭后使用持久资料目录重新访问登录验证�
     expect(challenge.text).toContain('web_search')
     const gate = await browser.executeTool({ action: 'open', url: fixture.origin })
     expect(gate.gated?.kind).toBe('needs_login')
-    expect((await browser.handoff({ siteKey: site.siteKey })).mode).toBe('headed')
+    const pid = browser.getBrowserPid()
+    const beforeHandoff = visits
+    const handoff = await browser.handoff({ siteKey: site.siteKey })
+    expect(handoff).toMatchObject({ mode: 'web_panel', sessionId: browser.overview().activeSessionId })
+    expect(browser.getBrowserPid()).toBe(pid)
+    expect(visits).toBe(beforeHandoff)
     expect((await browser.executeTool({ action: 'snapshot' })).handoffActive).toBe(true)
     expect(browser.overview().handoffActive).toBe(true)
     signIn = true
     await expect.poll(() => stored, { timeout: 5000 }).toBe(true)
-    const pid = browser.getBrowserPid()
     if (!pid) throw Error('缺少独立测试浏览器的 PID')
     process.kill(pid, 'SIGTERM')
     await expect.poll(() => browser.overview().handoffActive, { timeout: 7000 }).toBe(false)

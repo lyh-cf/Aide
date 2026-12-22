@@ -454,12 +454,69 @@ export async function runSmokeKernels({ repoRoot, evidenceDir }) {
           'Anonymous tracking cookie or public author avatar falsely marked site logged_in!',
         )
 
+        // Single-instance Web panel handoff & live CDP screencast + exclusive takeover lease
+        const pidBeforeHandoff = browserMod.getBrowserPid()
+        assert.ok(Number.isInteger(pidBeforeHandoff) && pidBeforeHandoff > 1, 'Expected persistent Chromium PID')
+        const handoffRes = await browserMod.handoff({
+          siteKey: customSite.siteKey,
+          url: `http://127.0.0.1:${sitePort}/public-feed`,
+        })
+        assert.equal(handoffRes.mode, 'web_panel')
+        assert.ok(handoffRes.sessionId, 'Expected live sessionId from web_panel handoff')
+        assert.equal(
+          browserMod.getBrowserPid(),
+          pidBeforeHandoff,
+          'Browser handoff restarted Chromium instead of preserving single persistent instance',
+        )
+
+        const msgsA = []
+        const msgsB = []
+        const connA = browserMod.connectLive({
+          connectionId: 'smoke-peer-a',
+          bufferedAmount: 0,
+          send: (m) => msgsA.push(m),
+          close: () => {},
+        })
+        const connB = browserMod.connectLive({
+          connectionId: 'smoke-peer-b',
+          bufferedAmount: 0,
+          send: (m) => msgsB.push(m),
+          close: () => {},
+        })
+        try {
+          await connA.receive({ type: 'subscribe', sessionId: handoffRes.sessionId })
+          await connB.receive({ type: 'subscribe', sessionId: handoffRes.sessionId })
+          const frameDeadline = Date.now() + 4000
+          while (Date.now() < frameDeadline && !msgsA.some((m) => m.type === 'frame')) {
+            await new Promise((r) => setTimeout(r, 40))
+          }
+          assert.ok(msgsA.some((m) => m.type === 'frame'), 'Expected live CDP JPEG frame over connectLive')
+          await connA.receive({ type: 'takeover', sessionId: handoffRes.sessionId })
+          const stateA = [...msgsA].reverse().find((m) => m.type === 'state')
+          const stateB = [...msgsB].reverse().find((m) => m.type === 'state')
+          assert.equal(stateA?.holder, 'self')
+          assert.ok(stateA?.leaseId, 'Expected exclusive takeover leaseId')
+          assert.equal(stateB?.holder, 'other', 'Secondary observer must be isolated during HUMAN_TAKEOVER')
+          await connA.receive({
+            type: 'release',
+            sessionId: handoffRes.sessionId,
+            leaseId: stateA.leaseId,
+          })
+          const relCheck = [...msgsA].reverse().find((m) => m.type === 'release_check')
+          assert.equal(relCheck?.ok, true, `Expected clean release_check on ungated page, got ${JSON.stringify(relCheck)}`)
+          assert.notEqual(relCheck?.siteStatus, 'logged_in', 'Release without login must not mark custom site logged_in')
+        } finally {
+          connA.disconnect()
+          connB.disconnect()
+        }
+
         await assert.rejects(
           () => browserMod.executeAction({ action: 'open', url: 'http://169.254.169.254/latest/meta-data/' }),
           /拦截|禁止|私网|内网|安全|保留|blocked/i,
         )
       } finally {
         await browserMod.shutdown()
+        assert.equal(browserMod.isAwake(), false, 'Browser pool remained awake after shutdown')
         siteServer.close()
       }
 
@@ -467,6 +524,7 @@ export async function runSmokeKernels({ repoRoot, evidenceDir }) {
         passed: true,
         mainContentRefPreservedPast115NavLinks: true,
         anonymousCookieAndAvatarFalseLoginPrevented: true,
+        singleInstanceWebPanelLiveLeaseVerified: true,
         ssrfMetadataBlocked: true,
       }
     }

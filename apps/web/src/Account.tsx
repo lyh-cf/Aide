@@ -3,7 +3,8 @@ import { SettingsView } from './SettingsView.js'
 import { TopicList } from './TopicList.js'
 import { useDraft } from './ChatComposer.js'
 import { DelegationList, useDelegations } from './Agreement.js'
-import { ArtifactDrawer } from './ArtifactDrawer.js'
+import { useRightWorkspace } from './RightWorkspaceDrawer.js'
+import { LiveBrowserSessions, OpenBrowserSession } from './BrowserCard.js'
 import { Chat } from './Chat.js'
 import { ActivityPulse, ChatToolbar } from './ChatToolbar.js'
 import { delegationActivity } from './agreementStatus.js'
@@ -57,10 +58,6 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   const [activeTopic, setActiveTopic] = useState<number>(initialRoute.topic)
   const [origin, setOrigin] = useState<{ id: string; term?: string } | null>(null)
   const [target, setTarget] = useState<string>()
-  const [activeArtifact, setActiveArtifact] = useState<{
-    id: string
-    version?: number
-  } | null>(null)
   const [verifiedNotice, setVerifiedNotice] = useState<string | null>(null)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false)
@@ -133,24 +130,10 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
       setView(next.view)
       if (next.view === '主对话') setActiveTopic(next.topic)
     }
-    const onOpenArtifact = (event: Event) => {
-      const detail = (event as CustomEvent<{ id?: string; version?: number } | null>).detail
-      if (detail?.id) {
-        setActiveArtifact({ id: detail.id, version: detail.version })
-      }
-    }
-    const onRemoved = (event: Event) => {
-      const id = (event as CustomEvent<string>).detail
-      setActiveArtifact((current) => (current?.id === id ? null : current))
-    }
-    window.addEventListener('aide:artifact-removed', onRemoved)
     window.addEventListener('aide:view', onView)
-    window.addEventListener('aide:open-artifact', onOpenArtifact)
     window.addEventListener('hashchange', onHash)
     return () => {
-      window.removeEventListener('aide:artifact-removed', onRemoved)
       window.removeEventListener('aide:view', onView)
-      window.removeEventListener('aide:open-artifact', onOpenArtifact)
       window.removeEventListener('hashchange', onHash)
     }
   }, [])
@@ -196,7 +179,8 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
 
   const draft = useDraft(signedIn)
   const delegationsSummary = useDelegations(signedIn)
-  const browserSummary = useBrowserOverview(signedIn)
+  const browserSummary = useBrowserOverview(signedIn, true)
+  const { drawer, openBrowserId } = useRightWorkspace(signedIn, browserSummary.data)
   useLayoutEffect(() => {
     if (!target) return
     const node = document.getElementById(target)
@@ -317,7 +301,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
       className={
         'workspace-shell' +
         (sidebarCollapsed ? ' sidebar-collapsed' : '') +
-        (activeArtifact ? ' artifact-drawer-open' : '')
+        (drawer ? ' artifact-drawer-open' : '')
       }
     >
       <aside className="app-sidebar" aria-label="全局导航侧栏">
@@ -581,22 +565,26 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
 
         <main className="workspace-main">
           {view === '主对话' ? (
-            <Chat
-              topic={activeTopic}
-              activity={activity}
-              onSelectTopic={(nextTopic) => {
-                setActiveTopic(nextTopic)
-                location.hash = nextTopic === MAIN_TOPIC_ID ? 'chat' : `topic-${nextTopic}`
-              }}
-              origin={origin}
-              onOriginConsumed={() => setOrigin(null)}
-              profile={profile}
-              modelConnected={Boolean(modelSummary.data?.model)}
-              modelName={modelSummary.data?.model ?? undefined}
-              modelBase={modelSummary.data?.base}
-              onOpenSettings={(target) => switchView('设置', target)}
-              draft={draft}
-            />
+            <OpenBrowserSession.Provider value={openBrowserId}>
+              <LiveBrowserSessions.Provider value={browserSummary.data?.sessions ?? []}>
+                <Chat
+                  topic={activeTopic}
+                  activity={activity}
+                  onSelectTopic={(nextTopic) => {
+                    setActiveTopic(nextTopic)
+                    location.hash = nextTopic === MAIN_TOPIC_ID ? 'chat' : `topic-${nextTopic}`
+                  }}
+                  origin={origin}
+                  onOriginConsumed={() => setOrigin(null)}
+                  profile={profile}
+                  modelConnected={Boolean(modelSummary.data?.model)}
+                  modelName={modelSummary.data?.model ?? undefined}
+                  modelBase={modelSummary.data?.base}
+                  onOpenSettings={(target) => switchView('设置', target)}
+                  draft={draft}
+                />
+              </LiveBrowserSessions.Provider>
+            </OpenBrowserSession.Provider>
           ) : view === '委托与产物' ? (
             <DelegationList
               locate={openOrigin}
@@ -621,13 +609,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
         </main>
       </div>
 
-      {activeArtifact && (
-        <ArtifactDrawer
-          artifactId={activeArtifact.id}
-          initialVersion={activeArtifact.version}
-          onClose={() => setActiveArtifact(null)}
-        />
-      )}
+      {drawer}
     </div>
   )
 }

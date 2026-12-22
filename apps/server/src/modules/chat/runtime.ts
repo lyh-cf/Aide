@@ -1,6 +1,6 @@
 import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
-import { ArtifactRef, Profile, SchedulePlan, TurnSourceChannel } from '@aide/contracts'
+import { ArtifactRef, Profile, SchedulePlan, type ToolActivity, TurnSourceChannel } from '@aide/contracts'
 import type { Account } from '../account/index.js'
 import type { ArtifactService } from '../artifacts/index.js'
 import { type AttachmentService, type SpilloverStore } from '../attachments/index.js'
@@ -11,12 +11,7 @@ import type { SearchService } from '../search/index.js'
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import type { Observer } from '../../adapters/langfuse/index.js'
 
-export type ActivityItem = {
-  id: string
-  tool: string
-  label: string
-  status: 'running' | 'done' | 'error'
-}
+export type ActivityItem = typeof ToolActivity._output & { id: string }
 
 export const DEFAULT_DAILY_BG_RUN_CAP = 48
 export const DEFAULT_DAILY_BG_CALL_CAP = 240
@@ -51,7 +46,7 @@ export type ChatOptions = {
   picture?: AttachmentService['picture']
   attachments?: AttachmentService
   sandbox?: SandboxService
-  browser?: BrowserService
+  browser?: Pick<BrowserService, 'overview' | 'executeAction'>
   unattended?: boolean
   channel?: string
   artifacts?: ArtifactService
@@ -112,41 +107,36 @@ export function createChatRuntime(
   const topicQueues = new Map<number, Promise<void>>()
   const topicSlotReleases = new Map<string, () => void>()
 
-  function enqueueTopicTask<T>(topic: number, turnId: string | null, task: () => Promise<T>): Promise<T> {
+  async function enqueueTopicTask<T>(topic: number, turnId: string | null, task: () => Promise<T>): Promise<T | undefined> {
     const previous = topicQueues.get(topic)
     let release!: () => void
     const gate = new Promise<void>((resolve) => {
       release = resolve
     })
-    const chained = previous ? previous.then(() => gate) : gate
-    topicQueues.set(topic, chained)
+    topicQueues.set(topic, gate)
 
-    let released = false
+    let started = false
+    let cancelled = false
+    const cancel = () => {
+      if (started) releaseSlot()
+      else cancelled = true
+    }
     const releaseSlot = () => {
-      if (released) return
-      released = true
-      if (turnId && topicSlotReleases.get(turnId) === releaseSlot) {
+      if (turnId && topicSlotReleases.get(turnId) === cancel) {
         topicSlotReleases.delete(turnId)
       }
       release()
-      if (topicQueues.get(topic) === chained) {
-        topicQueues.delete(topic)
-      }
+      if (topicQueues.get(topic) === gate) topicQueues.delete(topic)
     }
-    if (turnId) {
-      topicSlotReleases.set(turnId, releaseSlot)
+    if (turnId) topicSlotReleases.set(turnId, cancel)
+    try {
+      if (previous) await previous
+      if (cancelled) return
+      started = true
+      return await task()
+    } finally {
+      releaseSlot()
     }
-
-    const started = previous
-      ? previous.then(task)
-      : (() => {
-          try {
-            return Promise.resolve(task())
-          } catch (err) {
-            return Promise.reject(err)
-          }
-        })()
-    return started.finally(releaseSlot)
   }
 
   return {

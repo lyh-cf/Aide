@@ -25,7 +25,7 @@ function sse(chunk: object): string {
 }
 
 async function startBrowserFixtureSite() {
-  const state = { xhsLoggedIn: false }
+  const state = { xhsLoggedIn: false, feedLoaded: false }
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
 
@@ -41,6 +41,7 @@ async function startBrowserFixtureSite() {
     }
 
     if (url.pathname === '/xiaohongshu/api/notes') {
+      state.feedLoaded = Boolean(req.headers.cookie?.includes('xhs_web_session=logged-in-ok'))
       const kw = (url.searchParams.get('kw') ?? '').trim()
       const notes = [
         {
@@ -57,6 +58,12 @@ async function startBrowserFixtureSite() {
       return
     }
 
+    if (url.pathname === '/xiaohongshu/scan') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ confirmed: state.xhsLoggedIn }))
+      return
+    }
+
     if (url.pathname === '/xiaohongshu/explore') {
       if (!state.xhsLoggedIn) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
@@ -67,6 +74,15 @@ async function startBrowserFixtureSite() {
               <h2>扫码登录小红书</h2>
               <p>请先扫码登录以查看你的个性化户外收藏与攻略笔记</p>
             </div>
+            <script>
+              const check = setInterval(async () => {
+                const scan = await (await fetch('/xiaohongshu/scan')).json();
+                if (scan.confirmed) {
+                  clearInterval(check);
+                  location.reload();
+                }
+              }, 120);
+            </script>
           </body></html>`)
         return
       }
@@ -170,7 +186,7 @@ async function startBrowserScriptedModel(fixtureOrigin: string) {
           args: { action: 'open', url: `${fixtureOrigin}/xiaohongshu/explore` },
         }
       } else {
-        answer = '小红书当前需要扫码登录，请点击上方「打开受控浏览器扫码/登录」完成后再点「我已完成登录」。'
+        answer = '小红书当前需要扫码登录，已改用公开搜索，稍后可在右侧分栏接管。'
       }
     } else if (question.includes('小红书已经登录好了')) {
       if (toolResults.length === 0) {
@@ -327,7 +343,10 @@ test('免配置联网搜索、受控浏览器登录态管理接管与跨动态�
 
     await page.getByLabel('输入消息', { exact: true }).fill('去小红书帮我看看这周末杭州周边去哪玩')
     await page.getByRole('button', { name: '发送', exact: true }).click()
+    const browser = page.getByRole('complementary', { exact: true, name: '受控浏览器' })
+    await browser.getByRole('button', { exact: true, name: '改用公开搜索' }).click()
     await expect(page.getByText(/小红书当前需要扫码登录/)).toBeVisible()
+    await browser.getByRole('button', { exact: true, name: '关闭受控浏览器' }).click()
 
     const handoffBanner = page.getByRole('region', { exact: true,
       name: '受控浏览器登录接管提示',
@@ -345,9 +364,13 @@ test('免配置联网搜索、受控浏览器登录态管理接管与跨动态�
     ).toContainText(localSite)
 
     const handoff = page.waitForResponse((res) => res.url().endsWith('/browser/handoff'))
-    await xhsItem.getByRole('button', { exact: true, name: '打开窗口扫码登录' }).click()
-    expect(await (await handoff).json()).toMatchObject({ mode: 'headed', handoffActive: true })
+    await xhsItem.getByRole('button', { exact: true, name: '打开浏览器登录' }).click()
+    expect(await (await handoff).json()).toMatchObject({
+      mode: 'web_panel', handoffActive: true, sessionId: expect.any(String),
+    })
+    await expect(browser.getByRole('button', { exact: true, name: '接管' })).toBeVisible()
     fixture.state.xhsLoggedIn = true
+    await expect.poll(() => fixture.state.feedLoaded).toBe(true)
     await xhsItem.getByRole('button', { exact: true, name: '我已完成登录' }).click()
     await expect(
       xhsItem.getByText('已保存登录态', { exact: true }),

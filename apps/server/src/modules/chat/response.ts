@@ -4,13 +4,14 @@ import {
   converseResult,
   describeModelFailure,
   type ConverseHistoryMessage,
-  type ConverseTool,
   type ConverseUsage,
 } from '../../adapters/pi/index.js'
 import type { RunTrace } from '../../adapters/langfuse/index.js'
 import { buildCoreProfileSnapshot, memoryContext, recallEpisodicContext } from './memory-context.js'
 
 import { type ChatRuntime, type ActivityItem, LIMITS, controlLabels } from './runtime.js'
+import { responseBudget } from './response-budget.js'
+import type { WorkTool } from './tool-context.js'
 import {
   historyPermission,
   type TurnTaint,
@@ -34,7 +35,8 @@ function activityLabel(tool: string, args: unknown) {
     const act = String(value.action ?? '')
     if (act === 'open') return `受控浏览器：${String(value.url ?? '').slice(0, 70)}`
     if (act === 'click') return `受控浏览器点击：${String(value.ref ?? '').slice(0, 20)}`
-    if (act === 'type') return `受控浏览器输入：${String(value.text ?? '').slice(0, 32)}`
+    if (act === 'type') return '受控浏览器输入'
+    if (act === 'request_human_takeover') return '请求接管受控浏览器'
     if (act === 'scroll') return `受控浏览器滚动：${value.direction === 'up' ? '向上' : '向下'}`
     if (act === 'screenshot') return '受控浏览器截图'
     return '受控浏览器快照'
@@ -64,6 +66,20 @@ function activityLabel(tool: string, args: unknown) {
 const CITATION = /\s*⟦记忆[:：][^⟦⟧]*(⟧|$)/g
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 
+export function retainLatestBrowserThumbnails(activity: ActivityItem[]) {
+  const seen = new Set<string>()
+  for (let i = activity.length - 1; i >= 0; i--) {
+    const item = activity[i]!
+    if (!item.browser) continue
+    const { sessionId, controlState, gateKind, thumbnailDataUrl } = item.browser
+    if (thumbnailDataUrl && (seen.has(sessionId) || controlState !== 'AGENT_CONTROL' || gateKind !== 'none')) {
+      const { thumbnailDataUrl: _, ...details } = item.browser
+      item.browser = details
+    }
+    seen.add(sessionId)
+  }
+}
+
 /** 拆出回答里的记忆标注：返回去掉标注的正文与标注里的 id；还在写时，末尾没写完的标注也先藏起来。 */
 function splitCitation(raw: string, writing: boolean) {
   const ids = [...raw.matchAll(CITATION)].flatMap((match) => match[0].match(UUID) ?? [])
@@ -78,8 +94,8 @@ export function openResponder(runtime: ChatRuntime) {
   const nonVisionModels = new Set<string>()
   function setActivity(id: string, activity: ActivityItem[]) {
     db.prepare('UPDATE turns SET activity=?,tool_trace=?,tainted=MAX(tainted,?) WHERE id=?').run(
-      JSON.stringify(activity.map(({ tool, label, status }) => ({ tool, label, status }))),
-      JSON.stringify(activity),
+      JSON.stringify(activity.map(({ id, ...item }) => item)),
+      JSON.stringify(activity.map(({ browser, ...item }) => item)),
       Number(activity.some((item) => EXTERNAL_TAINT_TOOL_NAMES.has(item.tool))),
       id,
     )
@@ -203,7 +219,7 @@ export function openResponder(runtime: ChatRuntime) {
     prompt: string,
     history: ConverseHistoryMessage[],
     memoryScope: { exchange: string } | { delegation: string; query: string } | null,
-    tools: ConverseTool[],
+    tools: WorkTool[],
     limits: (typeof LIMITS)[keyof typeof LIMITS],
     signal: AbortSignal,
     onUsage?: (usage: ConverseUsage) => void,
@@ -230,13 +246,12 @@ export function openResponder(runtime: ChatRuntime) {
     const activity: ActivityItem[] = []
     const cite = !background
     let raw = ''
-    const wrappedTools = wrapToolsWithSpillover(tools, spilloverStore)
     const { system, recalled, snapshot, names, knownCore, frozen, reused } = await resolveStableSystemPrefix({
       topic,
       turnId: id,
       prompt,
       memoryScope,
-      toolNames: wrappedTools.map((tool) => tool.name),
+      toolNames: tools.map((tool) => tool.name),
       background,
       now,
     })
@@ -306,6 +321,30 @@ export function openResponder(runtime: ChatRuntime) {
       ...recalled.entries.map((item) => item.id).filter((cid) => !staleSet.has(cid)),
       ...(episodic ? episodic.allEntries.map((item) => item.id) : []),
     ])
+    const publishActivity = () => {
+      if (signal.aborted) return
+      retainLatestBrowserThumbnails(activity)
+      if (streamSink) streamSink.onActivity?.(activity)
+      else setActivity(id, activity)
+    }
+    const budget = responseBudget(signal, limits)
+    const activeTools = tools.filter((tool) => names.includes(tool.name)).map((tool): WorkTool => {
+      if (tool.name !== 'browser') return tool
+      return {
+        ...tool,
+        execute(args, signal) {
+          const item = activity.findLast((item) => item.tool === 'browser' && item.status === 'running')
+          return tool.execute(args, signal, {
+            onWaiting: budget.onWaiting,
+            onActivity(browser) {
+              if (!item || signal.aborted) return
+              item.browser = browser
+              publishActivity()
+            },
+          })
+        },
+      }
+    })
     return converseResult({
       system,
       reportTools: background ? ['notify_user', 'create_artifact', 'update_artifact'] : undefined,
@@ -318,10 +357,10 @@ export function openResponder(runtime: ChatRuntime) {
         nonVisionModels.add(config.base + '|' + config.model)
       },
       onVisionToolResult,
-      tools: guardTools(wrappedTools.filter((tool) => names.includes(tool.name))),
+      tools: guardTools(wrapToolsWithSpillover(activeTools, spilloverStore)),
       config,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(limits.hardMs)]),
-      limits,
+      signal: budget.signal,
+      limits: budget.limits,
       onUsage,
       trace,
       onText: (delta) => {
@@ -331,7 +370,7 @@ export function openResponder(runtime: ChatRuntime) {
         db.prepare("UPDATE turns SET answer=? WHERE id=? AND state='writing'").run(splitCitation(raw, true).text, id)
       },
       onTool: (event) => {
-        const existing = activity.find((item) => item.id === event.id)
+        const existing = event.status !== 'running' && activity.findLast((item) => item.id === event.id)
         if (existing) existing.status = event.status
         else
           activity.push({
@@ -340,8 +379,7 @@ export function openResponder(runtime: ChatRuntime) {
             label: activityLabel(event.tool, event.args),
             status: event.status,
           })
-        if (streamSink) streamSink.onActivity?.(activity)
-        else setActivity(id, activity)
+        publishActivity()
       },
     }).then(
       (result) => {
@@ -362,7 +400,7 @@ export function openResponder(runtime: ChatRuntime) {
         if (reportFailure) model.report(failureFor(cause, config.model, picture?.mode))
         throw cause
       },
-    )
+    ).finally(budget.dispose)
   }
 
   return {

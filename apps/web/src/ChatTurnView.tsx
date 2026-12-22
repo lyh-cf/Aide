@@ -7,6 +7,7 @@ import { ARTIFACT_KIND_LABELS, openArtifactDrawer, type useArtifacts } from './A
 import { formatClock } from './time.js'
 import { formatFileSize } from './AttachedImage.js'
 import { AnswerMemories } from './TurnMemories.js'
+import { BrowserCards } from './BrowserCard.js'
 import type { MemoryItem } from './Memories.js'
 import { ActionIcon, ICONS } from './ChatIcons.js'
 import { api, notifyExpiredSession } from './chatApi.js'
@@ -254,6 +255,7 @@ export function ChatTurnView({
               ) : (
                 <ToolChips activity={t.activity} />
               ))}
+            {t.activity.length > 0 && <BrowserCards turn={t} />}
             {t.answer ? <AnswerMarkdown text={t.answer} /> : null}
             {t.artifacts.length > 0 && (
               <div className="turn-artifacts-list" aria-label="本轮生成产物">

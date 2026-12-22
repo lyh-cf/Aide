@@ -14,7 +14,7 @@ import {
 } from './v2-acceptance-fixture.js'
 
 export async function startAcceptanceServices() {
-  const siteState = { xhsLoggedIn: false }
+  const siteState = { xhsLoggedIn: false, feedLoaded: false }
   const fixtureServer = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     if (url.pathname === '/keyless') {
@@ -40,7 +40,13 @@ export async function startAcceptanceServices() {
         </body></html>`)
       return
     }
+    if (url.pathname === '/xiaohongshu/scan') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify(siteState.xhsLoggedIn))
+      return
+    }
     if (url.pathname === '/xiaohongshu/api/notes') {
+      siteState.feedLoaded = Boolean(req.headers.cookie?.includes('xhs_web_session=acc_logged_in'))
       const kw = (url.searchParams.get('kw') ?? '').trim()
       const notes = [
         {
@@ -66,6 +72,14 @@ export async function startAcceptanceServices() {
               <h2>扫码登录小红书</h2>
               <p>请先扫码登录查看你的个性化山野收藏笔记</p>
             </div>
+            <script>
+              const timer = setInterval(async () => {
+                if (await (await fetch('/xiaohongshu/scan')).json()) {
+                  clearInterval(timer)
+                  location.reload()
+                }
+              }, 120)
+            </script>
           </body></html>`)
         return
       }

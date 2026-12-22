@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3'
 import { isIP } from 'node:net'
 import type { BrowserContext, Cookie } from 'playwright-core'
-import { BrowserSite, type BrowserAddSiteInput, type BrowserSiteStatus } from '@aide/contracts'
+import { BrowserSite, type BrowserAddSiteInput, type BrowserGateKind, type BrowserSiteStatus } from '@aide/contracts'
 import { BrowserGuardError, isLoopbackHost } from './ssrf.js'
 import type { ExtractedPageSnapshot } from './snapshot.js'
 
@@ -93,8 +93,19 @@ export function hasAuthenticatedSession(
   }
 }
 
+function authLike(cookie: Cookie) {
+  return Boolean(cookie.value.trim()) && (cookie.expires === -1 || cookie.expires > Date.now() / 1000) &&
+    /auth|session|token|logged[_-]?in|member|(?:^|[_.-])sid$/i.test(cookie.name) &&
+    !/csrf|xsrf|anonymous|guest|captcha|risk|challenge|clearance|verify/i.test(cookie.name)
+}
+
+function hasAuthLikeCookie(cookies: Cookie[], established?: Set<string>) {
+  return cookies.some(cookie => authLike(cookie) && (!established || established.has(cookie.name)))
+}
+
 export function siteRegistry(db: Database.Database, allowLoopbackTest: boolean) {
-  const gatedPages = new Map<string, string>()
+  const gatedPages = new Map<string, { url: string; sessionId?: string }>()
+  const customAuthCookies = new Map<string, Set<string>>()
   function listSiteRows(): BrowserSiteRow[] {
     if (!db.open) return []
     return db
@@ -109,6 +120,12 @@ export function siteRegistry(db: Database.Database, allowLoopbackTest: boolean) 
 
   function listSites(): BrowserSite[] {
     return listSiteRows().map(parseSiteRow)
+  }
+
+  function findSite(rawUrl: string) {
+    const url = new URL(rawUrl)
+    const row = listSiteRows().find((r) => belongsToSite(r, url))
+    return row && parseSiteRow(row)
   }
 
   function findOrRegisterSiteForUrl(rawUrl: string, preferredLabel?: string): BrowserSite {
@@ -146,13 +163,15 @@ export function siteRegistry(db: Database.Database, allowLoopbackTest: boolean) 
     rawUrl: string,
     gate: { kind: 'needs_login' | 'verification_required'; reason: string },
     unattended: boolean,
+    sessionId?: string,
   ): BrowserSite {
     const site = findOrRegisterSiteForUrl(rawUrl)
-    gatedPages.set(site.siteKey, rawUrl)
+    gatedPages.set(site.siteKey, { url: rawUrl, sessionId })
     const now = Date.now()
+    const action = gate.kind === 'verification_required' ? '完成人工验证' : '重新登录'
     const pendingReason = unattended
-      ? `待回电脑重新登录 ${site.label}：${gate.reason}（远程/后台任务已自动降级改走公开搜索交付）`
-      : `待完成 ${site.label} ${gate.kind === 'verification_required' ? '人工验证' : '扫码登录'}：${gate.reason}`
+      ? `待回电脑${action} ${site.label}：${gate.reason}（本轮已改用公开搜索）`
+      : `请为 ${site.label} ${action}：${gate.reason}`
     db.prepare(
       `UPDATE browser_sites
        SET status = ?,
@@ -165,24 +184,45 @@ export function siteRegistry(db: Database.Database, allowLoopbackTest: boolean) 
     return parseSiteRow(getSiteRow(site.siteKey)!)
   }
 
-  async function observe(ctx: BrowserContext, snap: ExtractedPageSnapshot, verifyKey?: string) {
+  async function clearGate(
+    ctx: BrowserContext, snap: ExtractedPageSnapshot, siteKey: string,
+    initialGateKind: BrowserGateKind, initialCookies?: Set<string>,
+  ) {
+    const row = getSiteRow(siteKey)
+    if (!row) return
+    if (!belongsToSite(row, new URL(snap.url))) throw new BrowserGuardError('请返回原站点完成验证。')
+    const cookies = await ctx.cookies(snap.url)
+    const established = cookies.filter(cookie => authLike(cookie) &&
+      (snap.hasLoggedInIndicator || (initialGateKind === 'needs_login' && initialCookies && !initialCookies.has(cookie.name))))
+    const signedIn = row.preset
+      ? hasAuthenticatedSession(row, cookies, snap.hasLoggedInIndicator, true)
+      : snap.hasLoggedInIndicator || established.length > 0
+    if (!row.preset) customAuthCookies.set(siteKey, new Set(established.map(c => c.name)))
+    const now = Date.now()
+    db.prepare(
+      `UPDATE browser_sites SET cookieCount=?,lastCheckedAt=?,updatedAt=?,
+      status=?,pendingReminder=0,pendingReason=NULL WHERE siteKey=?`,
+    ).run(cookies.length, now, now, signedIn ? 'logged_in' : 'needs_login', siteKey)
+    gatedPages.delete(siteKey)
+    return parseSiteRow(getSiteRow(siteKey)!)
+  }
+
+  async function observe(ctx: BrowserContext, snap: ExtractedPageSnapshot) {
     if (!db.open) return
     const url = new URL(snap.url)
-    const row = verifyKey ? getSiteRow(verifyKey) : listSiteRows().find((r) => belongsToSite(r, url))
+    const row = listSiteRows().find((r) => belongsToSite(r, url))
     if (!row) return
-    const cookieUrl = belongsToSite(row, url) ? snap.url : row.url
-    const cookies = await ctx.cookies(cookieUrl)
-    const signedIn =
-      belongsToSite(row, url) && hasAuthenticatedSession(row, cookies, snap.hasLoggedInIndicator, Boolean(verifyKey))
+    const cookies = await ctx.cookies(snap.url)
+    const signedIn = hasAuthenticatedSession(row, cookies, snap.hasLoggedInIndicator)
     const now = Date.now()
-    if (signedIn) {
+    if (signedIn && !row.pendingReminder) {
       db.prepare(
         `UPDATE browser_sites SET cookieCount=?,lastCheckedAt=?,updatedAt=?,
         status='logged_in',pendingReminder=0,pendingReason=NULL WHERE siteKey=?`,
       ).run(cookies.length, now, now, row.siteKey)
       gatedPages.delete(row.siteKey)
     } else {
-      const revoke = Boolean(verifyKey || row.preset || !snap.hasLoggedInIndicator)
+      const revoke = row.preset || (!snap.hasLoggedInIndicator && !hasAuthLikeCookie(cookies, customAuthCookies.get(row.siteKey)))
       db.prepare(
         `UPDATE browser_sites SET cookieCount=?,lastCheckedAt=?,updatedAt=?,
         status=CASE WHEN ? AND status='logged_in' THEN 'needs_login' ELSE status END WHERE siteKey=?`,
@@ -194,7 +234,7 @@ export function siteRegistry(db: Database.Database, allowLoopbackTest: boolean) 
     for (const row of listSiteRows()) {
       const cookies = await ctx.cookies(row.url)
       const authenticated = hasAuthenticatedSession(row, cookies, row.status === 'logged_in')
-      const revoke = row.preset ? !authenticated : !cookies.length
+      const revoke = row.preset ? !authenticated : !hasAuthLikeCookie(cookies, customAuthCookies.get(row.siteKey))
       db.prepare(
         `UPDATE browser_sites SET cookieCount=?, lastCheckedAt=?,
         status=CASE WHEN ? AND status='logged_in' THEN 'needs_login' ELSE status END WHERE siteKey=?`,
@@ -228,17 +268,21 @@ export function siteRegistry(db: Database.Database, allowLoopbackTest: boolean) 
     if (!row || row.preset) return false
     db.prepare('DELETE FROM browser_sites WHERE siteKey = ? AND preset = 0').run(siteKey)
     gatedPages.delete(siteKey)
+    customAuthCookies.delete(siteKey)
     return true
   }
 
   return {
     addSite,
+    findSite,
+    clearGate,
     removeSite,
     listSites,
     getSiteRow,
     findOrRegisterSiteForUrl,
     recordSiteGate,
     gatedPages,
+    customAuthCookies,
     observe,
     refresh,
     getSite(key: string) {

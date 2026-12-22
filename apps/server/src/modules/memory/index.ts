@@ -69,6 +69,12 @@ export type MemoryInputValue = {
   validUntil?: number
   supersedes?: string
 }
+type ConsiderOptions = {
+  fresh?: boolean
+  origin?: MemoryOrigin
+  fromCheckpoint?: boolean
+  canSupersede?: (target: typeof MemoryRecord._output) => boolean
+}
 
 import { normalizeTriggers, composeEmbeddingText, openRecall, type MemoryOptions } from './recall.js'
 import {
@@ -248,7 +254,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
 
   function consider(
     input: MemoryInputValue,
-    callOptions: { fresh?: boolean; origin?: MemoryOrigin; fromCheckpoint?: boolean } = {},
+    callOptions: ConsiderOptions = {},
   ) {
     const origin: MemoryOrigin = callOptions.origin ?? input.origin ?? 'owner'
     if (origin === 'owner' && input.source !== 'user')
@@ -435,6 +441,8 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         }
         const topicOld = matches[0]
         const toSupersede = explicitOld ? [explicitOld, ...matches.filter((item) => item.id !== explicitOld.id)] : matches
+        // Check the exact replacement set under the write lock, including inferred matches.
+        if (callOptions.canSupersede && !toSupersede.every(callOptions.canSupersede)) return null
         for (const oldItem of toSupersede) {
           db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(
             now,
@@ -497,7 +505,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       return MemoryConsiderResult.parse({
         status: 'rejected',
         memory: null,
-        reason: '要取代的记忆不存在或已不再生效',
+        reason: '要取代的记忆不存在、已不再生效或与用户授权不符',
       })
 
     if (immediateEmb.emb) {
@@ -657,7 +665,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
 
   async function considerAsync(
     input: MemoryInputValue,
-    callOptions: { fresh?: boolean; origin?: MemoryOrigin; fromCheckpoint?: boolean } = {},
+    callOptions: ConsiderOptions = {},
   ) {
     await prepareTextEmbedding(input.text, input.triggers)
     return consider(input, callOptions)

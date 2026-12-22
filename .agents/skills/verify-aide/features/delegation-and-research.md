@@ -42,6 +42,6 @@ Preconditions:
 
 ## Gotchas
 
-- `产物预览` 在桌面端是右侧并列分栏而非模态遮罩对话框，用 `getByRole('complementary', { name: '产物预览', exact: true })` 定位，不要按 `dialog` 查找。
+- `产物预览` 与 `受控浏览器` 在桌面端共用单一右侧并列分栏槽位 `.right-workspace`（同时打开时顶部渲染 `tablist "右侧工作台分栏切换"` 的 `浏览器 | 产物` 标签页，绝不并排堆出两列右栏），分别用 `getByRole('complementary', { name: '产物预览', exact: true })` 与 `getByRole('complementary', { name: '受控浏览器', exact: true })` 定位，不要按 `dialog` 查找。
 - 「N 条新消息」胶囊只统计用户已经滚离底部（距离底边超过 160 像素）之后新到达的后台交付轮次；驱动必须先滚到顶确认「回到最新」出现，再触发定时计划。
 - 替身执行「模拟简报」时会依次调用 `create_artifact` 与 `notify_user`，因此无论是手动点「立即执行」还是定时触发，都会同时生成版本化产物与站内通知。

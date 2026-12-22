@@ -301,21 +301,24 @@ test(
         .filter({ hasText: '刚才那张图右上角的编号' })
         .first()
         .waitFor({ state: 'visible', timeout: 6_000 })
-      await sendWebTurn(
-        page,
-        '先试着打开小红书看看山野收藏',
-        '小红书当前未登录',
-      )
+      const panel = page.getByRole('complementary', { name: '受控浏览器', exact: true })
+      await Promise.all([
+        sendWebTurn(page, '先试着打开小红书看看山野收藏', '小红书当前未登录'),
+        panel.getByRole('button', { name: '改用公开搜索', exact: true }).click(),
+      ])
+      await panel.getByRole('button', { name: '关闭受控浏览器', exact: true }).click()
 
       await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
       const browserRegion = page.getByRole('region', { exact: true, name: '受控浏览器登录态' })
       const xhsItem = browserRegion.getByRole('listitem', { name: '站点 小红书测试站', exact: true })
       const [handoff] = await Promise.all([
         page.waitForResponse((res) => res.url().endsWith('/api/private/browser/handoff')),
-        xhsItem.getByRole('button', { exact: true, name: '打开窗口扫码登录' }).click(),
+        xhsItem.getByRole('button', { exact: true, name: '打开浏览器登录' }).click(),
       ])
-      expect((await handoff.json()).mode).toBe('headed')
+      expect(await handoff.json()).toMatchObject({ mode: 'web_panel', sessionId: expect.any(String) })
+      await panel.getByRole('button', { name: '接管', exact: true }).waitFor()
       siteState.xhsLoggedIn = true
+      await expect.poll(() => siteState.feedLoaded).toBe(true)
       await xhsItem.getByRole('button', { exact: true, name: '我已完成登录' }).click()
       await xhsItem.getByText('已保存登录态', { exact: true }).waitFor({ state: 'visible' })
 

@@ -6,7 +6,7 @@ import { artifactRoutes } from './routes/artifacts.js'
 import { openSandbox } from './modules/sandbox/index.js'
 import { sandboxRoutes } from './routes/sandbox.js'
 import { openBrowserPool } from './modules/browser/index.js'
-import { browserRoutes } from './routes/browser.js'
+import { attachBrowserLiveWebSocket, browserRoutes } from './routes/browser.js'
 import { openMemory } from './modules/memory/index.js'
 import { openScheduler } from './modules/scheduler/index.js'
 import { openNotifications } from './modules/notifications/index.js'
@@ -148,7 +148,7 @@ app.use(
   }),
 )
 
-serve(
+const server = serve(
   {
     fetch: app.fetch,
     hostname: '127.0.0.1',
@@ -156,3 +156,4 @@ serve(
   },
   ({ address, port }) => console.log(`http://${address}:${port}`),
 )
+attachBrowserLiveWebSocket(server, browser, account)

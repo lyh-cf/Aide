@@ -11,7 +11,7 @@
 - `bidirectional-channels` 设置目录「双向消息通道」展示 6 位数字「通道配对码」，点击「刷新配对码」立即轮换，并提供「飞书机器人配置」与「Telegram Bot 配置」两张通道表单。在「Telegram Bot 配置」表单填写服务地址与 Bot Token，错误 Token 点击「测试 Telegram 连接」在视口内显示错误提示；有效 Token 测试通过后点击「启用并保存 Telegram」，视口内提示「Telegram 长轮询已启用并保存」，「Telegram 通道状态」变为包含「轮询在线」，输入框清空，`channels.secret` 权限为 `0600`。点击「停用 Telegram 通道」后提示「Telegram 通道已停用」，状态回到「未启用」。飞书富文本出站采用 Interactive Card `schema: '2.0'` 安全切片与单块纯文本降级，Telegram 出站采用 UTF-16 `entities` 富文本切片（由 `tools/im-rich-delivery.test.ts` 覆盖）。
 - `search-keyless-and-tavily` 设置目录「联网搜索」在未配置外部密钥时默认显示「默认就绪 · 免配置搜索」，开箱即可走内置公开网页搜索。填入无效 Tavily 密钥提示「密钥无效，请检查后重试」；填入有效密钥点击「保存搜索密钥」后，视口内显示「已验证并保存 Tavily 增强密钥」，徽标变为「已启用 · Tavily」，展示「最近一次搜索：M月D日 HH:MM 成功」与「停用联网搜索」，输入框清空，`search.secret` 权限为 `0600`。
 - `memory-embedding-and-sandbox` `#settings-embedding` 默认显示「默认就绪 · 本机免配置语义向量」。勾选「复用主模型服务的地址与密钥」并填写「Embedding 模型标识」后点击「验证并启用云端向量」，视口内提示「云端向量模型已验证并启用」，徽标变为「云端向量 · 模型名」，写入 `0600` 的 `embedding.secret`；点击「切回本机语义向量」提示「已切回本机免配置语义向量」并恢复默认徽标。`#settings-sandbox` 展示「已就绪 · OrbStack」「已就绪 · Docker」或「未启动 · 优雅降级」徽标，支持点击「重新检测」即时刷新。
-- `controlled-browser-profiles` 「资料与记忆」下的「受控浏览器登录态」提供四个预置站点，也支持添加自定义域名、名称、刷新状态、清除站点 Cookie 和移除。匿名 Cookie 无法证明登录成功。
+- `controlled-browser-profiles` 「资料与记忆」下的「受控浏览器登录态」提供四个预置站点，支持点击「打开浏览器登录」在工作台右侧单实例 `complementary "受控浏览器"` 分栏内直接接管扫码或过验证码（完成后点「交还并继续」或卡片上的「我已完成登录」/「我已完成验证」），也支持添加自定义域名、名称、刷新状态、清除站点 Cookie 和移除。匿名 Cookie 或仅通过人机验证码不会将站点虚标为「已保存登录态」。
 
 ## How to get to it (user POV)
 

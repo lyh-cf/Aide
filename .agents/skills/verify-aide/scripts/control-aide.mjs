@@ -230,6 +230,16 @@ const server = createServer(async (req, res) => {
     res.end()
     return
   }
+  if (pathname === '/fixtures/browser-public') {
+    res.setHeader('content-type', 'text/html; charset=utf-8')
+    res.end(
+      '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>受控浏览器公开页</title></head>' +
+        '<body style="margin:0;padding:24px;font-family:system-ui;background:#f8fafc;color:#0f172a">' +
+        '<main><h1>自托管受控浏览器巡检样本</h1><p>右侧分栏按需展开且零弹窗打断。</p></main>' +
+        '</body></html>',
+    )
+    return
+  }
   if (pathname === '/fixtures/long-page') {
     res.setHeader('content-type', 'text/html; charset=utf-8')
     res.end('<p>合成报道首段</p><script>' + 'x'.repeat(2 * 1024 * 1024) + '</script><p>合成报道尾段</p>')
@@ -546,6 +556,22 @@ const server = createServer(async (req, res) => {
     return
   }
 
+  if (lastUserText === '用受控浏览器查看公开巡检样本' && toolNames.includes('browser')) {
+    if (!turnTools.length) {
+      sseReply(res, '', {
+        name: 'browser',
+        args: {
+          action: 'open',
+          url: 'http://127.0.0.1:' + server.address().port + '/fixtures/browser-public',
+        },
+      })
+      return
+    }
+    const ok = String(turnTools[0]?.content ?? '').includes('自托管受控浏览器巡检样本')
+    sseReply(res, ok ? '已通过受控浏览器读取公开巡检样本。' : '受控浏览器未读到公开巡检样本。')
+    return
+  }
+
   if (lastUserText === '核对合成报道的读取范围') {
     if (!turnTools.length) {
       sseReply(res, '', {
@@ -775,6 +801,7 @@ async function cmdLaunch(flags) {
         AIDE_HOME: p.home,
         AIDE_CALL_MAX_USD: '0.20',
         AIDE_TEST_PAGE_ORIGIN: mockOrigin,
+        AIDE_BROWSER_ALLOW_LOOPBACK_TEST: '1',
         AIDE_SEARCH_BASE: mockOrigin + '/tavily',
         AIDE_KEYLESS_SEARCH_URL: mockOrigin + '/keyless',
         AIDE_TELEGRAM_POLL_TIMEOUT_SECONDS: '0',
@@ -1608,7 +1635,33 @@ async function driveChatAndHistory(page, meta) {
     throw new Error('Incognito checkbox did not uncheck')
   }
 
-  // 6. 网页读取 2 MiB 截断、48k 多轮工具预算与超限搜索反馈
+  // 6. 受控浏览器常规浏览默认收起（流内卡片 + 右侧实时分栏按需展开）、网页读取 2 MiB 截断、48k 多轮工具预算与超限搜索反馈
+  await input.fill('用受控浏览器查看公开巡检样本')
+  await input.press('Enter')
+  await page
+    .getByText('已通过受控浏览器读取公开巡检样本。', { exact: true })
+    .waitFor({ timeout: 20000 })
+  const liveBrowserPanel = page.getByRole('complementary', { exact: true, name: '受控浏览器' })
+  if ((await liveBrowserPanel.count()) !== 0) {
+    throw new Error('Normal ungated browser turn unexpectedly auto-opened right browser panel')
+  }
+  const openBrowserCardBtn = page.getByRole('button', { exact: true, name: '打开浏览器' }).last()
+  await openBrowserCardBtn.scrollIntoViewIfNeeded()
+  await assertInViewport(openBrowserCardBtn, viewport, '对话内受控浏览器卡片按钮')
+  await openBrowserCardBtn.click()
+  await liveBrowserPanel.waitFor({ state: 'visible' })
+  await page.getByText('已在右侧分栏打开', { exact: true }).waitFor()
+  await page.waitForFunction(
+    () => {
+      const c = document.querySelector('.browser-panel canvas')
+      return Boolean(c && c.width > 0 && c.height > 0 && Number(c.dataset.framesDrawn || '0') > 0)
+    },
+    null,
+    { timeout: 8000 },
+  )
+  await liveBrowserPanel.getByRole('button', { exact: true, name: '关闭受控浏览器' }).click()
+  await liveBrowserPanel.waitFor({ state: 'detached' })
+
   await input.fill('核对合成报道的读取范围')
   await input.press('Enter')
   const coverage = page.getByText(
@@ -1732,6 +1785,7 @@ async function driveChatAndHistory(page, meta) {
     regeneratedAndEditedInPlace: true,
     sideThreadIsolatedAndRenamed: '网关架构独立讨论',
     persistentIncognitoVerified: true,
+    liveBrowserSplitPanelVerified: true,
     horizontalOverflowPx: overflow,
   }
 }
@@ -2878,7 +2932,7 @@ async function cmdDrive(flags) {
         const audited = new Set(outcome.layouts.map(({ width, scheme, view }) => `${width}/${scheme}/${view}`))
         for (const width of [1280, 900, 390, 320]) {
           for (const scheme of ['light', 'dark']) {
-            for (const view of ['主对话', '主对话+产物抽屉', '独立话题', '委托与产物', '资料与记忆', '设置']) {
+            for (const view of ['主对话', '主对话+产物抽屉', '主对话+浏览器分栏', '独立话题', '委托与产物', '资料与记忆', '设置']) {
               const key = `${width}/${scheme}/${view}`
               if (!audited.has(key)) throw new Error(`缺少界面检查 ${key}`)
             }

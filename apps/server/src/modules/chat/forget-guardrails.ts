@@ -323,7 +323,7 @@ export function stripForgetFraming(subclause: string): string {
 const coordConjunctionSegment = /^(?:、|&|and|以及|还有|和|与|及|跟)$/iu
 const disjunctiveAlternative = /\bor\b|或者|或是|还是|(?<!或)或(?![者是许])/iu
 
-function splitCoordinatedTargets(targetPhrase: string): string[] {
+export function splitCoordinatedTargets(targetPhrase: string): string[] {
   const parts: string[] = []
   let current = ''
   for (const { segment } of words.segment(targetPhrase)) {
@@ -359,7 +359,9 @@ function sharesSubstantiveTopic(quote: string, item: MemoryTarget): boolean {
   return false
 }
 
-export function areMemoryTargetsCompatible(input: ProposedMemory, list: () => MemoryTarget[]): boolean {
+export function areMemoryTargetsCompatible(
+  input: ProposedMemory, list: () => MemoryTarget[], options: { allowSharedTopic?: boolean } = {},
+): boolean {
   const { text, quote, replaces } = input
   if (!quote) return false
   const key = normalizeTopicKey(input.topic_key)
@@ -375,6 +377,7 @@ export function areMemoryTargetsCompatible(input: ProposedMemory, list: () => Me
     const targetSlot = canonicalSlotKey(m.topicKey, m.text)
     if ((targetSlot === 'slot:residence_city' || isResidenceMemory(m.topicKey, m.text)) && isTemporaryStayText(text))
       return false
-    return (slot !== null && slot === targetSlot) || namesTarget(quote, m) || sharesSubstantiveTopic(quote, m)
+    return (slot !== null && slot === targetSlot) || namesTarget(quote, m) ||
+      (options.allowSharedTopic === true && sharesSubstantiveTopic(quote, m))
   })
 }

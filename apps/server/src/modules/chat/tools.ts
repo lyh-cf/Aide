@@ -13,7 +13,7 @@ import { type TurnTaint, EXTERNAL_TAINT_TOOL_NAMES } from './tool-guardrails.js'
 import type { Responder } from './response.js'
 import { openSandboxTool } from './sandbox-tool.js'
 import type { ObservationLog } from './delegation-baseline.js'
-import type { ArtifactToolContext } from './tool-context.js'
+import type { ArtifactToolContext, WorkTool } from './tool-context.js'
 
 const PageArgs = z.object({
   url: z.string().trim().url().max(2000),
@@ -28,7 +28,11 @@ const SearchArgs = z.object({
 })
 
 const BrowserArgs = z.object({
-  action: z.enum(['open', 'snapshot', 'click', 'type', 'scroll', 'screenshot', 'press', 'select', 'wait', 'extract']),
+  action: z.enum([
+    'open', 'snapshot', 'click', 'type', 'scroll', 'screenshot', 'press', 'select', 'wait', 'extract',
+    'request_human_takeover',
+  ]),
+  reason: z.string().trim().max(300).nullish(),
   url: z.string().trim().max(2000).nullish(),
   ref: z.string().trim().max(40).nullish(),
   text: z.string().max(4000).nullish(),
@@ -188,20 +192,29 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     summary: z.string().trim().max(500).optional(),
   })
 
-  function browserTool(browser: BrowserService, sessionKey: string, unattended: boolean, observations?: ObservationLog): ConverseTool {
+  function browserTool(
+    browser: Pick<BrowserService, 'executeAction'>,
+    sessionKey: string,
+    unattended: boolean,
+    observations?: ObservationLog,
+  ): WorkTool {
+    const gatedHosts = new Set<string>()
+    const hostname = (url: string) => URL.parse(url)?.hostname.toLowerCase().replace(/\.$/, '') ?? ''
+    let currentHost = ''
     return {
       name: 'browser',
       label: '受控浏览器',
       description:
-        '操作 Aide 受控持久化浏览器（含用户在 ~/.aide/browser-profile 已扫码登录的站点登录态）：支持 open（打开 url）、snapshot（提取紧凑语义树与 [ref=eN] 引用）、click（按 ref 点击筛选/链接/按钮）、type（按 ref 输入检索词，可选 pressEnter）、scroll（上下滚动 direction="down"|"up"）、press（按键）、select（选项）、wait（等待）、extract（提取）与 screenshot（截取视口 JPEG 画面供视觉查看）。open/click/type/scroll 执行后会自动内联返回最新页面语义快照。严禁点击下单付款、发帖评论或任何验证码。',
+        '操作 Aide 受控浏览器，复用已保存的站点登录态。支持 open（打开 url）、snapshot（读取语义树与 [ref=eN] 引用）、click（按 ref 点击）、type（按 ref 输入检索词，可选 pressEnter）、scroll（按 direction 滚动）、press（按键）、select（选项）、wait（等待）、extract（提取）与 screenshot（查看视口）。open/click/type/scroll 自动返回最新快照。发现未识别的登录或验证拦截时调用 request_human_takeover 请求用户在 Web 分栏操作。严禁下单付款、发帖评论或点击验证码。',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['open', 'snapshot', 'click', 'type', 'scroll', 'screenshot', 'press', 'select', 'wait', 'extract'],
+            enum: BrowserArgs.shape.action.options,
             description: '浏览器动作类型',
           },
+          reason: { type: 'string', maxLength: 300, description: 'request_human_takeover 的简短原因，不包含敏感信息' },
           url: {
             type: 'string',
             description: 'action="open" 时的完整 http(s) 地址',
@@ -229,14 +242,25 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
         },
         required: ['action'],
       },
-      async execute(args, signal) {
+      async execute(args, signal, progress) {
         const parsed = BrowserArgs.safeParse(args)
         if (!parsed.success) {
           throw Error('browser 参数无效：' + parsed.error.issues.map((i) => i.message).join('；'))
         }
+        const targetHost = parsed.data.action === 'open' ? hostname(parsed.data.url ?? '') : currentHost
+        if (gatedHosts.has(targetHost)) {
+          return '该站点仍需人工处理。本轮不要重试，立即改用 web_search 或 fetch_page 检索公开资料并先交付保底结果。'
+        }
+        let observedHost = ''
         const res = await browser.executeAction(
           {
             action: parsed.data.action,
+            reason: parsed.data.reason ?? undefined,
+            onWaiting: unattended ? undefined : progress?.onWaiting,
+            onActivity: (activity) => {
+              observedHost = hostname(activity.url)
+              progress?.onActivity(activity)
+            },
             ...(parsed.data.url ? { url: parsed.data.url } : {}),
             ...(parsed.data.ref ? { ref: parsed.data.ref } : {}),
             ...(parsed.data.text !== undefined && parsed.data.text !== null ? { text: parsed.data.text } : {}),
@@ -252,6 +276,13 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
           },
           signal,
         )
+        currentHost = observedHost || hostname(res.observation?.url ?? '') || targetHost
+        if (res.gated?.mode === 'remote_fallback') {
+          const siteHost = hostname(res.gated.site.url)
+          currentHost = observedHost || siteHost
+          for (const host of [siteHost, observedHost]) if (host) gatedHosts.add(host)
+          if (parsed.data.action === 'open' && targetHost) gatedHosts.add(targetHost)
+        }
         if (res.observation) observations?.record('browser', res.observation.url, res.observation.text)
         if (res.image) {
           return {
@@ -425,8 +456,8 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     artifactContext?: ArtifactToolContext,
     turnTaint?: TurnTaint,
     observations?: ObservationLog,
-  ): ConverseTool[] {
-    const tools: ConverseTool[] = []
+  ): WorkTool[] {
+    const tools: WorkTool[] = []
     const isUnattended = Boolean(
       artifactContext?.delegationId ||
       artifactContext?.unattended ||
@@ -459,9 +490,9 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       EXTERNAL_TAINT_TOOL_NAMES.has(tool.name)
         ? {
             ...tool,
-            async execute(args, signal) {
+            async execute(args, signal, progress) {
               turnTaint.taintedByExternal = true
-              return tool.execute(args, signal)
+              return tool.execute(args, signal, progress)
             },
           }
         : tool,

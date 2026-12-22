@@ -1,0 +1,220 @@
+.browser-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.38rem;
+  width: min(100%, 22rem);
+  min-width: 0;
+  padding: 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 0.8rem;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.browser-card-header,
+.workspace-tabs,
+.browser-heading {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.browser-card-header {
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+}
+
+.browser-card-header .status-badge {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.browser-card-preview {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 4rem;
+  padding: 0.5rem;
+  background: var(--surface-subtle);
+  border-radius: 0.45rem;
+  text-align: center;
+  font-size: 0.82rem;
+}
+
+img.browser-card-preview {
+  display: block;
+  padding: 0;
+  aspect-ratio: 8 / 5;
+  object-fit: contain;
+}
+
+.browser-card-header,
+.browser-card small,
+.browser-card-preview,
+.browser-heading small,
+.browser-actions p {
+  color: var(--text-muted);
+}
+
+.browser-card button {
+  justify-self: start;
+}
+
+.workspace-tabs {
+  flex: none;
+  padding: 0.55rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.browser-panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+}
+
+.browser-heading {
+  justify-content: space-between;
+  min-height: var(--bar-height);
+  padding: 0.6rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.browser-heading > div {
+  min-width: 0;
+}
+
+.browser-heading small {
+  direction: ltr;
+  overflow-wrap: anywhere;
+}
+
+.browser-heading h2 {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 1rem;
+}
+
+.browser-heading button {
+  flex: none;
+}
+
+.browser-viewport {
+  position: relative;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.browser-viewport canvas {
+  width: 100%;
+  height: auto;
+  display: block;
+  object-fit: contain;
+}
+
+.browser-viewport canvas:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.browser-viewport canvas[data-interactive='true'] {
+  touch-action: none;
+  user-select: none;
+}
+
+.browser-private {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  text-align: center;
+  background: var(--surface-subtle);
+  pointer-events: none;
+}
+
+.browser-viewport canvas[data-live='true'] + .browser-private {
+  display: none;
+}
+
+.browser-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.65rem;
+  padding: 1rem;
+}
+
+.browser-actions p {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.browser-text-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.55rem;
+}
+
+.browser-text-bar input:not([type='checkbox']):not([type='file']) {
+  min-width: 0;
+  padding: 0.4rem 0.6rem;
+}
+
+.browser-text-bar small {
+  grid-column: 1 / -1;
+  color: var(--err-fg);
+}
+
+.browser-handoff-banner {
+  max-height: 24dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .right-workspace:has(.browser-panel) {
+    animation: reveal-browser 140ms ease-out;
+  }
+}
+
+@keyframes reveal-browser {
+  from { transform: translateX(0.65rem); }
+}
+
+@media (min-width: 1101px) {
+  .right-workspace:has(.browser-panel) {
+    width: clamp(26rem, 44vw, 56rem);
+    flex-basis: clamp(26rem, 44vw, 56rem);
+  }
+}
+
+@media (max-width: 768px) {
+  :is(.browser-panel, .workspace-tabs, .browser-card) :is(button, input) {
+    min-width: 32px;
+    min-height: 32px;
+  }
+  .workspace-shell:has(.workspace-tab-body:not([hidden]) .browser-panel) .workspace-body {
+    overflow-y: auto;
+  }
+  .right-workspace:has(.workspace-tab-body:not([hidden]) .browser-panel) {
+    position: relative;
+    flex: 0 0 min(54dvh, 34rem);
+    height: auto;
+    min-height: 0;
+    border-top: 1px solid var(--border-strong);
+  }
+  .browser-heading,
+  .browser-actions,
+  .workspace-tabs {
+    padding: 0.5rem 0.7rem;
+  }
+  .browser-heading {
+    min-height: 0;
+  }
+  .workspace-shell:has(.browser-panel) .browser-handoff-banner {
+    max-height: 12dvh;
+  }
+}

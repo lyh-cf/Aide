@@ -137,7 +137,7 @@ export async function scanCurrentPageHygiene(page, meta) {
       })
     }
     for (const scroller of document.querySelectorAll(
-      '.conversation-scroll, .artifact-drawer-scroll, .workspace-main',
+      '.conversation-scroll, .artifact-drawer-scroll, .browser-panel, .workspace-main',
     )) {
       if (!isShown(scroller)) continue
       const delta = scroller.scrollWidth - scroller.clientWidth
@@ -422,14 +422,22 @@ export async function scanCurrentPageHygiene(page, meta) {
           detail: `Composer rect (${Math.round(cBox.left)},${Math.round(cBox.top)},${Math.round(cBox.right)},${Math.round(cBox.bottom)}) outside ${window.innerWidth}x${window.innerHeight}`,
         })
       }
-      const drawer = document.querySelector('.artifact-drawer')
-      if (drawer && isShown(drawer) && window.innerWidth > 768) {
+      const shownRightPanes = Array.from(document.querySelectorAll('.artifact-drawer, .browser-panel')).filter(isShown)
+      if (shownRightPanes.length > 1) {
+        violations.push({
+          rule: 'dual-right-columns',
+          target: '.right-workspace',
+          detail: 'Both .artifact-drawer and .browser-panel are visible simultaneously instead of sharing single tabbed pane',
+        })
+      }
+      const drawer = shownRightPanes[0]
+      if (drawer && (drawer.classList.contains('browser-panel') || window.innerWidth > 768)) {
         const dBox = drawer.getBoundingClientRect()
         if (rectOverlapArea(cBox, dBox) > 4) {
           violations.push({
             rule: 'drawer-composer-collision',
-            target: '.artifact-drawer vs .chat-composer',
-            detail: 'Split artifact drawer overlaps chat composer on desktop viewport',
+            target: `${describeEl(drawer)} vs .chat-composer`,
+            detail: 'Right workspace pane overlaps chat composer',
           })
         }
       }
@@ -633,8 +641,14 @@ export async function checkFocusRingOnView(page, viewName) {
   }
 
   // 2. Real keyboard Tab navigation scoped within the active workspace view
-  await page.evaluate(() => {
-    const pane = document.querySelector('.workspace-main, .workspace-pane')
+  await page.evaluate((vName) => {
+    const selector =
+      vName === '主对话+浏览器分栏'
+        ? '.browser-panel'
+        : vName === '主对话+产物抽屉'
+          ? '.artifact-drawer'
+          : '.workspace-main, .workspace-pane'
+    const pane = document.querySelector(selector) || document.querySelector('.workspace-main, .workspace-pane')
     if (pane instanceof HTMLElement) {
       const prevTabIndex = pane.getAttribute('tabindex')
       pane.setAttribute('tabindex', '-1')
@@ -642,7 +656,7 @@ export async function checkFocusRingOnView(page, viewName) {
       if (prevTabIndex === null) pane.removeAttribute('tabindex')
       else pane.setAttribute('tabindex', prevTabIndex)
     }
-  })
+  }, viewName)
   await page.keyboard.press('Tab')
   const kbState = await page.evaluate(() => {
     const el = document.activeElement
@@ -656,7 +670,7 @@ export async function checkFocusRingOnView(page, viewName) {
     const st = getComputedStyle(owner)
     const hasOutline = st.outlineStyle !== 'none' && parseFloat(st.outlineWidth || '0') >= 1.5
     const hasRingShadow = st.boxShadow && st.boxShadow !== 'none'
-    const inPane = Boolean(el.closest('.workspace-main, .workspace-pane, .artifact-drawer'))
+    const inPane = Boolean(el.closest('.workspace-main, .workspace-pane, .artifact-drawer, .browser-panel'))
     return {
       ok: Boolean((hasOutline || hasRingShadow) && inPane),
       target: el.tagName.toLowerCase() + (el.getAttribute('aria-label') ? `[${el.getAttribute('aria-label')}]` : ''),
@@ -703,6 +717,10 @@ export async function auditLayout(page, evidenceDir, options = {}) {
       }, scheme)
       await page.waitForTimeout(80)
 
+      const closeBrowser = page.getByRole('button', { exact: true, name: '关闭受控浏览器' })
+      if (await closeBrowser.isVisible().catch(() => false)) {
+        await closeBrowser.click()
+      }
       const closeArtifact = page.getByRole('button', { exact: true, name: '关闭产物预览' })
       if (await closeArtifact.isVisible().catch(() => false)) {
         await closeArtifact.click()
@@ -787,14 +805,31 @@ export async function auditLayout(page, evidenceDir, options = {}) {
             for (const issue of state.violations) allViolations.push({ ...issue, view, width, scheme })
           }
           const artifact = page.locator('.turn-artifact-open').last()
-          if (await artifact.count()) {
+          const hasArtifact = (await artifact.count()) > 0
+          if (hasArtifact) {
             const label = await artifact.getAttribute('aria-label')
             await page.getByRole('button', { name: label, exact: true }).last().click()
             const drawer = page.getByRole('complementary', { name: '产物预览', exact: true })
             await drawer.waitFor()
             await page.waitForTimeout(180)
             await record('主对话+产物抽屉')
-            await drawer.getByRole('button', { name: '关闭产物预览', exact: true }).click()
+            if (width <= 1100) {
+              await drawer.getByRole('button', { name: '关闭产物预览', exact: true }).click()
+            }
+          }
+          const browser = page.getByRole('button', { name: '打开浏览器', exact: true }).last()
+          if (await browser.isVisible().catch(() => false)) {
+            await browser.scrollIntoViewIfNeeded()
+            await browser.click()
+            const panel = page.getByRole('complementary', { name: '受控浏览器', exact: true })
+            await panel.waitFor()
+            await page.waitForTimeout(180)
+            await record('主对话+浏览器分栏')
+            await panel.getByRole('button', { name: '关闭受控浏览器', exact: true }).click()
+          }
+          const openArtifactDrawer = page.getByRole('complementary', { name: '产物预览', exact: true })
+          if (await openArtifactDrawer.isVisible().catch(() => false)) {
+            await openArtifactDrawer.getByRole('button', { name: '关闭产物预览', exact: true }).click()
           }
           const thread = page.locator('.sidebar-thread-select').first()
           if (await thread.count()) {

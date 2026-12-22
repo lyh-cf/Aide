@@ -85,11 +85,10 @@ export function detectIrreversibleAction(entry: {
   return null
 }
 
-const VERIFICATION_URL_PATTERN =
-  /(\/captcha\b|\/challenge\b|\/sec\/verify|\/cdn-cgi\/challenge-platform|wappass\.baidu\.com)/i
-
-const VERIFICATION_TEXT_PATTERN =
-  /(请完成安全验证|请完成人机验证|拖动滑块|滑动滑块|请依次点击|安全验证|人机验证|行为验证|verify\s+you\s+are\s+human|checking\s+your\s+browser|security\s+verification|complete\s+the\s+captcha)/i
+const VERIFICATION_URL_PATTERN = /^\/(?:sec\/verify|cdn-cgi\/challenge-platform)(?:\/|$)/i
+const INTERSTITIAL_TITLE = /^(验证码中间页|安全验证|人机验证|访问验证|滑动验证|图形验证|安全校验|行为验证|拼图验证|点选验证|验证中心|(?:Security|Human|Bot)\s+Verification|Verification\s+Required|Just a moment\.\.\.|Attention Required!.*)$/i
+const CHALLENGE_INSTRUCTION =
+  /(点击两个形状相同的物体|请依次点击|拖动(?:下方)?滑块|滑动滑块|按住(?:左边)?滑块|完成(?:上方|下方)?拼图|旋转图片|请完成安全验证|请完成人机验证|verify\s+you\s+are\s+human|checking\s+your\s+browser|complete\s+the\s+captcha)/i
 
 const LOGIN_URL_PATTERN = /\/(login|signin|sign-in|sign_in|passport|sso\/login|auth\/login|account\/login)(\/|$|\?)/i
 
@@ -123,7 +122,13 @@ export function detectPageGate(
   try {
     parsedUrl = new URL(raw.url)
   } catch {}
-  if (parsedUrl && VERIFICATION_URL_PATTERN.test(`${parsedUrl.hostname}${parsedUrl.pathname}`)) {
+  const short = raw.mainTextChars < 450
+  if (parsedUrl && (
+    /^(verify|captcha|sec)\./i.test(parsedUrl.hostname) ||
+    parsedUrl.hostname === 'wappass.baidu.com' ||
+    VERIFICATION_URL_PATTERN.test(parsedUrl.pathname) ||
+    (short && /\/(captcha|challenge)\b/i.test(parsedUrl.pathname))
+  )) {
     return {
       kind: 'verification_required',
       reason: '页面跳转至安全验证地址',
@@ -132,8 +137,8 @@ export function detectPageGate(
   const combinedHead = [raw.title, ...raw.headings.slice(0, 4)].join(' ')
   const combinedBody = raw.textBlocks.slice(0, 8).join(' ')
   if (
-    VERIFICATION_TEXT_PATTERN.test(combinedHead) ||
-    (raw.mainTextChars < 320 && VERIFICATION_TEXT_PATTERN.test(combinedBody))
+    short && (INTERSTITIAL_TITLE.test(raw.title.trim()) ||
+      CHALLENGE_INSTRUCTION.test(combinedHead) || CHALLENGE_INSTRUCTION.test(raw.textBlocks.join(' ')))
   ) {
     return {
       kind: 'verification_required',
@@ -169,19 +174,20 @@ export function detectPageGate(
   return { kind: 'none' }
 }
 
-const SNAPSHOT_DOM_SCRIPT = `(() => {
+const SNAPSHOT_DOM_SCRIPT = `((redactAllValues) => {
   const clean = (value, max = 240) =>
     String(value || '').replace(/\\s+/g, ' ').trim().slice(0, max);
 
   const isVisible = (el) => {
     if (!el || el.nodeType !== 1) return false;
     if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
     const style = window.getComputedStyle(el);
     if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
       return false;
     }
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 && rect.height <= 0) {
+    if (rect.width <= 0 || rect.height <= 0) {
       const tag = el.tagName.toLowerCase();
       if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') return false;
     }
@@ -202,6 +208,13 @@ const SNAPSHOT_DOM_SCRIPT = `(() => {
     '.g-recaptcha',
     'iframe[src*="hcaptcha.com"]',
     '.h-captcha',
+    '#captcha_container', '.captcha_verify_container',
+    '[id*="secsdk-captcha"]', '[class*="secsdk-captcha"]',
+    'iframe[src*="verifycenter"]', 'iframe[src*="rmc.bytedance"]',
+    '#tcaptcha_transform_dy', '#tcaptcha_iframe', 'iframe[src*="captcha.gtimg"]', 'iframe[src*="turing.captcha"]',
+    '#nc_1_wrapper', '[id*="aliyunCaptcha"]', 'iframe[src*="aliyuncaptcha"]',
+    '.yidun_modal', '.yidun_panel', '.red-captcha', '.bili-verify-container',
+    '.geetest_popup_wrap',
     '.geetest_panel',
     '.geetest_holder',
     '.nc-container',
@@ -212,10 +225,21 @@ const SNAPSHOT_DOM_SCRIPT = `(() => {
   let hasVerificationWidget = false;
   let verificationHint = null;
   for (const sel of verificationSelectors) {
-    const found = document.querySelector(sel);
-    if (found && isVisible(found)) {
+    const found = Array.from(document.querySelectorAll(sel)).find(isVisible);
+    if (found) {
       hasVerificationWidget = true;
       verificationHint = clean(found.textContent || found.getAttribute('title') || sel, 120) || '检测到验证码组件';
+      break;
+    }
+  }
+
+  if (!hasVerificationWidget) {
+    const instruction = ${CHALLENGE_INSTRUCTION};
+    const overlays = '[role="dialog"], dialog[open], [class*="modal" i], [class*="overlay" i], [aria-modal="true"], [style*="fixed"]';
+    for (const dialog of document.querySelectorAll(overlays)) {
+      if (!isVisible(dialog) || !instruction.test(dialog.innerText)) continue;
+      hasVerificationWidget = true;
+      verificationHint = '弹窗要求完成人机验证';
       break;
     }
   }
@@ -232,8 +256,8 @@ const SNAPSHOT_DOM_SCRIPT = `(() => {
   let hasLoginModal = false;
   let loginModalHint = null;
   for (const sel of loginWallSelectors) {
-    const found = document.querySelector(sel);
-    if (found && isVisible(found)) {
+    const found = Array.from(document.querySelectorAll(sel)).find(isVisible);
+    if (found) {
       hasLoginModal = true;
       loginModalHint = clean(found.textContent, 120) || '检测到站点登录拦截框';
       break;
@@ -299,15 +323,15 @@ const SNAPSHOT_DOM_SCRIPT = `(() => {
   }
 
   if (textBlocks.length === 0 && document.body) {
-    const fallback = clean(document.body.innerText || document.body.textContent, 3000);
+    const fallback = clean(document.body.innerText, 3000);
     if (fallback) {
       textBlocks.push(fallback);
       totalTextChars = fallback.length;
     }
   }
 
-  const mainNode = document.querySelector('main, article, [role="main"]') || document.body;
-  const mainTextChars = mainNode ? clean(mainNode.innerText || mainNode.textContent, 2000).length : 0;
+  const mainNode = Array.from(document.querySelectorAll('main, article, [role="main"]')).find(isVisible) || document.body;
+  const mainTextChars = mainNode ? clean(mainNode.innerText, 2000).length : 0;
 
   const labelForElement = (el) => {
     const aria = el.getAttribute('aria-label');
@@ -338,7 +362,8 @@ const SNAPSHOT_DOM_SCRIPT = `(() => {
     if (title && clean(title)) return clean(title, 140);
     const alt = el.querySelector?.('img[alt]')?.getAttribute('alt');
     if (alt && clean(alt)) return clean(alt, 140);
-    const val = el.tagName.toLowerCase() === 'input' ? el.getAttribute('value') : '';
+    if (el.tagName === 'TEXTAREA') return clean(el.getAttribute('name') || 'textarea', 80);
+    const val = el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type) ? el.getAttribute('value') : '';
     const inner = clean(el.innerText || el.textContent || val, 140);
     if (inner) return inner;
     return clean(el.getAttribute('name') || el.tagName.toLowerCase(), 80);
@@ -413,7 +438,11 @@ const SNAPSHOT_DOM_SCRIPT = `(() => {
     }
     let value = null;
     if (role === 'textbox' || role === 'searchbox' || role === 'combobox') {
-      if (inputType === 'password') {
+      const identity = ['name', 'id', 'placeholder', 'aria-label'].map(key => el.getAttribute(key)).join(' ');
+      if ((redactAllValues && (tag === 'input' || tag === 'textarea')) ||
+          /^(password|tel|email)$/.test(inputType) || el.hasAttribute('data-aide-human-secret') ||
+          /password|one-time-code|otp|cc-|tel|username|email/i.test(el.getAttribute('autocomplete') || '') ||
+          /otp|code|verify|verification|captcha|token|secret|passwd|password|pin|cvv|card|phone|mobile|account|短信|验证码|校验码|动态码|口令|密码|手机|账号/i.test(identity)) {
         value = el.value ? '******' : '';
       } else if ('value' in el && typeof el.value === 'string') {
         value = clean(el.value, 120);
@@ -465,7 +494,7 @@ const SNAPSHOT_DOM_SCRIPT = `(() => {
     hasLoggedInIndicator,
     rawRefs
   };
-})()`
+})`
 
 export function formatSemanticSnapshot(snapshot: Omit<ExtractedPageSnapshot, 'formatted'>): string {
   const lines: string[] = []
@@ -523,11 +552,13 @@ export function wrapUntrustedWebContent(url: string, body: string, actionSummary
     .join('\n')
 }
 
-export async function extractPageSnapshot(page: Page, httpStatus?: number | null): Promise<ExtractedPageSnapshot> {
+export async function extractPageSnapshot(
+  page: Page, httpStatus?: number | null, options: { redactAllValues?: boolean } = {},
+): Promise<ExtractedPageSnapshot> {
   let raw: RawDomSnapshot | undefined
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      raw = (await page.evaluate(SNAPSHOT_DOM_SCRIPT)) as RawDomSnapshot
+      raw = (await page.evaluate(`${SNAPSHOT_DOM_SCRIPT}(${Boolean(options.redactAllValues)})`)) as RawDomSnapshot
       break
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -546,6 +577,7 @@ export async function extractPageSnapshot(page: Page, httpStatus?: number | null
       ? []
       : raw.rawRefs.map((entry) => ({
           ...entry,
+          value: options.redactAllValues && entry.value && /^(input|textarea)$/i.test(entry.tagName) ? '******' : entry.value,
           irreversibleReason: detectIrreversibleAction(entry),
         }))
   const base = {

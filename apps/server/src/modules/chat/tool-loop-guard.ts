@@ -77,8 +77,8 @@ export function guardTools(tools: ConverseTool[]): ConverseTool[] {
       } else if (last?.key === key && last.count >= 2) {
         throw Error(repeated)
       }
-      if (tool.name === 'browser' && ['open', 'type', 'select'].includes(action)) {
-        clearBrowserState(action === 'open')
+      if (tool.name === 'browser' && ['open', 'type', 'select', 'request_human_takeover'].includes(action)) {
+        clearBrowserState(action === 'open' || action === 'request_human_takeover')
       }
       const web = ['web_search', 'fetch_page', 'browser'].includes(tool.name)
       try {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useContext, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   BrowserHandoffResult,
@@ -6,6 +6,7 @@ import {
   BrowserSite,
 } from '@aide/contracts'
 import { formatDayTime } from './time.js'
+import { OpenBrowserSession, openBrowserPanel } from './BrowserCard.js'
 
 function notifyUnauthorized() {
   window.dispatchEvent(
@@ -28,11 +29,12 @@ export function browserSiteStatusBadge(site: BrowserSite): {
   return { label: '未登录', className: 'status-badge badge-muted' }
 }
 
-export function useBrowserOverview(enabled = true) {
+export function useBrowserOverview(enabled = true, watch = false) {
   return useQuery({
     queryKey: ['browser-sites'],
     enabled,
     gcTime: 0,
+    refetchInterval: watch ? 5000 : false,
     queryFn: async () => {
       const response = await fetch('/api/private/browser/sites')
       if (response.status === 401) {
@@ -51,8 +53,10 @@ export function BrowserHandoffBanner() {
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
+  const opened = useContext(OpenBrowserSession)
+  const panel = overview.data?.sessions.find((s) => s.sessionId === opened && s.controlState !== 'AGENT_CONTROL')
   const pendingSites = (overview.data?.sites ?? []).filter(
-    (site) => site.pendingReminder || overview.data?.handoffSiteKey === site.siteKey,
+    (site) => site.siteKey !== panel?.siteKey && (site.pendingReminder || overview.data?.handoffSiteKey === site.siteKey),
   )
   if (!pendingSites.length) return null
 
@@ -71,11 +75,12 @@ export function BrowserHandoffBanner() {
         return
       }
       if (res?.ok) {
-        const parsed = BrowserHandoffResult.parse(await res.json())
-        setNotice(parsed.message)
+        const result = BrowserHandoffResult.parse(await res.json())
+        if (result.mode === 'web_panel' && result.sessionId) openBrowserPanel(result.sessionId)
+        setNotice(result.message)
         await client.invalidateQueries({ queryKey: ['browser-sites'] })
       } else {
-        setNotice('未能打开受控浏览器窗口，请稍后重试')
+        setNotice('未能打开受控浏览器分栏，请稍后重试')
       }
     } finally {
       setBusyKey(null)
@@ -101,7 +106,9 @@ export function BrowserHandoffBanner() {
         setNotice(
           updated.status === 'logged_in'
             ? `${updated.label} 登录态已确认就绪，现在可以继续采集任务。`
-            : `${updated.label} 仍需完成登录或验证。`,
+            : updated.pendingReminder
+              ? `${updated.label} 仍需完成登录或验证。`
+              : `${updated.label} 已通过验证，可以继续。`,
         )
         await client.invalidateQueries({ queryKey: ['browser-sites'] })
       }
@@ -119,7 +126,7 @@ export function BrowserHandoffBanner() {
       {pendingSites.map((site) => (
         <div key={site.siteKey} className="browser-handoff-item">
           <div className="browser-handoff-text">
-            <strong>待回电脑重新登录 {site.label}</strong>
+            <strong>{site.status === 'verification_required' ? '待完成人工验证' : '待回电脑重新登录'} {site.label}</strong>
             <span>
               {site.pendingReason ??
                 `${site.label}（${site.domain}）需要重新扫码登录或人工完成验证。`}
@@ -132,7 +139,7 @@ export function BrowserHandoffBanner() {
               disabled={busyKey === site.siteKey}
               onClick={() => void triggerHandoff(site)}
             >
-              打开受控浏览器扫码/登录
+              打开登录或验证页面
             </button>
             <button
               type="button"
@@ -140,7 +147,7 @@ export function BrowserHandoffBanner() {
               disabled={busyKey === site.siteKey}
               onClick={() => void confirmVerified(site)}
             >
-              我已完成登录
+              {site.status === 'verification_required' ? '我已完成验证' : '我已完成登录'}
             </button>
             <button
               type="button"
@@ -226,10 +233,11 @@ export function BrowserProfiles() {
       }
       if (res?.ok) {
         const result = BrowserHandoffResult.parse(await res.json())
+        if (result.mode === 'web_panel' && result.sessionId) openBrowserPanel(result.sessionId)
         setFeedback({ kind: 'ok', text: result.message })
         await overview.refetch()
       } else {
-        setFeedback({ kind: 'error', text: '无法打开受控浏览器窗口，请稍后重试' })
+        setFeedback({ kind: 'error', text: '无法打开受控浏览器分栏，请稍后重试' })
       }
     } finally {
       setBusySite(null)
@@ -253,11 +261,13 @@ export function BrowserProfiles() {
       if (res?.ok) {
         const updated = BrowserSite.parse(await res.json())
         setFeedback({
-          kind: updated.status === 'logged_in' ? 'ok' : 'error',
+          kind: updated.pendingReminder ? 'error' : 'ok',
           text:
             updated.status === 'logged_in'
               ? `已保存 ${updated.label} 登录态，后续对话与后台委托可直接复用`
-              : `${updated.label} 仍需完成登录或验证`,
+              : updated.pendingReminder
+                ? `${updated.label} 仍需完成登录或验证`
+                : `${updated.label} 已通过验证，当前未登录`,
         })
         await overview.refetch()
       } else {
@@ -404,7 +414,7 @@ export function BrowserProfiles() {
                   disabled={busy}
                   onClick={() => void handleOpenHandoff(site)}
                 >
-                  打开窗口扫码登录
+                  打开浏览器登录
                 </button>
                 {showVerifyBtn && (
                   <button
@@ -413,7 +423,7 @@ export function BrowserProfiles() {
                     disabled={busy}
                     onClick={() => void handleVerifySite(site)}
                   >
-                    我已完成登录
+                    {site.status === 'verification_required' ? '我已完成验证' : '我已完成登录'}
                   </button>
                 )}
                 <button

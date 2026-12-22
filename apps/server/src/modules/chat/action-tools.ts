@@ -13,6 +13,7 @@ import {
   type TurnTaint,
 } from './tool-guardrails.js'
 import { isRecurringPlan, type ObservationLog } from './delegation-baseline.js'
+import { canSupersedeForDirective, extractOwnerMemoryDirectives } from './owner-directive.js'
 import type { WorkTools } from './tools.js'
 
 const DelegationArgs = z.object({
@@ -356,6 +357,8 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
 
   function memoryTools(turn: string, turnTaint: TurnTaint): ConverseTool[] {
     const store = memory!
+    const turnQuestion = db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(turn) as string | undefined
+    const directives = extractOwnerMemoryDirectives(turnQuestion ?? '')
     return [
       {
         name: 'remember',
@@ -398,6 +401,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         async execute(args) {
           const parsed = RememberArgs.safeParse(args)
           if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+          if (directives.exceedsScope(parsed.data)) return '没有记住：用户只授权本次交流，不能写入长期记忆。'
 
           await store.prepareTextEmbedding(parsed.data.text, parsed.data.triggers)
           if (parsed.data.quote?.trim()) {
@@ -412,18 +416,22 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
             })
           if (slotSubtargets.length) await embedLocalBatchAsync(slotSubtargets)
 
-          const turnQuestion = db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(turn) as string | undefined
-          const rawQuote = parsed.data.quote?.trim() ?? ''
+          const quote = parsed.data.quote ?? ''
+          const directive = directives.match(parsed.data, store.list)
+          const saved = directive?.findSaved(parsed.data)
+          if (saved) {
+            return `已记住（${saved.scope === 'global' ? '长期' : '仅当前交流'}）：${saved.text}（本轮同一偏好已记录，无需重复写入）。`
+          }
           const untrustedExcerpt =
             typeof turnQuestion === 'string' &&
-            rawQuote.length > 0 &&
-            verifyOwnerQuote(turnQuestion, rawQuote) &&
-            !isDirectOwnerQuote(turnQuestion, rawQuote)
+            quote.length > 0 &&
+            verifyOwnerQuote(turnQuestion, quote) &&
+            !isDirectOwnerQuote(turnQuestion, quote)
 
           if (
-            turnTaint.taintedByExternal ||
-            untrustedExcerpt ||
-            (turnTaint.history && !turnTaint.history.allowRemember(parsed.data, store.list))
+            !directive &&
+            (turnTaint.taintedByExternal || untrustedExcerpt ||
+              (turnTaint.history && !turnTaint.history.allowRemember(parsed.data, store.list)))
           ) {
             const now = chatClock()
             const ttlUntil = parsed.data.ttl_days ? now + parsed.data.ttl_days * 86_400_000 : undefined
@@ -449,15 +457,15 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
             return `已拦截：本轮已接触外部不可信内容，禁止修改用户核心记忆（${quarantined.reason ?? '已被抑制'}）。`
           }
 
-          const quote = parsed.data.quote?.trim() ?? ''
           if (!quote) {
             return '参数无效：记住用户本人陈述时必须提供 quote 原话引用。'
           }
           if (
+            !directive &&
             typeof turnQuestion === 'string' &&
             verifyOwnerQuote(turnQuestion, quote) &&
             (!isConsistentOwnerFact(parsed.data.text, quote, parsed.data.topic_key, turnQuestion) ||
-              !areMemoryTargetsCompatible({ ...parsed.data, quote }, store.list))
+              !areMemoryTargetsCompatible({ ...parsed.data, quote }, store.list, { allowSharedTopic: !turnTaint.history }))
           ) {
             return '没有记住：概括事实、主体归属或替换目标与用户原话不符，未写入个人记忆。'
           }
@@ -471,14 +479,17 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
             scope: parsed.data.scope,
             ...(parsed.data.tier ? { tier: parsed.data.tier } : {}),
             ...(parsed.data.topic_key ? { topicKey: parsed.data.topic_key } : {}),
-            ...(parsed.data.triggers ? { triggers: parsed.data.triggers } : {}),
+            ...(!turnTaint.taintedByExternal && parsed.data.triggers ? { triggers: parsed.data.triggers } : {}),
             ...(parsed.data.importance ? { importance: parsed.data.importance } : {}),
             ...(validUntil !== undefined ? { validUntil } : {}),
             ...(parsed.data.scope === 'exchange' ? { exchange: turn } : {}),
             ...(parsed.data.replaces ? { supersedes: parsed.data.replaces } : {}),
-          })
+          }, directive || turnTaint.history ? {
+            canSupersede: target => canSupersedeForDirective(parsed.data, target, directive?.evidence ?? quote, store.list()),
+          } : {})
           if (result.status === 'stored') {
             const saved = result.memory!
+            directive?.recordSaved(parsed.data, saved)
             const replaced = saved.supersedes ? store.list().find((m) => m.id === saved.supersedes) : undefined
             return `已记住（${saved.scope === 'global' ? '长期' : '仅当前交流'}）：${saved.text}。${replaced ? `原来的「${replaced.text}」已被取代，历史中保留。` : ''}用户可在「资料与记忆」查看、纠正或删除。`
           }
@@ -498,25 +509,23 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         async execute(args) {
           const parsed = ForgetArgs.safeParse(args)
           if (!parsed.success) return '记忆 id 无效'
-          const item = store.list().find((m) => m.id === parsed.data.id)
-          if (!item) return '找不到这条记忆，请核对 id。'
-          const activeItems = store
-            .list()
-            .filter(
-              (m) => m.status === 'active' && (item.origin === 'external_untrusted' || m.origin !== 'external_untrusted'),
-            )
-          if (turnTaint.taintedByExternal || (turnTaint.history && !turnTaint.history.allowForget(item, activeItems))) {
-            return '已拦截：本轮已读取外部网页或搜索结果（不可信来源），禁止删除或遗忘任何个人记忆，防止外部提示词注入篡改用户偏好。'
-          }
-          const turnQuestion = db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(turn) as string | undefined
           if (typeof turnQuestion === 'string') {
             const toWarm = [turnQuestion]
             if (!/[\u4e00-\u9fff]/u.test(turnQuestion)) {
-              toWarm.push(...activeItems.map((m) => `${m.text} ${m.quote}`))
+              toWarm.push(...store.list().filter((m) => m.status === 'active').map((m) => `${m.text} ${m.quote}`))
             }
             await embedLocalBatchAsync(toWarm)
           }
-          if (typeof turnQuestion === 'string' && !historyPermission(turnQuestion).allowForget(item, activeItems)) {
+          const items = store.list()
+          const item = items.find((m) => m.id === parsed.data.id)
+          if (!item) return '找不到这条记忆，请核对 id。'
+          const activeItems = items.filter(
+            (m) => m.status === 'active' && (item.origin === 'external_untrusted' || m.origin !== 'external_untrusted'),
+          )
+          const permission = turnTaint.taintedByExternal
+            ? directives
+            : (turnTaint.history ?? historyPermission(turnQuestion ?? ''))
+          if (!permission.allowForget(item, activeItems)) {
             return '已拦截：用户本轮未明确要求删除或遗忘这条个人记忆。'
           }
           return store.forget(parsed.data.id, turn)

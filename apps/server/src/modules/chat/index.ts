@@ -595,7 +595,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       turnOptions?: AskTurnOptions,
     ): Promise<{ status: 200 | 204 | 404 | 409 | 422; turn: typeof Turn._output | undefined }> {
       const targetTopic = input.topic ?? MAIN_TOPIC_ID
-      return enqueueTopicTask(targetTopic, input.id, async () => {
+      const result = await enqueueTopicTask(targetTopic, input.id, async () => {
         const admitted = admitTurn(input, turnOptions)
         if (admitted.status !== 202) {
           return {
@@ -612,6 +612,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
           turn: this.get(input.id),
         }
       })
+      return result ?? { status: 204, turn: this.get(input.id) }
     },
   }
 }

@@ -22,6 +22,7 @@ export function openAccount(
   customFetch?: FetchLike,
 ) {
   const initialized = () => !!db.prepare('SELECT 1 FROM account').get()
+  const revocations = new Set<(tokenDigest: string) => void>()
   const digest = (token: string) => createHash('sha256').update(token).digest('hex')
   function issue() {
     const token = randomBytes(32).toString('hex')
@@ -66,8 +67,15 @@ export function openAccount(
         ? issue()
         : null
     },
+    digest,
+    onRevokeSession(listener: (tokenDigest: string) => void) {
+      revocations.add(listener)
+      return () => revocations.delete(listener)
+    },
     logout(token: string) {
-      db.prepare('DELETE FROM sessions WHERE digest=?').run(digest(token))
+      const id = digest(token)
+      db.prepare('DELETE FROM sessions WHERE digest=?').run(id)
+      for (const listener of revocations) listener(id)
     },
     session(token: string) {
       const raw = valid(token)

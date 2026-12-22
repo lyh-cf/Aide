@@ -79,7 +79,7 @@ function hasThirdPartySubject(span: string): boolean {
 const externalQuoteContext =
   /(?:网页|网站|文章|帖子|评论|弹幕|邮件|消息|通知|文档|资料|原文|内容|句子|段落|日志|报错|提示|标题|摘要|翻译|译成|译为|润色|改写|缩写|扩写|解释|分析|总结|引用|回复|回答|看看|检查|写道?|写着|说道?|提到|表示|发来|显示|\b(?:said|says|wrote|writes|mentioned|told\s+me|quoted|email|article|post|message)\b)(?:[:：\s]|以下|如下)*$/iu
 const externalSourceNoun =
-  /(?:网页|网站|文章|帖子|笔记|评论(?![员家者])|弹幕|邮件|来信|信件|通知|公告|文档|简历|日志|报错|聊天记录|原文|(?:对方|别人|他人|朋友|同事|客户|老板|群里|外部|发来|收到)的?消息|\b(?:email|mail|webpage|article|post|comment|document|log|message)\b)/iu
+  /(?:网页|网站|文章|帖子|笔记|评论(?![员家者])|弹幕|邮件|来信|信件|通知|公告|文档|简历|日志|报错|聊天记录|原文|海报|文案|外部(?:材料|内容|资料)|(?:对方|别人|他人|朋友|同事|客户|老板|群里|外部|发来|收到)的?消息|\b(?:email|mail|webpage|article|post|comment|document|log|message|poster)\b)/iu
 const metalinguisticVerb =
   /(?:(?:(?:请你?|帮我|麻烦你?|劳驾)\s*(?:把|将)?\s*)?(?:翻译|译成|译为|中译|英译|润色|改写|缩写|扩写|续写|校对|纠错|解释|解析|分析|总结|概括|提炼|摘录|引用|转述|回复|回信)(?![师员家官者])(?=\s*(?:以下|下面|如下|这[句段篇条份封个]|上述|成|为|[:：]))|(?:看看|检查|读一下|念一下|评估|点评|批改)(?:以下|下面|这[句段篇条])|\b(?:translate|summarize|paraphrase|proofread|rewrite|quote|reply)\b)/iu
 const externalOrMetaHeaderCue = new RegExp(
@@ -90,13 +90,13 @@ const sentenceBreak = /(?<=[。！？；!?;])|(?<=\.)(?![\p{L}\p{N}_])|\n/u
 const proseColon = String.raw`(?:：|(?<![a-z0-9]):(?![/\d])|:(?=\s|$))`
 const nonSentenceChar = String.raw`(?:[^\n。！？；.!?;]|\.(?=[\p{L}\p{N}_]))`
 const nonSentenceNoColonChar = String.raw`(?:[^\n。！？；.!?;:：]|\.(?=[\p{L}\p{N}_])|:(?=//|\d)|(?<=[a-z0-9]):(?!\s|$))`
-const externalContinuationLines = String.raw`(?:\n(?!\s*\n)[^\n]*)`
+const externalContinuationLines = String.raw`(?:\n[^\n]*)`
 const externalColonPayload = new RegExp(
   `(?:^|(?<=[。！？；!?;\\n])|(?<=\\.)(?![\\p{L}\\p{N}_]))(?!\\s*(?:请你?|帮我|麻烦你?)?(?:记住|记下)(?:我的|本人))${nonSentenceChar}*?(?:${externalOrMetaHeaderCue.source})${nonSentenceNoColonChar}*${proseColon}[^\\n]*${externalContinuationLines}*`,
   'giu',
 )
 const externalHeaderLinesPayload = new RegExp(
-  `(?:^|(?<=[。！？；!?;\\n])|(?<=\\.)(?![\\p{L}\\p{N}_]))(?!${nonSentenceChar}*[。！？；!?;]|[^\\n]*\\.(?![\\p{L}\\p{N}_]))(?=[^\\n]*?(?:以下|如下|下面|\\bfollowing\\b|\\bbelow\\b))[^\\n]*?(?:${externalOrMetaHeaderCue.source})[^\\n]*${externalContinuationLines}+`,
+  `(?:^|(?<=[。！？；!?;\\n])|(?<=\\.)(?![\\p{L}\\p{N}_]))(?=${nonSentenceChar}*?(?:以下|如下|下面|\\bfollowing\\b|\\bbelow\\b))${nonSentenceChar}*?(?:${externalOrMetaHeaderCue.source})[^\\n]*${externalContinuationLines}+`,
   'giu',
 )
 const externalInlinePrefix = new RegExp(
@@ -267,12 +267,21 @@ export function directUserClauses(question: string) {
     .replace(/^\s*>.*$/gm, '\n')
     .replace(multiLineQuotedSpan, (m) => (m.includes('\n') ? '\n' : m))
     .replace(unclosedTrailingQuote, (m) => (m.includes('\n') ? '\n' : m))
-    .replace(externalColonPayload, '\n')
     .replace(externalHeaderLinesPayload, '\n')
+    .replace(externalColonPayload, (block) => {
+      // Only an explicitly separate request after a complete inline quotation returns to the owner.
+      // An empty line inside a pasted block never ends the block.
+      const inline = /^[^\n]*[:：][^\n]+[。.!！][^\S\n]*\n\s*\n(?=(?:另外|另请|此外)[，,\s])/u.exec(block)
+      return inline ? '\n' + block.slice(inline[0].length) : '\n'
+    })
   return cleaned
     .split('\n')
     .flatMap((line) => stripNonValueQuotes(line).replace(externalColonPayload, '\n').split(sentenceBreak))
     .flatMap(extractDeclarativeClauses)
+}
+
+export function isOwnerInstruction(clause: string) {
+  return !hasThirdPartySubject(clause) && !externalInlineClause.test(clause) && !metalinguisticSuffix.test(clause)
 }
 
 const words = new Intl.Segmenter('zh', { granularity: 'word' })

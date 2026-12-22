@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { chromium, type BrowserContext, type Locator, type Page } from 'playwright-core'
+import { chromium, type BrowserContext, type Page } from 'playwright-core'
 import { BrowserOverview, type BrowserSite } from '@aide/contracts'
 import type { ProxyLookup } from '../sandbox/index.js'
 import { browserNetwork, BrowserGuardError } from './ssrf.js'
@@ -9,18 +9,18 @@ import { siteRegistry } from './auth-detect.js'
 import {
   forceReapBrowserPid,
   isPidAlive,
-  loginHandoff,
   resolvePersistentBrowserPid,
   resolveSystemChromePath,
-  settlePage,
-} from './handoff.js'
-import {
-  detectIrreversibleAction,
-  extractPageSnapshot,
-  wrapUntrustedWebContent,
-  type SnapshotRefEntry,
-} from './snapshot.js'
+} from './chromium.js'
+import { loginHandoff } from './handoff.js'
+import { browserControl } from './control.js'
+import { BrowserSession } from './session.js'
+import { viewport, type BrowserLivePeer } from './screencast.js'
+import { performAction, observationResult, type BrowserActionInput, type BrowserActionResult } from './actions.js'
+import { wrapUntrustedWebContent } from './snapshot.js'
 
+export type { BrowserActionName, BrowserActionInput, BrowserActionResult } from './actions.js'
+export type { BrowserLivePeer } from './screencast.js'
 export { BrowserGuardError }
 export { hasAuthenticatedSession } from './auth-detect.js'
 export {
@@ -39,73 +39,17 @@ export const DEFAULT_BROWSER_IDLE_MS = 5 * 60 * 1000
 export const DEFAULT_BROWSER_MAX_CONCURRENT = 2
 export const DEFAULT_BROWSER_OP_TIMEOUT_MS = 25_000
 const MAX_CACHED_TABS = 6
-
-export type BrowserActionName =
-  'open' | 'snapshot' | 'click' | 'type' | 'scroll' | 'screenshot' | 'press' | 'select' | 'wait' | 'extract'
-
-export type BrowserActionInput = {
-  action: BrowserActionName
-  url?: string
-  ref?: string
-  text?: string
-  pressEnter?: boolean
-  key?: string
-  value?: string
-  waitMs?: number
-  direction?: 'down' | 'up'
-  sessionKey?: string
-  unattended?: boolean
-}
-
-export type BrowserActionResult = {
-  text: string
-  observation?: { url: string; text: string; origin: 'external_untrusted' }
-  image?: {
-    data: string
-    mimeType: 'image/jpeg'
-  }
-  gated?: {
-    site: BrowserSite
-    kind: 'needs_login' | 'verification_required'
-    mode: 'desktop_handoff' | 'remote_fallback'
-  }
-  blockedIrreversible?: boolean
-  handoffActive?: boolean
-}
+const MAX_HARD_TABS = 12
 
 export type BrowserPoolOptions = {
   idleMs?: number
+  takeoverWaitTimeoutMs?: number
+  takeoverMaxActiveMs?: number
   maxConcurrent?: number
   operationTimeoutMs?: number
   closeTimeoutMs?: number
   allowLoopbackTest?: boolean
   lookup?: ProxyLookup
-}
-
-type TabState = {
-  page: Page
-  refs: Map<string, SnapshotRefEntry>
-  lastUsedAt: number
-}
-
-function normalizeRefId(rawRef?: string): string {
-  if (!rawRef) return ''
-  return rawRef
-    .trim()
-    .replace(/^\[?ref=/i, '')
-    .replace(/\]$/, '')
-    .trim()
-    .toLowerCase()
-}
-
-async function resolveRefLocator(page: Page, entry: SnapshotRefEntry): Promise<Locator> {
-  const attrLocator = page.locator(entry.selector).first()
-  const attrCount = await attrLocator.count().catch(() => 0)
-  if (attrCount > 0) return attrLocator
-  const fallback = page.getByRole(entry.role, { name: entry.label }).first()
-  const fallbackCount = await fallback.count().catch(() => 0)
-  if (fallbackCount > 0) return fallback
-  throw Error(`页面已更新，未找到元素 [ref=${entry.ref}]（${entry.label}），请重新调用 snapshot 查看最新元素编号`)
 }
 
 export function openBrowserPool(db: Database.Database, home: string, options: BrowserPoolOptions = {}) {
@@ -120,7 +64,9 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
   let headlessPid: number | null = null
   let openingContext: Promise<BrowserContext> | null = null
   let closingContext: Promise<void> | null = null
-  const tabs = new Map<string, TabState>()
+  const tabs = new Map<string, BrowserSession>()
+  const creating = new Map<string, Promise<BrowserSession>>()
+  let activeSessionId: string | null = null
   const documentStatus = new WeakMap<Page, number>()
 
   let activeTasks = 0
@@ -136,16 +82,27 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
   const network = browserNetwork(allowLoopbackTest, options.lookup)
   const { assertAllowedBrowserUrl, assertAllowedWebSocketUrl, installNetworkGuards } = network
   const sites = siteRegistry(db, allowLoopbackTest)
-  const { listSites, recordSiteGate, addSite, removeSite } = sites
-  const login = loginHandoff(db, profileDir, closeTimeoutMs, sites, network, {
-    allowLoopbackTest,
-    runInPool,
-    ensureHeadlessContext,
-    closeHeadlessContext,
-    tabs,
-    shuttingDown: () => shuttingDown,
+  const { listSites, addSite, removeSite } = sites
+  const control = browserControl(sites, documentStatus, assertAllowedBrowserUrl, options, scheduleIdleSleepIfNeeded)
+  const login = loginHandoff(db, profileDir, sites, network, control, {
+    runInPool, ensureHeadlessContext, getOrCreateTab, tabs, activate,
   })
-  const loginMessage = '用户正在受控浏览器窗口登录，请等待完成或先用 web_search / fetch_page 查询公开资料。'
+
+  function activate(tab: BrowserSession) {
+    activeSessionId = tab.sessionId
+    tab.lastUsedAt = Date.now()
+  }
+
+  function disposeTabs() {
+    for (const tab of tabs.values()) tab.dispose()
+    tabs.clear()
+    activeSessionId = null
+  }
+
+  function idle() {
+    return !shuttingDown && !activeTasks && !waitQueue.length && headlessContext &&
+      ![...tabs.values()].some((tab) => tab.activePin)
+  }
 
   function clearIdleTimer() {
     if (idleTimer) {
@@ -156,10 +113,10 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
 
   function scheduleIdleSleepIfNeeded() {
     clearIdleTimer()
-    if (shuttingDown || activeTasks > 0 || waitQueue.length > 0 || !headlessContext) return
+    if (!idle()) return
     idleTimer = setTimeout(() => {
       idleTimer = null
-      if (activeTasks === 0 && waitQueue.length === 0) {
+      if (idle()) {
         void closeHeadlessContext()
       }
     }, idleMs)
@@ -232,7 +189,6 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     if (closingContext) {
       await closingContext.catch(() => {})
     }
-    if (login.busy()) throw new BrowserGuardError(loginMessage)
     if (shuttingDown) throw Error('浏览器池已关闭')
     if (headlessContext) return headlessContext
     if (openingContext) return openingContext
@@ -246,11 +202,11 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
         chromiumSandbox: true,
         acceptDownloads: false,
         serviceWorkers: 'block',
-        viewport: { width: 1280, height: 800 },
+        viewport,
         locale: 'zh-CN',
         timezoneId: 'Asia/Shanghai',
-        args: ['--no-first-run', '--no-default-browser-check', '--disable-dev-shm-usage'],
-        timeout: 15_000,
+        args: ['--headless=new', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check', '--disable-dev-shm-usage'],
+        timeout: Math.max(operationTimeoutMs, 25_000),
       })
       headlessPid = resolvePersistentBrowserPid(profileDir)
       await installNetworkGuards(ctx)
@@ -258,7 +214,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
         if (headlessContext === ctx) {
           headlessContext = null
           headlessPid = null
-          tabs.clear()
+          disposeTabs()
         }
       })
       headlessContext = ctx
@@ -281,7 +237,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     const trackedPid = headlessPid ?? resolvePersistentBrowserPid(profileDir)
     headlessContext = null
     headlessPid = null
-    tabs.clear()
+    disposeTabs()
     closingContext = (async () => {
       let closeTimer: ReturnType<typeof setTimeout> | undefined
       const outcome = await Promise.race([
@@ -305,265 +261,192 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     return closingContext
   }
 
-  async function newPage(ctx: BrowserContext) {
-    const page = await ctx.newPage()
-    page.setDefaultTimeout(Math.min(operationTimeoutMs, 15_000))
-    // Navigations also happen after clicks and form submissions. Subframes, redirects and
-    // no-content responses do not replace the document being observed.
-    page.on('response', (response) => {
-      if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) return
-      const status = response.status()
-      if (status >= 400 || (status >= 200 && status < 300 && status !== 204 && status !== 205)) {
-        documentStatus.set(page, status)
-      }
-    })
-    return page
+  function tabClosed(tab: BrowserSession) {
+    for (const [key, candidate] of tabs) {
+      if (candidate === tab) tabs.delete(key)
+    }
+    tab.dispose()
+    scheduleIdleSleepIfNeeded()
   }
 
-  async function getOrCreateTab(ctx: BrowserContext, sessionKey: string): Promise<TabState> {
-    const existing = tabs.get(sessionKey)
-    if (existing && !existing.page.isClosed()) {
-      existing.lastUsedAt = Date.now()
-      return existing
-    }
-    tabs.delete(sessionKey)
-    if (tabs.size >= MAX_CACHED_TABS) {
-      let oldestKey: string | null = null
-      let oldestAt = Infinity
-      for (const [k, v] of tabs.entries()) {
-        if (v.lastUsedAt < oldestAt) {
-          oldestAt = v.lastUsedAt
-          oldestKey = k
-        }
+  async function getOrCreateTab(ctx: BrowserContext, key: string) {
+    const existing = tabs.get(key)
+    if (existing && !existing.page.isClosed()) return existing
+    if (existing) tabClosed(existing)
+    const pending = creating.get(key)
+    if (pending) return pending
+    const opening = (async () => {
+      const count = tabs.size + creating.size
+      if (count >= MAX_CACHED_TABS) {
+        const evict = [...tabs].filter(([, tab]) => !tab.activePin)
+          .sort(([, a], [, b]) => Number(a.needsHuman) - Number(b.needsHuman) || a.lastUsedAt - b.lastUsedAt)
+          .slice(0, count - MAX_CACHED_TABS + 1)
+        if (count - evict.length >= MAX_HARD_TABS) throw Error('受控浏览器繁忙，请关闭不再使用的分栏后重试。')
+        await Promise.all(evict.map(([key, tab]) => {
+          tabs.delete(key)
+          tab.dispose()
+          return tab.page.close().catch(() => {})
+        }))
       }
-      if (oldestKey) {
-        const evicted = tabs.get(oldestKey)
-        tabs.delete(oldestKey)
-        await evicted?.page.close().catch(() => {})
-      }
+      const tab = new BrowserSession(await ctx.newPage(), {
+        timeout: Math.min(operationTimeoutMs, 15_000), documentStatus,
+        validate: assertAllowedBrowserUrl, findSite: sites.findSite, closed: tabClosed,
+      })
+      tabs.set(key, tab)
+      return tab
+    })()
+    creating.set(key, opening)
+    try {
+      return await opening
+    } finally {
+      creating.delete(key)
     }
-    const created: TabState = {
-      page: await newPage(ctx),
-      refs: new Map(),
-      lastUsedAt: Date.now(),
-    }
-    tabs.set(sessionKey, created)
-    return created
   }
 
-  function formatGateResult(
-    site: BrowserSite,
-    gate: { kind: 'needs_login' | 'verification_required'; reason: string },
-    rawUrl: string,
-    unattended: boolean,
-  ): BrowserActionResult {
-    if (unattended) {
-      const fallbackMessage = [
-        `[站点需人工恢复登录态 · 已触发远程无人值守优雅降级]`,
-        `目标站点：${site.label}（${site.domain}）`,
-        `拦截原因：${gate.reason}（${gate.kind === 'verification_required' ? '检测到验证码/人机校验，已按合规红线立即停止自动操作' : '检测到未登录或 Cookie 已过期'}）`,
-        `已自动登记待办：「待回电脑重新登录 ${site.label}」，用户回到电脑在 Web 端「主对话」或「资料与记忆 → 受控浏览器登录态」扫一次码即可恢复。`,
-        `【立即降级指令】请不要再对 ${site.domain} 调用 browser 重试，立即改用 web_search（免配置公开联网搜索）或 fetch_page 检索公开网页资料，当场为用户先交付一份保底可用的结果，并在回答中温和告知「${site.label} 登录态已过期，已先通过公开渠道整理保底方案，回电脑扫一次码即可恢复专属采集」。`,
-      ].join('\n')
-      return {
-        text: wrapUntrustedWebContent(rawUrl, fallbackMessage),
-        gated: { site, kind: gate.kind, mode: 'remote_fallback' },
-      }
-    }
-
-    const desktopMessage = [
-      `[需人工接管完成${gate.kind === 'verification_required' ? '安全验证' : '扫码或账号登录'}]`,
-      `目标站点：${site.label}（${site.domain}）`,
-      `拦截原因：${gate.reason}`,
-      `安全合规保护：Aide 绝不自动点击、破解或绕过任何验证码与登录框，已立即停止在该页面的自动交互。`,
-      `界面已为用户展示「打开受控浏览器扫码/登录」与「我已完成登录」接管卡片。请温和提示用户点击「打开受控浏览器扫码/登录」在专属窗口完成后点「我已完成登录」继续；或者你也可以先结合 web_search 公开搜索提供初步参考。`,
-    ].join('\n')
+  function gateResult(site: BrowserSite, fallback: boolean): BrowserActionResult {
+    const kind = site.status === 'verification_required' ? 'verification_required' : 'needs_login'
+    const title = kind === 'verification_required' ? '人工验证' : '登录'
+    const text = fallback
+      ? '已保留待处理页面。本轮禁止重试此站点，请立即使用 web_search 或 fetch_page 查询公开资料，先交付保底结果。'
+      : '请在右侧受控浏览器分栏点「接管」，完成后点「交还并继续」。'
     return {
-      text: wrapUntrustedWebContent(rawUrl, desktopMessage),
-      gated: { site, kind: gate.kind, mode: 'desktop_handoff' },
+      text: text + '\n' + wrapUntrustedWebContent(site.url, `${site.label} 需要${title}。`),
+      gated: { site, kind, mode: fallback ? 'remote_fallback' : 'desktop_handoff' },
+      handoffActive: !fallback,
     }
   }
 
-  async function executeAction(input: BrowserActionInput, signal?: AbortSignal): Promise<BrowserActionResult> {
-    const sessionKey = input.sessionKey ?? 'default'
-    const unattended = Boolean(input.unattended)
+  async function thumbnail(tab: BrowserSession) {
+    if (tab.state !== 'AGENT_CONTROL' || tab.info.gateKind !== 'none') return
+    try {
+      const jpeg = await tab.page.screenshot({
+        type: 'jpeg', quality: 25, scale: 'css', timeout: 1200,
+        mask: [tab.page.locator('input,textarea,[contenteditable],iframe,canvas,video')],
+      })
+      if (jpeg.length > 72_000 || tab.info.url !== tab.page.url()) return
+      const { gate } = await tab.snapshot()
+      if (gate.kind === 'none') return 'data:image/jpeg;base64,' + jpeg.toString('base64')
+    } catch {}
+  }
 
-    if (input.action === 'open') {
-      if (!input.url?.trim()) throw Error('browser open 动作必须提供 url')
-      await assertAllowedBrowserUrl(input.url.trim())
-    }
-
-    return runInPool(async () => {
-      if (login.busy()) return { handoffActive: true, text: loginMessage }
+  type Pause = { waiting: Promise<boolean>; tab: BrowserSession; page: Page; site: BrowserSite }
+  async function executeAction(
+    input: BrowserActionInput, signal?: AbortSignal, waitForHuman = true,
+  ): Promise<BrowserActionResult> {
+    const key = input.sessionKey ?? 'default'
+    if (input.action === 'open' && !input.url?.trim()) throw Error('browser open 动作必须提供 url')
+    const target = input.url ? await assertAllowedBrowserUrl(input.url.trim()) : undefined
+    const outcome = await runInPool<BrowserActionResult | Pause>(async (operation) => {
       const ctx = await ensureHeadlessContext()
-      const tab = await getOrCreateTab(ctx, sessionKey)
-      let { page } = tab
-      let summary = '当前页面最新语义快照'
-      const gated = (snap: Awaited<ReturnType<typeof extractPageSnapshot>>) => {
-        if (snap.gate.kind === 'none') return
-        tab.refs.clear()
-        const site = recordSiteGate(snap.url, snap.gate, unattended)
-        return formatGateResult(site, snap.gate, snap.url, unattended)
+      const previous = tabs.get(key)
+      const sameRequest = (tab: BrowserSession) => target &&
+        (target.href === tab.requestedUrl || target.href === tab.info.url)
+      if (previous?.needsHuman && !previous.waiting && input.action === 'open' && !sameRequest(previous)) {
+        tabs.delete(key)
+        tabs.set(previous.sessionId, previous)
       }
-      if (input.action === 'open') {
-        const targetUrl = input.url!.trim()
-        tab.refs.clear()
-        const currentUrl = page.url()
-        if (currentUrl && currentUrl !== 'about:blank') {
-          const hostOf = (raw: string) => {
-            try {
-              return new URL(raw).hostname
-            } catch {
-              return ''
-            }
+      const tab = await getOrCreateTab(ctx, key)
+      return tab.exclusive(async () => {
+        operation.throwIfAborted()
+        activate(tab)
+        if (tab.state !== 'AGENT_CONTROL' || tab.claiming || tab.checking || tab.waiting) {
+          const site = sites.getSite(tab.initialSiteKey ?? tab.info.siteKey)
+          if (site && waitForHuman && !input.unattended && tab.state === 'NEEDS_HUMAN' &&
+              !tab.claiming && !tab.checking && !tab.waiting && tab.info.gateKind !== 'none' &&
+              ((input.action === 'open' && sameRequest(tab)) || input.action === 'request_human_takeover')) {
+            tab.controlEpoch++
+            input.onActivity?.(tab.activity('等待人工接管'))
+            return { waiting: control.wait(tab, signal), tab, page: tab.page, site }
           }
-          const prevHost = hostOf(currentUrl)
-          const nextHost = hostOf(targetUrl)
-          if (prevHost && nextHost && prevHost !== nextHost) {
-            const fresh = await newPage(ctx)
-            await page.close().catch(() => {})
-            tab.page = fresh
-            page = fresh
-          }
+          input.onActivity?.(tab.activity('等待人工操作'))
+          if (site && input.unattended) return gateResult(site, true)
+          return { handoffActive: true, text: '页面正在等待人工操作，请先使用 web_search 或 fetch_page 查询公开资料。' }
         }
-        const gotoTimeout = Math.min(operationTimeoutMs, 20_000)
-        try {
-          await page.goto(targetUrl, {
-            waitUntil: 'domcontentloaded',
-            timeout: gotoTimeout,
+        if (target && input.action === 'open') {
+          tab.requestedUrl = target.href
+          const site = sites.findSite(target.href)
+          input.onActivity?.({
+            sessionId: tab.sessionId, url: target.href, domain: target.host, siteLabel: site?.label ?? target.host,
+            title: '', controlEpoch: tab.controlEpoch, controlState: tab.state, actionLabel: '正在打开页面',
+            gateKind: 'none', gateReason: null,
           })
-        } catch (err) {
-          if (!(err instanceof Error) || !/ERR_ABORTED|frame was detached/i.test(err.message)) throw err
-          const fresh = await newPage(ctx)
-          await page.close().catch(() => {})
-          tab.page = fresh
-          page = fresh
-          await page.goto(targetUrl, {
-            waitUntil: 'domcontentloaded',
-            timeout: gotoTimeout,
-          })
+        } else input.onActivity?.(tab.activity('正在查看页面'))
+        const before = tab.page.url()
+        const action = await performAction(tab, input, assertAllowedBrowserUrl, operationTimeoutMs)
+        if ('text' in action) {
+          input.onActivity?.(tab.activity(action.blockedIrreversible ? '已拦截敏感操作' : '操作未完成'))
+          return action
         }
-        summary = '已打开页面并提取紧凑语义快照'
-        await settlePage(page)
-      } else {
-        if (page.url() === 'about:blank') return { text: '当前会话尚未打开任何网页，请先调用 browser open。' }
-        await assertAllowedBrowserUrl(page.url())
-        if (input.action === 'scroll') {
-          await page.mouse.wheel(0, input.direction === 'up' ? -640 : 640)
-          await page.waitForTimeout(120)
-          summary = '已滚动页面，动作后最新页面快照'
-        } else if (input.action === 'wait') {
-          const timeout = Math.min(10_000, Math.max(0, input.waitMs ?? (input.text ? 5000 : 300)))
-          if (input.text)
-            await page
-              .getByText(input.text)
-              .first()
-              .waitFor({ timeout: Math.max(1, timeout) })
-          else await page.waitForTimeout(timeout)
-        } else if (['click', 'type', 'press', 'select'].includes(input.action)) {
-          const previous = tab.refs
-          const before = await extractPageSnapshot(page, documentStatus.get(page))
-          const guard = gated(before)
-          if (guard) return guard
-          const key = input.key ?? input.text ?? ''
-          if (
-            input.action === 'press' &&
-            !/^(Enter|Escape|Tab|Arrow(Left|Right|Up|Down)|Page(Up|Down)|Home|End)$/.test(key)
-          )
-            throw Error('不支持该按键')
-          const focused =
-            input.action === 'press' && !input.ref
-              ? ((await page.evaluate('document.activeElement?.getAttribute("data-aide-ref")')) as string | null)
-              : null
-          const refId = normalizeRefId(input.ref ?? focused ?? undefined)
-          const old = previous.get(refId)
-          const entry = before.refs.find((item) => item.ref === refId)
-          if (input.action === 'press' && !input.ref && key !== 'Enter') {
-            await page.keyboard.press(key)
-          } else if (
-            !entry ||
-            !old ||
-            entry.label !== old.label ||
-            entry.role !== old.role ||
-            entry.href !== old.href
-          ) {
-            return { text: `未找到引用 [ref=${refId}] 或页面已更新，请先调用 snapshot 查看当前编号。` }
-          } else {
-            const irreversible = entry.irreversibleReason ?? detectIrreversibleAction(entry)
-            if (irreversible || entry.inputType === 'password')
-              return {
-                blockedIrreversible: true,
-                text: wrapUntrustedWebContent(
-                  page.url(),
-                  `已拦截不可逆外部写操作或密码输入（${irreversible ?? '密码'}）`,
-                ),
-              }
-            const locator = await resolveRefLocator(page, entry)
-            if (input.pressEnter || (input.action === 'press' && key === 'Enter')) {
-              const submit = await locator.evaluate((el) => {
-                const form = el.closest('form')
-                return form?.querySelector('button:not([type]), [type=submit]')?.textContent ?? ''
-              })
-              if (detectIrreversibleAction({ role: 'button', label: submit, tagName: 'button' }))
-                return { blockedIrreversible: true, text: '已拦截不可逆外部写操作。' }
-            }
-            const timeout = 6000
-            if (input.action === 'click') {
-              await locator.evaluate((el) => {
-                if (el.tagName === 'A' && el.getAttribute('target') === '_blank') el.removeAttribute('target')
-              })
-              await locator.click({ timeout })
-            } else if (input.action === 'type') {
-              if (typeof input.text !== 'string') throw Error('type 必须提供 text 字符串')
-              await locator.fill(input.text, { timeout })
-              if (input.pressEnter) await locator.press('Enter', { timeout })
-            } else if (input.action === 'select') {
-              const value = input.value ?? input.text
-              if (value === undefined || entry.tagName !== 'select') throw Error('select 需要下拉框引用和 value')
-              await locator.selectOption(value, { timeout })
-            } else {
-              await locator.press(key, { timeout })
-            }
-          }
-          await settlePage(page)
-          summary = '动作后最新页面快照'
+        const { snap, summary } = action
+        // A later link click is a separate navigation, not a redirect from the last open.
+        if (input.action !== 'open' && snap.url !== before) tab.requestedUrl = undefined
+        if (snap.gate.kind !== 'none') {
+          const site = await control.gated(tab, snap, Boolean(input.unattended))
+          input.onActivity?.(tab.activity(input.unattended ? '已改用公开搜索' : '等待人工接管'))
+          if (input.unattended || !waitForHuman) return gateResult(site, Boolean(input.unattended))
+          return { waiting: control.wait(tab, signal), tab, page: tab.page, site }
         }
-      }
-      await assertAllowedBrowserUrl(page.url())
-      const httpStatus = documentStatus.get(page)
-      const snap = await extractPageSnapshot(page, httpStatus)
-      const guard = gated(snap)
-      if (guard) return guard
-      await sites.observe(ctx, snap)
-      tab.refs = new Map(snap.refs.map((item) => [item.ref, item]))
-      const observation = {
-        origin: 'external_untrusted' as const,
-        url: snap.url,
-        text: input.action === 'extract' ? [...snap.headings, ...snap.textBlocks].join('\n') : snap.formatted,
-      }
-      const failed = (httpStatus ?? 0) >= 400
-      const text = wrapUntrustedWebContent(snap.url, observation.text, failed ? `主文档 HTTP ${httpStatus}，无法作为有效观察` : summary)
-      const result = failed ? { text } : { text, observation }
-      if (input.action !== 'screenshot') return result
-      const jpeg = await page.screenshot({ type: 'jpeg', quality: 75, fullPage: false, scale: 'css' })
-      return { ...result, image: { data: jpeg.toString('base64'), mimeType: 'image/jpeg' as const } }
+        tab.update(snap, sites.findSite(snap.url))
+        tab.broadcast()
+        await sites.observe(ctx, snap)
+        const result = await observationResult(tab, input, snap, summary, documentStatus.get(tab.page))
+        if (input.onActivity) {
+          const preview = result.observation && input.action === 'open' && !snap.hasLoggedInIndicator
+            ? await thumbnail(tab) : undefined
+          input.onActivity(tab.activity(result.observation ? '已读取页面' : '页面无法读取', preview))
+        }
+        return result
+      })
     }, signal)
+    if (!('waiting' in outcome)) return outcome
+
+    const { waiting, page, tab, site } = outcome
+    input.onWaiting?.(true)
+    let cleared: boolean
+    try {
+      cleared = await waiting
+    } finally {
+      input.onWaiting?.(false)
+    }
+    signal?.throwIfAborted()
+    if (!cleared) {
+      input.onActivity?.(tab.activity('已改用公开搜索'))
+      return gateResult(site, true)
+    }
+    return runInPool(() => tab.exclusive(async () => {
+      if (tab.page !== page || tab.state !== 'AGENT_CONTROL' || tab.claiming) return gateResult(site, true)
+      await assertAllowedBrowserUrl(page.url())
+      const snap = await tab.snapshot(page)
+      if (snap.gate.kind !== 'none') {
+        const blocked = await control.gated(tab, snap, false)
+        input.onActivity?.(tab.activity('仍需验证，已改用公开搜索'))
+        return gateResult(blocked, true)
+      }
+      tab.update(snap, sites.findSite(snap.url))
+      tab.broadcast()
+      input.onActivity?.(tab.activity('已交还并继续'))
+      return observationResult(tab, input, snap, '人工操作后已从同一页面继续读取', documentStatus.get(page))
+    }), signal)
   }
 
   async function refreshSites() {
-    if (!login.busy() && (existsSync(profileDir) || headlessContext))
+    if (existsSync(profileDir) || headlessContext)
       await runInPool(async () => sites.refresh(await ensureHeadlessContext()))
     return overview()
   }
 
   function overview(): BrowserOverview {
+    const sessions = [...tabs.values()].filter((tab) => !tab.page.isClosed()).map((tab) => tab.summary())
+    const handoff = sessions.find((session) => session.controlState !== 'AGENT_CONTROL')
     return BrowserOverview.parse({
+      sessions,
+      activeSessionId: sessions.some((session) => session.sessionId === activeSessionId) ? activeSessionId : null,
       sites: listSites(),
       activeTasks,
       queuedTasks: waitQueue.length,
       browserAwake: headlessContext !== null,
-      handoffActive: login.busy(),
-      handoffSiteKey: login.siteKey(),
+      handoffActive: Boolean(handoff),
+      handoffSiteKey: handoff?.siteKey ?? null,
     })
   }
 
@@ -571,7 +454,6 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     shuttingDown = true
     clearIdleTimer()
     for (const item of waitQueue.splice(0)) item.reject(Error('浏览器池已关闭'))
-    await login.close()
     await closeHeadlessContext()
   }
 
@@ -583,6 +465,9 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     addCustomSite: addSite,
     removeSite,
     refreshSites,
+    connectLive(peer: BrowserLivePeer) {
+      return control.connect(peer, (id) => [...tabs.values()].find((tab) => tab.sessionId === id))
+    },
     handoff: login.handoff,
     verifySite: login.verifySite,
     clearSiteCookies: login.clearSiteCookies,
@@ -591,14 +476,16 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     },
     executeAction,
     async executeTool(input: BrowserActionInput, signal?: AbortSignal) {
-      const result = await executeAction(input, signal)
+      const result = await executeAction(input, signal, Boolean(input.onWaiting))
       return { ...result, snapshot: result.text }
     },
     assertAllowedBrowserUrl,
     assertAllowedWebSocketUrl,
     getBrowserPid: () => headlessPid ?? resolvePersistentBrowserPid(profileDir),
     isAwake: () => headlessContext !== null,
-    closeIdleNow: closeHeadlessContext,
+    async closeIdleNow() {
+      if (idle()) await closeHeadlessContext()
+    },
     close: shutdown,
     shutdown,
   }
