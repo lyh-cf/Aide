@@ -36,10 +36,13 @@
   font-weight: 400;
   margin-top: 4px;
 }
-.library-download {
-  font-size: 13px;
-  color: var(--text);
-  padding: 6px 10px;
+a.library-download {
+  text-decoration: none;
+  font-weight: 500;
+  border: 1px solid var(--border);
+}
+.library-item .controls :is(.quiet.btn-sm, .library-download) {
+  border-radius: 999px;
 }
 .library-thumb {
   flex: none;

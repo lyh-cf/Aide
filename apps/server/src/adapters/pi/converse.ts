@@ -145,6 +145,7 @@ export type ConverseTask = {
   onVisionDowngraded?: () => void
   downgradeImagePart?: (imagePart: ImageContent) => Promise<string>
   tools: ConverseTool[]
+  reportTools?: readonly string[]
   config: { model: string; key: string; base: string }
   signal: AbortSignal
   limits?: { maxTurns: number; softMs: number }
@@ -252,7 +253,16 @@ export async function completeTextViaPi(input: {
   }
 }
 
+export type ConverseResult = {
+  text: string
+  stopReason: 'stop' | 'length' | 'toolUse' | 'aborted'
+}
+
 export async function converse(task: ConverseTask) {
+  return (await converseResult(task)).text
+}
+
+export async function converseResult(task: ConverseTask): Promise<ConverseResult> {
   const currentImage = task.disableVision
     ? undefined
     : (task.image ?? (task.jpeg ? { data: task.jpeg, mimeType: 'image/jpeg' as const } : undefined))
@@ -337,7 +347,8 @@ export async function converse(task: ConverseTask) {
   const started = Date.now()
   let toolTurns = 0
   let wrapUp: 'pending' | 'sent' | null = null
-  let answer = ''
+  let terminal: ConverseResult = { text: '', stopReason: 'aborted' }
+  let adjacentReport = ''
   let failure: string | null = null
   let wroteText = false
   let separate = false
@@ -406,13 +417,15 @@ export async function converse(task: ConverseTask) {
         }
         if (event.type === 'tool_execution_start')
           task.onTool({ id: event.toolCallId, tool: event.toolName, args: event.args, status: 'running' })
-        if (event.type === 'tool_execution_end')
+        if (event.type === 'tool_execution_end') {
+          if (event.isError) adjacentReport = ''
           task.onTool({
             id: event.toolCallId,
             tool: event.toolName,
             args: null,
             status: event.isError ? 'error' : 'done',
           })
+        }
         if (event.type === 'message_end' && event.message.role === 'assistant') {
           const message = event.message
           if (message.stopReason !== 'error') {
@@ -433,8 +446,16 @@ export async function converse(task: ConverseTask) {
           }
           if (message.stopReason === 'error' || message.stopReason === 'aborted')
             failure = message.errorMessage || message.stopReason
-          if (message.stopReason === 'stop' || message.stopReason === 'length')
-            answer = message.content.map((c) => (c.type === 'text' ? c.text : '')).join('')
+          const text = textOf(message.content).trim()
+          const calls = message.content.filter((c) => c.type === 'toolCall')
+          const reason = message.stopReason
+          terminal = {
+            text: reason === 'stop' ? text || adjacentReport : reason === 'length' ? text : '',
+            stopReason: reason === 'stop' || reason === 'length' || reason === 'toolUse' ? reason : 'aborted',
+          }
+          // A blank stop can complete a report submitted alongside a tool. Never cross a probe or an empty round.
+          adjacentReport = reason === 'toolUse' && calls.length && calls.every((c) => task.reportTools?.includes(c.name))
+            ? text : ''
           if (
             message.stopReason === 'toolUse' &&
             wrapUp === null &&
@@ -502,11 +523,11 @@ export async function converse(task: ConverseTask) {
   } finally {
     traced.close()
   }
-  if (failure && !answer.trim()) {
+  if (failure) {
     // An outer image retry would replay already committed tool effects.
     if ((textOnly || toolTurns > 0) && isVisionUnsupportedError(failure))
       throw Error('模型拒绝了当前请求，已保留执行过的工具结果。', { cause: failure })
     throw Error(failure)
   }
-  return answer.trim()
+  return terminal
 }

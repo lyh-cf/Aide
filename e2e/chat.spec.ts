@@ -105,9 +105,9 @@ test('临时交流禁止写入记忆，说明历史和附件保留且后续模�
 
     const toggle = page.getByLabel('临时交流（禁止写入记忆）', { exact: true })
     await toggle.check()
-    await expect(
-      page.getByText('无痕模式开启中：对话仍保存在历史记录中，不会读取也不会写入个人记忆。'),
-    ).toBeVisible()
+    await expect(toggle).toHaveAccessibleDescription('无痕交流仍保存在历史记录中，不会读取也不会写入个人记忆。')
+    await expect(page.locator('.chat-composer.composer-incognito')).toHaveCSS('border-top-style', 'dashed')
+    await expect(page.getByLabel('输入消息', { exact: true })).toHaveAttribute('placeholder', /无痕交流.*保留历史.*不读写个人记忆/)
     await app.ask('临时问题')
     await expect(page.getByText('普通答复')).toHaveCount(2)
     expect(JSON.stringify(app.rawCalls[1])).not.toContain('长期偏好：只看上海岗位')
@@ -517,10 +517,11 @@ test('左侧导航栏五入口切换、独立话题上下文隔离与长期记�
     await page.getByRole('button', { exact: true, name: '展开侧边栏' }).click()
     await expect(page.locator('.workspace-shell.sidebar-collapsed')).toHaveCount(0)
 
-    await page.getByRole('button', { exact: true, name: '全局搜索历史' }).click()
-    await expect(page.getByLabel('搜索记录', { exact: true })).toBeFocused()
-
     await page.getByRole('button', { name: '主对话', exact: true }).click()
+    await expect(page.getByRole('button', { exact: true, name: '全局搜索历史' })).toHaveCount(0)
+    const search = page.locator('.app-topbar').getByRole('searchbox', { name: '搜索记录', exact: true })
+    await search.click()
+    await expect(search).toBeFocused()
     await app.ask('主对话第一条：周末去西湖散步')
     await expect(page.getByText('回复#1')).toBeVisible()
 

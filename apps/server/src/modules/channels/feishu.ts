@@ -5,13 +5,15 @@ import type { ArtifactService } from '../artifacts/index.js'
 import {
   ChannelAuthError,
   ChannelUpstreamError,
-  chunkOutboundText,
+  ChannelFormatError,
   readArtifactPayloadBytes,
   streamResponseToTempFile,
   type ChannelInboxPayload,
   type InboundMediaDescriptor,
   type StreamedDownloadFile,
 } from './shared.js'
+
+import { feishuMessages, plainMarkdown } from './markdown.js'
 
 type FeishuTokenResponse = {
   code?: number
@@ -222,10 +224,20 @@ function feishuUploadFileType(filename: string): string {
   return 'stream'
 }
 
+function cardRejected(code?: number, message?: string) {
+  if (code === 230099) return true
+  if (typeof message !== 'string') return false
+  const detail = message.replace(/[_-]/g, ' ').toLowerCase()
+  return /\b(?:invalid|malformed|unsupported|failed to parse) (?:interactive card|card|content|markdown|message (?:content|format))\b/.test(detail) ||
+    /\b(?:card|message content|markdown|content)(?: (?:content|format|schema|json))? (?:is )?(?:invalid|malformed|unsupported|(?:parse|validation|format) (?:failed|error))\b/.test(detail) ||
+    /(?:卡片|消息内容|消息格式)(?:内容|格式|结构)?(?:无效|错误|不合法|有误|不支持|(?:解析|校验)失败)/.test(detail)
+}
+
 export async function deliverFeishuContent(input: {
   apiBase: string
   getToken: (signal?: AbortSignal) => Promise<string>
   openId: string
+  proactive?: boolean
   text: string
   artifacts?: readonly ArtifactRef[]
   artifactService?: ArtifactService
@@ -256,13 +268,22 @@ export async function deliverFeishuContent(input: {
       msg?: string
     } | null
     if (!response.ok || !parsed || parsed.code !== 0) {
+      if (msgType === 'interactive' && (response.status === 400 || response.ok) &&
+        parsed && cardRejected(parsed.code, parsed.msg)) {
+        throw new ChannelFormatError(parsed.msg || '飞书拒绝卡片格式')
+      }
       throw new ChannelUpstreamError(parsed?.msg || `飞书发送消息失败（HTTP ${response.status}）`)
     }
   }
 
-  const textChunks = chunkOutboundText(input.text, 4000)
-  for (const chunk of textChunks) {
-    await sendImMessage('text', { text: chunk })
+  for (const message of feishuMessages(input.text, input.proactive)) {
+    try {
+      await sendImMessage(message.type, message.content)
+    } catch (error) {
+      if (!(error instanceof ChannelFormatError) || message.type !== 'interactive') throw error
+      const text = plainMarkdown(message.content.body.elements[0]!.content)
+      await sendImMessage('text', { text })
+    }
   }
 
   if (!input.artifacts?.length || !input.artifactService) return

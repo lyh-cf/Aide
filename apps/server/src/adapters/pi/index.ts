@@ -1,5 +1,7 @@
 export {
   converse,
+  converseResult,
+  type ConverseResult,
   completeTextViaPi,
   TOOL_RESULT_BUDGET,
   type ConverseHistoryMessage,

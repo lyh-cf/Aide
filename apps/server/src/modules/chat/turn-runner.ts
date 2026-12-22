@@ -24,6 +24,7 @@ import {
 import { type ChatRuntime, LIMITS } from './runtime.js'
 import { historyPermission, type TurnTaint, wrapToolsWithSpillover } from './tool-guardrails.js'
 import type { Responder } from './response.js'
+import { createObservationLog } from './delegation-baseline.js'
 import type { ActionTools } from './action-tools.js'
 
 export function formatMediaPointer(
@@ -49,7 +50,7 @@ export function openTurnRunner(
   chatTools: ActionTools['chatTools'],
   controlTask: Parameters<ActionTools['chatTools']>[0],
 ) {
-  const { db, options, model, memory, answering } = runtime
+  const { db, options, model, memory, answering, chatClock } = runtime
   const { respond, nonVisionModels, failureFor, resolveStableSystemPrefix, spilloverStore } = responder
   const recent = db.transaction((topic: number, id: string) => recentContext(db, topic, id))
   const compactingTopics = new Map<number, Promise<CompactionRunResult | null>>()
@@ -238,7 +239,10 @@ export function openTurnRunner(
         options.unattended ||
         (options.channel && options.channel !== 'web'),
       )
-      const activeTools = chatTools(controlTask, input.id, temporary, current.topic, turnFiles, turnTaint, turnUnattended)
+      const observations = createObservationLog()
+      const activeTools = chatTools(
+        controlTask, input.id, temporary, current.topic, turnFiles, turnTaint, turnUnattended, observations,
+      )
       const wrappedForEstimate = wrapToolsWithSpillover(activeTools, spilloverStore)
       const { system: stableSystem } = await resolveStableSystemPrefix({
         topic: current.topic,
@@ -246,7 +250,8 @@ export function openTurnRunner(
         memoryScope,
         toolNames: wrappedForEstimate.map((t) => t.name),
         background: false,
-        now: Date.now(),
+        turnId: input.id,
+        now: chatClock(),
       })
       const systemTokens = estimateTextTokens(stableSystem)
       const toolsTokens = estimateToolsTokens(wrappedForEstimate)
@@ -454,7 +459,7 @@ export function openTurnRunner(
             ).run(current.topic)
           }
 
-          const settledNow = Date.now()
+          const settledNow = chatClock()
           if (nextState === 'done') {
             if (!invalidatedArchive && firstPromptTokens > 0) {
               const completionDelta = lastCompletionTokens > 0 ? lastCompletionTokens : estimateTextTokens(answerText) + 6

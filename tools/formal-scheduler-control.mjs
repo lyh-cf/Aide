@@ -98,7 +98,7 @@ async function main() {
     )
     if (result.error) throw result.error
     if (result.status === 12) {
-      console.error('\nTLC found a violation of NoDispatchAfterControlIntent or NoDispatchAfterAgentStop (see the trace above).')
+      console.error('\nTLC found a violation of NoDispatchAfterAgentStop or NoStaleDispatchAfterReconfigure (see the trace above).')
       console.error('Read this trace with the pstack /statechart skill, then replay it with the live reproducer.')
       return 1
     }

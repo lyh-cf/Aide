@@ -36,6 +36,8 @@ export function NotificationSettingsCard() {
   return (
     <form
       id="settings-notifications"
+      tabIndex={-1}
+      aria-label="通知与免打扰"
       className="settings-card"
       onSubmit={async (event) => {
         event.preventDefault()
@@ -260,84 +262,19 @@ export function Notifications() {
                   </section>
                 ))}
               </div>
-              <details className="notif-prefs-disclosure">
-                <summary>免打扰与摘要合并设置</summary>
-                <form
-                  className="compact-form"
-                  onSubmit={async (event) => {
-                    event.preventDefault()
-                    const fd = new FormData(event.currentTarget)
-                    const response = await fetch(
-                      '/api/private/notifications/preferences',
-                      {
-                        method: 'PUT',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          timezone: fd.get('timezone'),
-                          dndStart: fd.get('dndStart'),
-                          dndEnd: fd.get('dndEnd'),
-                          digestMinutes: Number(fd.get('digestMinutes')),
-                        }),
-                      },
-                    ).catch(() => null)
-                    setNote(
-                      response?.ok
-                        ? '通知设置已保存'
-                        : response?.status === 422
-                          ? '通知设置失败，请检查时区'
-                          : '通知设置失败',
-                    )
-                    await refresh()
-                  }}
-                >
-                  <div className="form-grid-2">
-                    <label>
-                      时区
-                      <input
-                        name="timezone"
-                        defaultValue={data.preferences.timezone}
-                      />
-                    </label>
-                    <label>
-                      摘要间隔（分钟）
-                      <input
-                        name="digestMinutes"
-                        type="number"
-                        min={0}
-                        max={1440}
-                        defaultValue={data.preferences.digestMinutes}
-                      />
-                    </label>
-                  </div>
-                  <div className="form-grid-2">
-                    <label>
-                      免打扰开始
-                      <input
-                        name="dndStart"
-                        type="time"
-                        defaultValue={data.preferences.dndStart}
-                      />
-                    </label>
-                    <label>
-                      免打扰结束
-                      <input
-                        name="dndEnd"
-                        type="time"
-                        defaultValue={data.preferences.dndEnd}
-                      />
-                    </label>
-                  </div>
-                  <small className="muted-hint">
-                    免打扰期间的结果会等到结束后再送达；你指定了时刻的提醒（例如“今晚 11 点提醒我”）照常按时送达。
-                  </small>
-                  <button type="submit">保存通知设置</button>
-                  {note && (
-                    <span role="status" className="inline-feedback ok">
-                      {note}
-                    </span>
-                  )}
-                </form>
-              </details>
+              {note && <span role="alert" className="inline-feedback error">{note}</span>}
+              <button
+                type="button"
+                className="quiet btn-sm notification-settings"
+                onClick={() => {
+                  if (detailsRef.current) detailsRef.current.open = false
+                  window.dispatchEvent(new CustomEvent('aide:view', {
+                    detail: { view: '设置', target: 'settings-notifications' },
+                  }))
+                }}
+              >
+                免打扰设置
+              </button>
             </>
           )}
         </div>

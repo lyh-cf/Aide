@@ -23,6 +23,7 @@ export type CloudEmbedService = {
 }
 
 export type MemoryOptions = {
+  clock?: () => number
   embedding?: CloudEmbedService
 }
 
@@ -47,6 +48,7 @@ export function composeEmbeddingText(text: string, triggers?: readonly string[] 
 }
 
 export function openRecall(db: Database.Database, options: MemoryOptions) {
+  const clock = options.clock ?? Date.now
   const docEmbeddingCache = new Map<string, ParsedEmbedding>()
   const localFallbackCache = new Map<string, ParsedEmbedding>()
   const pendingCloudTasks = new Set<Promise<void>>()
@@ -250,7 +252,7 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
   }
 
   function* modelCandidates(input: ModelScope = {}) {
-    const at = input.at ?? Date.now()
+    const at = input.at ?? clock()
     const rows = db
       .prepare(
         `SELECT m.* FROM memories m
@@ -305,7 +307,7 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
     items: HybridScoredItem<typeof MemoryRecord._output>[]
     omitted: boolean
   } {
-    const now = input.at ?? Date.now()
+    const now = input.at ?? clock()
     const rawCandidates = [
       ...modelCandidates({
         delegation: input.delegation,
@@ -350,7 +352,7 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
   }
 
   function contextForModel(input: ModelScope = {}) {
-    const at = input.at ?? Date.now()
+    const at = input.at ?? clock()
     return { at, memories: [...modelCandidates({ ...input, at })] }
   }
 

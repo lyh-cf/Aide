@@ -9,13 +9,15 @@ import type { ArtifactService } from '../artifacts/index.js'
 import {
 ChannelAuthError,
 ChannelUpstreamError,
-chunkOutboundText,
+ChannelFormatError,
 readArtifactPayloadBytes,
 streamResponseToTempFile,
 type ChannelInboxPayload,
 type InboundMediaDescriptor,
 type StreamedDownloadFile,
 } from './shared.js'
+
+import { telegramMessages } from './markdown.js'
 
 type TelegramApiEnvelope<T> = {
   ok?: boolean
@@ -127,6 +129,9 @@ async function callTelegramJson<T>(input: {
   ) {
     throw new ChannelAuthError(parsed?.description || 'Telegram Bot Token 无效或被拒绝')
   }
+  if (response.status === 400 && /can(?:not|'t) parse (?:message )?entit|invalid (?:message )?entit|entity (?:offset|length|bounds|ends)|can't find end of the entity/i.test(parsed?.description ?? '')) {
+    throw new ChannelFormatError(parsed?.description)
+  }
   if (!response.ok || !parsed?.ok || parsed.result === undefined) {
     throw new ChannelUpstreamError(
       parsed?.description || `Telegram 接口 ${input.method} 返回 HTTP ${response.status}`,
@@ -222,20 +227,22 @@ export async function deliverTelegramContent(input: {
   signal?: AbortSignal
 }): Promise<void> {
   const fetchFn = input.fetchImpl ?? fetch
-  const textChunks = chunkOutboundText(input.text, 4000)
-  for (const chunk of textChunks) {
-    await callTelegramJson({
+  for (const { text, entities, fallback } of telegramMessages(input.text)) {
+    const send = (rich: boolean) => callTelegramJson({
       apiBase: input.apiBase,
       botToken: input.botToken,
       method: 'sendMessage',
-      body: {
-        chat_id: input.chatId,
-        text: chunk,
-      },
+      body: { chat_id: input.chatId, ...(rich ? { text, entities } : { text: fallback }) },
       fetchImpl: fetchFn,
       signal: input.signal,
       timeoutMs: 20_000,
     })
+    try {
+      await send(entities.length > 0)
+    } catch (error) {
+      if (!entities.length || !(error instanceof ChannelFormatError)) throw error
+      await send(false)
+    }
   }
 
   if (!input.artifacts?.length || !input.artifactService) return

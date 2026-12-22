@@ -59,6 +59,7 @@ export type BrowserActionInput = {
 
 export type BrowserActionResult = {
   text: string
+  observation?: { url: string; text: string; origin: 'external_untrusted' }
   image?: {
     data: string
     mimeType: 'image/jpeg'
@@ -120,6 +121,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
   let openingContext: Promise<BrowserContext> | null = null
   let closingContext: Promise<void> | null = null
   const tabs = new Map<string, TabState>()
+  const documentStatus = new WeakMap<Page, number>()
 
   let activeTasks = 0
   const waitQueue: {
@@ -303,6 +305,21 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     return closingContext
   }
 
+  async function newPage(ctx: BrowserContext) {
+    const page = await ctx.newPage()
+    page.setDefaultTimeout(Math.min(operationTimeoutMs, 15_000))
+    // Navigations also happen after clicks and form submissions. Subframes, redirects and
+    // no-content responses do not replace the document being observed.
+    page.on('response', (response) => {
+      if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) return
+      const status = response.status()
+      if (status >= 400 || (status >= 200 && status < 300 && status !== 204 && status !== 205)) {
+        documentStatus.set(page, status)
+      }
+    })
+    return page
+  }
+
   async function getOrCreateTab(ctx: BrowserContext, sessionKey: string): Promise<TabState> {
     const existing = tabs.get(sessionKey)
     if (existing && !existing.page.isClosed()) {
@@ -325,10 +342,8 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
         await evicted?.page.close().catch(() => {})
       }
     }
-    const page = await ctx.newPage()
-    page.setDefaultTimeout(Math.min(operationTimeoutMs, 15_000))
     const created: TabState = {
-      page,
+      page: await newPage(ctx),
       refs: new Map(),
       lastUsedAt: Date.now(),
     }
@@ -383,7 +398,6 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
       const ctx = await ensureHeadlessContext()
       const tab = await getOrCreateTab(ctx, sessionKey)
       let { page } = tab
-      let httpStatus: number | undefined
       let summary = '当前页面最新语义快照'
       const gated = (snap: Awaited<ReturnType<typeof extractPageSnapshot>>) => {
         if (snap.gate.kind === 'none') return
@@ -406,33 +420,29 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
           const prevHost = hostOf(currentUrl)
           const nextHost = hostOf(targetUrl)
           if (prevHost && nextHost && prevHost !== nextHost) {
-            const fresh = await ctx.newPage()
-            fresh.setDefaultTimeout(Math.min(operationTimeoutMs, 15_000))
+            const fresh = await newPage(ctx)
             await page.close().catch(() => {})
             tab.page = fresh
             page = fresh
           }
         }
         const gotoTimeout = Math.min(operationTimeoutMs, 20_000)
-        let response
         try {
-          response = await page.goto(targetUrl, {
+          await page.goto(targetUrl, {
             waitUntil: 'domcontentloaded',
             timeout: gotoTimeout,
           })
         } catch (err) {
           if (!(err instanceof Error) || !/ERR_ABORTED|frame was detached/i.test(err.message)) throw err
-          const fresh = await ctx.newPage()
-          fresh.setDefaultTimeout(Math.min(operationTimeoutMs, 15_000))
+          const fresh = await newPage(ctx)
           await page.close().catch(() => {})
           tab.page = fresh
           page = fresh
-          response = await page.goto(targetUrl, {
+          await page.goto(targetUrl, {
             waitUntil: 'domcontentloaded',
             timeout: gotoTimeout,
           })
         }
-        httpStatus = response?.status()
         summary = '已打开页面并提取紧凑语义快照'
         await settlePage(page)
       } else {
@@ -452,7 +462,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
           else await page.waitForTimeout(timeout)
         } else if (['click', 'type', 'press', 'select'].includes(input.action)) {
           const previous = tab.refs
-          const before = await extractPageSnapshot(page)
+          const before = await extractPageSnapshot(page, documentStatus.get(page))
           const guard = gated(before)
           if (guard) return guard
           const key = input.key ?? input.text ?? ''
@@ -520,19 +530,23 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
         }
       }
       await assertAllowedBrowserUrl(page.url())
+      const httpStatus = documentStatus.get(page)
       const snap = await extractPageSnapshot(page, httpStatus)
       const guard = gated(snap)
       if (guard) return guard
       await sites.observe(ctx, snap)
       tab.refs = new Map(snap.refs.map((item) => [item.ref, item]))
-      const text = wrapUntrustedWebContent(
-        snap.url,
-        input.action === 'extract' ? [...snap.headings, ...snap.textBlocks].join('\n') : snap.formatted,
-        summary,
-      )
-      if (input.action !== 'screenshot') return { text }
+      const observation = {
+        origin: 'external_untrusted' as const,
+        url: snap.url,
+        text: input.action === 'extract' ? [...snap.headings, ...snap.textBlocks].join('\n') : snap.formatted,
+      }
+      const failed = (httpStatus ?? 0) >= 400
+      const text = wrapUntrustedWebContent(snap.url, observation.text, failed ? `主文档 HTTP ${httpStatus}，无法作为有效观察` : summary)
+      const result = failed ? { text } : { text, observation }
+      if (input.action !== 'screenshot') return result
       const jpeg = await page.screenshot({ type: 'jpeg', quality: 75, fullPage: false, scale: 'css' })
-      return { text, image: { data: jpeg.toString('base64'), mimeType: 'image/jpeg' as const } }
+      return { ...result, image: { data: jpeg.toString('base64'), mimeType: 'image/jpeg' as const } }
     }, signal)
   }
 

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ChatTopic, MAIN_TOPIC_ID } from '@aide/contracts'
 export function TopicList({
@@ -19,6 +19,20 @@ export function TopicList({
   const [busy, setBusy] = useState(false)
   const [renamingTopic, setRenamingTopic] = useState<number | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
+  function cancelRename() {
+    setRenamingTopic(null)
+    setRenameDraft('')
+  }
+  useEffect(() => {
+    if (renamingTopic === null) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return
+      if (event.target instanceof Element && event.target.closest('.app-sidebar')) cancelRename()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [renamingTopic])
+
   async function handleRenameTopic(topicId: number) {
     const trimmed = renameDraft.trim()
     if (!trimmed) return
@@ -43,8 +57,7 @@ export function TopicList({
       return
     }
     if (response?.ok) {
-      setRenamingTopic(null)
-      setRenameDraft('')
+      cancelRename()
       await refresh()
     }
   }
@@ -92,6 +105,7 @@ export function TopicList({
               {renamingTopic === thread.id ? (
                 <form
                   className="thread-rename-form"
+                  aria-label="重命名话题"
                   onSubmit={(e) => {
                     e.preventDefault()
                     void handleRenameTopic(thread.id)
@@ -103,12 +117,6 @@ export function TopicList({
                     maxLength={80}
                     autoFocus
                     onChange={(e) => setRenameDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        setRenamingTopic(null)
-                        setRenameDraft('')
-                      }
-                    }}
                   />
                   <button type="submit" disabled={busy || !renameDraft.trim()} className="btn-sm">
                     保存
@@ -116,10 +124,7 @@ export function TopicList({
                   <button
                     type="button"
                     className="quiet btn-sm"
-                    onClick={() => {
-                      setRenamingTopic(null)
-                      setRenameDraft('')
-                    }}
+                    onClick={cancelRename}
                   >
                     取消
                   </button>

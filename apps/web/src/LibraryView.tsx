@@ -133,7 +133,7 @@ function LibraryItem({ item, refresh }: { item: FileItem; refresh: (message: str
               {preview ? '收起' : '预览'}
             </button>
           )}
-          <a className="library-download" download={item.name} href={api + path}>
+          <a className="library-download quiet btn-sm" download={item.name} href={api + path}>
             下载
           </a>
           <button type="button" className="quiet btn-sm" disabled={pending} onClick={() => setEditing(true)}>

@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS delegations(
 CREATE TABLE IF NOT EXISTS delegation_revisions(
   delegation TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
   terms TEXT NOT NULL, created INTEGER NOT NULL, tainted INTEGER NOT NULL DEFAULT 0,
+  initialObservation TEXT, initialObservationTainted INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(delegation,revision)
 );
 CREATE TABLE IF NOT EXISTS schedules(
@@ -332,6 +333,15 @@ export function openDatabase(home: string): Database.Database {
       }
       if (!taskRunCols.has('snapshotTainted')) {
         db.exec('ALTER TABLE task_runs ADD COLUMN snapshotTainted INTEGER NOT NULL DEFAULT 0')
+      }
+      const revisionCols = new Set(
+        db.prepare("SELECT name FROM pragma_table_info('delegation_revisions')").pluck().all() as string[],
+      )
+      if (!revisionCols.has('initialObservation')) {
+        db.exec('ALTER TABLE delegation_revisions ADD COLUMN initialObservation TEXT')
+      }
+      if (!revisionCols.has('initialObservationTainted')) {
+        db.exec('ALTER TABLE delegation_revisions ADD COLUMN initialObservationTainted INTEGER NOT NULL DEFAULT 0')
       }
       const now = Date.now()
       db.prepare("INSERT OR IGNORE INTO chat_topics(id,kind,title,created,updated) VALUES(?,'main','主对话',?,?)")

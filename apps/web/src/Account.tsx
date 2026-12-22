@@ -5,8 +5,11 @@ import { useDraft } from './ChatComposer.js'
 import { DelegationList, useDelegations } from './Agreement.js'
 import { ArtifactDrawer } from './ArtifactDrawer.js'
 import { Chat } from './Chat.js'
+import { ActivityPulse, ChatToolbar } from './ChatToolbar.js'
+import { delegationActivity } from './agreementStatus.js'
+import { flash } from './locate.js'
 import { useChatTopics } from './useTimeline.js'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChatTopic, MAIN_TOPIC_ID, Session, ModelInfo, type ModelFailure } from '@aide/contracts'
 import { LibraryWorkspace } from './LibraryView.js'
@@ -52,7 +55,8 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   const initialRoute = routeFromHash(location.hash)
   const [view, setView] = useState<ViewName>(initialRoute.view)
   const [activeTopic, setActiveTopic] = useState<number>(initialRoute.topic)
-  const [origin, setOrigin] = useState<{ id: string } | null>(null)
+  const [origin, setOrigin] = useState<{ id: string; term?: string } | null>(null)
+  const [target, setTarget] = useState<string>()
   const [activeArtifact, setActiveArtifact] = useState<{
     id: string
     version?: number
@@ -70,8 +74,16 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
       return 'auto'
     }
   })
-  const searchInputRef = useRef<HTMLInputElement>(null)
   const client = useQueryClient()
+
+  function openOrigin(id: string, topic = MAIN_TOPIC_ID) {
+    const hash = topic === MAIN_TOPIC_ID ? '#chat' : `#topic-${topic}`
+    // Keep this explicit jump separate from Back/Forward, which have no pending target.
+    if (location.hash !== hash) history.pushState(null, '', hash)
+    setView('主对话')
+    setActiveTopic(topic)
+    setOrigin({ id })
+  }
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -104,23 +116,20 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
           detail.target === 'settings-browser'
             ? '资料与记忆'
             : normalizeViewName(detail.view)
+        if (detail.target) {
+          switchView(nextView, detail.target)
+          return
+        }
+        if (detail.origin) return openOrigin(detail.origin, detail.topic)
         setView(nextView)
         if (typeof detail.topic === 'number' && detail.topic > 0) {
           setActiveTopic(detail.topic)
-        }
-        if (detail.origin) {
-          setOrigin({ id: detail.origin })
-          location.hash = 'chat'
-        }
-        if (detail.target) {
-          setTimeout(() => {
-            document.getElementById(detail.target!)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-          }, 60)
         }
       }
     }
     const onHash = () => {
       const next = routeFromHash(location.hash)
+      setOrigin(null)
       setView(next.view)
       if (next.view === '主对话') setActiveTopic(next.topic)
     }
@@ -188,20 +197,29 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   const draft = useDraft(signedIn)
   const delegationsSummary = useDelegations(signedIn)
   const browserSummary = useBrowserOverview(signedIn)
+  useLayoutEffect(() => {
+    if (!target) return
+    const node = document.getElementById(target)
+    if (!node) return
+    node.scrollIntoView({ block: 'start' })
+    if (node.hasAttribute('tabindex')) {
+      node.focus({ preventScroll: true })
+      flash(node)
+    }
+    setTarget(undefined)
+  }, [target, view, activeTopic, delegationsSummary.data])
+
   const data = session.data
   if (!data) return null
   const profile = data.profile
   const browserPendingCount = browserSummary.data?.sites.filter((s) => s.pendingReminder).length ?? 0
-  const activeOrPendingCount =
-    delegationsSummary.data?.filter(
-      (d) =>
-        d.state === 'Active' &&
-        d.runState !== null &&
-        ['queued', 'running', 'waiting_for_input', 'retry_scheduled'].includes(d.runState),
-    ).length ?? 0
+  const activity = delegationActivity(delegationsSummary.data)
+  const activeOrPendingCount = activity.running.length + activity.decisions.length
 
   function selectTopic(topicId: number) {
     setOrigin(null)
+    setVerifiedNotice(null)
+    setTarget(undefined)
     setMobileThreadsOpen(false)
     setActiveTopic(topicId)
     setView('主对话')
@@ -225,13 +243,8 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
           : next === '资料与记忆'
             ? 'library'
             : 'settings'
-    if (targetId) {
-      setTimeout(() => {
-        document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      }, 60)
-    } else {
-      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior })
-    }
+    setTarget(targetId)
+    if (!targetId) window.scrollTo({ top: 0, behavior: 'instant' })
   }
 
   async function handleCreateTopic() {
@@ -254,17 +267,6 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
     } finally {
       setCreatingTopic(false)
     }
-  }
-
-  function handleGlobalSearch() {
-    setMobileThreadsOpen(false)
-    if (view !== '主对话') {
-      setView('主对话')
-      location.hash = activeTopic === MAIN_TOPIC_ID ? 'chat' : `topic-${activeTopic}`
-    }
-    setTimeout(() => {
-      searchInputRef.current?.focus()
-    }, 40)
   }
 
   async function handleLogout() {
@@ -302,7 +304,13 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
     dark: '外观：深色',
   }
 
-  const isMainChatActive = view === '主对话' && activeTopic === MAIN_TOPIC_ID
+  const isChat = view === '主对话'
+  const isMainChatActive = isChat && activeTopic === MAIN_TOPIC_ID
+  const modelLabel = !modelSummary.data?.model
+    ? '去配置模型'
+    : modelSummary.data.failure
+      ? `模型：${failureLabels[modelSummary.data.failure.kind]}`
+      : `模型：${modelSummary.data.model}`
 
   return (
     <div
@@ -335,7 +343,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
                 aria-label="展开独立话题列表"
                 onClick={() => setMobileThreadsOpen((open) => !open)}
               >
-                话题 ({sideThreads.length})
+                话题<span> ({sideThreads.length})</span>
               </button>
             )}
             <button
@@ -369,6 +377,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
               type="button"
               className={isMainChatActive ? 'nav-tab active' : 'nav-tab quiet'}
               aria-current={isMainChatActive ? 'page' : undefined}
+              aria-label="主对话"
               title="主对话"
               onClick={() => selectTopic(MAIN_TOPIC_ID)}
             >
@@ -412,28 +421,6 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
                 </svg>
                 <span>新话题</span>
               </button>
-              <button
-                type="button"
-                className="quiet global-search-trigger"
-                aria-label="全局搜索历史"
-                title="全局搜索对话历史"
-                onClick={handleGlobalSearch}
-              >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.9"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <circle cx="11" cy="11" r="7" />
-                  <path d="m20 20-3.5-3.5" />
-                </svg>
-              </button>
             </div>
           </div>
 
@@ -452,6 +439,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
               type="button"
               className={view === '委托与产物' ? 'nav-tab active' : 'nav-tab quiet'}
               aria-current={view === '委托与产物' ? 'page' : undefined}
+              aria-label="委托与产物"
               title="委托与产物"
               onClick={() => switchView('委托与产物')}
             >
@@ -480,6 +468,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
               type="button"
               className={view === '资料与记忆' ? 'nav-tab active' : 'nav-tab quiet'}
               aria-current={view === '资料与记忆' ? 'page' : undefined}
+              aria-label="资料与记忆"
               title="资料与记忆"
               onClick={() => switchView('资料与记忆')}
             >
@@ -510,6 +499,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
               type="button"
               className={view === '设置' ? 'nav-tab active' : 'nav-tab quiet'}
               aria-current={view === '设置' ? 'page' : undefined}
+              aria-label="设置"
               title="设置"
               onClick={() => switchView('设置')}
             >
@@ -534,10 +524,31 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
 
       <div className="workspace-body">
         <header className="app-topbar">
-          <div className="topbar-context-title">
-            <strong>{view === '主对话' ? activeTopicTitle : view}</strong>
+          <div className="topbar-context">
+            <div className="topbar-context-title">
+              <strong>{isChat ? activeTopicTitle : view}</strong>
+            </div>
+            {isChat && !isMainChatActive && (
+              <span className="topic-context-pill">独立话题<span> · 独立上下文</span></span>
+            )}
+            {isChat && <ActivityPulse {...activity} />}
+            {isMainChatActive && verifiedNotice && (
+              <span className="status-badge badge-ok verified-toast-pill" role="status">
+                <span>{verifiedNotice}</span>
+                <button type="button" className="ghost btn-xs" aria-label="关闭模型验证提示"
+                  onClick={() => setVerifiedNotice(null)}>×</button>
+              </span>
+            )}
           </div>
           <div className="topbar-actions">
+            {isChat && (
+              <ChatToolbar
+                topics={topics}
+                temporary={draft.temporary}
+                setTemporary={draft.setTemporary}
+                locate={(id, term) => setOrigin({ id, term })}
+              />
+            )}
             <button
               type="button"
               className={
@@ -545,17 +556,24 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
                   ? 'quiet topbar-chip model-ready'
                   : 'quiet topbar-chip model-missing'
               }
-              title={modelSummary.data?.failure?.message}
+              aria-label={modelLabel}
+              title={modelSummary.data?.failure?.message ?? modelLabel}
               onClick={() => switchView('设置', 'settings-model')}
             >
-              {!modelSummary.data?.model
-                ? '去配置模型'
-                : modelSummary.data.failure
-                  ? `模型：${failureLabels[modelSummary.data.failure.kind]}`
-                  : `模型：${modelSummary.data.model}`}
+              <span>{modelLabel}</span>
             </button>
-            <button type="button" className="quiet topbar-chip" onClick={() => setTheme(nextTheme[theme])}>
-              {themeText[theme]}
+            <button
+              type="button"
+              className="quiet topbar-chip appearance-chip"
+              aria-label={themeText[theme]}
+              title={themeText[theme]}
+              onClick={() => setTheme(nextTheme[theme])}
+            >
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" />
+              </svg>
+              <span>{themeText[theme]}</span>
             </button>
             <Notifications />
           </div>
@@ -565,30 +583,23 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
           {view === '主对话' ? (
             <Chat
               topic={activeTopic}
-              topics={topics}
+              activity={activity}
               onSelectTopic={(nextTopic) => {
                 setActiveTopic(nextTopic)
                 location.hash = nextTopic === MAIN_TOPIC_ID ? 'chat' : `topic-${nextTopic}`
               }}
-              searchInputRef={searchInputRef}
-              verifiedNotice={verifiedNotice}
-              onDismissVerified={() => setVerifiedNotice(null)}
               origin={origin}
+              onOriginConsumed={() => setOrigin(null)}
               profile={profile}
               modelConnected={Boolean(modelSummary.data?.model)}
               modelName={modelSummary.data?.model ?? undefined}
               modelBase={modelSummary.data?.base}
               onOpenSettings={(target) => switchView('设置', target)}
-              onOpenDelegations={() => switchView('委托与产物')}
               draft={draft}
             />
           ) : view === '委托与产物' ? (
             <DelegationList
-              locate={(id) => {
-                setOrigin({ id })
-                setView('主对话')
-                location.hash = 'chat'
-              }}
+              locate={openOrigin}
               onStartInChat={() => selectTopic(MAIN_TOPIC_ID)}
             />
           ) : view === '资料与记忆' ? (
@@ -597,8 +608,8 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
             <SettingsView
               profile={profile}
               onVerified={(model) => {
-                setVerifiedNotice('已验证 · ' + model)
                 selectTopic(MAIN_TOPIC_ID)
+                setVerifiedNotice('已验证 · ' + model)
               }}
               onEnterChat={() => selectTopic(MAIN_TOPIC_ID)}
               onSaved={async () => {

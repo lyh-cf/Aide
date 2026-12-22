@@ -1,1 +1,1 @@
-{"extends":"../tsconfig.json","compilerOptions":{"noEmit":true,"composite":true},"include":["*.ts"],"references":[{"path":"../apps/server"}]}
+{"extends":"../tsconfig.json","compilerOptions":{"noEmit":true,"allowJs":true,"composite":true},"include":["*.ts","../.agents/skills/verify-aide/scripts/layout-audit.mjs"],"references":[{"path":"../apps/server"}]}

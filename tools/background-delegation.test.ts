@@ -401,7 +401,7 @@ test('工具轮数用完时不判失败：最后一次请求禁用工具，模�
   }
 })
 
-test('中间说明只与正文空一行分隔；通知摘要取最终交付，不取开场说明', async () => {
+test('工具调用前的过渡说明不混入后台正式交付正文；通知摘要与时间线均只保留最终交付', async () => {
   const app = await fixture(() => [
     { tool: 'web_search', args: { query: '第一次' }, say: '我先检索一下。' },
     { tool: 'web_search', args: { query: '第二次' } },
@@ -413,7 +413,7 @@ test('中间说明只与正文空一行分隔；通知摘要取最终交付，�
     app.clock.now += 2000
     await app.scheduler.tick()
     const turn = app.chat.timeline().find((t) => t.kind === 'task')!
-    expect(turn.answer).toBe('我先检索一下。\n\n最终报告正文')
+    expect(turn.answer).toBe('最终报告正文')
     expect(app.db.prepare("SELECT body FROM notification_queue WHERE kind='task'").pluck().get()).toBe('最终报告正文')
   } finally {
     app.close()

@@ -13,7 +13,12 @@ export async function startMockTelegramServer(validToken = '123456:TEST_BOT_TOKE
     string,
     { filePath: string; bytes: Uint8Array; contentType: string }
   >()
-  const sentMessages: { chatId: string; text: string }[] = []
+  const sentMessages: {
+    chatId: string
+    text: string
+    parseMode?: string
+    entities?: Record<string, unknown>[]
+  }[] = []
   const sentDocuments: {
     chatId: string
     caption: string
@@ -29,6 +34,7 @@ export async function startMockTelegramServer(validToken = '123456:TEST_BOT_TOKE
     bytes: Uint8Array
   }[] = []
   let nextUpdateId = 100
+  let rejectRichCount = 0
 
   const server = createServer((req, res) => {
     void (async () => {
@@ -118,8 +124,21 @@ export async function startMockTelegramServer(validToken = '123456:TEST_BOT_TOKE
         const body = JSON.parse(rawBody.toString('utf8')) as {
           chat_id: string | number
           text: string
+          parse_mode?: string
+          entities?: Record<string, unknown>[]
         }
-        sentMessages.push({ chatId: String(body.chat_id), text: body.text })
+        if (rejectRichCount > 0 && (body.parse_mode || (body.entities && body.entities.length > 0))) {
+          rejectRichCount--
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }))
+          return
+        }
+        sentMessages.push({
+          chatId: String(body.chat_id),
+          text: body.text,
+          parseMode: body.parse_mode,
+          entities: body.entities,
+        })
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -175,6 +194,9 @@ export async function startMockTelegramServer(validToken = '123456:TEST_BOT_TOKE
     sentMessages,
     sentDocuments,
     sentPhotos,
+    rejectNextRichMessages(count = 1) {
+      rejectRichCount += count
+    },
     registerFile(fileId: string, filePath: string, bytes: Uint8Array, contentType: string) {
       files.set(fileId, { filePath, bytes, contentType })
     },
@@ -208,7 +230,9 @@ export async function startMockFeishuServer(
     receiveId: string
     msgType: string
     content: Record<string, unknown>
+    rawBytes: number
   }[] = []
+  let rejectRichCount = 0
   const receivedFrames: { at: number; frame: Pbbp2Frame }[] = []
   const wsEndpointPaths: string[] = []
   const peers = new Set<WsPeer>()
@@ -334,10 +358,17 @@ export async function startMockFeishuServer(
           msg_type: string
           content: string
         }
+        if (rejectRichCount > 0 && (body.msg_type === 'interactive' || body.msg_type === 'post')) {
+          rejectRichCount--
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ code: 230099, msg: 'card content invalid' }))
+          return
+        }
         sentMessages.push({
           receiveId: body.receive_id,
           msgType: body.msg_type,
           content: JSON.parse(body.content || '{}') as Record<string, unknown>,
+          rawBytes: Buffer.byteLength(body.content || '', 'utf8'),
         })
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(

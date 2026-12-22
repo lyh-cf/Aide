@@ -19,18 +19,15 @@
   color: var(--accent-fg);
 }
 
-.chat-utility-left {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  flex-wrap: wrap;
-  min-width: 0;
+.topic-context-pill,
+.activity-pulse-pill {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .topic-context-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 0.25rem 0.65rem;
   border-radius: 999px;
   background: var(--surface-tint);
@@ -42,6 +39,9 @@
 
 .verified-toast-pill {
   gap: 0.35rem;
+  min-width: 0;
+  max-width: 16rem;
+  padding-block: 0;
 }
 
 .btn-xs {
@@ -55,26 +55,6 @@
   flex-shrink: 0;
 }
 
-/* Sticky Top Utility Strip inside Chat (Replaces floating checkbox header!) */
-.chat-utility-bar {
-  flex: none;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-  padding: 0.55rem 0.85rem;
-  display: grid;
-  gap: 0.5rem;
-}
-
-.chat-utility-inner {
-  width: min(50rem, 100%);
-  margin-inline: auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.65rem;
-  flex-wrap: wrap;
-}
-
 .activity-pulse-pill {
   display: inline-flex;
   align-items: center;
@@ -86,7 +66,6 @@
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   color: var(--text-muted);
-  white-space: nowrap;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -131,35 +110,82 @@
   background: #20805b;
 }
 
-.chat-utility-bar .toolbar {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  flex: 1 1 13rem;
-  justify-content: flex-end;
+.topbar-search {
+  position: relative;
+  width: clamp(8.5rem, 13vw, 12rem);
   min-width: 0;
 }
-
-.chat-utility-bar .toolbar input[type='search'] {
-  max-width: 15rem;
-  min-width: 6.5rem;
-  padding: 0.36rem 0.75rem;
+.topbar-search input[type='search'] {
+  height: 2.125rem;
+  padding: 0.25rem 0.75rem;
   font-size: 0.83rem;
   border-radius: 999px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
+  border-color: var(--border);
 }
 
-.chat-utility-bar .toolbar button {
-  padding: 0.36rem 0.8rem;
-  font-size: 0.82rem;
-  border-radius: 999px;
-  flex-shrink: 0;
+.app-topbar .topbar-incognito-pill {
+  height: 2.125rem;
+  white-space: nowrap;
 }
 
-.chat .search-hit-btn {
+.topbar-search .search-results {
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  left: 0;
+  width: min(24rem, 50cqi);
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--surface-elevated);
+  max-height: min(23rem, 48dvh);
+  box-shadow: var(--shadow-md);
+  overscroll-behavior: contain;
+}
+
+.search-hit-btn {
   overflow-wrap: anywhere;
   min-width: 0;
+}
+
+@container workspace (max-width: 54rem) {
+  .topbar-search {
+    width: clamp(7rem, 17cqi, 8.5rem);
+  }
+  .topic-context-pill {
+    font-size: 0.75rem;
+    padding: 0.12rem 0.4rem;
+  }
+  .activity-pulse-pill {
+    font-size: 0.75rem;
+    padding: 0.2rem 0.45rem;
+  }
+}
+
+@container workspace (max-width: 57rem) {
+  .topbar-context:has(.activity-pulse-pill) .topic-context-pill > span {
+    display: none;
+  }
+}
+
+@container workspace (max-width: 38rem) {
+  .topbar-search {
+    position: static;
+    flex: 1;
+  }
+  .topbar-search input[type='search'],
+  .app-topbar .topbar-incognito-pill {
+    height: 2rem;
+    padding-inline: 0.55rem;
+    font-size: 0.78rem;
+  }
+  .topbar-search .search-results {
+    inset: calc(100% + 0.25rem) 0.55rem auto;
+    width: auto;
+  }
+}
+
+@container workspace (max-width: 22rem) {
+  .topbar-incognito-pill svg {
+    display: none;
+  }
 }
 
 .search-hit-time {
@@ -183,8 +209,8 @@
 /* 回来简报：固定在对话上方，高度有上限，不挤掉输入框与最新一轮 */
 .morning-brief-card {
   flex: none;
-  width: min(48rem, calc(100% - 28px));
-  margin: 0.75rem auto 0;
+  margin-block: 0.6rem 0;
+  grid-template-columns: minmax(0, 1fr);
   padding: 0.75rem 0.9rem;
   border-radius: 1rem;
   background: var(--surface-subtle);
@@ -192,10 +218,6 @@
   display: grid;
   gap: 0.6rem;
   min-width: 0;
-}
-
-.morning-brief-card:focus {
-  outline: none;
 }
 
 .morning-brief-header,
@@ -207,8 +229,17 @@
   flex-wrap: wrap;
 }
 
+.brief-decision {
+  flex-wrap: nowrap;
+}
 .brief-decision strong {
   font-size: 0.88rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.brief-decision button {
+  flex: none;
 }
 
 .brief-list {
@@ -532,11 +563,6 @@
   cursor: not-allowed;
 }
 
-.composer-pill:focus-within {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
 .pill-checkbox-overlay {
   appearance: none;
   -webkit-appearance: none;
@@ -610,23 +636,6 @@
   }
   .brief-list span {
     -webkit-line-clamp: 1;
-  }
-  .chat-utility-bar {
-    padding: 0.4rem 0.6rem;
-  }
-  .activity-pulse-pill {
-    font-size: 0.75rem;
-    padding: 0.25rem 0.55rem;
-  }
-  .chat-utility-bar .toolbar input[type='search'] {
-    min-height: 2rem;
-    padding: 0.25rem 0.6rem;
-    font-size: 0.78rem;
-  }
-  .chat-utility-bar .toolbar button {
-    min-height: 2rem;
-    padding: 0.25rem 0.6rem;
-    font-size: 0.78rem;
   }
   .workspace-shell .chat-composer {
     padding: 0.55rem 0.65rem;

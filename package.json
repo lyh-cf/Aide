@@ -17,7 +17,7 @@
     "smoke": "playwright test e2e",
     "verify": "npm run build && npm test && npm run smoke",
     "formal:scheduler-control": "node tools/formal-scheduler-control.mjs",
-    "formal:scheduler-control:repro": "tsx formal/scheduler-control/repro.ts",
+    "formal:scheduler-control:repro": "node --import tsx formal/scheduler-control/repro.ts",
     "bench:sqlite": "tsx experiments/sqlite/bench.ts",
     "bench:attachments": "node experiments/attachments/bench.mjs",
     "bench:frames": "node experiments/frames/bench.mjs",

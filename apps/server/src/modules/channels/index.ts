@@ -29,7 +29,6 @@ import {
 import {
   ChannelAuthError,
   ChannelUpstreamError,
-  chunkOutboundText,
   defaultPromptForInboundMedia,
   saveStreamedDownloadToAttachments,
   streamResponseToTempFile,
@@ -40,15 +39,17 @@ import { deliverTelegramContent, downloadTelegramFile } from './telegram.js'
 import { openPairing } from './pairing.js'
 import { openConnections } from './connections.js'
 
+export { chunkOutboundText } from './markdown.js'
 export {
   ChannelAuthError,
   ChannelUpstreamError,
   PBBP2_METHOD_CONTROL,
   PBBP2_METHOD_DATA,
-  chunkOutboundText,
   decodePbbp2Frame,
   decodePbbp2PayloadJson,
   decodePbbp2PayloadText,
+  deliverFeishuContent,
+  deliverTelegramContent,
   downloadFeishuResource,
   downloadTelegramFile,
   encodePbbp2Frame,
@@ -377,7 +378,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     }
 
     const answerText =
-      settledTurn.answer.trim() ||
+      (settledTurn.answer.trim() && settledTurn.answer) ||
       (settledTurn.artifacts.length > 0
         ? `已生成产物：${settledTurn.artifacts.map((a) => a.title).join('、')}`
         : settledTurn.failure?.message
@@ -474,6 +475,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
             apiBase: pairing.secret.feishu.apiBase,
             getToken: (sig) => feishuTokens.getToken(sig),
             openId,
+            proactive: true,
             text,
             artifacts,
             artifactService: options.artifacts,
@@ -508,10 +510,10 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       return
     }
     if (!delivery.delegationId && !delivery.backgroundJobId) return
-    const bodyText = delivery.answer.trim()
+    const bodyText = delivery.answer.trim() ? delivery.answer : ''
     if (!bodyText && delivery.artifacts.length === 0) return
     const heading = delivery.question.trim() ? `【${delivery.question.trim()}】\n\n` : ''
-    const combinedText = `${heading}${bodyText || `已生成产物：${delivery.artifacts.map((a) => a.title).join('、')}`}`.trim()
+    const combinedText = `${heading}${bodyText || `已生成产物：${delivery.artifacts.map((a) => a.title).join('、')}`}`
 
     const refAt = delivery.at ?? nowFn()
     if (delivery.recurring && !delivery.manual && options.notifications) {

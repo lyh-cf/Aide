@@ -40,31 +40,7 @@ export type ChannelInboxPayload = {
 export class ChannelAuthError extends Error {}
 export class ChannelUpstreamError extends Error {}
 
-export function chunkOutboundText(raw: string, maxChars = 4000): string[] {
-  const trimmed = raw.trim()
-  if (!trimmed) return []
-  if (trimmed.length <= maxChars) return [trimmed]
-  const chunks: string[] = []
-  let rest = trimmed
-  while (rest.length > maxChars) {
-    let cut = rest.lastIndexOf('\n\n', maxChars)
-    if (cut < Math.floor(maxChars * 0.4)) {
-      cut = rest.lastIndexOf('\n', maxChars)
-    }
-    if (cut < Math.floor(maxChars * 0.4)) {
-      cut = maxChars
-    }
-    const code = rest.charCodeAt(cut - 1)
-    if (code >= 0xd800 && code <= 0xdbff) {
-      cut -= 1
-    }
-    const piece = rest.slice(0, cut).trim()
-    if (piece) chunks.push(piece)
-    rest = rest.slice(cut).trim()
-  }
-  if (rest) chunks.push(rest)
-  return chunks
-}
+export class ChannelFormatError extends ChannelUpstreamError {}
 
 function sniffMagicMime(bytes: Uint8Array): AttachmentMime | null {
   if (

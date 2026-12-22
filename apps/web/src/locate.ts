@@ -5,3 +5,11 @@ export function flash(el: HTMLElement) {
   el.classList.add('located')
   el.addEventListener('animationend', () => el.classList.remove('located'), { once: true })
 }
+
+export function openDelegation(id: string) {
+  window.dispatchEvent(
+    new CustomEvent('aide:view', {
+      detail: { view: '委托与产物', target: 'delegation-' + id },
+    }),
+  )
+}

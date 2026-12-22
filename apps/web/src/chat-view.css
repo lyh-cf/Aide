@@ -66,17 +66,6 @@
   overflow-wrap: anywhere;
 }
 
-.chat-turn:focus {
-  outline: none;
-}
-
-.chat-turn:focus-visible,
-.morning-brief-card:focus-visible,
-.agreement:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
-}
-
 /* 跳转后的落点：底色闪一下再淡去 */
 @keyframes located {
   from {
@@ -375,13 +364,33 @@
   min-height: 0;
   overflow: auto;
   position: relative;
-  scroll-padding: 12px;
+  scroll-padding: 20px 0 12px;
+  scrollbar-width: thin;
   scrollbar-gutter: stable both-edges;
 }
+/* 以工作区实际宽度定列，双侧等宽滚动槽只改变时间线周围的留白。 */
 .conversation-scroll > *,
+.morning-brief-card,
+.timeline-notice,
 .chat-composer {
-  width: min(48rem, calc(100% - 28px));
+  width: min(48rem, 100cqi - 2rem);
   margin-inline: auto;
+}
+.conversation-scroll[data-scrolled='true'] {
+  --scroll-fade: linear-gradient(to bottom, transparent, rgb(0 0 0 / 45%) 7px, #000 18px, #000 100%);
+  -webkit-mask-image: var(--scroll-fade);
+  mask-image: var(--scroll-fade);
+}
+.conversation-scroll :is(.chat-turn, .agreement, .turn-artifact-card, .used-memories, .tool-activity-summary) {
+  scroll-margin-top: 0.5rem;
+}
+.timeline-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  color: var(--warn-fg);
+  padding-block: 0.4rem;
 }
 .jump-latest-dock {
   flex: none;
@@ -406,17 +415,6 @@
 }
 .jump-latest.icon-only {
   padding: 0.45rem;
-}
-.toolbar {
-  display: flex;
-  gap: 8px;
-  min-width: 0;
-}
-.toolbar input {
-  min-width: 0;
-  flex: 1;
-  border-radius: 24px;
-  background: var(--surface-subtle);
 }
 .chat-timeline {
   padding: 20px 0 36px;
@@ -470,8 +468,9 @@
   margin-block: 8px 16px;
   gap: 6px;
 }
-.chat-composer:focus-within {
-  border-color: var(--accent);
+.chat-composer:has(textarea:focus) {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 18%, transparent);
 }
 .chat-composer textarea {
   min-height: 30px;
@@ -531,14 +530,8 @@
   overflow-wrap: anywhere;
   min-width: 0;
 }
-.chat-utility-bar {
-  grid-template-columns: minmax(0, 1fr);
-}
 .chat-timeline {
   grid-template-columns: minmax(0, 1fr);
-}
-.chat .chat-composer textarea:focus {
-  outline-offset: -2px;
 }
 .chat .composer-upload-pill:hover:not(:disabled) {
   background: var(--quiet-hover);
@@ -548,12 +541,4 @@
 }
 .chat .answer-markdown a {
   text-decoration: underline;
-}
-.chat .chat-utility-inner.search-results {
-  max-height: min(13rem, 26dvh);
-  overflow: auto;
-}
-.chat .chat-utility-bar {
-  max-height: 40dvh;
-  overflow: auto;
 }

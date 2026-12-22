@@ -8,7 +8,7 @@ import { openDelegations } from '../../apps/server/src/modules/delegation/index.
 import { openScheduler } from '../../apps/server/src/modules/scheduler/index.js'
 import { openChat } from '../../apps/server/src/modules/chat/index.js'
 
-type AgentAction = 'pause' | 'cancel' | 'stop_future'
+type AgentAction = 'pause' | 'cancel' | 'stop_future' | 'reconfigure_future'
 
 async function replayAgent(action: AgentAction) {
   const home = mkdtempSync(join(tmpdir(), `aide-scheduler-control-repro-agent-${action}-`))
@@ -44,15 +44,22 @@ async function replayAgent(action: AgentAction) {
     await Promise.resolve()
     if (called.length !== 1) throw new Error('The first scheduled agent handler did not start.')
     const other = delegations.find((delegation) => delegation !== called[0])!
-    const controlStatus = chat.controlTask(other, action, now)
+    const accepted =
+      action === 'reconfigure_future'
+        ? scheduler.configure(
+            other,
+            { purpose: 'agent', kind: 'at', at: now + 60_000, timezone: 'Asia/Shanghai', firstBehavior: 'notify' },
+            now,
+          )
+        : chat.controlTask(other, action, now) === 202
     releaseFirst()
     await ticking
     const dispatched = called.includes(other)
     const state = scheduler.state(other)
     console.log(`[agent ${action}] 1. Scheduler claimed the first due agent handler and is awaiting it.`)
-    console.log(`[agent ${action}] 2. chat.controlTask(${action}) returned ${controlStatus}; schedule status is now ${state?.status}.`)
-    console.log(`[agent ${action}] 3. First handler returned; stopped handler was called: ${dispatched}; lastRun stayed unset: ${state?.lastRun === null}.`)
-    return controlStatus === 202 && dispatched
+    console.log(`[agent ${action}] 2. Control/reconfigure(${action}) accepted=${accepted}; schedule status=${state?.status}, nextRun=${state?.nextRun}.`)
+    console.log(`[agent ${action}] 3. First handler returned; stale due handler was called: ${dispatched}; lastRun stayed unset: ${state?.lastRun === null}.`)
+    return accepted && dispatched
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })
@@ -61,14 +68,17 @@ async function replayAgent(action: AgentAction) {
 
 async function main() {
   const agentReproduced =
-    (await replayAgent('pause')) || (await replayAgent('cancel')) || (await replayAgent('stop_future'))
+    (await replayAgent('pause')) ||
+    (await replayAgent('cancel')) ||
+    (await replayAgent('stop_future')) ||
+    (await replayAgent('reconfigure_future'))
   if (agentReproduced) {
     console.error(
-      `The current code reproduces NoDispatchAfterAgentStop. Exit 0 means the defect is present.`,
+      `The current code reproduces NoDispatchAfterAgentStop or NoStaleDispatchAfterReconfigure. Exit 0 means the defect is present.`,
     )
     return 0
   }
-  console.log('NoDispatchAfterAgentStop holds for agent pause, cancel and stop_future: no stopped handler was dispatched.')
+  console.log('NoDispatchAfterAgentStop and NoStaleDispatchAfterReconfigure hold for pause, cancel, stop_future, and reconfigure_future.')
   console.log('Fixed state observed; this reproducer exits 1 when the defect no longer reproduces.')
   return 1
 }

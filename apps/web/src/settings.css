@@ -43,19 +43,25 @@
 .model-toggle {
   justify-self: start;
 }
-@media (max-width: 1150px) {
+@container workspace (max-width: 57rem) {
   .settings-layout .settings-top-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-@media (max-width: 900px) {
+@container workspace (max-width: 44rem) {
   .settings-layout {
     gap: 0.65rem;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-sidebar {
+    position: static;
   }
   .settings-layout .sidebar-heading {
     display: none;
   }
   .settings-layout .sidebar-links {
+    display: flex;
+    flex-wrap: wrap;
     gap: 2px;
     justify-content: space-between;
   }
@@ -67,9 +73,14 @@
     padding: 1rem;
   }
 }
+@container workspace (max-width: 35rem) {
+  .settings-layout :is(.form-grid-2, .form-grid-3) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .diagnostics .rail-metrics {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.6rem;
 }
 .diagnostics .metric-tile {
@@ -105,7 +116,7 @@
   margin-bottom: 0.5rem;
 }
 .memory-history > .memory-card {
-  opacity: 0.85;
+  background: var(--surface-subtle);
 }
 .memory-tier-group {
   display: grid;
@@ -167,7 +178,8 @@
 }
 .browser-pending-alert ul {
   margin: 0;
-  padding-left: 1.15rem;
+  list-style: none;
+  padding: 0;
 }
 .browser-add-site-form {
   display: grid;
@@ -250,4 +262,24 @@
 }
 [data-theme='dark'] .turn-tag.channel-telegram {
   color: #7dd3fc;
+}
+
+#settings-backup pre {
+  background: var(--code-bg);
+  color: var(--code-fg);
+  font-size: 0.84rem;
+  line-height: 1.6;
+  padding: 0.7rem 0.9rem;
+  border-radius: 0.6rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.35rem 0 0.75rem;
+}
+#settings-backup pre:last-child {
+  margin-bottom: 0;
+}
+#settings-backup details,
+.memory-history {
+  border-top: 1px solid var(--border);
+  padding-top: 0.45rem;
 }

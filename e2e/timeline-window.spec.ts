@@ -83,6 +83,47 @@ test('设置和助手不下载全部问答，旧正文按需获取', async ({ pa
   }
 })
 
+test('有未读结果时跨话题定位保留顶栏信息，后退回到主对话最新一轮', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const app = await longChat(page)
+  try {
+    const db = openDatabase(app.dir)
+    const title = '你是否已经连接我的飞书'
+    const target = crypto.randomUUID()
+    try {
+      const now = Date.now()
+      const topic = db.prepare("INSERT INTO chat_topics(kind,title,created,updated) VALUES('thread',?,?,?)")
+        .run(title, now, now).lastInsertRowid
+      db.prepare("INSERT INTO turns(id,question,answer,state,kind,topic,created) VALUES(?,?,?,'done','chat',?,?)")
+        .run(target, '跨话题定位样例', '这是独立话题中的回答', topic, now)
+    } finally {
+      db.close()
+    }
+    await page.route('**/api/private/notifications', async (route) => {
+      const response = await route.fetch()
+      await route.fulfill({ response, json: { ...(await response.json()), unread: 1 } })
+    })
+    await page.reload()
+    await expect(app.turns.last()).toBeInViewport()
+    await page.getByLabel('搜索记录', { exact: true }).fill('跨话题定位样例')
+    await page.getByRole('button', { exact: true, name: '定位消息' }).click()
+    await expect(page.locator(`[id="${target}"]`)).toBeFocused()
+    await expect(page.locator('.topbar-context-title')).toHaveText(title)
+    await expect(page.locator('.activity-pulse-pill')).toContainText('1 条新结果')
+    for (const selector of ['.topbar-context-title strong', '.topic-context-pill', '.activity-pulse-pill > span:last-child']) {
+      expect(await page.locator(selector).evaluate((el) => el.scrollWidth <= el.clientWidth), selector).toBe(true)
+    }
+    expect(await page.locator('.notifications > summary').evaluate((el) => getComputedStyle(el, '::after').display)).toBe('none')
+    await page.goBack()
+    await expect(page.locator('.topbar-context-title')).toHaveText('主对话')
+    await expect(app.turns.last()).toContainText('旧问题第239轮')
+    await expect(app.turns.last()).toBeInViewport()
+    await expect.poll(() => page.locator('.conversation-scroll').evaluate((el) => el.scrollTop)).toBeGreaterThan(0)
+  } finally {
+    await app.close()
+  }
+})
+
 test('资料与记忆只取来源时间，点击早期来源按编号返回原文', async ({ page }) => {
   const app = await longChat(page)
   try {

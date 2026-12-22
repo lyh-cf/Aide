@@ -43,13 +43,9 @@
 .delegations-page .agreement {
   scroll-margin-top: 11rem;
 }
-.delegations-page .agreement:focus {
-  outline: none;
-}
-@media (min-width: 1000px) {
+@container workspace (min-width: 47rem) {
   .delegations-page.with-index {
     grid-template-columns: minmax(15rem, 27%) minmax(0, 1fr);
-    max-width: 76rem;
     align-items: start;
     gap: 1.75rem;
   }
@@ -93,4 +89,50 @@
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
+}
+
+.chat-turn .agreement-summary {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 0.8rem 1rem;
+  margin: 0;
+  gap: 0.35rem 0.85rem;
+  border-radius: 0.8rem;
+  box-shadow: none;
+}
+.agreement-summary-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.65rem;
+}
+.agreement-summary-head h3 {
+  font-size: 0.94rem;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.agreement-summary-detail {
+  display: grid;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  gap: 0.12rem;
+}
+.agreement-summary-detail small {
+  font-size: 0.78rem;
+}
+.agreement-summary > button {
+  grid-area: 1 / 2 / 3;
+  border-radius: 999px;
+}
+@container workspace (max-width: 29rem) {
+  .chat-turn .agreement-summary {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 0.7rem;
+  }
+  .agreement-summary > button {
+    grid-area: auto;
+    justify-self: start;
+  }
 }

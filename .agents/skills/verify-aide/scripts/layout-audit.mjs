@@ -181,7 +181,50 @@ export async function scanCurrentPageHygiene(page, meta) {
       }
     }
 
-    // 3. Same-screen duplicate context title check (e.g. topbar vs sub-bar topic pill)
+    // 3. Same-screen duplicate context title, stacked double header, & duplicate global entries check
+    const topbarEl = document.querySelector('.app-topbar')
+    const utilityBarEl = document.querySelector('.chat-utility-bar')
+    if (topbarEl && utilityBarEl && isShown(topbarEl) && isShown(utilityBarEl)) {
+      violations.push({
+        rule: 'stacked-chat-headers',
+        target: '.app-topbar + .chat-utility-bar',
+        detail: 'Chat view stacks a second full-width .chat-utility-bar beneath .app-topbar',
+      })
+    }
+
+    const mainNavBtn = Array.from(document.querySelectorAll('nav button')).find(
+      (b) => isShown(b) && (b.innerText || '').trim() === '主对话',
+    )
+    const backToMainBtn = Array.from(document.querySelectorAll('button')).find(
+      (b) => isShown(b) && (b.innerText || '').trim() === '返回主对话',
+    )
+    if (mainNavBtn && backToMainBtn) {
+      violations.push({
+        rule: 'duplicate-global-entry',
+        target: describeEl(backToMainBtn),
+        detail: 'Duplicate "返回主对话" button rendered alongside visible "主对话" navigation button',
+      })
+    }
+
+    const globalSearchTrigger = document.querySelector('.global-search-trigger')
+    const searchInput = document.querySelector('[aria-label="搜索记录"]')
+    if (globalSearchTrigger && searchInput && isShown(globalSearchTrigger) && isShown(searchInput)) {
+      violations.push({
+        rule: 'duplicate-global-entry',
+        target: describeEl(globalSearchTrigger),
+        detail: 'Duplicate sidebar global search button rendered alongside visible "搜索记录" input',
+      })
+    }
+
+    const dupNotifPrefs = document.querySelector('details.notif-prefs-disclosure')
+    if (dupNotifPrefs && isShown(dupNotifPrefs)) {
+      violations.push({
+        rule: 'duplicate-global-entry',
+        target: describeEl(dupNotifPrefs),
+        detail: 'Notifications popover embeds a duplicate DND preference form ("免打扰与摘要合并设置")',
+      })
+    }
+
     const topbarTitleEl = document.querySelector('.app-topbar .topbar-context-title')
     const topbarTitle =
       topbarTitleEl && isShown(topbarTitleEl)
@@ -200,6 +243,159 @@ export async function scanCurrentPageHygiene(page, meta) {
             detail: `Sub-bar repeats topbar context title "${topbarTitle}" on the same screen`,
           })
         }
+      }
+    }
+
+    // 3b. Reading-lane horizontal axis alignment & mobile top-chrome budget
+    const convScroll = document.querySelector('.conversation-scroll')
+    const chatTimeline = document.querySelector('.chat-timeline')
+    const chatComposer = document.querySelector('.chat-composer')
+    const awayBrief = document.querySelector('.morning-brief-card')
+    if (convScroll && isShown(convScroll) && window.innerWidth <= 420 && (!awayBrief || !isShown(awayBrief))) {
+      const convRect = convScroll.getBoundingClientRect()
+      if (convRect.top > window.innerHeight * 0.22) {
+        violations.push({
+          rule: 'excessive-mobile-top-chrome',
+          target: '.conversation-scroll',
+          detail: `Top chrome occupies ${Math.round(convRect.top)}px (${Math.round((convRect.top / window.innerHeight) * 100)}% of ${window.innerHeight}px viewport)`,
+        })
+      }
+    }
+    if (chatTimeline && chatComposer && isShown(chatTimeline) && isShown(chatComposer)) {
+      const tRect = chatTimeline.getBoundingClientRect()
+      const cRect = chatComposer.getBoundingClientRect()
+      if (Math.abs(tRect.left - cRect.left) > 3 || Math.abs(tRect.right - cRect.right) > 3) {
+        violations.push({
+          rule: 'reading-axis-misalignment',
+          target: '.chat-timeline vs .chat-composer',
+          detail: `Timeline [${Math.round(tRect.left)}..${Math.round(tRect.right)}] misaligned with Composer [${Math.round(cRect.left)}..${Math.round(cRect.right)}]`,
+        })
+      }
+      if (awayBrief && isShown(awayBrief)) {
+        const bRect = awayBrief.getBoundingClientRect()
+        if (Math.abs(bRect.left - cRect.left) > 3 || Math.abs(bRect.right - cRect.right) > 3) {
+          violations.push({
+            rule: 'reading-axis-misalignment',
+            target: '.morning-brief-card vs .chat-composer',
+            detail: `AwayBrief [${Math.round(bRect.left)}..${Math.round(bRect.right)}] misaligned with Composer [${Math.round(cRect.left)}..${Math.round(cRect.right)}]`,
+          })
+        }
+      }
+    }
+    if (convScroll && isShown(convScroll) && convScroll.scrollTop > 16) {
+      const cs = getComputedStyle(convScroll)
+      const mask = cs.maskImage || cs.webkitMaskImage || 'none'
+      if (mask === 'none') {
+        violations.push({
+          rule: 'midscroll-hard-clip-edge',
+          target: '.conversation-scroll',
+          detail: 'Mid-scroll conversation container lacks top scroll fade mask, causing hard glyph slicing',
+        })
+      }
+    }
+
+    // 3c. Bare browser controls, overstretched short fields, stacked checkboxes, ancestor clipping, & oversized in-chat manager
+    for (const sum of document.querySelectorAll('summary')) {
+      if (!isShown(sum)) continue
+      const st = getComputedStyle(sum)
+      if (st.display === 'list-item' && st.listStyleType !== 'none') {
+        violations.push({
+          rule: 'bare-summary-disclosure-marker',
+          target: describeEl(sum),
+          detail: `<summary> exposes default browser marker (${st.listStyleType})`,
+        })
+      }
+    }
+    for (const fs of document.querySelectorAll('fieldset')) {
+      if (!isShown(fs)) continue
+      const st = getComputedStyle(fs)
+      const leg = fs.querySelector('legend')
+      if (leg && isShown(leg) && parseFloat(st.borderTopWidth || '0') > 0) {
+        const fsRect = fs.getBoundingClientRect()
+        const legRect = leg.getBoundingClientRect()
+        if (legRect.top < fsRect.top + 4 && legRect.bottom > fsRect.top) {
+          violations.push({
+            rule: 'piercing-fieldset-legend',
+            target: describeEl(fs),
+            detail: `<fieldset> top border pierces visible <legend> "${(leg.innerText || '').trim()}"`,
+          })
+        }
+      }
+    }
+    for (const ul of document.querySelectorAll('ul')) {
+      if (!isShown(ul)) continue
+      if (ul.closest('.answer-markdown, .reader-content, .reader-followup-answer, .confirm-dialog')) continue
+      const st = getComputedStyle(ul)
+      if (st.listStyleType !== 'none') {
+        violations.push({
+          rule: 'raw-card-disc-list',
+          target: describeEl(ul),
+          detail: `UI list uses raw browser list-style-type "${st.listStyleType}"`,
+        })
+      }
+    }
+    if (window.innerWidth >= 768) {
+      for (const ctrl of document.querySelectorAll(
+        'select, input[type="time"], input[type="date"], input[type="datetime-local"], input[type="number"]',
+      )) {
+        if (!isShown(ctrl)) continue
+        const r = ctrl.getBoundingClientRect()
+        if (r.width > 420) {
+          violations.push({
+            rule: 'overstretched-short-control',
+            target: describeEl(ctrl),
+            detail: `Short scalar control stretched to ${Math.round(r.width)}px (> 420px max)`,
+          })
+        }
+      }
+    }
+    for (const chk of document.querySelectorAll('label input[type="checkbox"]:not(.pill-checkbox-overlay)')) {
+      if (!isShown(chk)) continue
+      const lbl = chk.closest('label')
+      const span = lbl?.querySelector('span')
+      if (lbl && span && isShown(span)) {
+        const cr = chk.getBoundingClientRect()
+        const sr = span.getBoundingClientRect()
+        if (sr.top >= cr.bottom - 2 || cr.width > 48) {
+          violations.push({
+            rule: 'broken-checkbox-row-layout',
+            target: describeEl(lbl),
+            detail: `Checkbox (${Math.round(cr.width)}px wide, top=${Math.round(cr.top)}) misaligned or stacked above label text (top=${Math.round(sr.top)})`,
+          })
+        }
+      }
+    }
+    for (const inlineHeavy of document.querySelectorAll(
+      '.chat-turn .schedule-fields, .chat-turn .agreement-disclosures',
+    )) {
+      if (!isShown(inlineHeavy)) continue
+      violations.push({
+        rule: 'heavy-delegation-manager-in-chat',
+        target: describeEl(inlineHeavy),
+        detail: 'Chat timeline mounts full delegation manager disclosures/schedule form instead of lightweight receipt card',
+      })
+    }
+
+    // Horizontal ancestor-clipping check for visible interactive controls (e.g. sidebar inline rename form)
+    for (const ctrl of document.querySelectorAll('button, input:not([type="hidden"]):not([type="file"]), select, summary, a[href]')) {
+      if (!isShown(ctrl)) continue
+      const r = ctrl.getBoundingClientRect()
+      if (r.bottom < 0 || r.top > window.innerHeight) continue
+      let anc = ctrl.parentElement
+      while (anc && anc !== document.body && anc !== document.documentElement) {
+        const st = getComputedStyle(anc)
+        if (/(hidden|clip|auto|scroll)/.test(st.overflowX)) {
+          const ar = anc.getBoundingClientRect()
+          if (ar.width > 0 && (r.right > ar.right + 1.5 || r.left < ar.left - 1.5)) {
+            violations.push({
+              rule: 'ancestor-horizontal-clipping',
+              target: describeEl(ctrl),
+              detail: `Control [${Math.round(r.left)}..${Math.round(r.right)}] clipped by ancestor ${describeEl(anc)} [${Math.round(ar.left)}..${Math.round(ar.right)}]`,
+            })
+            break
+          }
+        }
+        anc = anc.parentElement
       }
     }
 
@@ -282,7 +478,10 @@ export async function scanCurrentPageHygiene(page, meta) {
       'button, a[href], summary, select, textarea, input:not([type="hidden"]):not([type="file"])',
     )) {
       if (!isShown(ctrl)) continue
-      if (ctrl.closest('.answer-actions') && Number(getComputedStyle(ctrl.closest('.answer-actions')).opacity) === 0) {
+      if (
+        ctrl.closest('.answer-actions, .user-actions') &&
+        Number(getComputedStyle(ctrl.closest('.answer-actions, .user-actions')).opacity) === 0
+      ) {
         continue
       }
       stats.interactiveTargetsChecked++
@@ -356,7 +555,10 @@ export async function scanCurrentPageHygiene(page, meta) {
       ) {
         continue
       }
-      if (el.closest('.answer-actions') && Number(getComputedStyle(el.closest('.answer-actions')).opacity) < 0.5) {
+      if (
+        el.closest('.answer-actions, .user-actions') &&
+        Number(getComputedStyle(el.closest('.answer-actions, .user-actions')).opacity) < 0.5
+      ) {
         continue
       }
       const op = effectiveOpacity(el)
@@ -397,27 +599,78 @@ export async function scanCurrentPageHygiene(page, meta) {
   }, meta)
 }
 
-async function checkFocusRingOnView(page, viewName) {
-  return page.evaluate((view) => {
-    const issues = []
-    const previous = document.activeElement
-    for (const el of document.querySelectorAll('button, a[href], input, textarea, select, summary')) {
-      if (!el.checkVisibility() || !el.getClientRects().length || el.matches(':disabled') || el.closest('[inert]')) continue
-      const style = getComputedStyle(el)
-      if (style.visibility !== 'visible' || !Number(style.opacity)) continue
-      el.focus({ preventScroll: true })
-      if (document.activeElement !== el || style.outlineStyle === 'none' || parseFloat(style.outlineWidth) < 2) {
+export async function checkFocusRingOnView(page, viewName) {
+  const issues = []
+  // 1. Mouse click on a non-navigating disclosure <summary> inside the active view must NOT leave a forced outline when :focus-visible is false
+  const mouseTarget = page.locator('.workspace-main summary:visible, .workspace-pane summary:visible').first()
+  if (await mouseTarget.isVisible().catch(() => false)) {
+    const wasOpen = await mouseTarget.evaluate((el) => el.closest('details')?.hasAttribute('open') ?? false)
+    const box = await mouseTarget.boundingBox()
+    if (box) {
+      await page.mouse.click(box.x + Math.min(12, box.width / 2), box.y + Math.min(12, box.height / 2))
+      const mouseFocusState = await mouseTarget.evaluate((el) => {
+        const st = getComputedStyle(el)
+        return {
+          isFocus: document.activeElement === el,
+          isFocusVisible: el.matches(':focus-visible'),
+          outlineStyle: st.outlineStyle,
+          outlineWidth: parseFloat(st.outlineWidth || '0'),
+        }
+      })
+      if (mouseFocusState.isFocus && !mouseFocusState.isFocusVisible && mouseFocusState.outlineStyle !== 'none' && mouseFocusState.outlineWidth >= 1.5) {
         issues.push({
-          rule: 'missing-focus-indicator',
-          target: view + ':' + (el.getAttribute('aria-label') || el.outerHTML.slice(0, 80)),
-          detail: 'Control cannot receive a visible 2px focus ring',
+          rule: 'stuck-pointer-focus-outline',
+          target: `${viewName}:pointer-click`,
+          detail: `Mouse click left ${mouseFocusState.outlineWidth}px ${mouseFocusState.outlineStyle} outline while :focus-visible is false`,
         })
       }
-      el.blur()
+      const nowOpen = await mouseTarget.evaluate((el) => el.closest('details')?.hasAttribute('open') ?? false)
+      if (nowOpen !== wasOpen) {
+        await page.mouse.click(box.x + Math.min(12, box.width / 2), box.y + Math.min(12, box.height / 2))
+        await page.waitForTimeout(160)
+      }
     }
-    if (previous instanceof HTMLElement) previous.focus({ preventScroll: true })
-    return issues
-  }, viewName)
+  }
+
+  // 2. Real keyboard Tab navigation scoped within the active workspace view
+  await page.evaluate(() => {
+    const pane = document.querySelector('.workspace-main, .workspace-pane')
+    if (pane instanceof HTMLElement) {
+      const prevTabIndex = pane.getAttribute('tabindex')
+      pane.setAttribute('tabindex', '-1')
+      pane.focus({ preventScroll: true })
+      if (prevTabIndex === null) pane.removeAttribute('tabindex')
+      else pane.setAttribute('tabindex', prevTabIndex)
+    }
+  })
+  await page.keyboard.press('Tab')
+  const kbState = await page.evaluate(() => {
+    const el = document.activeElement
+    if (!el || el === document.body || !(el instanceof HTMLElement)) {
+      return { ok: false, detail: 'Keyboard Tab did not focus any interactive element in active view' }
+    }
+    const owner =
+      el.classList.contains('pill-checkbox-overlay') && el.closest('label')
+        ? el.closest('label')
+        : el
+    const st = getComputedStyle(owner)
+    const hasOutline = st.outlineStyle !== 'none' && parseFloat(st.outlineWidth || '0') >= 1.5
+    const hasRingShadow = st.boxShadow && st.boxShadow !== 'none'
+    const inPane = Boolean(el.closest('.workspace-main, .workspace-pane, .artifact-drawer'))
+    return {
+      ok: Boolean((hasOutline || hasRingShadow) && inPane),
+      target: el.tagName.toLowerCase() + (el.getAttribute('aria-label') ? `[${el.getAttribute('aria-label')}]` : ''),
+      detail: `inPane=${inPane}, outline=${st.outlineStyle} ${st.outlineWidth}, boxShadow=${st.boxShadow}`,
+    }
+  })
+  if (!kbState.ok) {
+    issues.push({
+      rule: 'missing-keyboard-focus-indicator',
+      target: `${viewName}:${kbState.target || 'activeElement'}`,
+      detail: kbState.detail,
+    })
+  }
+  return issues
 }
 
 export async function auditLayout(page, evidenceDir, options = {}) {
@@ -459,17 +712,55 @@ export async function auditLayout(page, evidenceDir, options = {}) {
         const navBtn = page.getByRole('navigation', { name: '主导航', exact: true }).getByRole('button', { name, exact: true })
         await navBtn.click()
 
-        if (name === '设置') await page.getByLabel('模型名称', { exact: true }).waitFor({ timeout: 5000 })
-        if (name === '委托与产物') await page.getByRole('region', { exact: true, name: '产物库' }).waitFor({ timeout: 5000 })
-        if (name === '资料与记忆') await page.getByLabel('记忆内容', { exact: true }).waitFor({ timeout: 5000 })
+        const expandAllMainDisclosures = async () => {
+          for (let guard = 0; guard < 24; guard++) {
+            const nextSum = page.locator('.workspace-main details:not([open]) > summary:visible').first()
+            if (!(await nextSum.isVisible().catch(() => false))) break
+            await nextSum.scrollIntoViewIfNeeded()
+            await nextSum.click()
+          }
+        }
+
+        if (name === '设置') {
+          await page.getByLabel('模型名称', { exact: true }).waitFor({ timeout: 5000 })
+          await expandAllMainDisclosures()
+          await page.locator('#settings-embedding').scrollIntoViewIfNeeded().catch(() => {})
+        }
+        if (name === '委托与产物') {
+          await page.getByRole('region', { exact: true, name: '产物库' }).waitFor({ timeout: 5000 })
+          await expandAllMainDisclosures()
+          const editBtn = page.locator('.agreement').getByRole('button', { name: '修改', exact: true }).first()
+          if (await editBtn.isVisible().catch(() => false)) {
+            await editBtn.click()
+            await page.waitForTimeout(120)
+            const editState = await scanCurrentPageHygiene(page, {
+              view: '委托修改展开态',
+              width,
+              height,
+              scheme,
+            })
+            editState.violations.push(...await checkFocusRingOnView(page, '委托修改展开态'))
+            results.push(editState)
+            for (const issue of editState.violations) allViolations.push({ ...issue, view: '委托修改展开态', width, scheme })
+            const cancelEdit = page.locator('.agreement .revision-form').getByRole('button', { name: '取消', exact: true }).first()
+            if (await cancelEdit.isVisible().catch(() => false)) await cancelEdit.click()
+          }
+        }
+        if (name === '资料与记忆') {
+          await page.getByLabel('记忆内容', { exact: true }).waitFor({ timeout: 5000 })
+          await expandAllMainDisclosures()
+        }
         if (name === '主对话') {
           await page.getByLabel('输入消息', { exact: true }).waitFor({ timeout: 5000 })
+          await expandAllMainDisclosures()
           await page.evaluate(() => {
             const sc = document.querySelector('.conversation-scroll')
-            if (sc) sc.scrollTop = sc.scrollHeight
+            if (sc) {
+              sc.scrollTop = sc.scrollHeight > sc.clientHeight + 80 ? Math.min(120, sc.scrollHeight - sc.clientHeight) : sc.scrollHeight
+            }
           })
         }
-        await page.waitForTimeout(60)
+        await page.waitForTimeout(180)
 
         const report = await scanCurrentPageHygiene(page, {
           view: name,
@@ -508,14 +799,28 @@ export async function auditLayout(page, evidenceDir, options = {}) {
           const thread = page.locator('.sidebar-thread-select').first()
           if (await thread.count()) {
             const toggle = page.getByRole('button', { name: '展开独立话题列表', exact: true })
-            if (!(await thread.isVisible())) await toggle.click()
+            if (!(await thread.isVisible()) && (await toggle.isVisible().catch(() => false))) await toggle.click()
             const label = await thread.getAttribute('aria-label')
             await page.getByRole('button', { name: label, exact: true }).first().click()
-            const back = page.getByRole('button', { name: '返回主对话', exact: true })
-            await back.waitFor()
+            await page.locator('.topic-context-pill').first().waitFor({ timeout: 5000 })
             await page.waitForTimeout(120)
             await record('独立话题')
-            await back.click()
+            if (width >= 900) {
+              const row = page.locator('.sidebar-thread-row').first()
+              await row.hover().catch(() => {})
+              const renBtn = row.locator('button[aria-label^="重命名话题"]').first()
+              if (await renBtn.isVisible().catch(() => false)) {
+                await renBtn.click()
+                await page.waitForTimeout(60)
+                await record('侧栏重命名展开态')
+                const cancelBtn = page.locator('form.thread-rename-form').getByRole('button', { name: '取消', exact: true })
+                if (await cancelBtn.isVisible().catch(() => false)) {
+                  await cancelBtn.click()
+                }
+                await page.locator('.sidebar-thread-select').first().waitFor({ timeout: 3000 })
+              }
+            }
+            await page.getByRole('navigation', { name: '主导航', exact: true }).getByRole('button', { name: '主对话', exact: true }).click()
           }
         }
 

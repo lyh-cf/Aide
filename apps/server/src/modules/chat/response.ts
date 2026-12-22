@@ -1,7 +1,7 @@
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { openSpillover, type Picture } from '../attachments/index.js'
 import {
-  converse,
+  converseResult,
   describeModelFailure,
   type ConverseHistoryMessage,
   type ConverseTool,
@@ -50,7 +50,7 @@ function activityLabel(tool: string, args: unknown) {
   if (tool === 'remember') return `记住：${String(value.text ?? '').slice(0, 40)}`
   if (tool === 'forget_memory') return '忘记一条记忆'
   if (tool === 'notify_user')
-    return `${value.worth_notifying === false ? '无需提醒' : '需要提醒'}：${String(value.headline ?? '').slice(0, 40)}`
+    return `${(value.should_notify ?? value.worth_notifying) === false ? '无需提醒' : '需要提醒'}：${String(value.headline ?? '').slice(0, 40)}`
   if (tool === 'view_media') return '查看媒体'
   if (tool === 'file_read') return '读取文件'
   if (tool === 'view_media') return '查看图片与关键帧'
@@ -214,7 +214,7 @@ export function openResponder(runtime: ChatRuntime) {
     onVisionToolResult?: () => void,
     topic = MAIN_TOPIC_ID,
     streamSink?: {
-      onText: (delta: string) => void
+      onText?: (delta: string) => void
       onActivity?: (activity: ActivityItem[]) => void
     },
     turnTaint?: TurnTaint,
@@ -294,6 +294,7 @@ export function openResponder(runtime: ChatRuntime) {
         : ''
     const turnContext = buildTurnContext(snapshot, {
       day: shanghaiDay.format(now),
+      sourceChannel: snapshot.sourceChannel,
       background,
       frozen,
       episodic: [updates, episodic?.formattedBlock].filter(Boolean).join('\n'),
@@ -305,8 +306,9 @@ export function openResponder(runtime: ChatRuntime) {
       ...recalled.entries.map((item) => item.id).filter((cid) => !staleSet.has(cid)),
       ...(episodic ? episodic.allEntries.map((item) => item.id) : []),
     ])
-    return converse({
+    return converseResult({
       system,
+      reportTools: background ? ['notify_user', 'create_artifact', 'update_artifact'] : undefined,
       ...(background ? {} : { sessionId: `topic-${topic}` }),
       history,
       prompt: effectivePrompt,
@@ -324,7 +326,7 @@ export function openResponder(runtime: ChatRuntime) {
       trace,
       onText: (delta) => {
         if (signal.aborted) return
-        if (streamSink) return streamSink.onText(delta)
+        if (streamSink) return streamSink.onText?.(delta)
         raw += delta
         db.prepare("UPDATE turns SET answer=? WHERE id=? AND state='writing'").run(splitCitation(raw, true).text, id)
       },

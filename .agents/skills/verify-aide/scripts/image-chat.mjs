@@ -311,7 +311,7 @@ async function verifyRows(
   await page.setViewportSize(viewport)
   const theme = page.locator('.app-topbar').getByRole('button', { name: '外观：自动', exact: true }).or(page.getByRole('button', { name: '外观：浅色', exact: true })).or(page.getByRole('button', { name: '外观：深色', exact: true }))
   for (let tries = 0; tries < 3; tries++) {
-    const label = (await theme.innerText()).trim()
+    const label = ((await theme.getAttribute('aria-label')) ?? '').trim()
     if (label === '外观：深色') break
     await theme.click()
   }

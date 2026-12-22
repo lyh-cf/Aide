@@ -48,7 +48,6 @@ export function SettingsView({
                   const node = document.getElementById(id)
                   if (id === 'settings-diagnostics') node?.querySelector('details')?.setAttribute('open', '')
                   node?.scrollIntoView({ block: 'start' })
-                  node?.querySelector<HTMLElement>('input,summary')?.focus({ preventScroll: true })
                 }}
               >
                 {label}
@@ -87,9 +86,9 @@ function BackupSettings() {
       <details>
         <summary>查看本机命令</summary>
         <p>使用与服务相同的 AIDE_HOME，指定新的备份目录。</p>
-        <code>npm run backup -- ./aide-backup</code>
+        <pre><code>npm run backup -- ./aide-backup</code></pre>
         <p>恢复到新目录，检查完成后再切换数据目录。</p>
-        <code>npm run restore -- ./aide-backup ./aide-restored</code>
+        <pre><code>npm run restore -- ./aide-backup ./aide-restored</code></pre>
       </details>
     </section>
   )

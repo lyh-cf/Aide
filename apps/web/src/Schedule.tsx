@@ -6,17 +6,14 @@ import { formatTime } from './time.js'
 type PlanValue = typeof SchedulePlan._output
 
 export function defaultSchedule(): PlanValue {
-  return {
-    purpose: 'agent',
+  return SchedulePlan.parse({
     kind: 'once',
-    timezone: 'Asia/Shanghai',
     at: null,
     everyMs: null,
     timeOfDay: null,
     weekdays: null,
     expiresAt: null,
-    firstBehavior: 'baseline',
-  }
+  })
 }
 
 function localParts(ms: number, timeZone: string) {
@@ -115,7 +112,7 @@ export function ScheduleFields({
   const update = (patch: Partial<PlanValue>) => onChange({ ...value, ...patch })
   return (
     <fieldset className="schedule-fields">
-      <legend>持续运行计划</legend>
+      <legend className="sr-only">持续运行计划</legend>
       <label>
         执行方式
         <select
@@ -293,7 +290,7 @@ export function SchedulePanel({
           {schedule.missed > 0 ? ` · 已跳过漏跑 ${schedule.missed} 次` : ''}
         </div>
       </div>
-      <details>
+      <details className="nested-disclosure">
         <summary>设置持续运行计划</summary>
         <small className="card-desc">
           时间按所选时区计算；服务暂停期间错过的计划不会重复补发，恢复后自动排到下一次未来时间。

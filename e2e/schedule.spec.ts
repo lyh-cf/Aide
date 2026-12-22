@@ -9,6 +9,12 @@ test('后台委托显示持续运行计划且支持改期，不暴露旧版观�
     await page.getByLabel('输入消息', { exact: true }).fill('请研究项目 schedule 的最新进展')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText('约定已生效')).toBeVisible()
+    const receipt = page.locator('.chat-turn .agreement-summary')
+    await expect(receipt.getByLabel('执行规律', { exact: true })).toHaveText('每天 09:00')
+    await expect(receipt.locator('.schedule-panel, .schedule-fields, .agreement-disclosures')).toHaveCount(0)
+    await expect(receipt.getByRole('button')).toHaveCount(1)
+    await receipt.getByRole('button', { exact: true, name: '管理委托' }).click()
+    await expect(page.locator('.delegations-page .agreement')).toBeFocused()
     await expect(page.getByLabel('下一次执行', { exact: true })).toContainText('下次执行：')
 
     const schedulePanel = page.getByRole('region', { exact: true, name: '持续运行计划' })

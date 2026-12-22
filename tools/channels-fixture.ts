@@ -14,7 +14,7 @@ const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 type ScriptedStep =
   | { tool: string; args: Record<string, unknown>; say?: string }
-  | { answer: (toolOutputs: string[]) => string }
+  | { answer: (toolOutputs: string[]) => string; finishReason?: 'stop' | 'length' }
 
 export function resolveChromeBinary(): string | undefined {
   const bundled = chromium.executablePath()
@@ -303,7 +303,7 @@ export async function startScriptedSseModel(
               {
                 index: 0,
                 delta,
-                finish_reason: 'tool' in step ? 'tool_calls' : 'stop',
+                finish_reason: 'tool' in step ? 'tool_calls' : (step.finishReason ?? 'stop'),
               },
             ],
           }) +

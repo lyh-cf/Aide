@@ -158,21 +158,75 @@ pre {
   color: var(--text-muted);
   opacity: 1;
 }
-summary {
-  cursor: pointer;
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+  clip-path: inset(50%);
 }
-:is(button, input, textarea, select, summary, a[href]):is(:focus, :focus-visible),
-label:has(input.pill-checkbox-overlay:focus) {
-  outline: 2px solid var(--focus) !important;
+
+details {
+  min-inline-size: 0;
+}
+summary {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  list-style: none;
+  cursor: pointer;
+  color: var(--quiet-fg);
+  font-weight: 500;
+  border-radius: 0.4rem;
+  overflow-wrap: anywhere;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+summary::after {
+  content: '';
+  flex: none;
+  width: 0.48em;
+  height: 0.48em;
+  margin-inline: auto 0.25em;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+  transition: transform 0.16s ease;
+}
+details[open] > summary::after {
+  transform: translateY(-0.12em) rotate(45deg);
+}
+details[open]:not(.notifications) > summary {
+  color: var(--text);
+}
+summary:hover {
+  background: var(--quiet-hover);
+}
+
+:is(button, input[type='checkbox'], input[type='file'], summary, a[href], [tabindex='-1']):focus-visible,
+label:has(input.pill-checkbox-overlay:focus-visible) {
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+:is(button, summary, a[href], [tabindex='-1']):focus:not(:focus-visible) {
+  outline: none;
 }
 :is(button, input, textarea, select, summary, a):is(:disabled, [aria-disabled='true']) {
   opacity: 0.52;
   cursor: not-allowed;
 }
-:is(button, summary, a[href], input:not([type='file']):not([type='hidden']), textarea, select) {
+:is(button, summary, a[href], input:not([type='file'], [type='hidden']), textarea, select):not(label input[type='checkbox']) {
   min-height: var(--target) !important;
   min-width: var(--target) !important;
+}
+label:has(input[type='checkbox']) {
+  min-height: var(--target);
+  min-width: var(--target);
 }
 a[href] {
   display: inline-flex;

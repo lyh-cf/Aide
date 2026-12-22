@@ -357,7 +357,9 @@ test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委�
     const task = list.find((d) => d.terms.goal === 'AI 圈早报')!
     expect(task).toMatchObject({ state: 'Active', schedule: { purpose: 'agent', kind: 'calendar', timeOfDay: '09:00', status: 'active' } })
 
+    await page.getByRole('button', { name: '管理委托', exact: true }).click()
     const card = page.locator('#delegation-' + task.id)
+    await expect(card).toBeFocused()
     await expect(card.getByText('后台委托', { exact: true })).toBeVisible()
     await expect(card.getByText('研究资料', { exact: true })).toHaveCount(0)
     await expect(card.getByText('持续观察来源')).toHaveCount(0)

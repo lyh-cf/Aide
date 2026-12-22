@@ -65,10 +65,13 @@ function selectRankedEntries(
   })
 
   const { scored } = scoreHybridCandidates(prepared, query, queryEmb, now)
-  const withLength = scored.map((s) => ({
-    ...s,
-    renderedLength: renderedMap.get(s.id)!.line.length,
-  }))
+  const withLength = scored.map((s, rank) => {
+    const renderedLength = renderedMap.get(s.id)!.line.length
+    // N-gram matches can fall below the semantic threshold. Preserve their score order when
+    // filling spare space, without letting an unfit entry block the entire remaining budget.
+    if (queryEmb.kind !== 'ngram_fallback') return { ...s, renderedLength }
+    return { ...s, renderedLength, inputOrder: renderedLength > options.budgetChars ? scored.length : rank }
+  })
   const { selected, omitted } = mmrSelectWithBudget(withLength, {
     budgetChars: options.budgetChars,
     minRelevance: options.minRelevance,

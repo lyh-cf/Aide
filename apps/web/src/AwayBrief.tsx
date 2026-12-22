@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import type { Delegation } from '@aide/contracts'
+import type { Activity } from './agreementStatus.js'
+import { openDelegation } from './locate.js'
 import { useNotifications } from './Notifications.js'
 import { formatTime } from './time.js'
 
@@ -19,30 +20,23 @@ function useShortScreen() {
   return short
 }
 
-/** 对话页顶部的回来简报：列出还没看过的站内通知，每条可跳到那一轮；另列等你决定的委托。都看过且没有待决定时不显示。 */
-export function AwayBrief({
-  delegations,
-  decisions,
-  onDecide,
-}: {
-  delegations: (typeof Delegation._output)[]
-  decisions: number
-  onDecide: () => void
-}) {
+/** 顶栏与简报共用未读、待决定和后台执行状态。 */
+export function AwayBrief({ active, decisions, running }: Activity) {
   const client = useQueryClient()
   const data = useNotifications().data
   const short = useShortScreen()
   const [expanded, setExpanded] = useState(false)
   const shown = (data?.items.filter((item) => !item.read) ?? []).slice(0, SHOWN)
   const more = (data?.unread ?? 0) - shown.length
-  const next = delegations
+  const progress = !shown.length && !decisions.length ? running[0] : undefined
+  if (!shown.length && !decisions.length && !progress) return null
+  const next = active
     .flatMap((d) =>
       d.schedule?.status === 'active' && d.schedule.nextRun
         ? [{ goal: d.terms.goal, at: d.schedule.nextRun, zone: d.schedule.timezone }]
         : [],
     )
     .sort((a, b) => a.at - b.at)[0]
-  if (!shown.length && !decisions) return null
 
   async function seen(ids: string[]) {
     await fetch('/api/private/notifications/read', {
@@ -114,11 +108,19 @@ export function AwayBrief({
           )}
         </>
       )}
-      {decisions > 0 && (
+      {decisions.length > 0 && (
         <div className="brief-decision">
-          <strong>{decisions} 项等待你的决定</strong>
-          <button type="button" className="quiet btn-sm" onClick={onDecide}>
+          <strong>{decisions.length} 项等待你的决定</strong>
+          <button type="button" className="quiet btn-sm" onClick={() => openDelegation(decisions[0]!.id)}>
             前往处理待办 →
+          </button>
+        </div>
+      )}
+      {progress && (
+        <div className="brief-decision">
+          <strong>正在执行 · {progress.terms.goal}</strong>
+          <button type="button" className="quiet btn-sm" onClick={() => openDelegation(progress.id)}>
+            查看进度
           </button>
         </div>
       )}

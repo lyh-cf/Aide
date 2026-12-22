@@ -1577,7 +1577,11 @@ async function driveChatAndHistory(page, meta) {
   // 5. 顶栏持久多轮无痕模式：连续两轮保持开启并标记「临时交流」，用完显式关闭
   const incognito = page.getByLabel('临时交流（禁止写入记忆）', { exact: true })
   await incognito.check()
-  await page.getByText(/无痕模式开启中：对话仍保存在历史记录中/).waitFor()
+  await page.locator('.chat-composer.composer-incognito').waitFor()
+  const incogPlaceholder = (await input.getAttribute('placeholder')) ?? ''
+  if (!incogPlaceholder.includes('无痕交流')) {
+    throw new Error('Incognito placeholder did not reflect active state: ' + incogPlaceholder)
+  }
   await input.fill('临时帮朋友看一段配置')
   await input.press('Enter')
   await page.getByRole('article').last().getByText('临时交流', { exact: true }).waitFor()
@@ -1761,7 +1765,7 @@ async function driveDelegationAndResearch(page, meta) {
   await page.getByRole('button', { name: '主对话', exact: true }).click()
   const input = page.getByLabel('输入消息', { exact: true })
 
-  // 1. 自然语言直接建立后台委托「模拟早报」（零 $0 草稿阻塞），在「委托与产物」暂停/恢复、修改为约定 v2、删除
+  // 1. 自然语言直接建立后台委托「模拟早报」（零 $0 草稿阻塞），核对对话内轻量「委托回执」跳转「委托与产物」，暂停/恢复、修改为约定 v2、结束委托与删除
   await input.fill('每天早上 9 点帮我整理模拟早报')
   await input.press('Enter')
   await page
@@ -1771,8 +1775,17 @@ async function driveDelegationAndResearch(page, meta) {
   if ((await page.getByRole('button', { exact: true, name: '确认委托' }).count()) !== 0) {
     throw new Error('Unexpected legacy draft confirmation gate appeared')
   }
+  const receipt = page
+    .getByRole('region', { exact: true, name: '委托回执' })
+    .filter({ hasText: '模拟早报' })
+    .first()
+  await receipt.waitFor()
+  if ((await receipt.getByRole('button', { exact: true, name: '暂停' }).count()) !== 0) {
+    throw new Error('Chat receipt leaked full management lifecycle controls')
+  }
+  await receipt.getByRole('button', { exact: true, name: '管理委托' }).click()
+  await page.locator('.app-topbar .topbar-context-title', { hasText: '委托与产物' }).waitFor()
 
-  await page.getByRole('button', { name: '委托与产物', exact: true }).click()
   const task = page
     .locator('.agreement')
     .filter({ hasText: '后台委托' })
@@ -1781,6 +1794,11 @@ async function driveDelegationAndResearch(page, meta) {
     .getByLabel('执行规律', { exact: true })
     .filter({ hasText: '每天 09:00，到 12月31日 23:59 为止' })
     .waitFor()
+  for (const legacyBtn of ['取消委托', '只停未来']) {
+    if ((await task.getByRole('button', { exact: true, name: legacyBtn }).count()) !== 0) {
+      throw new Error(`Unexpected legacy button ${legacyBtn} on delegation card`)
+    }
+  }
 
   await task.getByRole('button', { name: '暂停', exact: true }).click()
   await task.getByText('已暂停', { exact: true }).waitFor()
@@ -1805,6 +1823,8 @@ async function driveDelegationAndResearch(page, meta) {
     throw new Error('Background delegation instruction did not update on the card')
   }
   await task.getByText('约定 v2').waitFor()
+  await task.getByRole('button', { exact: true, name: '结束委托' }).click()
+  await task.getByText('已结束', { exact: true }).waitFor()
   await task.getByRole('button', { exact: true, name: '删除委托' }).click()
   const deleteDialog = page.getByRole('dialog', { exact: true, name: '删除委托确认' })
   await deleteDialog.getByRole('button', { exact: true, name: '确认删除' }).click()
@@ -2590,7 +2610,7 @@ async function driveContinuousAndResponsive(page, meta) {
   await page.setViewportSize(viewport)
   await ensureAuthenticatedAndConfigured(page, meta)
 
-  // 1. 站内通知抽屉内设置免打扰 00:00–00:00，确保巡检交付通知与本机时钟无关立即送达
+  // 1. 从站内通知抽屉点「免打扰设置」直达设置页「通知与免打扰」表单，设为 00:00–00:00 确保巡检交付立即送达
   const notifToggle = page.locator('summary').filter({ hasText: '站内通知' })
   await notifToggle.click()
   const notifDrawer = page.locator('.notifications-drawer')
@@ -2599,13 +2619,18 @@ async function driveContinuousAndResponsive(page, meta) {
   if (await markAllInitial.isVisible().catch(() => false)) {
     await markAllInitial.click()
   }
-  await notifDrawer.getByText('免打扰与摘要合并设置', { exact: true }).click()
-  await notifDrawer.getByLabel('免打扰开始', { exact: true }).fill('00:00')
-  await notifDrawer.getByLabel('免打扰结束', { exact: true }).fill('00:00')
-  await notifDrawer.getByRole('button', { exact: true, name: '保存通知设置' }).click()
-  await notifDrawer.getByText('通知设置已保存').waitFor()
-  await notifDrawer.getByRole('button', { exact: true, name: '收起' }).click()
+  await notifDrawer.getByRole('button', { exact: true, name: '免打扰设置' }).click()
   await notifDrawer.waitFor({ state: 'hidden' })
+  const notifForm = page.getByRole('form', { exact: true, name: '通知与免打扰' })
+  await notifForm.waitFor({ state: 'visible' })
+  await notifForm.getByLabel('免打扰开始时间', { exact: true }).fill('00:00')
+  await notifForm.getByLabel('免打扰结束时间', { exact: true }).fill('00:00')
+  await notifForm.getByRole('button', { exact: true, name: '保存免打扰设置' }).click()
+  await assertInViewport(
+    notifForm.getByText('通知设置已保存'),
+    viewport,
+    'notification-dnd-saved-feedback',
+  )
 
   // 2. 在主对话建立「开源版本巡检」，在「委托与产物」配置固定间隔 60 分钟持续运行计划
   await page.getByRole('button', { name: '主对话', exact: true }).click()

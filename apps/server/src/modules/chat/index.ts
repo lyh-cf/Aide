@@ -175,7 +175,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
 
   const createTopic = db.transaction((input?: string | typeof CreateTopicInput._output) => {
     const rawTitle = typeof input === 'string' ? input : input?.title
-    const now = Date.now()
+    const now = chatClock()
     const title = rawTitle?.trim() || '新话题'
     const info = db
       .prepare("INSERT INTO chat_topics(kind,title,created,updated) VALUES('thread',?,?,?)")
@@ -193,7 +193,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
 
   function renameTopic(id: number, title: string) {
     if (id === MAIN_TOPIC_ID) return 'forbidden' as const
-    const now = Date.now()
+    const now = chatClock()
     const changed = db
       .prepare("UPDATE chat_topics SET title=?,updated=? WHERE id=? AND kind='thread'")
       .run(title.trim(), now, id).changes

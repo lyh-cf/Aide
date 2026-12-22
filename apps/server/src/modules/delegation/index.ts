@@ -12,13 +12,17 @@ import {
 import { openMemory, type MemoryService } from '../memory/index.js'
 import { nextRunFor } from '../scheduler/index.js'
 
+type CreationOptions = { tainted?: boolean; initialObservation?: string | null }
+type RevisionOptions = { tainted?: boolean; at?: number }
+
 export function openDelegations(db: Database.Database, memory: Pick<MemoryService, 'remove'> = openMemory(db)) {
   const readRows = () =>
     db
       .prepare(
         `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,
           d.lastCheckAt,d.lastCheckOutcome,d.silentChecksCount,
-          (SELECT t.state FROM task_runs t WHERE t.delegation=d.id ORDER BY t.rowid DESC LIMIT 1) AS runState,
+          (SELECT t.state FROM task_runs t WHERE t.delegation=d.id
+           ORDER BY t.state IN ('queued','running','retry','paused') DESC, t.rowid DESC LIMIT 1) AS runState,
           CASE WHEN s.status='future_stopped' THEN 1 ELSE 0 END AS futureStopped,
           s.status AS scheduleStatus,s.plan AS schedulePlan,s.nextRun AS scheduleNextRun,
           s.lastRun AS scheduleLastRun,s.missed AS scheduleMissed
@@ -118,11 +122,9 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
       terms: typeof Terms._output,
       rawPlan: typeof SchedulePlan._input,
       at: number,
-      options?: { tainted?: boolean },
+      options?: CreationOptions,
     ) => {
       const plan = SchedulePlan.parse({
-        purpose: 'agent',
-        firstBehavior: 'notify',
         ...(rawPlan.kind === 'once' && rawPlan.immediate === undefined ? { immediate: true } : {}),
         ...rawPlan,
       })
@@ -134,15 +136,12 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
         .prepare("INSERT OR IGNORE INTO delegations(id,origin,state,terms,revision) VALUES(?,?,'Active',?,1)")
         .run(id, origin, body)
       if (!inserted.changes) return null
-      const originTainted = Number(
-        Boolean(options?.tainted || db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(origin)),
-      )
-      db.prepare('INSERT INTO delegation_revisions(delegation,revision,terms,created,tainted) VALUES(?,1,?,?,?)').run(
-        id,
-        body,
-        at,
-        originTainted,
-      )
+      const initial = plan.kind === 'once' || plan.kind === 'at' ? null : options?.initialObservation || null
+      const tainted = Boolean(initial || options?.tainted || db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(origin))
+      db.prepare(
+        `INSERT INTO delegation_revisions(delegation,revision,terms,created,tainted,initialObservation,initialObservationTainted)
+         VALUES(?,1,?,?,?,?,?)`,
+      ).run(id, body, at, Number(tainted), initial, Number(Boolean(initial)))
       db.prepare(
         "INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed) VALUES(?,1,'active',?,?,NULL,0)",
       ).run(id, JSON.stringify(plan), nextRun)
@@ -156,7 +155,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
   )
 
   const reviseTask = db.transaction(
-    (id: string, input: typeof TaskTermsInput._input, options?: { tainted?: boolean }) => {
+    (id: string, input: typeof TaskTermsInput._input, options?: RevisionOptions) => {
       const changes = TaskTermsInput.safeParse(input)
       if (!changes.success) return 400
       const task = findTask.get(id)
@@ -178,7 +177,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
         id,
         revision,
         updated,
-        Date.now(),
+        options?.at ?? Date.now(),
         nextTainted,
       )
       db.prepare('UPDATE delegations SET revision=?,terms=? WHERE id=?').run(revision, updated, id)
@@ -234,7 +233,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
 
   return {
     listScheduled: () => Delegations.parse(readRows()),
-    reviseTask: (id: string, input: typeof TaskTermsInput._input, options?: { tainted?: boolean }) =>
+    reviseTask: (id: string, input: typeof TaskTermsInput._input, options?: RevisionOptions) =>
       reviseTask.immediate(id, input, options),
     impact,
     remove,
@@ -243,7 +242,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
       terms: typeof Terms._output,
       plan: typeof SchedulePlan._input,
       at = Date.now(),
-      options?: { tainted?: boolean },
+      options?: CreationOptions,
     ) => createScheduled.immediate(origin, terms, plan, at, options),
   }
 }

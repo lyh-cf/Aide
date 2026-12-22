@@ -1,5 +1,5 @@
 import './daily-ux.css'
-import { useDelegations } from './Agreement.js'
+import { useDelegations } from './useDelegations.js'
 import { useArtifacts } from './ArtifactDrawer.js'
 import { ChatTurnView, useTurnActions } from './ChatTurnView.js'
 import { ChatComposer, useComposerUpload, type useDraft } from './ChatComposer.js'
@@ -13,7 +13,8 @@ import { formatDayTime } from './time.js'
 import { flash } from './locate.js'
 import { useTimeline } from './useTimeline.js'
 import { GetToKnow } from './GetToKnow.js'
-import { ChatToolbar } from './ChatToolbar.js'
+import type { Activity } from './agreementStatus.js'
+import { AwayBrief } from './AwayBrief.js'
 import { BrowserHandoffBanner } from './BrowserProfiles.js'
 function focusElement(id: string) {
   const el = document.getElementById(id)
@@ -77,36 +78,30 @@ const STARTER_PROMPTS = [
 
 export function Chat({
   topic = MAIN_TOPIC_ID,
-  topics = [],
+  activity,
   onSelectTopic,
-  searchInputRef,
-  verifiedNotice,
-  onDismissVerified,
   origin,
+  onOriginConsumed,
   profile,
   modelConnected = true,
   modelName,
   modelBase,
   onOpenSettings,
-  onOpenDelegations,
   draft,
 }: {
   topic?: number
-  topics?: { id: number; title: string; kind: 'main' | 'thread' }[]
+  activity: Activity
   onSelectTopic?: (topic: number) => void
-  searchInputRef?: React.RefObject<HTMLInputElement | null>
-  verifiedNotice?: string | null
-  onDismissVerified?: () => void
-  origin: { id: string } | null
+  origin: { id: string; term?: string } | null
+  onOriginConsumed: () => void
   profile?: typeof Profile._output
   modelConnected?: boolean
   modelName?: string
   modelBase?: string
   onOpenSettings?: (target?: string) => void
-  onOpenDelegations?: () => void
   draft: ReturnType<typeof useDraft>
 }) {
-  const { setQuestion, setId, sending, temporary, setTemporary } = draft
+  const { setQuestion, setId, sending } = draft
   const agreements = useDelegations()
   const artifactsQuery = useArtifacts()
   const memories = useAllMemories()
@@ -145,8 +140,7 @@ export function Chat({
     }
   }, [page])
 
-  const handledOrigin = useRef<{ id: string } | null>(null)
-  const locating = Boolean(destination) || Boolean(origin && handledOrigin.current !== origin)
+  const locating = Boolean(destination || origin)
 
   function locate(id: string, term?: string) {
     if (document.getElementById(id)) setDestination({ id, term })
@@ -160,9 +154,9 @@ export function Chat({
   }, [destination, page])
   const originAvailable = !!origin && !!page
   useEffect(() => {
-    if (origin && originAvailable && handledOrigin.current !== origin) {
-      handledOrigin.current = origin
-      locate(origin.id)
+    if (origin && originAvailable) {
+      locate(origin.id, origin.term)
+      onOriginConsumed()
     }
   }, [origin, originAvailable])
 
@@ -245,7 +239,7 @@ export function Chat({
       setUnseen((ids) => (ids.includes(latest.id) ? ids : [...ids, latest.id]))
       return
     }
-    thread.current.scrollTop = el.offsetTop
+    thread.current.scrollTop = el.offsetTop - parseFloat(getComputedStyle(thread.current).scrollPaddingTop)
     setUnseen([])
   }, [latest?.id, originAvailable, destination])
 
@@ -286,6 +280,8 @@ export function Chat({
     const shrunk = lastViewportHeight.current - el.clientHeight
     lastViewportHeight.current = el.clientHeight
     if (shrunk > 0 && !away.current) el.scrollTo({ top: el.scrollTop + shrunk, behavior: 'instant' })
+    const scrolled = String(el.scrollTop > 8)
+    if (el.dataset.scrolled !== scrolled) el.dataset.scrolled = scrolled
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     const atBottom = distance <= 4
     const far = !atBottom && distance > 160
@@ -310,7 +306,8 @@ export function Chat({
     if (!el) return
     const first = unseen[0] ? document.getElementById(unseen[0]) : null
     const behavior: ScrollBehavior = el.querySelector('.timeline-gap') ? 'instant' : 'smooth'
-    el.scrollTo({ top: first ? first.offsetTop : el.scrollHeight, behavior })
+    const top = first ? first.offsetTop - parseFloat(getComputedStyle(el).scrollPaddingTop) : el.scrollHeight
+    el.scrollTo({ top, behavior })
     if (first) flash(first)
     setUnseen([])
   }
@@ -319,7 +316,7 @@ export function Chat({
     <GetToKnow
       memories={memories}
       profile={profile}
-      reveal={!origin}
+      reveal={!locating}
       onPropose={(request) => {
         setQuestion(request)
         setId(crypto.randomUUID())
@@ -335,23 +332,16 @@ export function Chat({
       {...upload.dropZone}
     >
       <section className="chat">
-        <ChatToolbar
-          topic={topic}
-          topics={topics}
-          temporary={temporary}
-          setTemporary={setTemporary}
-          onSelectTopic={onSelectTopic}
-          onOpenDelegations={onOpenDelegations}
-          verifiedNotice={verifiedNotice}
-          onDismissVerified={onDismissVerified}
-          agreements={agreements}
-          timelineError={timelineError}
-          staleEarlier={page?.staleEarlier}
-          refetch={refetch}
-          searchInputRef={searchInputRef}
-          locate={locate}
-          focusElement={focusElement}
-        />
+        {timelineError && <div role="alert" className="timeline-notice">{timelineError}</div>}
+        {page?.staleEarlier && (
+          <div role="alert" className="timeline-notice">
+            <span>早期对话刷新失败，已保留上次内容</span>
+            <button type="button" className="quiet btn-sm" onClick={() => void refetch()}>
+              重新刷新对话
+            </button>
+          </div>
+        )}
+        {topic === MAIN_TOPIC_ID && <AwayBrief {...activity} />}
         <BrowserHandoffBanner />
 
         <div className="conversation-scroll" ref={thread} onScroll={measureAway}>

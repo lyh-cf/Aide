@@ -254,7 +254,7 @@ export function ChatComposer({
               : attachment?.kind === 'file'
                 ? '按 Enter 直接分析文件，或输入具体问题…'
                 : temporary
-                  ? '无痕交流：不会记入个人记忆…'
+                  ? '无痕交流 · 保留历史，不读写个人记忆…'
                   : '发消息，或交代一件要在后台完成的事…'
           }
         />

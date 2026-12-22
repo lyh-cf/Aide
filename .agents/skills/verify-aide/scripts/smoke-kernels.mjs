@@ -918,7 +918,7 @@ export async function runMonkeyPass(page, meta, auditLayout) {
         const filterBtns = page.locator(
           '.filter-pills button:visible, .sidebar-links button:visible',
         )
-        const fCount = Math.min(await filterBtns.count(), 8)
+        const fCount = Math.min(await filterBtns.count(), 12)
         for (let i = 0; i < fCount; i++) {
           const b = filterBtns.nth(i)
           if (await b.isVisible().catch(() => false)) {

@@ -111,6 +111,7 @@ export function verifyOwnerQuote(question: string, quote: string): boolean {
 }
 
 export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
+  const clock = options.clock ?? Date.now
   let revocationCounter = 0
   const embeddings = openRecall(db, options)
   const {
@@ -167,11 +168,11 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
 
   function from(id: string) {
     const row = db.prepare('SELECT * FROM memories WHERE id=?').get(id)
-    return row ? currentRecord(row, Date.now()) : null
+    return row ? currentRecord(row, clock()) : null
   }
 
   function list() {
-    const now = Date.now()
+    const now = clock()
     return db
       .prepare('SELECT * FROM memories ORDER BY rowid DESC')
       .all()
@@ -211,7 +212,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
   }
 
   function impact(input: { scope: 'exchange' | 'delegation' | 'global'; scopeRef?: string | null }) {
-    const now = Date.now()
+    const now = clock()
     const rows = scopeRows(input).map((row) => currentRecord(row, now))
     const count = (status: string) => rows.filter((row) => row.status === status).length
     const active = count('active')
@@ -407,7 +408,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     const composedText = composeEmbeddingText(input.text, triggers)
     const immediateEmb = resolveImmediateEmbedding(composedText, tier)
 
-    const now = Date.now()
+    const now = clock()
     const id = randomUUID()
     const stored = db
       .transaction(() => {
@@ -518,7 +519,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       .transaction(() => {
         const item = from(id)
         if (!item || item.status === 'forgotten') return false
-        const now = Date.now()
+        const now = clock()
         db.prepare(
           "UPDATE memories SET status='forgotten',validUntil=?,forgottenTurn=COALESCE(?,forgottenTurn) WHERE id=? AND status!='forgotten'",
         ).run(Math.min(item.validUntil ?? now, now), turn ?? null, id)
@@ -534,7 +535,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     const restored = db
       .transaction(() => {
         const item = from(id)
-        const now = Date.now()
+        const now = clock()
         if (!item || item.status === 'active' || (item.expiresAt !== null && item.expiresAt <= now)) return null
         const next = ((item.supersededBy
           ? db.prepare('SELECT * FROM memories WHERE id=?').get(item.supersededBy)
@@ -590,7 +591,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       .transaction(() => {
         const rows = scopeRows(input)
         if (!rows.length) return 404
-        const now = Date.now()
+        const now = clock()
         for (const row of rows) {
           suppressEntry(row, 'deleted', now)
           docEmbeddingCache.delete(row.id)
@@ -616,7 +617,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           | { id: string; text: string; quote: string }
           | undefined
         if (!row) return false
-        suppressEntry(row, 'deleted', Date.now())
+        suppressEntry(row, 'deleted', clock())
         db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(id)
         db.prepare('DELETE FROM memories WHERE id=?').run(id)
         docEmbeddingCache.delete(id)
@@ -638,7 +639,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       at?: number
     } = {},
   ) {
-    const at = input.at ?? Date.now()
+    const at = input.at ?? clock()
     const rows = db
       .prepare(
         `SELECT * FROM memories
@@ -691,6 +692,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       return () => {
         revocationListeners.delete(listener)
       }
+    },
+    settleSilentMemories(turnId: string) {
+      // A successful silent check has no public turn to link to.
+      db.prepare("UPDATE memories SET sourceTurn=NULL WHERE sourceTurn=? AND tier='episodic'").run(turnId)
     },
     rollbackTurnMemories(turnId: string) {
       const ids = db.prepare('SELECT id FROM memories WHERE sourceTurn=?').pluck().all(turnId) as string[]

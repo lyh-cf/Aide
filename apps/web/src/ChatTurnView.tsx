@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { DeliveryFeedback, FeedbackRating, Turn, Profile } from '@aide/contracts'
-import { Agreement, type useDelegations } from './Agreement.js'
+import { AgreementSummary } from './AgreementSummary.js'
+import type { useDelegations } from './useDelegations.js'
 import { ARTIFACT_KIND_LABELS, openArtifactDrawer, type useArtifacts } from './ArtifactDrawer.js'
 import { formatClock } from './time.js'
 import { formatFileSize } from './AttachedImage.js'
@@ -338,7 +339,7 @@ export function ChatTurnView({
       {agreements.data
         ?.filter((d) => d.origin === t.id)
         .map((d) => (
-          <Agreement key={d.id} item={d} />
+          <AgreementSummary key={d.id} item={d} />
         ))}
 
       {t.state === 'interrupted' && t.kind === 'task' && (

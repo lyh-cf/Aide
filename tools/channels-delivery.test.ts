@@ -141,7 +141,7 @@ test(
       await expect.poll(() => tg.sentMessages.length, { timeout: 6_000 }).toBe(1)
       await expect.poll(() => tg.sentDocuments.length, { timeout: 6_000 }).toBe(1)
       await expect
-        .poll(() => feishu.sentMessages.filter((m) => m.msgType === 'text').length, {
+        .poll(() => feishu.sentMessages.filter((m) => m.msgType === 'interactive').length, {
           timeout: 6_000,
         })
         .toBe(1)
@@ -152,6 +152,11 @@ test(
         .toBe(1)
 
       expect(tg.sentMessages[0]!.text).toContain('周六交响乐新加场开票')
+      expect(feishu.sentMessages[0]?.content).toMatchObject({
+        schema: '2.0',
+        config: { wide_screen_mode: true, width_mode: 'fill' },
+        body: { elements: [{ tag: 'markdown', content: expect.stringContaining('周六交响乐新加场开票') }] },
+      })
       expect(tg.sentDocuments[0]!.filename).toContain('本周演出速递')
 
       clock.now += 3_600_000 + 100
@@ -212,7 +217,8 @@ test(
         ['feishu', '第三条来自飞书'],
       ])
       expect(tg.sentMessages).toHaveLength(3)
-      expect(feishu.sentMessages.filter((m) => m.msgType === 'text')).toHaveLength(3)
+      expect(feishu.sentMessages.filter((m) => m.msgType === 'interactive')).toHaveLength(2)
+      expect(feishu.sentMessages.filter((m) => m.msgType === 'text')).toHaveLength(1)
     } finally {
       await channels.shutdown()
       await model.close()

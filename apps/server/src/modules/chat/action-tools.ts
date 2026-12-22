@@ -12,13 +12,14 @@ import {
   isDirectOwnerQuote,
   type TurnTaint,
 } from './tool-guardrails.js'
+import { isRecurringPlan, type ObservationLog } from './delegation-baseline.js'
 import type { WorkTools } from './tools.js'
 
 const DelegationArgs = z.object({
   title: z.string().trim().min(1).max(80),
   instruction: z.string().trim().min(1).max(4000),
   acceptance: z.string().trim().min(1).max(1000).nullish(),
-  schedule: z.enum(['now', 'at', 'daily', 'weekly', 'interval']),
+  schedule: z.enum(['now', 'at', 'daily', 'weekly', 'interval', 'every']),
   time_of_day: z
     .string()
     .regex(/^([01]\d|2[0-3]):[0-5]\d$/, '时间必须是 HH:MM')
@@ -51,7 +52,7 @@ function planFor(
     if (!Number.isFinite(at) || at <= now) return 'at 必须是未来的 ISO 8601 时间，并带时区偏移'
     return { ...once, kind: 'at' as const, at }
   }
-  if (args.schedule === 'interval') {
+  if (args.schedule === 'interval' || args.schedule === 'every') {
     if (!args.every_minutes) return 'interval 需要 every_minutes（至少 15）'
     return {
       ...base,
@@ -119,7 +120,7 @@ const stateLabels: Record<string, string> = {
 
 // 完整的标注，或写在全文末尾、漏了结尾括号的标注
 export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
-  const { db, delegations, memory, options } = runtime
+  const { db, delegations, memory, options, chatClock } = runtime
   function delegationTools(controlTask: ControlTask, origin: string, turnTaint: TurnTaint): ConverseTool[] {
     const tools: ConverseTool[] = [
       {
@@ -213,7 +214,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           title: { type: 'string' },
           instruction: { type: 'string', description: '修改后每次执行要完成的完整工作说明' },
           acceptance: { type: 'string' },
-          schedule: { type: 'string', enum: ['now', 'at', 'daily', 'weekly', 'interval'] },
+          schedule: { type: 'string', enum: ['now', 'at', 'daily', 'weekly', 'interval', 'every'] },
           time_of_day: { type: 'string', description: 'HH:MM' },
           weekdays: { type: 'array', items: { type: 'integer', minimum: 0, maximum: 6 }, description: '0 为周日' },
           at: { type: 'string', description: 'ISO 8601 并带时区偏移' },
@@ -237,14 +238,14 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           return `这项委托当前状态为 ${target.state}，不能修改；需要的话用 create_delegation 新建一项。`
         let plan: typeof SchedulePlan._output | null = null
         if (input.schedule) {
-          const raw = planFor({ ...input, schedule: input.schedule }, Date.now())
+          const raw = planFor({ ...input, schedule: input.schedule }, chatClock())
           if (typeof raw === 'string') return '计划无效：' + raw
           const checked = SchedulePlan.safeParse(raw)
           if (!checked.success) return '计划无效：' + checked.error.issues.map((i) => i.message).join('；')
           plan = checked.data
         } else if (input.until) {
           const expiresAt = Date.parse(input.until)
-          if (!(Number.isFinite(expiresAt) && expiresAt > Date.now()))
+          if (!(Number.isFinite(expiresAt) && expiresAt > chatClock()))
             return '计划无效：until 必须是未来的 ISO 8601 时间，并带时区偏移'
           const checked = SchedulePlan.safeParse({ ...target.schedule, expiresAt })
           if (!checked.success) return '计划无效：' + checked.error.issues.map((i) => i.message).join('；')
@@ -265,7 +266,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         const result = db
           .transaction(() => {
             if (plan && !options.configureSchedule?.(target.id, plan)) return '计划无效，未修改委托。'
-            if (termsChanged && delegations.reviseTask(target.id, next, { tainted: callerTainted }) !== 204)
+            if (termsChanged && delegations.reviseTask(target.id, next, { tainted: callerTainted, at: chatClock() }) !== 204)
               throw Error('委托已变化，请刷新后重试。')
             return null
           })
@@ -327,7 +328,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         }
         const forcedOrigin = turnTaint.taintedByExternal ? ('external_untrusted' as const) : ('assistant_inferred' as const)
         await store.prepareTextEmbedding(parsed.data.text, parsed.data.triggers)
-        const now = Date.now()
+        const now = chatClock()
         const validUntil = parsed.data.ttl_days ? now + parsed.data.ttl_days * 86_400_000 : undefined
         const res = store.consider(
           {
@@ -424,7 +425,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
             untrustedExcerpt ||
             (turnTaint.history && !turnTaint.history.allowRemember(parsed.data, store.list))
           ) {
-            const now = Date.now()
+            const now = chatClock()
             const ttlUntil = parsed.data.ttl_days ? now + parsed.data.ttl_days * 86_400_000 : undefined
             const quarantined = store.consider(
               {
@@ -461,7 +462,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
             return '没有记住：概括事实、主体归属或替换目标与用户原话不符，未写入个人记忆。'
           }
 
-          const validUntil = parsed.data.ttl_days ? Date.now() + parsed.data.ttl_days * 86_400_000 : undefined
+          const validUntil = parsed.data.ttl_days ? chatClock() + parsed.data.ttl_days * 86_400_000 : undefined
           const result = store.consider({
             text: parsed.data.text,
             quote,
@@ -637,9 +638,10 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     inputFiles?: readonly MediaRef[],
     turnTaint: TurnTaint = { taintedByExternal: false },
     unattended = false,
+    observations?: ObservationLog,
   ): ConverseTool[] {
     const tools: ConverseTool[] = [
-      ...workTools(topic, inputFiles, { turnId: origin, unattended }, turnTaint),
+      ...workTools(topic, inputFiles, { turnId: origin, unattended }, turnTaint, observations),
       ...delegationTools(controlTask, origin, turnTaint),
       updateTool(origin, turnTaint),
     ]
@@ -649,14 +651,14 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       name: 'create_delegation',
       label: '建立委托',
       description:
-        '把一件事交给 Aide 在后台执行：可以立即开始（now）、在指定时间执行一次（at）、每天（daily）、每周（weekly）或每隔一段时间（interval）。只在用户要求你接手、或同意了你提议的委托时调用。委托立即生效，每次执行都能使用联网搜索、读取网页和用户授权的资料，结果写入对话时间线和站内通知，用户可随时取消。用户要求在某个时间之前交付（例如“明早给我”）时用 now 立即开始，不要等到截止时间才开始；只有用户要求在某个时刻才做的事才用 at。为有日期的事建立周期委托时用 until 设结束时间，不要让它在那件事过后继续执行。instruction 写清每次要完成的工作、关注对象和输出格式，不要写时间描述。',
+        '把一件事交给 Aide 在后台执行：可以立即开始（now）、在指定时间执行一次（at）、每天（daily）、每周（weekly）或每隔一段时间（interval）。只在用户要求你接手、或同意了你提议的委托时调用。委托立即生效，每次执行都能使用联网搜索、读取网页和用户授权的资料，用户可随时取消。用户要求在某个时间之前交付（例如“明早给我”）时用 now 立即开始，不要等到截止时间才开始；只有用户要求在某个时刻才做的事才用 at。为有日期的事建立周期委托时用 until 设结束时间，不要让它在那件事过后继续执行。instruction 写清每次要完成的工作、关注对象和输出格式，不要写时间描述。周期关注会自动记录本轮成功的网页观察。无实质新变化时后台自动静默（NO_REPLY），除非用户明确要求每次都收空报告，否则不要在 instruction 或 acceptance 中添加“没有新增就写今日无新增”等要求。',
       parameters: {
         type: 'object',
         properties: {
           title: { type: 'string', description: '简短名称' },
           instruction: { type: 'string', description: '每次执行要完成的工作' },
           acceptance: { type: 'string', description: '怎样算完成，例如必须附来源链接、列出缺口' },
-          schedule: { type: 'string', enum: ['now', 'at', 'daily', 'weekly', 'interval'] },
+          schedule: { type: 'string', enum: ['now', 'at', 'daily', 'weekly', 'interval', 'every'] },
           time_of_day: { type: 'string', description: 'daily/weekly 的执行时刻，HH:MM' },
           weekdays: {
             type: 'array',
@@ -677,7 +679,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       async execute(args) {
         const parsed = DelegationArgs.safeParse(args)
         if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
-        const now = Date.now()
+        const now = chatClock()
         const raw = planFor(parsed.data, now)
         if (typeof raw === 'string') return '计划无效：' + raw
         const plan = SchedulePlan.safeParse(raw)
@@ -686,6 +688,8 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           turnTaint.taintedByExternal ||
           Boolean(turnTaint.history) ||
           Boolean(db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(origin))
+        const recurring = isRecurringPlan(plan.data)
+        const initialObservation = recurring ? observations?.snapshot() : null
         const created = delegations.createScheduled(
           origin,
           Terms.parse({
@@ -698,13 +702,16 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           }),
           plan.data,
           now,
-          { tainted: callerTainted },
+          { tainted: callerTainted, initialObservation },
         )
         if (!created) return '创建失败：本轮已建立过委托，或计划时间无效。'
         const when = new Date(created.nextRun).toLocaleString('zh-CN', { timeZone: plan.data.timezone })
+        const receipt = !recurring ? '' : initialObservation
+          ? '已记录本轮观察内容作为初始基准，后续按约定提醒。'
+          : '本轮没有可记录的初始基准，首次检查默认交付快照，未达到提醒条件时可保持静默。'
         return parsed.data.schedule === 'now'
-          ? `已建立并开始在后台执行：${parsed.data.title}。完成后结果会出现在对话里并发送站内通知。`
-          : `已建立并生效：${parsed.data.title}，下次执行时间 ${when}（${plan.data.timezone}）${plan.data.expiresAt && plan.data.kind !== 'at' ? `，到 ${shortDateTime(plan.data.expiresAt, plan.data.timezone)} 为止` : ''}。`
+          ? `已建立并开始在后台执行：${parsed.data.title}。完成后会告诉你。`
+          : `已建立并生效：${parsed.data.title}，下次执行时间 ${when}（${plan.data.timezone}）${plan.data.expiresAt && plan.data.kind !== 'at' ? `，到 ${shortDateTime(plan.data.expiresAt, plan.data.timezone)} 为止` : ''}。${receipt}`
       },
     })
     return tools

@@ -11,14 +11,14 @@ import { type TurnTaint } from './tool-guardrails.js'
 import {
   discardAttemptMemories,
   formatComparisonRecap,
-  hasRevisionCompletedCheck,
   isNoReplyToken,
   isRecurringPlan,
   readPreviousComparisonContext,
   readRollingDailyUsage,
   resolveDailyCaps,
-  resolveSilentBaselineSnapshot,
-  wrapToolsForBaselineObservation,
+  createObservationLog,
+  captureLocalBaseline,
+  privateSnapshot,
 } from './delegation-baseline.js'
 import type { Responder } from './response.js'
 import type { WorkTools } from './tools.js'
@@ -26,9 +26,12 @@ import type { ActionTools } from './action-tools.js'
 export { isNoReplyToken }
 
 const NotifyArgs = z.object({
-  worth_notifying: z.boolean(),
-  headline: z.string().trim().min(1).max(200),
-})
+  should_notify: z.boolean().optional(),
+  worth_notifying: z.boolean().optional(),
+  headline: z.string().trim().min(1).max(200).optional(),
+}).refine((args) => args.should_notify !== undefined || args.worth_notifying !== undefined)
+  .refine((args) => args.should_notify === undefined || args.worth_notifying === undefined ||
+    args.should_notify === args.worth_notifying)
 
 const RATINGS = {
   useful: { label: '有用', guide: '这次保持那次的做法' },
@@ -86,7 +89,17 @@ export function openDelegationRunner(
       .immediate()
   }
 
-  async function runDelegation(delegation: string, at: number) {
+  // Manual requests exclude all live work. Automatic slots belong to a particular schedule and revision.
+  const busy = db.prepare(
+    `SELECT 1 FROM task_runs t JOIN delegations d ON d.id=t.delegation
+     LEFT JOIN schedules s ON s.delegation=t.delegation
+     LEFT JOIN delegation_attempts a ON a.run=t.id AND a.attempt=1
+     WHERE t.delegation=? AND t.state IN ('queued','running','retry')
+       AND (?=1 OR a.revision IS NULL OR
+         (a.schedule_version=COALESCE(s.schedule_version,1) AND (t.manual=1 OR a.revision=d.revision))) LIMIT 1`,
+  )
+  const enqueueScheduled = db.transaction((delegation: string, at: number) => {
+    if (busy.get(delegation, 0)) return null
     const meta = db
       .prepare(
         `SELECT d.state, d.capResetAt, s.plan
@@ -95,22 +108,26 @@ export function openDelegationRunner(
          WHERE d.id = ?`,
       )
       .get(delegation) as { state: string; capResetAt: number | null; plan: string | null } | undefined
-    if (!meta || meta.state !== 'Active') return false
+    if (!meta || meta.state !== 'Active') return null
     const plan = meta.plan ? SchedulePlan.parse(JSON.parse(meta.plan)) : null
     if (isRecurringPlan(plan)) {
       const { callCap, runCap } = resolveDailyCaps(options)
       const usage = readRollingDailyUsage(db, delegation, at, meta.capResetAt)
       if (usage.calls >= callCap || usage.runs >= runCap) {
         pauseForDailyCap(delegation, at)
-        return false
+        return null
       }
     }
     const id = randomUUID()
     const inserted = db
       .prepare("INSERT OR IGNORE INTO task_runs(id,delegation,scheduledAt,state,created) VALUES(?,?,?,'queued',?)")
       .run(id, delegation, at, chatClock())
-    if (!inserted.changes) return false
-    return execute(id)
+    return inserted.changes ? id : null
+  })
+
+  async function runDelegation(delegation: string, at: number) {
+    const id = enqueueScheduled.immediate(delegation, at)
+    return id ? execute(id) : false
   }
 
   function triggerDelegationNow(delegation: string, at = chatClock()) {
@@ -127,10 +144,7 @@ export function openDelegationRunner(
     if (!model.connection()) return { status: 422 as const }
     const queued = db
       .transaction(() => {
-        const live = db
-          .prepare("SELECT 1 FROM task_runs WHERE delegation=? AND state IN ('queued','running') LIMIT 1")
-          .get(delegation)
-        if (live) return null
+        if (busy.get(delegation, 1)) return null
         const maxScheduled = Number(
           db.prepare('SELECT COALESCE(MAX(scheduledAt), 0) FROM task_runs WHERE delegation=?').pluck().get(delegation) ?? 0,
         )
@@ -161,7 +175,16 @@ export function openDelegationRunner(
     const now = chatClock()
     const claimed = db
       .prepare(
-        "UPDATE task_runs SET state='running',attempts=attempts+1,retryAt=NULL,lastError=NULL WHERE id=? AND state IN ('queued','retry') AND (retryAt IS NULL OR retryAt<=?)",
+        `UPDATE task_runs SET state='running',attempts=attempts+1,retryAt=NULL,lastError=NULL
+         WHERE id=? AND state IN ('queued','retry') AND (retryAt IS NULL OR retryAt<=?)
+           AND NOT EXISTS (
+             SELECT 1 FROM task_runs other
+             LEFT JOIN delegation_attempts a ON a.run=other.id AND a.attempt=1
+             LEFT JOIN schedules s ON s.delegation=other.delegation
+             WHERE other.delegation=task_runs.delegation AND other.state='running'
+               AND (task_runs.manual=1 OR task_runs.attempts>0
+                 OR (other.manual=1 AND a.schedule_version=COALESCE(s.schedule_version,1)))
+           )`,
       )
       .run(runId, now)
     if (!claimed.changes) return false
@@ -215,16 +238,10 @@ export function openDelegationRunner(
         null
       const plan = rawPlanStr ? SchedulePlan.parse(JSON.parse(rawPlanStr)) : null
       const isRecurring = isRecurringPlan(plan)
-      const hasPriorCompletedCheck = hasRevisionCompletedCheck(db, run.delegation, runId, activeRevision)
-      const isInitialSilentBaseline =
-        isRecurring && !execOptions.manual && !hasPriorCompletedCheck && plan?.firstBehavior === 'baseline'
-      const explicitlyRequestedSilence =
-        /\bNO_REPLY\b/.test(terms.deliverable) ||
-        /\bNO_REPLY\b/.test(terms.acceptance) ||
-        plan?.firstBehavior === 'baseline'
-      const silenceEligible = isRecurring && (hasPriorCompletedCheck || explicitlyRequestedSilence)
-
       const previous = readPreviousComparisonContext(db, run.delegation, runId, activeRevision)
+      const hasBaseline = Boolean(previous)
+      const isInitialSilentBaseline =
+        isRecurring && !execOptions.manual && !hasBaseline && plan?.firstBehavior === 'baseline'
       const zone = plan?.timezone ?? 'Asia/Shanghai'
       const when = (at: number) =>
         new Date(at).toLocaleString('zh-CN', {
@@ -237,11 +254,11 @@ export function openDelegationRunner(
           hour12: false,
         })
       const recap = formatComparisonRecap(previous, when)
-      const silenceInstruction = isInitialSilentBaseline
-        ? '\n首次静默建基协议：本次是周期委托的首次定时检查，计划设为「静默建立基准」。请采集并简明列出当前已有的内容与状态作为后续巡检的内部对比基准（不要创建产物，调用 notify_user 时将 worth_notifying 设为 false；系统会静默保存该基准快照，不向主对话发布消息，也不发送通知）。'
-        : silenceEligible
-          ? '\n静默协议：若与上次巡检基准或交付相比，确实没有任何满足关注门槛的新变化或高价值新动态，请不要调用 notify_user，也不要创建产物，直接且仅回复精确标记 NO_REPLY（系统会记录本次巡检正常并保持静默，不向主对话灌水）。只要有值得告知的新内容，正常撰写交付正文。'
-          : ''
+      const silenceInstruction = !isRecurring ? '' : isInitialSilentBaseline
+        ? '\n首次静默建基协议：采集并列出当前内容作为内部基准。不要创建产物，本次静默保存，不向用户发送。'
+        : hasBaseline
+          ? '\n静默协议：对关注新变化的周期委托，若相比基准无实质新增，优先只回复 NO_REPLY，不要创建产物。即使旧条款写了“没有新增就写今日无新增”，也仅在用户明确要求每次收到空报告时才发送。达到提醒门槛时直接交付新内容。'
+          : '\n首次检查还没有基准。默认交付首期快照并建立基准。若未达到用户指定的触发条件，可只回复 NO_REPLY，系统私下记录本次观察。'
       const rated = db
         .prepare(
           `SELECT scheduledAt AS at, rating, note FROM task_runs
@@ -260,30 +277,29 @@ export function openDelegationRunner(
           ? '本次是首次静默建基检查，请将 worth_notifying 设为 false，并用 headline 简述已记录的当前基准范围。'
           : isRecurring
             ? '交付前调用一次，说明这次结果是否值得主动提醒用户。出现上次巡检基准或交付之后的新变化、需要用户处理的事项' +
-              (!hasPriorCompletedCheck ? '，或这是第一次交付' : '') +
-              '时值得提醒；与上次相比没有新内容时直接回复 NO_REPLY 即可（或填 worth_notifying=false）。headline 用一句话概括这次结果，作为站内通知正文。'
+              (!hasBaseline ? '，或首次需要交付快照' : '') +
+              '时值得提醒；与上次相比没有新内容时直接回复 NO_REPLY 即可（或填 worth_notifying=false）。headline 用一句话概括值得提醒的结果。'
             : '本次是一次性委托，请交付结果或说明未完成的原因，用 headline 概括本次交付。',
         parameters: {
           type: 'object',
           properties: {
-            worth_notifying: { type: 'boolean' },
+            should_notify: { type: 'boolean', description: '周期检查未达到提醒条件时为 false' },
+            worth_notifying: { type: 'boolean', description: '与 should_notify 同义，二选一' },
             headline: { type: 'string', description: '一句话概括这次结果，60 字以内' },
           },
-          required: ['worth_notifying', 'headline'],
         },
         async execute(args) {
           const parsed = NotifyArgs.safeParse(args)
-          if (!parsed.success) return '参数无效：需要 worth_notifying（布尔值）与 headline'
+          if (!parsed.success) throw Error('请用 should_notify 或 worth_notifying 指明是否提醒')
           decision = parsed.data
-          return parsed.data.worth_notifying ? '已记录：会提醒用户。' : '已记录：本次无值得主动提醒的新变化。'
+          return (parsed.data.should_notify ?? parsed.data.worth_notifying) ? '已记录：会提醒用户。' : '已记录：本次无值得主动提醒的新变化。'
         },
       }
       const turnQuestion = `委托「${terms.goal}」${run.attempts > 1 ? `（第 ${run.attempts} 次尝试）` : ''}`
-      let bufferedAnswer = ''
       let bufferedActivity: ActivityItem[] = []
 
       let error: string | null = null
-      let delivered = ''
+      let answer = ''
       const prompt = `现在执行委托「${terms.goal}」。用户不在场，不能向用户提问，直接完成工作并交付结果；做不到的部分说明原因与缺口。\n要完成的工作：${terms.deliverable}\n完成标准：${terms.acceptance}${recap}${silenceInstruction}${review}`
       const trace = options.observer?.start({
         name: 'run-background-delegation',
@@ -302,29 +318,22 @@ export function openDelegationRunner(
       const taskTaint: TurnTaint = {
         taintedByExternal: originTainted || Boolean(revRow?.tainted) || Boolean(previous?.tainted),
       }
-      const observedSnippets: string[] = []
-      const backgroundTools = wrapToolsForBaselineObservation(
-        [
-          ...workTools(
-            MAIN_TOPIC_ID,
-            undefined,
-            {
-              turnId: turn,
-              runId,
-              delegationId: run.delegation,
-              unattended: true,
-              attempt: drafts,
-            },
-            taskTaint,
-          ),
-          ...(memory && !originMemoryDisabled ? [backgroundMemoryTool(turn, run.delegation, taskTaint)] : []),
-          notifyTool,
-        ],
-        isRecurring && !previous,
-        observedSnippets,
+      const observations = createObservationLog()
+      const localSnippets: string[] = []
+      const tools = workTools(
+        MAIN_TOPIC_ID,
+        undefined,
+        { turnId: turn, runId, delegationId: run.delegation, unattended: true, attempt: drafts },
+        taskTaint,
+        isRecurring ? observations : undefined,
       )
+      const backgroundTools = [
+        ...(isRecurring && !previous ? captureLocalBaseline(tools, localSnippets) : tools),
+        ...(memory && !originMemoryDisabled ? [backgroundMemoryTool(turn, run.delegation, taskTaint)] : []),
+        notifyTool,
+      ]
       try {
-        delivered = await respond(
+        const result = await respond(
           turn,
           prompt,
           [],
@@ -349,9 +358,6 @@ export function openDelegationRunner(
           undefined,
           MAIN_TOPIC_ID,
           {
-            onText: (delta) => {
-              bufferedAnswer += delta
-            },
             onActivity: (items) => {
               bufferedActivity = items.map((item) => ({ ...item }))
               db.prepare("UPDATE delegation_attempts SET tool_trace=? WHERE run=? AND attempt=? AND state='running'").run(
@@ -363,14 +369,17 @@ export function openDelegationRunner(
           },
           taskTaint,
         )
+        if (result.stopReason !== 'stop') {
+          error = result.stopReason === 'length' ? '模型回复被截断' : '模型未完成回复'
+        } else {
+          answer = result.text
+        }
       } catch (cause) {
         error = describeModelFailure(cause, model.connection()?.model ?? '').message
       }
 
-      const answer = bufferedAnswer
       const settledArtifacts: ArtifactRef[] = []
       const hasArtifacts = Boolean(drafts?.size)
-      if (!error && !answer.trim() && !hasArtifacts) error = '模型没有给出结果'
       const ownsAttempt = () =>
         !attempt.controller.signal.aborted &&
         db
@@ -380,12 +389,10 @@ export function openDelegationRunner(
           .get(runId, run.attempts, row.state, execOptions.manual && row.state === 'Paused' ? 'Active' : row.state)
       const stillOwned = ownsAttempt()
       const chosen = decision as z.infer<typeof NotifyArgs> | null
-      const noReply = isNoReplyToken(delivered) || isNoReplyToken(answer)
-      // NO_REPLY or initial silent baseline explicitly aborts tentative artifact drafts; worth_notifying=false with real artifacts publishes silently without push alert.
-      const silent =
-        isInitialSilentBaseline ||
-        (silenceEligible &&
-          (noReply || (!execOptions.manual && !hasArtifacts && chosen?.worth_notifying === false)))
+      const noReply = isNoReplyToken(answer)
+      const declined = (chosen?.should_notify ?? chosen?.worth_notifying) === false
+      const silent = isRecurring && (isInitialSilentBaseline || noReply || declined)
+      if (!error && !answer && !hasArtifacts && !(isRecurring && declined)) error = '模型没有给出结果'
 
       if (!stillOwned || error) {
         discardAttemptMemories(db, memory, turn)
@@ -407,50 +414,49 @@ export function openDelegationRunner(
       const settledAt = chatClock()
       const capRefAt = Math.max(settledAt, run.scheduledAt)
 
-      if (silent) {
-        const baselineSnapshot = resolveSilentBaselineSnapshot({
-          hasPrevious: Boolean(previous),
-          noReply,
-          answer,
-          headline: chosen?.headline,
-          isNoReplyToken,
-          observedSnippets,
-        })
-        trace?.end({ output: baselineSnapshot ? 'SILENT_BASELINE' : 'NO_REPLY' })
-        db.transaction(() => {
-          if (!ownsAttempt()) throw Error('委托状态已变化')
-          db.prepare('UPDATE memories SET sourceTurn=NULL WHERE sourceTurn=?').run(turn)
-          db.prepare(
-            "UPDATE task_runs SET state='succeeded',outcome='no_change',turn=NULL,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL WHERE id=?",
-          ).run(
-            baselineSnapshot,
-            baselineSnapshot ? Number(taskTaint.taintedByExternal) : 0,
-            settledAt,
-            runId,
-          )
-          db.prepare(
-            "UPDATE delegations SET lastCheckAt=?,lastCheckOutcome='no_change',silentChecksCount=silentChecksCount+1 WHERE id=?",
-          ).run(settledAt, run.delegation)
-          if (execOptions.manual) {
-            db.prepare('UPDATE schedules SET lastRun=? WHERE delegation=?').run(settledAt, run.delegation)
-          }
-          finalizeOneShotIfSettled(run.delegation, runId, claimedRevision, claimedScheduleVersion, plan)
-        }).immediate()
+      const snapshot = observations.snapshot()
+      const recordSuccess = (outcome: 'no_change' | 'delivered', observed: string | null) => {
+        db.prepare(
+          `UPDATE task_runs SET state='succeeded',outcome=?,turn=?,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL
+           WHERE id=?`,
+        ).run(outcome, outcome === 'delivered' ? turn : null, observed, Number(Boolean(observed) && taskTaint.taintedByExternal), settledAt, runId)
+        // A late completion still counts, but cannot overwrite a newer slot's health.
+        if (outcome === 'no_change') {
+          db.prepare('UPDATE delegations SET silentChecksCount=silentChecksCount+1 WHERE id=?').run(run.delegation)
+        }
+        db.prepare(
+          `UPDATE delegations SET lastCheckAt=?,lastCheckOutcome=? WHERE id=?
+           AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
+             AND t.rowid>(SELECT rowid FROM task_runs WHERE id=?) AND t.state IN ('succeeded','failed'))`,
+        ).run(settledAt, outcome, run.delegation, runId)
+        if (execOptions.manual) {
+          db.prepare('UPDATE schedules SET lastRun=? WHERE delegation=? AND schedule_version=?')
+            .run(settledAt, run.delegation, claimedScheduleVersion)
+        }
+        finalizeOneShotIfSettled(run.delegation, runId, claimedRevision, claimedScheduleVersion, plan)
         if (!execOptions.manual && isRecurring) {
           const { callCap, runCap } = resolveDailyCaps(options)
           const usage = readRollingDailyUsage(db, run.delegation, capRefAt, row.capResetAt)
-          if (usage.calls > callCap || usage.runs > runCap) {
+          if ((usage.calls > callCap || usage.runs > runCap) &&
+            db.prepare('SELECT 1 FROM schedules WHERE delegation=? AND schedule_version=?').get(run.delegation, claimedScheduleVersion)) {
             pauseForDailyCap(run.delegation, capRefAt)
           }
         }
+      }
+      if (silent) {
+        const baselineSnapshot = snapshot ?? (previous ? null : privateSnapshot(answer, chosen?.headline, localSnippets))
+        db.transaction(() => {
+          if (!ownsAttempt()) throw Error('委托状态已变化')
+          memory?.settleSilentMemories(turn)
+          recordSuccess('no_change', baselineSnapshot)
+        }).immediate()
+        trace?.end({ output: baselineSnapshot ? 'SILENT_BASELINE' : 'NO_REPLY' })
         return true
       }
 
       const finalAnswer = noReply && !hasArtifacts
-        ? isRecurring
-          ? '这次委托没有收到模型的有效回复。可在「委托与产物」中点击立即执行重试。'
-          : '这次委托没有收到模型的有效回复。如需重试，请在对话中重新发起一项委托。'
-        : !noReply && answer.trim() ? answer : '已生成最新产物，请查看卡片预览。'
+        ? '这次委托没有收到模型的有效回复。如需重试，请在对话中重新发起一项委托。'
+        : !noReply && answer ? answer : '已生成报告，随消息附上。'
       const taskEst = estimateTurnTokens({
         question: turnQuestion,
         answer: finalAnswer,
@@ -481,50 +487,29 @@ export function openDelegationRunner(
         )
         if (drafts) settledArtifacts.push(...drafts.publish())
         db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(settledAt, MAIN_TOPIC_ID)
-        db.prepare(
-          "UPDATE task_runs SET state='succeeded',turn=?,outcome='delivered',finished=?,lastError=NULL WHERE id=?",
-        ).run(turn, settledAt, runId)
-        db.prepare("UPDATE delegations SET lastCheckAt=?,lastCheckOutcome='delivered' WHERE id=?").run(
-          settledAt,
-          run.delegation,
-        )
-        if (execOptions.manual) {
-          db.prepare('UPDATE schedules SET lastRun=? WHERE delegation=?').run(settledAt, run.delegation)
-        }
-        finalizeOneShotIfSettled(run.delegation, runId, claimedRevision, claimedScheduleVersion, plan)
-        const suppressRecurringAlert = silenceEligible && !execOptions.manual && chosen?.worth_notifying === false
-        if (!suppressRecurringAlert)
-          options.notify?.({
-            delegation: run.delegation,
-            kind: 'task',
-            title: `${terms.goal} 已完成`,
-            body: noReply ? finalAnswer : chosen?.headline ?? (delivered || finalAnswer).replace(/\s+/g, ' ').trim().slice(0, 160),
-            dedupeKey: `task:${runId}`,
-            action: turn,
-            onTime: !!plan && !plan.immediate,
-          })
+        recordSuccess('delivered', snapshot)
+        options.notify?.({
+          delegation: run.delegation,
+          kind: 'task',
+          title: `${terms.goal} 已完成`,
+          body: noReply ? finalAnswer : chosen?.headline ?? finalAnswer.replace(/\s+/g, ' ').trim().slice(0, 160),
+          dedupeKey: `task:${runId}`,
+          action: turn,
+          onTime: !!plan && !plan.immediate,
+        })
       }).immediate()
 
-      if (!execOptions.manual && isRecurring) {
-        const { callCap, runCap } = resolveDailyCaps(options)
-        const usage = readRollingDailyUsage(db, run.delegation, capRefAt, row.capResetAt)
-        if (usage.calls > callCap || usage.runs > runCap) {
-          pauseForDailyCap(run.delegation, capRefAt)
-        }
-      }
-
       trace?.end({ output: finalAnswer })
-      if (!(silenceEligible && !execOptions.manual && chosen?.worth_notifying === false))
-        emitMainDelivery({
-          turnId: turn,
-          question: turnQuestion,
-          answer: finalAnswer,
-          artifacts: settledArtifacts,
-          delegationId: run.delegation,
-          recurring: isRecurring,
-          manual: Boolean(execOptions.manual),
-          at: settledAt,
-        })
+      emitMainDelivery({
+        turnId: turn,
+        question: turnQuestion,
+        answer: finalAnswer,
+        artifacts: settledArtifacts,
+        delegationId: run.delegation,
+        recurring: isRecurring,
+        manual: Boolean(execOptions.manual),
+        at: settledAt,
+      })
       return true
     } catch (err) {
       if (!db.open) return false
@@ -688,7 +673,7 @@ export function openDelegationRunner(
       if (run.attempts >= MAX_ATTEMPTS) settleFailure(id, run, '进程多次中断，已停止自动重试')
       else
         db.prepare("UPDATE task_runs SET state='retry',retryAt=?,lastError=? WHERE id=? AND state='running'").run(
-          Date.now(),
+          chatClock(),
           '服务重启，未完成的执行将重新开始',
           id,
         )

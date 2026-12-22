@@ -106,9 +106,9 @@
 
 .artifact-drawer-header {
   flex: none;
-  padding: 0.85rem 1rem;
+  padding: 0 1rem 0.65rem;
   border-bottom: 1px solid var(--border);
-  background: var(--surface-subtle);
+  background: var(--surface);
   display: grid;
   gap: 0.6rem;
   min-width: 0;
@@ -116,7 +116,9 @@
 
 .artifact-drawer-title-row {
   display: flex;
-  align-items: flex-start;
+  min-height: var(--bar-height);
+  align-items: center;
+  border-bottom: 1px solid var(--border);
   justify-content: space-between;
   gap: 0.6rem;
   min-width: 0;
