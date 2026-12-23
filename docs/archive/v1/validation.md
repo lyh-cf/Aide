@@ -31,7 +31,7 @@
 
 | 检查 | 结果 |
 |---|---|
-| 首次建号页、真实模型配置、退出后错误/正确登录 | 通过；模型 `DeepSeek-V4.1-Flash`，`https://pre-tokens.hellobike.cn/v1`；密钥表单清空，服务日志和仓库无密钥 |
+| 首次建号页、真实模型配置、退出后错误/正确登录 | 通过。模型为 `DeepSeek-V4.1-Flash`（网关地址已省略）。密钥表单清空，服务日志和仓库无密钥 |
 | 真实短对话 | 通过；从登录页重新登录后返回 `EMPIRICAL_OK` |
 | 真实后台源码研究 `sample@1` | 通过；验收 `complete`、4 条可核验引用、1 个版本、5 次模型请求；直接下载该版本报告的 SHA-256 与登记摘要一致 |
 | 真实模型限制 | 调用成本由供应商实际账单决定，本项目只记录保守估算上界；这些是开发者实证样本，不是真实用户使用指标 |
@@ -112,8 +112,9 @@ npm run verify
 npm run formal:scheduler-control
 # 修复后回放脚本退出 1 表示缺陷不再复现
 npm run formal:scheduler-control:repro
-# 真实模型会调用外部服务并可能计费；密钥从本机文件运行时读取
-AIDE_FUZZ_MODEL_KEY_FILE=/path/to/model.key npx tsx experiments/empirical/real-model-smoke.ts
+# 真实模型会调用外部服务并可能计费。请替换为获准使用的服务地址和本机密钥文件路径。
+AIDE_FUZZ_MODEL_BASE=https://model.example.com/v1 AIDE_FUZZ_MODEL_KEY_FILE=/path/to/model.key \
+  npx tsx experiments/empirical/real-model-smoke.ts
 npm run bench:retrieval
 npm run bench:jobs
 npm run bench:tracking

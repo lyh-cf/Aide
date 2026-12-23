@@ -5,8 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chromium } from '@playwright/test'
 
-const MODEL_BASE =
-  process.env.AIDE_FUZZ_MODEL_BASE?.trim() || 'https://pre-tokens.hellobike.cn/v1'
 const MODEL = process.env.AIDE_FUZZ_MODEL_NAME?.trim() || 'DeepSeek-V4.1-Flash'
 const CALL_MAX_USD = process.env.AIDE_FUZZ_CALL_MAX_USD?.trim() || '0.5'
 
@@ -79,6 +77,8 @@ function createSyntheticProject(parentDir: string) {
 }
 
 async function main() {
+  const modelBase = process.env.AIDE_FUZZ_MODEL_BASE?.trim()
+  if (!modelBase) throw new Error('Set AIDE_FUZZ_MODEL_BASE for real-model checks')
   const secretPath = keyFile()
   const secret = readFileSync(secretPath, 'utf8').trim()
   if (!secret) throw new Error('Model key file is empty')
@@ -92,13 +92,14 @@ async function main() {
     await page.goto(server.address)
     await page.getByLabel('密码').fill('empirical-login-passphrase')
     await page.getByRole('button', { name: '创建账户' }).click()
-    await page.getByLabel('服务地址').fill(MODEL_BASE)
-    await page.getByLabel('模型名称').fill(MODEL)
-    await page.getByLabel('API 密钥').fill(secret)
+    await page.getByLabel('服务地址', { exact: true }).fill(modelBase)
+    await page.getByLabel('模型名称', { exact: true }).fill(MODEL)
+    await page.getByLabel('API 密钥', { exact: true }).fill(secret)
     await page.getByLabel('单次调用费用上界（美元）').fill(CALL_MAX_USD)
     await page.getByRole('button', { name: '验证并保存' }).click()
     await page.getByText('已验证 · ' + MODEL).waitFor({ timeout: 30000 })
-    const keyFieldAfterSave = await page.getByLabel('API 密钥').inputValue()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const keyFieldAfterSave = await page.getByLabel('API 密钥', { exact: true }).inputValue()
     if (keyFieldAfterSave !== '') throw new Error('API key input was not cleared after save')
 
     await page.getByRole('button', { name: '退出登录' }).click()
@@ -163,7 +164,6 @@ async function main() {
     console.log(
       JSON.stringify({
         ok: true,
-        modelBase: MODEL_BASE,
         model: MODEL,
         zeroEnvStartup: true,
         startedFrom: 'first-run account page',
