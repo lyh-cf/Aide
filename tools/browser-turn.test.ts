@@ -62,6 +62,19 @@ function fixture(actions: Record<string, string>[]) {
   return { chat, browser }
 }
 
+test('浏览器操作在活动和轨迹中都使用具体动作标签', async () => {
+  const { chat, browser } = fixture([
+    { action: 'wait' }, { action: 'extract' }, { action: 'press', key: 'Enter' },
+    { action: 'select', ref: 'e1', value: 'b' },
+  ])
+  vi.spyOn(browser, 'executeAction').mockResolvedValue({ text: '页面摘要' })
+  const { turn } = await chat.askAndWait({ id: randomUUID(), question: '查看网页' })
+  expect(turn?.activity.map(a => a.label)).toEqual([
+    '受控浏览器等待', '受控浏览器提取正文', '受控浏览器按键：Enter', '受控浏览器选择',
+  ])
+  expect(turn?.progress.flatMap(step => step.toolCalls)).toEqual(turn?.activity)
+})
+
 test('同轮工具挂起时立即可见接管卡片，交还后卡片状态随本轮回答更新', async () => {
   const { chat, browser } = fixture([{ action: 'request_human_takeover', reason: '需验证' }])
   const id = randomUUID()

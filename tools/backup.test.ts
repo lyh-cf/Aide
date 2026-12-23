@@ -547,7 +547,7 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
         .all() as { id: string; state: string; turnId: string | null }[]
       expect(inboxRows).toEqual([
         { id: 'in-done-undelivered', state: 'queued', turnId: tgDoneTurnId },
-        { id: 'in-writing', state: 'queued', turnId: null },
+        { id: 'in-writing', state: 'queued', turnId: writingTurnId },
       ])
 
       const xhsSite = restoredDb

@@ -255,6 +255,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
         const res = await browser.executeAction(
           {
             action: parsed.data.action,
+            batchKey: progress?.batchKey,
             reason: parsed.data.reason ?? undefined,
             onWaiting: unattended ? undefined : progress?.onWaiting,
             onActivity: (activity) => {
@@ -276,6 +277,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
           },
           signal,
         )
+        if (res.staleRef) progress?.onStaleRef()
         currentHost = observedHost || hostname(res.observation?.url ?? '') || targetHost
         if (res.gated?.mode === 'remote_fallback') {
           const siteHost = hostname(res.gated.site.url)
@@ -299,6 +301,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     return [
       {
         name: 'create_artifact',
+        acceptsDelivery: args => CreateArtifactArgs.safeParse(args).success,
         label: '生成产物',
         description:
           '创建一份版本化正式产物（v1），例如深度调研报告、周末出行攻略、对比方案表格或结构化 CSV 数据。交付时文档会随回复一起提供。',
@@ -339,6 +342,10 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       },
       {
         name: 'update_artifact',
+        acceptsDelivery(args) {
+          const parsed = UpdateArtifactArgs.safeParse(args)
+          return parsed.success && (context.attempt ?? store).has(parsed.data.id)
+        },
         label: '更新产物',
         description:
           '在已有产物基础上修订生成新版本（v2, v3…），保留全部历史旧版供用户对照切换。传入已有产物的 artifact_id 与修订后的完整新版正文。',
@@ -483,7 +490,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     if (options.sandbox) tools.push(sandboxTool(options.sandbox, topic, inputFiles, artifactContext))
     if (options.artifacts) tools.push(...artifactTools(options.artifacts, artifactContext))
     if (options.extraTools) {
-      tools.push(...options.extraTools)
+      tools.push(...options.extraTools.filter(tool => tool.name !== 'ask_user'))
     }
     if (!turnTaint) return tools
     return tools.map((tool) =>

@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3'
 import { Turn, type MediaRef } from '@aide/contracts'
+import { replayAssistantText, replayTurns, type ReplayText } from '../history/index.js'
 import type { ConverseHistoryMessage } from '../../adapters/pi/index.js'
 import type { Picture } from '../attachments/index.js'
 import { estimateTextTokens, resolveTopicContextBudget } from './compaction.js'
@@ -26,6 +27,7 @@ export function isArchivedReplayTurn(db: Database.Database, topic: number, id?: 
 }
 
 export type RecentMessage = {
+  turnId?: string
   role: 'user' | 'assistant'
   content: string
   image?: { id: string; mode: 'text' | 'vision' }
@@ -177,16 +179,18 @@ export function recentContext(db: Database.Database, topic: number, id?: string)
   let remaining = ARCHIVED_REPLAY_MAX_BYTES
   const rows = db
     .prepare(
-      'SELECT id,question,kind,topic,created,state,stopped,image,files,artifacts,answer FROM turns ' +
-        "WHERE topic=? AND rowid>? AND rowid<? AND (?=0 OR compacted=0) AND kind IN ('chat','task') AND state!='writing' ORDER BY rowid" +
+      `SELECT t.id,t.question,t.kind,t.topic,t.created,t.state,t.stopped,t.image,t.files,t.artifacts,t.answer,
+          t.partial,t.replayQuestion,t.replayAnswer FROM ${replayTurns} t
+        WHERE t.topic=? AND t.rowid>? AND t.rowid<? AND (?=0 OR t.compacted=0)
+          AND t.kind IN ('chat','task') AND t.state!='writing' ORDER BY t.rowid` +
         (replay ? ' DESC LIMIT 20' : ''),
     )
-    .iterate(topic, floor, cutoff, floor) as Iterable<{ image: string | null }>
+    .iterate(topic, floor, cutoff, floor) as Iterable<ReplayText & { image: string | null }>
   const metadata = db.prepare('SELECT name,type FROM attachments WHERE id=?')
   for (const row of rows) {
     const t = Turn.parse({ ...row, image: row.image ? JSON.parse(row.image) : undefined })
     const source = t.kind === 'task' ? '，后台委托到点执行，这不是用户发来的消息' : ''
-    const user: RecentMessage = { role: 'user', content: '（' + clock(t.created) + source + '）' + t.question }
+    const user: RecentMessage = { turnId: t.id, role: 'user', content: '（' + clock(t.created) + source + '）' + row.replayQuestion }
     const archived = new Set<string>()
     if (t.image && retired.has(t.id + ':' + t.image.id)) {
       const file = metadata.get(t.image.id) as { name: string; type: string } | undefined
@@ -198,14 +202,7 @@ export function recentContext(db: Database.Database, topic: number, id?: string)
         if (!archived.has(file.id)) user.content += '\n' + archivedImageMarker(file.id, file.name, file.mime)
       } else (user.files ??= []).push(file)
     }
-    let answer = t.state === 'done' ? t.answer : t.answer.trim()
-    if (t.state !== 'done') {
-      answer += answer
-        ? '\n（' +
-          (t.stopped ? '这次回答被用户停止，以上是停止前写出的部分' : '这次回答没有完成，以上是中断前写出的部分') +
-          '）'
-        : '（这次回答没有完成）'
-    }
+    let answer = replayAssistantText(row)
     for (const a of t.artifacts) {
       answer +=
         '\n[本轮已生成产物: ' +

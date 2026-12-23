@@ -1,5 +1,6 @@
+import type { LiveDraft } from '@aide/contracts'
 import { runAgentLoop, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
-import { normalizeContext } from '@earendil-works/pi-ai'
+import { normalizeContext, validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { recognizeImagePart } from '../../modules/attachments/index.js'
 import { isVisionUnsupportedError } from './failure.js'
@@ -108,13 +109,33 @@ export type ConverseImage = {
 export type ConverseToolResult = {
   text: string
   image?: ConverseImage
+  terminate?: boolean
 }
+
+export type ConverseDraft = LiveDraft
+
+export type ConverseRoundStep = Pick<ConverseDraft, 'round' | 'thinking' | 'thinkingMs'> & {
+  narration: string
+  toolCallIds: string[]
+}
+
+export type ToolAuthorization = {
+  toolName: string
+  toolCallId: string
+  args: Record<string, unknown>
+  batchToolNames: string[]
+  round: number
+  phase: 'work' | 'delivery' | 'final'
+}
+
+type DeliveryDecision = boolean | 'fallback'
 
 export type ConverseTool = {
   name: string
   label: string
   description: string
   parameters: Record<string, unknown>
+  acceptsDelivery?: (args: Record<string, unknown>, signal?: AbortSignal) => DeliveryDecision | Promise<DeliveryDecision>
   execute: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string | FitResult | ConverseToolResult>
 }
 
@@ -149,7 +170,11 @@ export type ConverseTask = {
   config: { model: string; key: string; base: string }
   signal: AbortSignal
   limits?: { maxTurns: number; softMs: number }
-  onText: (delta: string) => void
+  onText?: (delta: string) => void
+  onDraft?: (draft: ConverseDraft | null) => void
+  onRoundStep?: (step: ConverseRoundStep) => void
+  onRoundEnd?: () => void
+  authorizeToolCall?: (info: ToolAuthorization) => { block: true; reason: string } | undefined
   onTool: (event: { id: string; tool: string; args: unknown; status: 'running' | 'done' | 'error' }) => void
   onUsage?: (usage: ConverseUsage) => void
   trace?: ConverseTrace
@@ -258,6 +283,13 @@ export type ConverseResult = {
   stopReason: 'stop' | 'length' | 'toolUse' | 'aborted'
 }
 
+const DELIVERY_TOOLS = new Set(['create_artifact', 'update_artifact', 'remember'])
+const budgetDenied = '采集阶段工具配额已满，收尾保留槽仅允许一次正式产物或记忆落盘，未执行该调用。'
+const steering = {
+  delivery: '（Aide 提示）信息采集与工具轮数已达上限。禁止再调用搜索、网页、浏览器、文件或沙盒等采集工具；如本轮任务需要沉淀正式文档或记录明确记忆且尚未落盘，现在最多可调用一次 create_artifact / update_artifact（或 remember），否则请直接基于已有证据给出最终回答并列明未核实缺口。',
+  final: '（Aide 提示）工具调用次数已用完，工具预算已全部结束。请勿再调用任何工具，直接向用户输出干净的最终结论并列明未核实缺口。未成功的写入不能声称已交付。',
+}
+
 export async function converse(task: ConverseTask) {
   return (await converseResult(task)).text
 }
@@ -294,9 +326,15 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
     label: tool.label,
     description: tool.description,
     parameters: tool.parameters as any,
-    async execute(_id: string, params: unknown) {
+    async execute(id: string, params: unknown) {
+      task.signal.throwIfAborted()
+      if (!permits.has(id)) throw Error(blocked.get(id) ?? budgetDenied)
+      startedCalls.add(id)
+      task.onTool({ id, tool: tool.name, args: params, status: 'running' })
       const result = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
       if (typeof result === 'object' && result !== null && 'text' in result) {
+        const terminate = Boolean(result.terminate)
+        if (terminate) terminated = true
         if (result.image) {
           task.onVisionToolResult?.()
           return {
@@ -309,9 +347,10 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
               },
             ],
             details: {},
+            terminate,
           }
         }
-        return { content: [{ type: 'text' as const, text: result.text }], details: {} }
+        return { content: [{ type: 'text' as const, text: result.text }], details: {}, terminate }
       }
       const text = typeof result === 'string' ? result : (result(TOOL_RESULT_BUDGET) ?? '工具结果过长，请缩小范围。')
       const content = [{ type: 'text' as const, text }]
@@ -345,8 +384,83 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   )
   const limits = task.limits ?? { maxTurns: 8, softMs: 90000 }
   const started = Date.now()
-  let toolTurns = 0
-  let wrapUp: 'pending' | 'sent' | null = null
+  let phase: ToolAuthorization['phase'] = 'work'
+  let pendingSteer: keyof typeof steering | null = null
+  let workRounds = 0
+  let deliverySelection: Promise<void> | undefined
+  let terminated = false
+  let requests = 0
+  let round = -1
+  let draft: ConverseDraft
+  let thinkingStart = 0
+  const blocked = new Map<string, string>()
+  const permits = new Map<string, ToolAuthorization>()
+  const startedCalls = new Set<string>()
+
+  // Pi emits tool_execution_start before beforeToolCall. Publish running only at the authorized execute boundary.
+  function planBatch(calls: ToolCall[], truncated: boolean) {
+    const batchToolNames = calls.map((call) => call.name)
+    const ids = new Set<string>()
+    for (const call of calls) {
+      if (ids.has(call.id)) blocked.set(call.id, '重复的工具调用编号，未执行。')
+      ids.add(call.id)
+    }
+    for (const call of calls) {
+      if (blocked.has(call.id)) continue
+      const tool = tools.find((t) => t.name === call.name)
+      if (truncated || !tool || phase === 'final' || (phase === 'delivery' && !DELIVERY_TOOLS.has(call.name))) {
+        blocked.set(call.id, phase === 'work' ? '工具不可用或参数不完整。' : budgetDenied)
+        continue
+      }
+      let args = call.arguments
+      if (phase === 'delivery') {
+        try {
+          args = validateToolArguments(tool, call)
+        } catch {
+          blocked.set(call.id, '参数无效，未执行交付。')
+          continue
+        }
+      }
+      const info = { toolName: call.name, toolCallId: call.id, args, batchToolNames, round, phase }
+      const denial = task.authorizeToolCall?.(info)
+      if (denial) blocked.set(call.id, denial.reason)
+      else permits.set(call.id, info)
+    }
+    if (phase === 'delivery') {
+      pendingSteer = 'final'
+    } else if (phase === 'work' && (++workRounds >= limits.maxTurns || Date.now() - started >= limits.softMs)) {
+      // Scheduled reports keep their existing terminal-only wrap-up and daily call cap.
+      pendingSteer = task.reportTools?.length ? 'final' : 'delivery'
+    }
+    return [...permits.keys()]
+  }
+
+  // Reserve one write across the entire batch, even if Pi visits a memory call first.
+  async function selectDelivery() {
+    const candidates = [...permits.values()]
+    permits.clear()
+    candidates.sort((a, b) => Number(a.toolName === 'remember') - Number(b.toolName === 'remember'))
+    let fallback: ToolAuthorization | undefined
+    for (const info of candidates) {
+      task.signal.throwIfAborted()
+      const tool = task.tools.find(t => t.name === info.toolName)!
+      try {
+        const decision = await (tool.acceptsDelivery?.(info.args, task.signal) ?? true)
+        if (decision === 'fallback') {
+          fallback ??= info
+          continue
+        }
+        if (decision) {
+          permits.set(info.toolCallId, info)
+          return
+        }
+      } catch {
+        task.signal.throwIfAborted()
+      }
+      blocked.set(info.toolCallId, '交付参数无效，未执行该调用。')
+    }
+    if (fallback) permits.set(fallback.toolCallId, fallback)
+  }
   let terminal: ConverseResult = { text: '', stopReason: 'aborted' }
   let adjacentReport = ''
   let failure: string | null = null
@@ -369,56 +483,69 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       ],
       {
         messages: [{ role: 'system', content: task.system, timestamp: 0 }, ...history],
-        tools: tools.map((tool) => ({
-          ...tool,
-          execute: (id: string, params: unknown) =>
-            wrapUp === 'sent'
-              ? Promise.resolve({
-                  content: [{ type: 'text' as const, text: '工具调用次数已用完，未执行。' }],
-                  details: {},
-                })
-              : tool.execute(id, params),
-        })),
+        tools,
       },
       {
         model,
         convertToLlm: (messages) => messages,
         transformContext: async (messages) => clearOldToolResults(messages, TOOL_RESULT_BUDGET, formats),
         toolExecution: 'sequential',
-        getSteeringMessages: async () => {
-          if (wrapUp !== 'pending') return []
-          wrapUp = 'sent'
-          return [
-            {
-              role: 'user',
-              timestamp: Date.now(),
-              content:
-                '（Aide 提示）本次回答的工具调用次数已用完。不要再调用工具，直接根据上面已经拿到的结果回答；没有核实到的部分明确列为缺口，并说明可以怎样继续。',
-            },
-          ]
+        beforeToolCall: async ({ toolCall, args }) => {
+          if (phase === 'delivery') await (deliverySelection ??= selectDelivery())
+          const info = permits.get(toolCall.id)
+          if (!info) return { block: true, reason: blocked.get(toolCall.id) ?? budgetDenied }
+          const denial = task.authorizeToolCall?.({ ...info, args: args as Record<string, unknown> })
+          if (denial) permits.delete(toolCall.id)
+          return denial
         },
-        finishTurn: (turn) =>
-          wrapUp === 'sent' && turn.message.role === 'assistant' && turn.message.stopReason === 'toolUse'
-            ? { action: 'end' }
-            : undefined,
+        getSteeringMessages: async () => {
+          if (!pendingSteer) return []
+          phase = pendingSteer
+          pendingSteer = null
+          return [{ role: 'user', timestamp: Date.now(), content: steering[phase] }]
+        },
+        finishTurn: () => {
+          if (terminated || phase === 'final' || requests >= limits.maxTurns + 2) return { action: 'end' }
+          // The last work tool itself may have exhausted the soft deadline.
+          if (phase === 'work' && !pendingSteer && terminal.stopReason === 'toolUse' && Date.now() - started >= limits.softMs)
+            pendingSteer = task.reportTools?.length ? 'final' : 'delivery'
+          return undefined
+        },
       },
       (event) => {
         traced.on(event)
-        if (event.type === 'message_start' && event.message.role === 'assistant') separate = wroteText
-        if (
-          event.type === 'message_update' &&
-          event.assistantMessageEvent.type === 'text_delta' &&
-          event.assistantMessageEvent.delta
-        ) {
-          if (separate) task.onText('\n\n')
-          separate = false
-          wroteText = true
-          task.onText(event.assistantMessageEvent.delta)
+        if (event.type === 'turn_end') task.onRoundEnd?.()
+        if (event.type === 'message_start' && event.message.role === 'assistant') {
+          separate = wroteText
+          draft = { round: ++round, thinking: '', thinkingMs: 0, text: '', phase: phase === 'final' ? 'final' : 'undecided' }
+          deliverySelection = undefined
+          thinkingStart = 0
+          blocked.clear()
+          permits.clear()
+          startedCalls.clear()
         }
-        if (event.type === 'tool_execution_start')
-          task.onTool({ id: event.toolCallId, tool: event.toolName, args: event.args, status: 'running' })
+        if (event.type === 'message_update' && event.message.role === 'assistant') {
+          const delta = event.assistantMessageEvent
+          if (delta.type === 'thinking_start' || delta.type === 'thinking_delta' || delta.type === 'thinking_end') {
+            thinkingStart ||= Date.now()
+            if (delta.type === 'thinking_delta') draft.thinking = (draft.thinking + delta.delta).slice(0, 8000)
+            draft.thinkingMs = Math.max(0, Date.now() - thinkingStart)
+          } else if (delta.type === 'text_delta' && delta.delta) {
+            draft.text += delta.delta
+            if (!task.onDraft) {
+              if (separate) task.onText?.('\n\n')
+              separate = false
+              wroteText = true
+              task.onText?.(delta.delta)
+            }
+          } else if (delta.type === 'toolcall_start') draft.phase = 'tool'
+          else return
+          task.onDraft?.({ ...draft })
+        }
         if (event.type === 'tool_execution_end') {
-          if (event.isError) adjacentReport = ''
+          if (event.isError || /^(?:(?:创建|更新|写入|交付)?失败|未成功|未能|未记录|无法|没有|找不到|参数无效|错误|已拦截|error|failed)/i.test(textOf(event.result?.content).trim()))
+            adjacentReport = ''
+          if (!startedCalls.delete(event.toolCallId)) return
           task.onTool({
             id: event.toolCallId,
             tool: event.toolName,
@@ -446,26 +573,37 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           }
           if (message.stopReason === 'error' || message.stopReason === 'aborted')
             failure = message.errorMessage || message.stopReason
-          const text = textOf(message.content).trim()
+          const rawText = textOf(message.content)
+          const text = rawText.trim()
           const calls = message.content.filter((c) => c.type === 'toolCall')
           const reason = message.stopReason
-          terminal = {
-            text: reason === 'stop' ? text || adjacentReport : reason === 'length' ? text : '',
-            stopReason: reason === 'stop' || reason === 'length' || reason === 'toolUse' ? reason : 'aborted',
+          const step = { round, thinking: draft.thinking.trim(), thinkingMs: draft.thinkingMs }
+          if (calls.length || reason === 'toolUse') {
+            // Some gateways send only the finish reason. Their narration must never become an interrupted answer.
+            if (draft.phase !== 'tool') task.onDraft?.({ ...draft, phase: 'tool' })
+            const toolCallIds = planBatch(calls, reason === 'length')
+            task.onRoundStep?.({ ...step, narration: text.slice(0, 4000), toolCallIds })
+            task.onDraft?.(null)
+            terminal = { text: '', stopReason: 'toolUse' }
+          } else if (reason === 'stop' || reason === 'length') {
+            if (step.thinking) task.onRoundStep?.({ ...step, narration: '', toolCallIds: [] })
+            // Leading horizontal whitespace on the first content line can start a Markdown code block.
+            const answer = text && reason === 'stop' && !task.reportTools?.length
+              ? rawText.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd() : text
+            terminal = { text: reason === 'stop' ? answer || adjacentReport : answer, stopReason: reason }
+            task.onDraft?.(null)
+          } else {
+            terminal = { text: '', stopReason: 'aborted' }
           }
           // A blank stop can complete a report submitted alongside a tool. Never cross a probe or an empty round.
-          adjacentReport = reason === 'toolUse' && calls.length && calls.every((c) => task.reportTools?.includes(c.name))
+          adjacentReport = reason === 'toolUse' && calls.length && !blocked.size && calls.every((c) => task.reportTools?.includes(c.name))
             ? text : ''
-          if (
-            message.stopReason === 'toolUse' &&
-            wrapUp === null &&
-            (++toolTurns >= limits.maxTurns || Date.now() - started >= limits.softMs)
-          )
-            wrapUp = 'pending'
         }
       },
       task.signal,
       async (_model, context, options) => {
+        // A rejected image request and its text-only retry produce one assistant turn.
+        if (++requests > limits.maxTurns + 2) throw Error('模型请求次数已达上限。')
         const generate = (onStatus?: (status: number) => void) => {
           traced.begin(model.id, context)
           return streamSimple(model, context, {
@@ -474,7 +612,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
             apiKey: task.config.key,
             maxRetries: 0,
             maxTokens: MAX_OUTPUT_TOKENS,
-            ...(wrapUp === 'sent' ? { toolChoice: 'none' as const } : {}),
+            ...(phase === 'final' ? { toolChoice: 'none' as const } : {}),
             fetch: async (url, init) => {
               const response = await fetch(url, { ...init, redirect: 'error' })
               onStatus?.(response.status)
@@ -525,7 +663,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   }
   if (failure) {
     // An outer image retry would replay already committed tool effects.
-    if ((textOnly || toolTurns > 0) && isVisionUnsupportedError(failure))
+    if ((textOnly || workRounds > 0) && isVisionUnsupportedError(failure))
       throw Error('模型拒绝了当前请求，已保留执行过的工具结果。', { cause: failure })
     throw Error(failure)
   }

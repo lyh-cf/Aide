@@ -173,7 +173,7 @@ export function Chat({
   // 对话回答与后台执行可能同时在写，每一轮都单独订阅
   const streaming = (data ?? [])
     .filter((t) => t.state === 'writing')
-    .map((t) => t.id)
+    .map((t) => `${t.id}:${t.generation}`)
     .join(',')
   // 首次读取时就已结束的回答也要刷新模型状态和记忆列表。
   const settled = (data ?? [])
@@ -190,10 +190,12 @@ export function Chat({
 
   useEffect(() => {
     if (!streaming) return
-    const sources = streaming.split(',').map((id) => {
+    const sources = streaming.split(',').map((key) => {
+      const [id, generation] = key.split(':')
       const events = new EventSource(api + '/' + id + '/events')
       events.onmessage = (event) => {
         const turn = Turn.parse(JSON.parse(event.data))
+        if (turn.generation < Number(generation)) return
         if (turn.state !== 'writing') {
           events.close()
           void refetch()
@@ -316,6 +318,7 @@ export function Chat({
     <GetToKnow
       memories={memories}
       profile={profile}
+      deferInvite={data?.some(t => t.clarification?.status === 'pending')}
       reveal={!locating}
       onPropose={(request) => {
         setQuestion(request)
@@ -442,6 +445,9 @@ export function Chat({
 
                     <ChatTurnView
                       turn={t}
+                      memoryDisabled={draft.memoryDisabled}
+                      onSubmitted={refreshAfterSend}
+                      setNote={setNote}
                       actions={actions}
                       writing={writing}
                       sending={sending}
@@ -514,7 +520,7 @@ function SelectionQuote({ onQuote }: { onQuote: (text: string) => void }) {
       const range = text ? selection!.getRangeAt(0) : null
       const node = range?.commonAncestorContainer
       const el = node && (node instanceof Element ? node : node.parentElement)
-      if (!range || !el?.closest('.chat-turn .answer-markdown')) return setAt(null)
+      if (!range || !el?.closest('.chat-turn .answer-markdown:not(.provisional-draft)')) return setAt(null)
       const rect = range.getBoundingClientRect()
       // 触屏上系统的复制菜单在选区上方，「引用」放到下方
       const below = rect.top < 56 || window.matchMedia('(pointer: coarse)').matches

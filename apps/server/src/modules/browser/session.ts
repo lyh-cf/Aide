@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { Page } from 'playwright-core'
+import type { ElementHandle, Page } from 'playwright-core'
 import type { BrowserActivity, BrowserGateKind, BrowserSessionSummary, BrowserSite } from '@aide/contracts'
 import { extractPageSnapshot, type ExtractedPageSnapshot, type SnapshotRefEntry } from './snapshot.js'
 import { Screencast, viewport } from './screencast.js'
@@ -27,7 +27,9 @@ export class BrowserSession {
   readonly popupStack: Page[] = []
   requestedUrl?: string
   humanInputTouched = false
-  refs = new Map<string, SnapshotRefEntry>()
+  private readonly handles = new Set<ElementHandle<Element>>()
+  private refs = new Map<string, SnapshotRefEntry>()
+  private batchRefs?: { key: string; refs: Map<string, SnapshotRefEntry> }
   lastUsedAt = Date.now()
   controlEpoch = 0
   needsHuman = false
@@ -67,6 +69,7 @@ export class BrowserSession {
     })
     page.on?.('framenavigated', frame => {
       if (page.mainFrame && frame !== page.mainFrame()) return
+      if (page === this.page && (nextDocument || page.url() !== this.info.url)) this.clearReferences()
       // Same-document history changes must not remove the human-input marker.
       if (page === this.page && !this.popupStack.length && nextDocument && !this.lease && !this.checking && !this.claiming) {
         const prior = URL.parse(this.info.url), next = URL.parse(nextDocument)
@@ -94,7 +97,6 @@ export class BrowserSession {
     if (this.disposed || this.page !== page || page.url() !== url) return
     const site = this.hooks.findSite(url)
     if (url !== this.info.url) {
-      this.refs.clear()
       Object.assign(this.info, {
         url, domain: location.host, title: '', siteLabel: site?.label ?? location.host,
         siteKey: site?.siteKey ?? location.host,
@@ -140,7 +142,7 @@ export class BrowserSession {
   }
 
   private switchPage(page: Page) {
-    this.refs.clear()
+    this.clearReferences()
     this.page = page
     this.pageGeneration++
     Object.assign(this.info, { url: 'about:blank', title: '', domain: '', siteLabel: '' })
@@ -157,9 +159,45 @@ export class BrowserSession {
     await Promise.all(previous.map(page => page.close().catch(() => {})))
   }
 
-  async snapshot(page = this.page) {
+  get references(): ReadonlyMap<string, SnapshotRefEntry> {
+    return this.batchRefs?.refs ?? this.refs
+  }
+
+  beginBatch(key?: string) {
+    if (this.batchRefs?.key === key) return
+    this.batchRefs = key ? { key, refs: this.refs } : undefined
+    this.releaseUnusedHandles()
+  }
+
+  endBatch(key: string) {
+    if (this.batchRefs?.key === key) this.beginBatch()
+  }
+
+  publishReferences(entries: SnapshotRefEntry[]) {
+    if (this.disposed || entries.some(e => !e.handle || !this.handles.has(e.handle))) return
+    this.refs = new Map(entries.map(entry => [entry.ref, entry]))
+  }
+
+  clearReferences() {
+    this.refs.clear()
+    // Preserve an empty batch on implicit navigation. Its remaining calls still target the old document.
+    this.batchRefs?.refs.clear()
+    this.releaseUnusedHandles()
+  }
+
+  private releaseUnusedHandles() {
+    const retained = new Set([...this.refs.values(), ...this.references.values()].map(entry => entry.handle))
+    for (const handle of this.handles) {
+      if (retained.has(handle)) continue
+      this.handles.delete(handle)
+      void handle.dispose().catch(() => {})
+    }
+  }
+
+  async snapshot(page = this.page, withHandles = false) {
     const snap = await extractPageSnapshot(page, this.hooks.documentStatus.get(page), {
       redactAllValues: this.humanInputTouched,
+      handles: withHandles ? this.handles : undefined,
     })
     if (this.disposed || page !== this.page) throw Error('浏览器页面已切换，请重试。')
     return snap
@@ -179,7 +217,11 @@ export class BrowserSession {
     const result = this.tail.then(() => {
       if (this.disposed) throw Error('浏览器页面已关闭')
       return task()
-    }).finally(() => { this.pending-- })
+    }).finally(() => {
+      // Also frees unpublished snapshots after an exception, gate, blocked action or failed screenshot.
+      this.releaseUnusedHandles()
+      this.pending--
+    })
     this.tail = result.then(() => {}, () => {})
     return result
   }
@@ -231,13 +273,14 @@ export class BrowserSession {
     clearTimeout(this.lease.expires)
     this.lease = undefined
     this.needsHuman = Boolean(this.waiting || this.info.gateKind !== 'none' || this.initialGateKind !== 'none')
-    this.refs.clear()
+    this.clearReferences()
     this.stream.visibility(this.needsHuman || this.checking ? 'paused' : 'all')
   }
 
   dispose() {
     if (this.disposed) return
     this.disposed = true
+    this.clearReferences()
     for (const page of this.popupStack.splice(0)) void page.close().catch(() => {})
     this.revoke()
     this.waiting?.finish(false)

@@ -46,7 +46,7 @@ export type ChatOptions = {
   picture?: AttachmentService['picture']
   attachments?: AttachmentService
   sandbox?: SandboxService
-  browser?: Pick<BrowserService, 'overview' | 'executeAction'>
+  browser?: Pick<BrowserService, 'overview' | 'executeAction'> & Partial<Pick<BrowserService, 'endBatch'>>
   unattended?: boolean
   channel?: string
   artifacts?: ArtifactService

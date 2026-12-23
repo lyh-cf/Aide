@@ -442,7 +442,7 @@ export async function scanCurrentPageHygiene(page, meta) {
         }
       }
       for (const contentEl of document.querySelectorAll(
-        '.chat-turn:last-of-type, .history-answer, .turn-artifact-card, .turn-footer-actions',
+        '.chat-turn:last-of-type, .history-answer, .turn-artifact-card, .turn-footer-actions, .clarification-card, .cognitive-trajectory',
       )) {
         if (!isShown(contentEl)) continue
         // Only check elements currently scrolled to their resting bottom position

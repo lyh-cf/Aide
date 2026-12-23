@@ -1,12 +1,16 @@
 import {
+  candidateSlotKey,
   canonicalSlotKey,
   embedLocalBatchSync,
   embedLocalTextSync,
+  factTokens,
   inferCoreTopicKey,
   isResidenceMemory,
   isTemporaryStayText,
   keywordFeatures,
-  normalizeTopicKey,
+  ownerWords,
+  stopRememberingPattern,
+  substantiveFactTokens,
   type ParsedEmbedding,
 } from '../memory/index.js'
 
@@ -16,10 +20,6 @@ export type MemoryTarget = { id: string; text: string; quote: string; topicKey: 
 export type ProposedMemory = { text: string; quote?: string; replaces?: string | null; topic_key?: string | null }
 
 const words = new Intl.Segmenter('zh', { granularity: 'word' })
-const ownerWords =
-  /^(?:用户|我|我的|本人|的|请|记住|把|是|为|在|了|更新|目前|现在|已经|特别|确实|真的|my|i|user|the|please|remember|really|very)$/iu
-const genericTopicRelationToken =
-  /^(?:喜欢|喜爱|偏好|倾向|习惯|希望|想要|需要|只|或|和|与|及|\b(?:like|likes|prefer|prefers|only|or|and)\b)$/iu
 const cjkIdeograph = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u
 
 function foldDiacritics(value: string): string {
@@ -28,19 +28,6 @@ function foldDiacritics(value: string): string {
 
 function normalizeResidenceVerb(value: string) {
   return value.replace(/常驻(?:城市|地)?|常住(?:城市|地)?|现居|居住|定居|搬(?:家)?到|住在/gu, '住')
-}
-
-function factTokens(value: string) {
-  const normalized = value
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/(?<![自忘大小真无敌你])我(?=[不没无未别只仅常很更也还都已正曾真特最])/gu, '我 ')
-    .replace(/常驻(?:城市|地)?|常住(?:城市|地)?|现居|居住|搬(?:家)?到|住在/gu, ' 常驻 ')
-  const tokens = new Set<string>()
-  for (const { segment, isWordLike } of words.segment(normalized)) {
-    if (isWordLike && !ownerWords.test(segment)) tokens.add(segment)
-  }
-  return tokens
 }
 
 const multilingualMetaFiller =
@@ -144,6 +131,15 @@ function warmPhoneticBatch(texts: readonly string[]) {
   }
 }
 
+export function targetEmbeddingInputs(request: string, targets: readonly MemoryTarget[]) {
+  const words = specificTargetWords(normalizeResidenceVerb(request))
+  if (!words.length || !targets.length) return []
+  const cjk = words.some(w => cjkIdeograph.test(w))
+  const comparisons = targets.map(m => `${m.text} ${m.quote}`.trim()).filter(t => !cjk || !cjkIdeograph.test(t))
+  if (!comparisons.length) return []
+  return [...words, ...comparisons].filter(t => nonLatinScript.test(t) && !phoneticCache.has(t))
+}
+
 function extractPhoneticCandidates(text: string): string[] {
   const trimmed = text.trim()
   if (!trimmed) return []
@@ -241,8 +237,7 @@ const productiveZhDisposalVerb =
   String.raw`(?:忘记|遗忘|删除|剔除|清除|清理|抹除|抹去|擦除|撤销|划掉|废除|移除|去掉|去除|拿掉|拿走|丢掉|丢弃|抛弃|作废|取消)(?:一下|一下子|掉|了|吧)?|(?:忘|删|撤|划|除|弃)(?:一下|一下子|掉|了|去|除|吧)|(?:清|抹|擦)(?:一下|一下子|掉|了|去|除|空|光|干净|吧)|(?:不要|不用|算)了`
 
 export const forgetVerbPattern = new RegExp(`(?:${productiveZhDisposalVerb}|${multilingualForgetVerbs})`, 'giu')
-export const stopRememberingPattern =
-  /(?:不要|不用|不必|无需|不需要|不再|别|不想让你?)\s*再?\s*(?:记住?|记着|保留|留着|保存|记录|存着?)|\b(?:stop|don't|do\s+not|no\s+longer)\s+(?:remember(?:ing)?|keep(?:ing)?|stor(?:e|ing)|sav(?:e|ing))\b/giu
+export { stopRememberingPattern }
 export const negatedForgetPattern =
   /(?:不要|不用|不必|无需|不需要|别|禁止|切勿|不能|不可|不想让你?)(?!\s*再?\s*(?:记住?|记着|保留|留着|保存|记录|存着?))[^,，;；]*?(?:忘记|忘掉|忘了|忘一下|遗忘|删除|删掉|删去|删了|删一下|剔除|清除|清掉|清空|清了|清一下|抹掉|抹去|抹除|抹了|抹一下|擦除|擦掉|擦了|撤掉|撤销|撤了|划掉|废除|移除|去掉|拿掉|拿走|丢掉|作废|取消)|^(?:请你?|帮我|麻烦你?)?\s*(?:不要|不用|别|禁止|切勿)\s*(?:把|将)|\b(?:don't|do\s+not|never)\b(?!\s+(?:remember(?:ing)?|keep(?:ing)?|stor(?:e|ing)|sav(?:e|ing)))[^,;]*?\b(?:forget|delete|remove|clear|erase|drop|discard|purge|wipe|omit|cancel|scrub|scratch|get\s+rid\s+of)\b|(?<![\p{L}\p{N}])(?:no\s+(?:olvides|olvide|borres|elimines)|n[’']oublie(?:z)?\s+pas|ne\s+(?:supprime(?:z)?|efface(?:z)?)\s+pas|vergiss\s+nicht|nicht\s+(?:vergessen|löschen)|não\s+(?:esqueça|apague)|non\s+(?:dimenticare|cancellare)|не\s+(?:забывай(?:те)?|удаляй(?:те)?))(?![\p{L}\p{N}])|(?:忘れないで|削除しないで|消さないで)|(?:잊지\s*마|삭제하지\s*마|지우지\s*마)/iu
 export const retainOrReplaceBlocker =
@@ -351,12 +346,12 @@ export function matchesForgetTargetPhrase(
 }
 
 function sharesSubstantiveTopic(quote: string, item: MemoryTarget): boolean {
-  const quoteTokens = factTokens(quote)
   const itemTokens = factTokens(`${item.text} ${item.quote}`)
-  for (const tok of quoteTokens) {
-    if (tok.length >= 2 && !genericTopicRelationToken.test(tok) && itemTokens.has(tok)) return true
-  }
-  return false
+  return substantiveFactTokens(quote).some(tok => tok.length >= 2 && itemTokens.has(tok))
+}
+
+export function replacementCandidates<T extends MemoryTarget>(active: T[], replaces: ProposedMemory['replaces'], key: string | null) {
+  return active.filter(m => m.id === replaces || (key !== null && candidateSlotKey(m.topicKey, m.text) === key))
 }
 
 export function areMemoryTargetsCompatible(
@@ -364,20 +359,18 @@ export function areMemoryTargetsCompatible(
 ): boolean {
   const { text, quote, replaces } = input
   if (!quote) return false
-  const key = normalizeTopicKey(input.topic_key)
-  if (!key && !replaces) return true
-  const canonicalKey = canonicalSlotKey(key, text)
+  const canonicalKey = canonicalSlotKey(input.topic_key, text)
+  if (!canonicalKey && !replaces) return true
+  const active = list().filter(m => m.status === 'active')
+  if (replaces && !active.some(m => m.id === replaces)) return false
   const slot = inferCoreTopicKey(text)
-  const targets = list().filter(
-    (m) =>
-      m.status === 'active' &&
-      (m.id === replaces || (canonicalKey !== null && canonicalSlotKey(m.topicKey, m.text) === canonicalKey)),
-  )
+  const targets = replacementCandidates(active, replaces, canonicalKey)
   return targets.every((m) => {
     const targetSlot = canonicalSlotKey(m.topicKey, m.text)
+    if (m.id !== replaces && targetSlot !== canonicalKey) return true
     if ((targetSlot === 'slot:residence_city' || isResidenceMemory(m.topicKey, m.text)) && isTemporaryStayText(text))
       return false
-    return (slot !== null && slot === targetSlot) || namesTarget(quote, m) ||
+    return (slot !== null && slot === targetSlot && inferCoreTopicKey(m.text) === slot) || namesTarget(quote, m) ||
       (options.allowSharedTopic === true && sharesSubstantiveTopic(quote, m))
   })
 }

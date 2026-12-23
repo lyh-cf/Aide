@@ -68,11 +68,13 @@ export function GetToKnow({
   profile,
   memories,
   reveal,
+  deferInvite,
   onPropose,
 }: {
   profile: typeof Profile._output
   memories: MemoryItem[] | undefined
   reveal: boolean
+  deferInvite?: boolean
   onPropose: (request: string) => void
 }) {
   const client = useQueryClient()
@@ -83,7 +85,8 @@ export function GetToKnow({
   const card = useRef<HTMLElement>(null)
 
   const knowsUser = (memories ?? []).some((m) => m.scope === 'global' && m.status === 'active')
-  const visible = phase.kind === 'ask' || phase.kind === 'done' || (phase.kind === 'invite' && !!memories && !knowsUser)
+  const visible = phase.kind === 'ask' || phase.kind === 'done' ||
+    (phase.kind === 'invite' && !deferInvite && !!memories && !knowsUser)
 
   useEffect(() => {
     if (!visible || !reveal) return

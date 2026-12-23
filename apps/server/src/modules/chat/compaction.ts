@@ -1,8 +1,13 @@
 import type Database from 'better-sqlite3'
+import { replayAssistantText, replayTurns, type ReplayText } from '../history/index.js'
 import type { MemoryService } from '../memory/index.js'
+import { clarificationAnchorInput, resolveClarificationReply } from '../clarification/index.js'
 import { completeTextViaPi } from '../../adapters/pi/index.js'
 import { AMOUNT_ANCHOR_RE, URL_ANCHOR_RE, formatAnchorLines, mergeAnchors, type Anchor } from './anchors.js'
 import { extractDurableMemories, flushDurableMemories } from './memory-flush.js'
+import { estimateTextTokens, fitLine } from './token-budget.js'
+
+export { estimateTextTokens }
 
 export const DEFAULT_TOPIC_CONTEXT_TOKENS = 128_000
 export const DEFAULT_TAIL_TOKENS = 16_000
@@ -26,13 +31,14 @@ export type TopicCompactionState = {
   budgetTokens: number
 }
 
-export type ActiveTurnRow = {
+export type ActiveTurnRow = ReplayText & {
   rowid: number
   id: string
   question: string
   answer: string
+  generation: number | null
+  replyCardId: string | null
   kind: 'chat' | 'task'
-  state: string
   created: number
   memoryDisabled: number
   tainted: number
@@ -54,43 +60,6 @@ export type CompactionRunResult = {
   flushedMemories: string[]
   checkpointSummary: string
   estimatedTokensAfter: number
-}
-
-function isCjkCodePoint(code: number): boolean {
-  return (
-    (code >= 0x2e80 && code <= 0x33ff) ||
-    (code >= 0x3400 && code <= 0x4dbf) ||
-    (code >= 0x4e00 && code <= 0x9fff) ||
-    (code >= 0xac00 && code <= 0xd7af) ||
-    (code >= 0xf900 && code <= 0xfaff) ||
-    (code >= 0xfe30 && code <= 0xfe4f) ||
-    (code >= 0xff00 && code <= 0xffef) ||
-    (code >= 0x20000 && code <= 0x2fa1f)
-  )
-}
-
-function isAsciiPunctOrDigit(code: number): boolean {
-  return (
-    (code >= 0x30 && code <= 0x39) ||
-    (code >= 0x21 && code <= 0x2f) ||
-    (code >= 0x3a && code <= 0x40) ||
-    (code >= 0x5b && code <= 0x60) ||
-    (code >= 0x7b && code <= 0x7e)
-  )
-}
-
-export function estimateTextTokens(text: string): number {
-  if (!text) return 0
-  let units = 0
-  for (const ch of text) {
-    const code = ch.codePointAt(0)!
-    if (isCjkCodePoint(code)) units += 1.05
-    else if (code > 0xffff) units += 1.3
-    else if (code > 0x7f) units += 0.8
-    else if (isAsciiPunctOrDigit(code)) units += 0.36
-    else units += 0.28
-  }
-  return Math.ceil(units)
 }
 
 export function estimateTurnTokens(input: {
@@ -164,9 +133,9 @@ export function loadActiveTopicTurns(db: Database.Database, topic: number, exclu
   const rows = db
     .prepare(
       `SELECT rowid, id, question, answer, kind, state, created, memoryDisabled, tainted,
-              image, files, activity,
+              generation, replyCardId, replayQuestion, replayAnswer, partial, stopped, image, files, activity,
               prompt_tokens, completion_tokens, total_tokens, estimated_tokens
-       FROM turns
+       FROM ${replayTurns}
        WHERE topic = ?
          AND compacted = 0
          AND rowid > ?
@@ -180,10 +149,11 @@ export function loadActiveTopicTurns(db: Database.Database, topic: number, exclu
 }
 
 function singleTurnEstimate(row: ActiveTurnRow): number {
-  if (row.estimated_tokens > 0) return row.estimated_tokens
+  if (row.estimated_tokens > 0 && row.replayQuestion === row.question && row.replayAnswer === row.answer && !row.partial)
+    return row.estimated_tokens
   return estimateTurnTokens({
-    question: row.question,
-    answer: row.answer,
+    question: row.replayQuestion,
+    answer: replayAssistantText(row),
     hasVisionImage: parseVisionFlag(row.image),
     fileCount: parseFileCount(row.files),
   })
@@ -246,10 +216,9 @@ export function computeTopicContextEstimate(
 
   if (anchorIndex >= 0) {
     const anchorTurn = activeTurns[anchorIndex]!
-    const anchorCompletion =
-      anchorTurn.completion_tokens > 0
-        ? anchorTurn.completion_tokens
-        : MESSAGE_FRAMING_TOKENS + estimateTextTokens(anchorTurn.answer)
+    const anchorCompletion = anchorTurn.completion_tokens > 0 && anchorTurn.replayAnswer === anchorTurn.answer
+      ? anchorTurn.completion_tokens
+      : Math.max(anchorTurn.completion_tokens, MESSAGE_FRAMING_TOKENS + estimateTextTokens(replayAssistantText(anchorTurn)))
     let deltaAfter = 0
     for (let i = anchorIndex + 1; i < activeTurns.length; i++) {
       deltaAfter += singleTurnEstimate(activeTurns[i]!)
@@ -392,7 +361,15 @@ export function parseCheckpointSections(markdown: string): ParsedCheckpointSecti
 const CONSTRAINT_CLAUSE_RE =
   /(?:绝对不要|千万不要|不要推荐|不推荐|严禁|禁止|绝不|从不|一律|必须|务必|只住|只选|只看|只考虑|只用|不能|不可|上限|预算|过敏|忌口|不吃|决定|敲定|确认采用|约定)/u
 
-function collectDeterministicSummaryData(turns: readonly Pick<ActiveTurnRow, 'id' | 'question' | 'answer' | 'kind'>[]) {
+type SummaryTurn = Pick<ActiveTurnRow, 'id' | 'question' | 'answer' | 'kind'> & {
+  ownerText?: string
+  hasCard?: boolean
+  clarification?: string
+}
+
+const selectionPrefix = '澄清选择：'
+
+function collectDeterministicSummaryData(turns: readonly SummaryTurn[]) {
   const goals: string[] = []
   const constraints: string[] = []
   const quotes: string[] = []
@@ -402,7 +379,9 @@ function collectDeterministicSummaryData(turns: readonly Pick<ActiveTurnRow, 'id
 
   for (const turn of turns) {
     if (turn.kind !== 'chat') continue
-    const cleanQ = stripNonUserBoilerplate(turn.question)
+    if (turn.clarification)
+      pushUnique(constraints, seenConstraints, selectionPrefix + turn.clarification.replace(/\s+/g, ' '), 24)
+    const cleanQ = stripNonUserBoilerplate(turn.ownerText ?? turn.question)
     if (!cleanQ) continue
     const clauses = cleanQ
       .split(/[。！？!?\n；;]+/u)
@@ -411,7 +390,7 @@ function collectDeterministicSummaryData(turns: readonly Pick<ActiveTurnRow, 'id
 
     for (const clause of clauses) {
       if (CONSTRAINT_CLAUSE_RE.test(clause)) {
-        pushUnique(constraints, seenConstraints, clause.slice(0, 200), 24)
+        if (!turn.clarification) pushUnique(constraints, seenConstraints, clause.slice(0, 200), 24)
         pushUnique(quotes, seenQuotes, `「${clause.slice(0, 180)}」`, 16)
       }
     }
@@ -428,11 +407,11 @@ function collectDeterministicSummaryData(turns: readonly Pick<ActiveTurnRow, 'id
 
   const recentChatTurns = turns.filter((t) => t.kind === 'chat').slice(-4)
   for (const turn of recentChatTurns) {
-    const cleanQ = stripNonUserBoilerplate(turn.question).replace(/\s+/g, ' ').trim()
-    if (cleanQ) {
-      pushUnique(goals, seenGoals, cleanQ.slice(0, 160), 10)
-      pushUnique(quotes, seenQuotes, `「${cleanQ.slice(0, 180)}」`, 16)
-    }
+    const cleanQ = stripNonUserBoilerplate(turn.ownerText ?? turn.question).replace(/\s+/g, ' ').trim()
+    // A stale reply is literal context. Its former presets still cannot become owner quotes.
+    const goal = turn.clarification === undefined ? stripNonUserBoilerplate(turn.question) : cleanQ
+    pushUnique(goals, seenGoals, goal.replace(/\s+/g, ' ').slice(0, 160), 10)
+    if (cleanQ) pushUnique(quotes, seenQuotes, `「${cleanQ.slice(0, 180)}」`, 16)
     const firstAnswerLine = turn.answer
       .split('\n')
       .map((l) => l.trim())
@@ -448,13 +427,14 @@ function collectDeterministicSummaryData(turns: readonly Pick<ActiveTurnRow, 'id
 async function requestModelCheckpointSummary(
   config: { base: string; model: string; key: string } | null,
   priorSummary: string,
-  turns: readonly Pick<ActiveTurnRow, 'id' | 'question' | 'answer' | 'kind'>[],
+  turns: readonly SummaryTurn[],
 ): Promise<string | null> {
   if (!config) return null
   const turnDigest = turns
     .map((t, idx) => {
-      const q = t.question.slice(0, 600)
-      const a = t.answer.length > 800 ? `${t.answer.slice(0, 500)} … ${t.answer.slice(-240)}` : t.answer
+      const q = t.clarification === undefined ? t.question.slice(0, 600)
+        : `${t.ownerText || '（无自填文字）'}\n澄清选择（仅本次任务约束，不作用户原话）：${t.question}`
+      const a = !t.hasCard && t.answer.length > 800 ? `${t.answer.slice(0, 500)} … ${t.answer.slice(-240)}` : t.answer
       return `[轮次 ${idx + 1} | turn_id=${t.id} | kind=${t.kind}]\n用户：${q}\n助手：${a}`
     })
     .join('\n\n')
@@ -485,12 +465,13 @@ export const CHECKPOINT_FOOTER =
   '> 提示：以上为本话题早期历史轮次的结构化压缩检查点。当需要核实摘要之外的早期逐字原话、具体回答细节或前后轮上下文时，请调用 session_search 工具（传入 query 检索关键词，或传入 around_turn_id 与 window 滚动展开未压缩原文）。'
 
 export async function buildRollingCheckpoint(input: {
+  budgetTokens: number
   anchors: Anchor[]
   priorSummary: string
-  turnsToCompact: readonly Pick<ActiveTurnRow, 'id' | 'question' | 'answer' | 'kind'>[]
+  turnsToCompact: readonly SummaryTurn[]
   modelConfig: { base: string; model: string; key: string } | null
 }): Promise<string> {
-  const { priorSummary, turnsToCompact, modelConfig } = input
+  const { priorSummary, turnsToCompact, modelConfig, budgetTokens } = input
   const priorParsed = parseCheckpointSections(priorSummary)
   const deterministic = collectDeterministicSummaryData(turnsToCompact)
   const llmRaw = await requestModelCheckpointSummary(modelConfig, priorSummary, turnsToCompact)
@@ -507,7 +488,7 @@ export async function buildRollingCheckpoint(input: {
   const constraints: string[] = []
   const seenConstraints = new Set<string>()
   for (const item of priorParsed.constraints) {
-    if (CONSTRAINT_CLAUSE_RE.test(item)) pushUnique(constraints, seenConstraints, item, 24)
+    if (!item.startsWith(selectionPrefix) && CONSTRAINT_CLAUSE_RE.test(item)) pushUnique(constraints, seenConstraints, item, 24)
   }
   for (const item of deterministic.constraints) pushUnique(constraints, seenConstraints, item, 24)
   for (const item of llmParsed?.constraints ?? []) pushUnique(constraints, seenConstraints, item, 24)
@@ -528,25 +509,47 @@ export async function buildRollingCheckpoint(input: {
   for (const item of llmParsed?.quotes ?? []) pushUnique(quotes, seenQuotes, item, 16)
   for (const item of priorParsed.quotes) pushUnique(quotes, seenQuotes, item, 16)
 
-  const renderList = (items: string[]) => (items.length ? items.map((item) => `- ${item}`).join('\n') : '- （暂无）')
+  // Reapply the same allowance to the combined list on every roll, including prior selections.
+  let selectionTokens = Math.min(600, Math.max(120, Math.floor(budgetTokens * 0.15)))
+  const boundedConstraints = constraints.flatMap(item => {
+    if (!item.startsWith(selectionPrefix)) return [item]
+    const line = fitLine(item, 220, selectionTokens - 2)
+    if (!line.startsWith(selectionPrefix) || line === selectionPrefix + '…') return []
+    selectionTokens -= estimateTextTokens('- ' + line + '\n')
+    return [line]
+  })
 
-  return [
+  const renderList = (items: string[]) => (items.length ? items.map((item) => `- ${item}`).join('\n') : '- （暂无）')
+  const render = (sections: ParsedCheckpointSections) => [
     '<checkpoint>',
     '## 1. 当前目标与待办',
-    renderList(goals),
+    renderList(sections.goals),
     '',
     '## 2. 已确认结论与约束',
-    renderList(constraints),
+    renderList(sections.constraints),
     '',
     '## 3. 精确锚点',
-    renderList(anchorLines),
+    renderList(sections.anchorLines),
     '',
     '## 4. 关键用户原话',
-    renderList(quotes),
+    renderList(sections.quotes),
     '',
     CHECKPOINT_FOOTER,
     '</checkpoint>',
   ].join('\n')
+  // Reserve space for recent history. Keep exact anchors whole, with the full union retained in SQLite.
+  const sections: ParsedCheckpointSections = { goals: [], constraints: [], anchorLines: [], quotes: [] }
+  let available = Math.floor(budgetTokens * 0.75) - estimateTextTokens(render(sections))
+  const candidates = { anchorLines, constraints: boundedConstraints, goals, quotes }
+  for (const key of ['anchorLines', 'constraints', 'goals', 'quotes'] as const) {
+    for (const item of candidates[key]) {
+      const cost = estimateTextTokens('- ' + item + '\n')
+      if (cost > available) continue
+      sections[key].push(item)
+      available -= cost
+    }
+  }
+  return render(sections)
 }
 
 export async function runStage2TopicCompaction(input: {
@@ -573,8 +576,8 @@ export async function runStage2TopicCompaction(input: {
 
   const tailCount = selectRecentTailCount(
     snapshot.activeTurns.map((t) => ({
-      question: t.question,
-      answer: t.answer,
+      question: t.replayQuestion,
+      answer: replayAssistantText(t),
       image: parseVisionFlag(t.image) ? true : undefined,
       files: t.files ? new Array(parseFileCount(t.files)) : undefined,
     })),
@@ -588,18 +591,29 @@ export async function runStage2TopicCompaction(input: {
   const maxCompactedRowid = turnsToCompact.at(-1)!.rowid
 
   const previous = db.prepare('SELECT checkpoint_anchors FROM chat_topics WHERE id=?').pluck().get(topic) as string
-  const anchors = mergeAnchors(
-    previous,
-    turnsToCompact.flatMap((t) => [t.question, t.answer]),
-    snapshot.compactionCount + 1,
-  )
-  const candidates = memory && modelConfig ? await extractDurableMemories(modelConfig, turnsToCompact) : []
+  const anchorInputs: string[] = []
+  const summaryTurns = turnsToCompact.map(t => {
+    const reply = t.replyCardId ? resolveClarificationReply(db, t.id) : undefined
+    const anchorText = clarificationAnchorInput(t.question, reply)
+    anchorInputs.push(anchorText, t.state === 'done' ? t.answer : '')
+    return {
+      id: t.id, kind: t.kind, question: t.replayQuestion, answer: t.replayAnswer,
+      hasCard: t.replayAnswer !== t.answer, ownerText: reply?.ownerText, scopeText: reply?.scopeText,
+      clarification: reply?.activeParent ? anchorText : undefined,
+      memoryDisabled: t.memoryDisabled, tainted: t.tainted,
+    }
+  })
+  const anchors = mergeAnchors(previous, anchorInputs, snapshot.compactionCount + 1)
+  const candidates = memory && modelConfig ? await extractDurableMemories(modelConfig, summaryTurns.map(t => ({
+    id: t.id, kind: t.kind, memoryDisabled: t.memoryDisabled, tainted: t.tainted,
+    question: t.ownerText ?? t.question, scopeText: t.scopeText,
+  }))) : []
   if (!db.open) return null
   if (memory) await Promise.all(candidates.map((item) => memory.prepareTextEmbedding(item.text)))
   const nextSummary = await buildRollingCheckpoint({
-    anchors,
+    anchors, budgetTokens,
     priorSummary: snapshot.checkpointSummary,
-    turnsToCompact,
+    turnsToCompact: summaryTurns,
     modelConfig,
   })
   if (!db.open) return null
@@ -618,7 +632,8 @@ export async function runStage2TopicCompaction(input: {
       // Do not advance over a still-writing turn or a row replaced during either model call.
       const held = db
         .prepare(
-          "SELECT id, question, answer, state, tainted, memoryDisabled FROM turns WHERE topic=? AND rowid>? AND rowid<=? AND kind IN ('chat','task') AND compacted=0 ORDER BY rowid",
+          `SELECT id, question, answer, state, tainted, memoryDisabled, generation FROM ${replayTurns}
+           WHERE topic=? AND rowid>? AND rowid<=? AND kind IN ('chat','task') AND compacted=0 ORDER BY rowid`,
         )
         .all(topic, snapshot.compactedThroughRowid, maxCompactedRowid) as ActiveTurnRow[]
       if (
@@ -627,6 +642,7 @@ export async function runStage2TopicCompaction(input: {
           const saved = turnsToCompact[i]!
           return (
             t.id !== saved.id ||
+            t.generation !== saved.generation ||
             t.question !== saved.question ||
             t.answer !== saved.answer ||
             t.state !== saved.state ||

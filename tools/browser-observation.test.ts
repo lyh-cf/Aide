@@ -29,6 +29,11 @@ function samplePage() {
     async evaluate() {
       return { url, title: '页面', headings: ['标题'], rawRefs: [], textBlocks: ['正文'], scrollY: 0, maxScrollY: 0 }
     },
+    async evaluateHandle() {
+      const dispose = async () => {}
+      const data = { jsonValue: () => this.evaluate(), dispose }
+      return { getProperties: async () => new Map([['data', data]]), dispose }
+    },
     async waitForLoadState() {},
     async waitForTimeout() {},
     async close() {},

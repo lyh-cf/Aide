@@ -89,8 +89,8 @@ test('回答末尾的记忆标注不进正文和下一轮历史，写作中也�
     ]
     const id = randomUUID()
     expect(f.chat.ask({ id, question: '团子能吃什么？' })).toBe(202)
-    await expect.poll(() => f.chat.get(id)?.answer).toContain('猫粮')
-    expect(f.chat.get(id)).toMatchObject({ state: 'writing', answer: '团子可以吃猫粮。\n' })
+    await expect.poll(() => f.chat.get(id)?.draft?.text).toContain('猫粮')
+    expect(f.chat.get(id)).toMatchObject({ state: 'writing', answer: '', draft: { text: '团子可以吃猫粮。\n' } })
     release()
     await expect.poll(() => f.chat.get(id)?.state).toBe('done')
     expect(f.chat.get(id)).toMatchObject({ answer: '团子可以吃猫粮。', memories: [cat.id] })

@@ -56,7 +56,7 @@ export function loginHandoff(
 
   async function navigate(tab: BrowserSession, target: string, timeout: number) {
     tab.requestedUrl = target
-    tab.refs.clear()
+    tab.clearReferences()
     await tab.page.goto(target, { waitUntil: 'domcontentloaded', timeout })
     await settlePage(tab.page)
     await assertAllowedBrowserUrl(tab.page.url())

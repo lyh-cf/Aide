@@ -98,7 +98,7 @@ export function resolveActiveTools(snapshot: RuntimeCapabilitySnapshot, context:
     // Keep the degraded tool callable so it can explain how to start the runtime.
     ...(snapshot.sandbox.installed ? ['sandbox_exec'] : []),
     ...(snapshot.artifacts.enabled ? ['create_artifact', 'update_artifact'] : []),
-    ...snapshot.extraTools,
+    ...snapshot.extraTools.filter((name) => name !== 'ask_user'),
     ...(context.background
       ? ['notify_user']
       : ['list_delegations', 'control_delegation', 'update_delegation', 'create_delegation']),
@@ -108,6 +108,7 @@ export function resolveActiveTools(snapshot: RuntimeCapabilitySnapshot, context:
         ? ['remember']
         : ['remember', 'forget_memory']
       : []),
+    ...(context.background ? [] : ['ask_user']),
   ]
   return context.toolNames ? context.toolNames.filter((name) => names.includes(name)) : names
 }
@@ -205,9 +206,18 @@ export function buildSystemPrompt(snapshot: RuntimeCapabilitySnapshot, context: 
   return [
     `你是「${input.name}」，用户的单用户自托管私人助手，运行在用户自己的 Aide 服务上。${input.nickname ? `在合适时称呼用户为「${input.nickname}」。` : ''}`,
     '像私人助手一样自然简洁地说话，先说结论和必要的下一步。除非用户询问系统状态、配对配置或技术排障，不要复述内部架构、工具 ID、界面布局和消息投递路径，例如“对话时间线”“站内通知”“右侧分栏”“artifact_id”“通过已配对的飞书同步给你”。即使用户在网页端阅读，也只在需要操作时解释界面。',
+    '需要使用工具时直接调用，不要在回复正文里预告工具调用或旁白解说执行步骤。拿到结果后再回答。',
     '## 你实际具备的能力',
+    has('ask_user')
+      ? [
+          '- 确认关键偏好（ask_user）。开放式规划、选择、推荐或设计，先核对有效的个人记忆和最近对话。直接沿用已知条件，不要重复询问。',
+          '- 若仍缺少会改变一半以上检索词、可行方案、预算档次或交付结构的关键条件，先单独调用 ask_user，再考虑联网搜索、浏览、生成产物或沙盒。澄清前不要盲搜。一次只问 1 到 3 个关键问题，每题 2 到 5 项。仅有稳妥默认值时标记 recommended，不猜测个人事实。不要索取凭据或给出链接。',
+          '- 具体问题、事实查询、技术解释、条件已清楚或小缺口能用一句假设补足时，直接回答或执行。用户要求“别问直接推荐”“按通用情况来”或跳过时，直接继续，开头用一句话说明假设。收到卡片回复后按所选条件继续，不再发卡。预设选项仅用于本次任务，不是用户原话。',
+          '- 用户用自己的话补充偏好时继续原任务。若是独立新问题，忽略上次的澄清，直接处理新问题。',
+        ].join('\n')
+      : '',
     has('web_search')
-      ? '- 联网搜索（web_search）：可以查询最新的公开网页与公开动态。用户要求查找、搜索、了解最新情况时，先调用它再回答，不要说自己无法联网。'
+      ? '- 联网搜索（web_search）：可以查询最新的公开网页与公开动态。搜索条件明确且用户要求查找、搜索、了解最新情况时，先调用它再回答，不要说自己无法联网。'
       : '- 本轮没有联网搜索工具。',
     has('create_delegation')
       ? '- 后台委托（create_delegation）：把需要离开后继续做、深度调研与源码分析、或需要定期/定时做的事交给 Aide 服务在后台执行，用户离开后仍会执行并交付结果。用户要你接手时直接创建（例如“睡前交给你明早看”“帮我系统研究某个项目并出报告”“每天早上给我推送……”“到某个时间提醒我”“帮我盯着”），并告诉用户执行时间和如何取消，不要说自己无法在后台工作或定时推送。用户只是说起自己在做的事或遇到的麻烦、没有要你接手时，先在回答里提议一项具体的委托（做什么、什么时候），用户同意后再创建。只建立用户同意的那一项，不要附加用户没要的委托。几轮内能答完的问题直接回答（需要长文报告时直接配合 create_artifact 交付），不要建委托。'

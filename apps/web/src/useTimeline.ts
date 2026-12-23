@@ -26,9 +26,18 @@ async function readPage(query: string, signal: AbortSignal) {
   return TimelinePage.parse(await response.json())
 }
 
+function older(next: typeof Turn._output, current: typeof Turn._output) {
+  return next.generation < current.generation || (next.generation === current.generation && (
+    next.seq < current.seq || (next.seq === current.seq && current.state !== 'writing' && next.state === 'writing')
+  ))
+}
+
 function merge(current: Page, incoming: Page): Page {
   const entries = new Map(current.entries.map((entry) => [entry.turn.id, entry]))
-  for (const entry of incoming.entries) entries.set(entry.turn.id, entry)
+  for (const entry of incoming.entries) {
+    const prior = entries.get(entry.turn.id)
+    if (!prior || !older(entry.turn, prior.turn)) entries.set(entry.turn.id, entry)
+  }
   return {
     topic: incoming.topic,
     total: Math.max(current.total, incoming.total),
@@ -107,10 +116,7 @@ export function useTimeline(
         i += limit
       }
       const current = client.getQueryData<Page>(key) ?? previous
-      const entries = current.entries.map(
-        (entry) => fresh.get(entry.turn.id) ?? entry,
-      )
-      return merge({ topic, total: current.total, entries }, latest)
+      return merge(current, { ...latest, entries: [...fresh.values()] })
     },
   })
 
@@ -131,7 +137,7 @@ export function useTimeline(
       if (controller.signal.aborted) return
       beforeMerge?.()
       if (page.topic !== topic) {
-        client.setQueryData<Snapshot>(['chat', page.topic], page)
+        client.setQueryData<Snapshot>(['chat', page.topic], prior => prior ? merge(prior, page) : page)
         onTopicResolved?.(page.topic)
       } else {
         client.setQueryData<Snapshot>(key, (prior) =>
@@ -153,7 +159,7 @@ export function useTimeline(
       prior && {
         ...prior,
         entries: prior.entries.map((entry) =>
-          entry.turn.id === turn.id ? { ...entry, turn } : entry,
+          entry.turn.id === turn.id && !older(turn, entry.turn) ? { ...entry, turn } : entry,
         ),
       },
     )

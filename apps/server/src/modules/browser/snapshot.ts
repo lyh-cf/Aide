@@ -1,10 +1,12 @@
-import type { Page } from 'playwright-core'
+import type { ElementHandle, JSHandle, Page } from 'playwright-core'
 
 export type SnapshotRefRole =
   'link' | 'button' | 'searchbox' | 'textbox' | 'combobox' | 'checkbox' | 'radio' | 'tab' | 'menuitem' | 'option'
 
 export type SnapshotRefEntry = {
   ref: string
+  handle?: ElementHandle<Element>
+  focused?: boolean
   role: SnapshotRefRole
   label: string
   tagName: string
@@ -14,7 +16,6 @@ export type SnapshotRefEntry = {
   checked: boolean | null
   selected: boolean | null
   disabled: boolean
-  selector: string
   irreversibleReason: string | null
 }
 
@@ -174,7 +175,7 @@ export function detectPageGate(
   return { kind: 'none' }
 }
 
-const SNAPSHOT_DOM_SCRIPT = `((redactAllValues) => {
+const SNAPSHOT_DOM_SCRIPT = `((redactAllValues, withNodes) => {
   const clean = (value, max = 240) =>
     String(value || '').replace(/\\s+/g, ' ').trim().slice(0, max);
 
@@ -193,10 +194,6 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues) => {
     }
     return true;
   };
-
-  for (const old of document.querySelectorAll('[data-aide-ref]')) {
-    old.removeAttribute('data-aide-ref');
-  }
 
   const verificationSelectors = [
     'iframe[src*="challenges.cloudflare.com"]',
@@ -412,19 +409,22 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues) => {
     const inViewport = rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth;
     const landmark = el.closest('main, article, [role="main"], [role="article"], [role="search"], [role="dialog"], dialog');
     const chrome = !landmark && el.closest('header, nav, footer, [role="navigation"], [role="banner"]');
-    const priority = (landmark ? 4 : chrome ? 0 : 2) + (inViewport ? 3 : 0);
-    ranked.push({ el, role, priority, order: ranked.length });
+    const dialog = el.closest('[role="dialog"], dialog[open], [aria-modal="true"]');
+    const modal = Boolean(dialog && isVisible(dialog));
+    const priority = (modal ? 8 : 0) + (landmark ? 4 : chrome ? 0 : 2) + (inViewport ? 3 : 0);
+    ranked.push({ el, role, priority, modal, order: ranked.length });
   }
   const selectedRefs = ranked.sort((a, b) => b.priority - a.priority).slice(0, 100);
+  const nodes = Object.create(null);
   let counter = 0;
-  for (const { el, role } of selectedRefs.sort((a, b) => a.order - b.order)) {
+  for (const { el, role } of selectedRefs.sort((a, b) => Number(b.modal) - Number(a.modal) || a.order - b.order)) {
     const tag = el.tagName.toLowerCase();
     const inputType = tag === 'input' ? ((el.getAttribute('type') || 'text').toLowerCase()) : null;
     const label = labelForElement(el);
     if (!label && role === 'link') continue;
     counter += 1;
     const ref = 'e' + counter;
-    el.setAttribute('data-aide-ref', ref);
+    if (withNodes) nodes[ref] = el;
     let href = null;
     if (tag === 'a') {
       const rawHref = el.getAttribute('href') || '';
@@ -460,6 +460,7 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues) => {
 
     rawRefs.push({
       ref,
+      focused: el === document.activeElement,
       role,
       label: label || role,
       tagName: tag,
@@ -468,8 +469,7 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues) => {
       value,
       checked,
       selected,
-      disabled,
-      selector: '[data-aide-ref="' + ref + '"]'
+      disabled
     });
   }
 
@@ -478,7 +478,7 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues) => {
     Math.round((document.documentElement?.scrollHeight || document.body?.scrollHeight || 0) - window.innerHeight)
   );
 
-  return {
+  const data = {
     url: location.href,
     title: clean(document.title, 200),
     scrollY: Math.round(window.scrollY || 0),
@@ -494,6 +494,7 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues) => {
     hasLoggedInIndicator,
     rawRefs
   };
+  return withNodes ? { data, ...nodes } : data;
 })`
 
 export function formatSemanticSnapshot(snapshot: Omit<ExtractedPageSnapshot, 'formatted'>): string {
@@ -552,13 +553,41 @@ export function wrapUntrustedWebContent(url: string, body: string, actionSummary
     .join('\n')
 }
 
+type SnapshotOptions = {
+  redactAllValues?: boolean
+  handles?: Set<ElementHandle<Element>>
+}
+
+// Take the metadata and the nodes in the same synchronous traversal. Only the session owns
+// handles. Read-only probes (site checks, thumbnails and text extraction) need just the data.
+async function readDom(page: Page, { redactAllValues, handles }: SnapshotOptions) {
+  const script = `${SNAPSHOT_DOM_SCRIPT}(${Boolean(redactAllValues)}, ${Boolean(handles)})`
+  if (!handles) return await page.evaluate<RawDomSnapshot>(script)
+  const root = await page.evaluateHandle(script)
+  let properties: Map<string, JSHandle> | undefined
+  try {
+    properties = await root.getProperties()
+    const raw = await properties.get('data')!.jsonValue() as RawDomSnapshot
+    for (const entry of raw.rawRefs) {
+      const element = properties.get(entry.ref)?.asElement() as ElementHandle<Element> | null
+      if (!element) throw Error('页面控件已失效，请刷新页面快照。')
+      handles.add(element)
+      entry.handle = element
+      properties.delete(entry.ref)
+    }
+    return raw
+  } finally {
+    await Promise.all([root, ...properties?.values() ?? []].map(h => h.dispose().catch(() => {})))
+  }
+}
+
 export async function extractPageSnapshot(
-  page: Page, httpStatus?: number | null, options: { redactAllValues?: boolean } = {},
+  page: Page, httpStatus?: number | null, options: SnapshotOptions = {},
 ): Promise<ExtractedPageSnapshot> {
   let raw: RawDomSnapshot | undefined
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      raw = (await page.evaluate(`${SNAPSHOT_DOM_SCRIPT}(${Boolean(options.redactAllValues)})`)) as RawDomSnapshot
+      raw = await readDom(page, options)
       break
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)

@@ -53,12 +53,75 @@ export const ToolActivity = z.object({
   label: z.string(),
   status: z.enum(['running', 'done', 'error']),
 })
+export const ClarificationOption = z.object({
+  id: z.string().min(1).max(40),
+  label: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(240).optional(),
+  recommended: z.boolean().default(false),
+})
+export type ClarificationOption = z.infer<typeof ClarificationOption>
+export const ClarificationQuestion = z.object({
+  id: z.string().min(1).max(40),
+  question: z.string().trim().min(1).max(240),
+  multiSelect: z.boolean().default(false),
+  options: z.array(ClarificationOption).min(2).max(6),
+  allowCustom: z.boolean().default(true),
+})
+export type ClarificationQuestion = z.infer<typeof ClarificationQuestion>
+export const ClarificationAnswerItem = z.object({
+  questionId: z.string().min(1).max(40),
+  optionIds: z.array(z.string().min(1).max(40)).max(6).default([]),
+  custom: z.string().trim().max(400).optional(),
+})
+export type ClarificationAnswerItem = z.infer<typeof ClarificationAnswerItem>
+export const ClarificationStatus = z.enum(['pending', 'answered', 'skipped', 'superseded'])
+export type ClarificationStatus = z.infer<typeof ClarificationStatus>
+export const ClarificationState = z.object({
+  id: z.uuid(),
+  status: ClarificationStatus,
+  intro: z.string().max(400).default(''),
+  questions: z.array(ClarificationQuestion).min(1).max(3),
+  answers: z.array(ClarificationAnswerItem).default([]),
+  replyTurnId: z.uuid().nullable().default(null),
+})
+export type ClarificationState = z.infer<typeof ClarificationState>
+export const SubmitClarification = z.object({
+  id: z.uuid(),
+  cardId: z.uuid(),
+  memoryDisabled: z.boolean().optional(),
+  generation: z.number().int().nonnegative().optional(),
+  action: z.enum(['answer', 'skip']),
+  answers: z.array(ClarificationAnswerItem).max(3).default([]),
+})
+export type SubmitClarification = z.infer<typeof SubmitClarification>
+export const TrajectoryStep = z.object({
+  round: z.number().int().nonnegative(),
+  thinking: z.string().max(8000).default(''),
+  thinkingMs: z.number().int().nonnegative().default(0),
+  narration: z.string().max(4000).default(''),
+  toolCalls: z.array(ToolActivity).default([]),
+})
+export type TrajectoryStep = z.infer<typeof TrajectoryStep>
+export const LiveDraft = z.object({
+  round: z.number().int().nonnegative(),
+  thinking: z.string().max(8000).default(''),
+  thinkingMs: z.number().int().nonnegative().default(0),
+  text: z.string().default(''),
+  phase: z.enum(['undecided', 'tool', 'final']).default('undecided'),
+})
+export type LiveDraft = z.infer<typeof LiveDraft>
 export const TurnSourceChannel = z.enum(['web', 'feishu', 'telegram'])
 export type TurnSourceChannel = z.infer<typeof TurnSourceChannel>
 
 export const Turn = Ask.extend({
   kind: z.enum(['chat', 'proposal', 'task']),
   sourceChannel: TurnSourceChannel.default('web'),
+  generation: z
+    .preprocess((value) => (value === null || value === undefined ? 0 : Number(value)), z.number().int().nonnegative())
+    .default(0),
+  seq: z
+    .preprocess((value) => (value === null || value === undefined ? 0 : Number(value)), z.number().int().nonnegative())
+    .default(0),
   files: z
     .preprocess(
       (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
@@ -77,6 +140,30 @@ export const Turn = Ask.extend({
       ToolActivity.array(),
     )
     .default([]),
+  progress: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? [])),
+      TrajectoryStep.array(),
+    )
+    .default([]),
+  draft: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? null)),
+      LiveDraft.nullable(),
+    )
+    .default(null),
+  partial: z
+    .preprocess(
+      (value) => (value === undefined ? null : value),
+      z.string().nullable(),
+    )
+    .default(null),
+  clarification: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? null)),
+      ClarificationState.nullable(),
+    )
+    .default(null),
   topic: z.number().int(),
   answer: z.string(),
   state: z.enum(['writing', 'done', 'interrupted']),

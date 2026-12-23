@@ -221,13 +221,14 @@ export async function deliverTelegramContent(input: {
   botToken: string
   chatId: string
   text: string
+  plainText?: boolean
   artifacts?: readonly ArtifactRef[]
   artifactService?: ArtifactService
   fetchImpl?: typeof fetch
   signal?: AbortSignal
 }): Promise<void> {
   const fetchFn = input.fetchImpl ?? fetch
-  for (const { text, entities, fallback } of telegramMessages(input.text)) {
+  for (const { text, entities, fallback } of telegramMessages(input.text, input.plainText)) {
     const send = (rich: boolean) => callTelegramJson({
       apiBase: input.apiBase,
       botToken: input.botToken,

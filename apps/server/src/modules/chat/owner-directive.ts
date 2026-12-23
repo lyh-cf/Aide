@@ -1,7 +1,9 @@
 import type { MemoryRecord, MemoryTier } from '@aide/contracts'
-import { canonicalSlotKey, inferCoreTopicKey, isTemporaryStayText, normalizeSemanticText } from '../memory/index.js'
 import {
-  forgetVerbPattern, namesTarget, splitCoordinatedTargets, stopRememberingPattern, type ProposedMemory,
+  candidateSlotKey, canonicalSlotKey, inferCoreTopicKey, isTemporaryStayText, memoryOptOut, normalizeFactText, normalizeSemanticText,
+} from '../memory/index.js'
+import {
+  forgetVerbPattern, namesTarget, replacementCandidates, splitCoordinatedTargets, stopRememberingPattern, targetEmbeddingInputs, type ProposedMemory,
 } from './forget-guardrails.js'
 import {
   directUserClauses,
@@ -9,6 +11,7 @@ import {
   isDirectOwnerQuote,
   isOwnerInstruction,
   isVerifiedOwnerStatement,
+  ownerFactEmbeddingInputs,
 } from './tool-guardrails.js'
 
 type Proposal = ProposedMemory & {
@@ -18,12 +21,9 @@ type Proposal = ProposedMemory & {
 }
 type Saved = typeof MemoryRecord._output
 type Directive = {
-  clause: string
   qualifying: string
   evidence: string
   previous: string
-  findSaved(input: Proposal): Saved | undefined
-  recordSaved(input: Proposal, saved: Saved): void
 }
 
 const durableIntent =
@@ -38,7 +38,7 @@ const qualification =
 const noPrompt = /(?:不用|不要|不必|无需|不需要)(?:先)?(?:询问|问一下|问|征求|确认|批准)(?:我|用户)?/u
 const consent = /(?:先问|询问|问一下|征求|确认|同意|批准|\bask\s+(?:me\s+)?first\b)/iu
 
-function factIdentity(input: Proposal) {
+export function factIdentity(input: Proposal) {
   const text = normalizeSemanticText(input.text)
   const panel = panelAction.test(text) && /接管/u.test(text)
   const value = panel ? ['panel', /登录/u.test(text), /验证/u.test(text), consent.test(text.replace(noPrompt, ''))]
@@ -70,12 +70,7 @@ function instructions(clause: string): Directive[] {
       tails.push(tail)
     }
     const qualifying = [lead, evidence, ...tails].filter(Boolean).join('')
-    const savedFacts = new Map<string, Saved>()
-    return [{
-      clause, qualifying, evidence, previous: parts[i - 1] ?? '',
-      findSaved: (input: Proposal) => savedFacts.get(factIdentity(input)),
-      recordSaved: (input: Proposal, saved: Saved) => { savedFacts.set(factIdentity(input), saved) },
-    }]
+    return [{ qualifying, evidence, previous: parts[i - 1] ?? '' }]
   })
 }
 
@@ -147,7 +142,7 @@ function normalizePredicate(value: string) {
 }
 
 function factContent(value: string) {
-  return normalizeSemanticText(normalizePredicate(declaration(value))
+  return normalizeFactText(normalizePredicate(declaration(value))
     .replace(/^(?:以后(?:你|助手)?|之后(?=每次))/u, '')
     .replace(/^(?:本人|用户|我)的?|^(?:the\s+)?(?:user|my|i)\b\s*/iu, '')
     .replace(/^(?:目前|现在|已经|刚刚|刚)+\s*/u, '')
@@ -172,7 +167,7 @@ function retainsAssertion(assertion: string, text: string) {
   const items = splitCoordinatedTargets(assertion)
   const first = /^(喜欢|偏好|爱好|热爱|likes?|prefers?)(.+)$/iu.exec(factContent(items[0] ?? ''))
   if (!first || items.length < 2) return false
-  return [first[2], ...items.slice(1).map(normalizeSemanticText)].some(item => item && proposed === first[1] + item)
+  return [first[2], ...items.slice(1).map(normalizeFactText)].some(item => item && proposed === first[1] + item)
 }
 
 function isAuthorizedFact(directive: Directive, input: Proposal) {
@@ -233,31 +228,52 @@ export function canSupersedeForDirective(
     !candidates.some(other => other.id !== target.id && namesTarget(update.attribute, other))
 }
 
-export function extractOwnerMemoryDirectives(question: string) {
+export function persistenceRestriction(scopeText: string, clauses = directUserClauses(scopeText)) {
+  const declined = memoryOptOut(scopeText)
+  const forbidden = forbidPersistence.test(scopeText)
+  const temporary = clauses.filter(clause => exchangeOnly.test(clause))
+  return ({ quote, text, topic_key }: ProposedMemory, durable = true) => declined(quote, text, topic_key) ||
+    (durable && (forbidden || temporary.some(clause => !quote || clause.includes(quote))))
+}
+
+export function extractOwnerMemoryDirectives(question: string, scopeText = question) {
   const clauses = directUserClauses(question)
   const requests = clauses.flatMap(instructions)
-  const forbidden = forbidPersistence.test(question)
+  // Mixed clarification clauses can narrow consent. Only the owner's own clauses can grant it.
+  const restricted = persistenceRestriction(scopeText, scopeText === question ? clauses : undefined)
   const forget = clauses.filter((s) => explicitForget.test(s) && !exchangeOnly.test(s) && isOwnerInstruction(s))
   function exceedsScope(input: Proposal) {
-    return (input.scope === 'global' || input.tier === 'core') && (forbidden ||
-      clauses.some((clause) => exchangeOnly.test(clause) && !!input.quote && clause.includes(input.quote)))
+    return restricted(input, input.scope === 'global' || input.tier === 'core')
   }
   return {
     allowForget: historyPermission(forget.join('\n')).allowForget,
     exceedsScope,
-    match(input: Proposal, list: () => Saved[]) {
+    embeddingInputs(input: Proposal, active: Saved[]) {
+      const { text, quote = '' } = input
+      const quoted = quote.replace(memoryPrefix, '')
+      const forms = [quoted, normalizePredicate(quoted), normalizePredicate(text)]
+      const key = candidateSlotKey(input.topic_key, text)
+      const comparisons: string[] = []
+      for (const { evidence } of requests) {
+        if (key?.startsWith('slot:') || !quote || !evidence.includes(quote)) continue
+        const update = replacement(evidence)
+        if (!update) continue
+        const peers = active.filter(m => m.origin === 'owner' && m.scope === 'global').map(m => ({ ...m, quote: '' }))
+        comparisons.push(...targetEmbeddingInputs(update.attribute, peers))
+      }
+      return [...new Set([...comparisons, ...ownerFactEmbeddingInputs(input, active, forms, key)])]
+    },
+    match(input: Proposal, list: () => Saved[], savedId?: string) {
       if (!input.quote || exceedsScope(input)) return
       const request = requests.find((candidate) => isAuthorizedFact(candidate, input))
       if (!request) return
       const active = list().filter(m => m.status === 'active' && m.origin === 'owner')
       if (!compatibleTopic(input, active)) return
-      const saved = request.findSaved(input)
-      if (saved && !active.some(m => m.id === saved.id)) return
       const key = canonicalSlotKey(input.topic_key, input.text)
-      const collisions = active.filter(m => m.id === input.replaces ||
-        (key && m.tier === 'core' && canonicalSlotKey(m.topicKey, m.text) === key))
-      if (input.replaces && input.replaces !== saved?.supersedes && !collisions.some(m => m.id === input.replaces)) return
-      if (!collisions.every(m => m.id === saved?.id || canSupersedeForDirective(input, m, request.evidence, active))) return
+      const collisions = replacementCandidates(active, input.replaces, key).filter(m => m.id === input.replaces ||
+        (m.tier === 'core' && canonicalSlotKey(m.topicKey, m.text) === key))
+      if (input.replaces && !collisions.some(m => m.id === input.replaces)) return
+      if (!collisions.every(m => m.id === savedId || canSupersedeForDirective(input, m, request.evidence, active))) return
       return request
     },
   }

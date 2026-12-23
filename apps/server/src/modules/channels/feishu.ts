@@ -239,6 +239,7 @@ export async function deliverFeishuContent(input: {
   openId: string
   proactive?: boolean
   text: string
+  plainText?: boolean
   artifacts?: readonly ArtifactRef[]
   artifactService?: ArtifactService
   fetchImpl?: typeof fetch
@@ -276,7 +277,7 @@ export async function deliverFeishuContent(input: {
     }
   }
 
-  for (const message of feishuMessages(input.text, input.proactive)) {
+  for (const message of feishuMessages(input.text, input.proactive, input.plainText)) {
     try {
       await sendImMessage(message.type, message.content)
     } catch (error) {

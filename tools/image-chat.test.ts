@@ -90,6 +90,28 @@ test('重试时原件已删除，保留停止前的片段', async () => {
   }
 })
 
+test('附图重试在读图失败后仍保留 partial，读图成功才清除上一代片段', async () => {
+  const app = fixture()
+  try {
+    const { chat, input, db, pending } = app
+    const partial = '图中显示了一半'
+    db.prepare("INSERT INTO turns(id,question,image,state) VALUES(?,?,?,'interrupted')")
+      .run(input.id, input.question, JSON.stringify(input.image))
+    db.prepare('INSERT INTO turn_output(turn_id,partial) VALUES(?,?)').run(input.id, partial)
+    expect(chat.retry(input.id)).toBe(202)
+    expect.soft(chat.get(input.id)).toMatchObject({ state: 'writing', generation: 1, partial })
+    pending[0]!.complete('图片已删除')
+    await expect.poll(() => chat.get(input.id)?.state).toBe('interrupted')
+    expect(chat.get(input.id)).toMatchObject({ answer: '', partial, failure: { message: '图片已删除' } })
+    expect(chat.retry(input.id)).toBe(202)
+    pending[1]!.complete({ mode: 'text', text: '已恢复', truncated: false })
+    await expect.poll(() => chat.get(input.id)?.state).toBe('interrupted')
+    expect(chat.get(input.id)).toMatchObject({ generation: 2, partial: null })
+  } finally {
+    app.close()
+  }
+})
+
 test('切换模型不返回 412，附图轮次完整保留工具与记忆，无视觉模型自动回退本机识字', { timeout: 25000 }, async () => {
   const requests: any[] = []
   let rejectVision = false

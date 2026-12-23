@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { cjkBigrams } from './keywords.js'
+import { installTurnSearchIndex } from './modules/history/index.js'
 
 const turnsTable = `CREATE TABLE IF NOT EXISTS turns(
   id TEXT PRIMARY KEY, topic INTEGER NOT NULL DEFAULT 1 REFERENCES chat_topics(id),
@@ -45,6 +46,49 @@ CREATE TABLE IF NOT EXISTS chat_topics(
 CREATE UNIQUE INDEX IF NOT EXISTS one_main_topic ON chat_topics(kind) WHERE kind='main';
 CREATE INDEX IF NOT EXISTS topics_updated ON chat_topics(kind,updated DESC);
 ${turnsTable}
+CREATE TABLE IF NOT EXISTS turn_output(
+  turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+  generation INTEGER NOT NULL DEFAULT 0,
+  seq INTEGER NOT NULL DEFAULT 0,
+  progress_json TEXT NOT NULL DEFAULT '[]',
+  draft_json TEXT,
+  partial TEXT
+);
+CREATE TABLE IF NOT EXISTS turn_clarifications(
+  id TEXT PRIMARY KEY,
+  topic INTEGER NOT NULL REFERENCES chat_topics(id) ON DELETE CASCADE,
+  parent_turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+  parent_generation INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK(status IN ('pending','answered','skipped','superseded')),
+  intro TEXT NOT NULL DEFAULT '',
+  questions_json TEXT NOT NULL,
+  selection_json TEXT,
+  reply_turn_id TEXT UNIQUE REFERENCES turns(id) ON DELETE SET NULL,
+  created INTEGER NOT NULL,
+  updated INTEGER NOT NULL,
+  UNIQUE(parent_turn_id, parent_generation)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pending_clarification_topic ON turn_clarifications(topic) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS turn_clarifications_parent ON turn_clarifications(parent_turn_id, parent_generation DESC);
+CREATE TRIGGER IF NOT EXISTS progress_turn_output_UPDATE AFTER UPDATE ON turn_output
+  WHEN OLD.progress_json != NEW.progress_json OR OLD.generation != NEW.generation
+  BEGIN UPDATE progress SET version=version+1; END;
+DROP TRIGGER IF EXISTS settle_turn_output;
+CREATE TRIGGER settle_turn_output AFTER UPDATE OF state ON turns
+  WHEN (OLD.state='writing' AND NEW.state!='writing') OR (OLD.state='interrupted' AND NEW.state='done')
+  BEGIN
+    UPDATE turn_output SET seq=seq+1, draft_json=NULL,
+      partial=CASE WHEN NEW.state='interrupted' AND NEW.answer='' THEN
+        CASE WHEN json_extract(draft_json,'$.phase') IN ('undecided','final') THEN NULLIF(json_extract(draft_json,'$.text'),'')
+             WHEN draft_json IS NULL AND NEW.image IS NOT NULL THEN partial END
+      END
+    WHERE turn_id=NEW.id;
+  END;
+CREATE TRIGGER IF NOT EXISTS settle_card_output AFTER UPDATE OF status ON turn_clarifications
+  WHEN OLD.status!=NEW.status
+  BEGIN
+    UPDATE turn_output SET seq=seq+1 WHERE turn_id=NEW.parent_turn_id AND generation=NEW.parent_generation;
+  END;
 CREATE INDEX IF NOT EXISTS turns_topic_time ON turns(topic,created);
 CREATE INDEX IF NOT EXISTS turns_compacted_active ON turns(topic,compacted);
 CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(turn_id UNINDEXED,question,answer,bigrams);
@@ -364,23 +408,11 @@ export function openDatabase(home: string): Database.Database {
             SELECT RAISE(ABORT,'invalid delegation delivery');
           END;`)
       }
-      for (const [name, event] of [
-        ['insert', 'INSERT'],
-        ['update', 'UPDATE OF question,answer,kind,state,memoryDisabled'],
-      ]) {
-        const when = name === 'update' ? "WHEN OLD.state!='writing' OR NEW.state!='writing'" : ''
-        db.exec(`CREATE TRIGGER IF NOT EXISTS turns_fts_${name} AFTER ${event} ON turns ${when} BEGIN
-          DELETE FROM turns_fts WHERE rowid=NEW.rowid;
-          INSERT INTO turns_fts(rowid,turn_id,question,answer,bigrams)
-          SELECT NEW.rowid,NEW.id,NEW.question,NEW.answer,cjk_bigrams(NEW.question||char(10)||NEW.answer)
-          WHERE NEW.memoryDisabled=0 AND NEW.kind IN ('chat','task') AND NEW.state!='writing'
-            AND (NEW.state='done' OR NEW.answer!='');
-        END;`)
-      }
+      installTurnSearchIndex(db)
       // Replace the unconditional trigger on existing databases as well.
       db.exec('DROP TRIGGER IF EXISTS progress_turns_UPDATE')
       for (const table of [
-        'chat_topics', 'turns', 'attachments', 'memories', 'delegations', 'schedules', 'task_runs',
+        'chat_topics', 'turns', 'turn_clarifications', 'attachments', 'memories', 'delegations', 'schedules', 'task_runs',
         'inbox_notifications', 'notification_queue', 'notification_preferences', 'artifacts',
         'browser_sites', 'channel_inbound_dedup', 'channel_cursors',
       ]) {

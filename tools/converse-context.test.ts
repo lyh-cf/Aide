@@ -1,5 +1,99 @@
-import { test, expect } from 'vitest'
-import { clearOldToolResults } from '../apps/server/src/adapters/pi/converse.js'
+import { test, expect, vi, onTestFinished } from 'vitest'
+import { clearOldToolResults, converseResult, type ConverseTask } from '../apps/server/src/adapters/pi/converse.js'
+
+function scriptedConversation(steps: Array<400 | { name: string; args: object } | string>) {
+  const requests: { messages: { role: string; content: unknown }[]; tool_choice?: string }[] = []
+  const activity: string[] = []
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const step = steps[requests.length]!
+    requests.push(JSON.parse(String(init.body)))
+    if (step === 400) return Response.json({ error: { message: 'Model does not support image input' } }, { status: 400 })
+    const delta = typeof step === 'string' ? { content: step } : { tool_calls: [{
+      id: 'same_id', index: 0, type: 'function', function: { name: step.name, arguments: JSON.stringify(step.args) },
+    }] }
+    const choices = [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: 'content' in delta ? 'stop' : 'tool_calls' }]
+    return new Response('data: ' + JSON.stringify({ choices }) + '\n\ndata: [DONE]\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  })
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  const task: ConverseTask = {
+    system: '保持相同前缀', history: [], prompt: '核实后交付', signal: new AbortController().signal,
+    config: { base: 'https://model.invalid/v1', key: 'test', model: 'sample' },
+    tools: ['search', 'create_artifact'].map(name => ({
+      name, label: name, description: name,
+      parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+      execute: async () => '成功',
+    })),
+    onTool: event => activity.push(event.tool + '/' + event.status),
+  }
+  return { task, requests, activity }
+}
+
+test('图片被拒后 OCR 重试不占逻辑轮次，满额交付后仍执行禁用工具的最终回答', async () => {
+  const { task, requests, activity } = scriptedConversation([
+    400, { name: 'search', args: { text: '检索' } }, { name: 'create_artifact', args: { text: '交付' } }, '最终结论',
+  ])
+  const drafts: unknown[] = []
+  const result = await converseResult({
+    ...task, jpeg: 'AA==', downgradeImagePart: async () => '已识别', limits: { maxTurns: 1, softMs: 60_000 },
+    onDraft: draft => { if (draft?.text) drafts.push(draft) },
+  })
+  expect(JSON.stringify(requests[1])).toContain('已识别')
+  expect(activity).toEqual(['search/running', 'search/done', 'create_artifact/running', 'create_artifact/done'])
+  expect(result).toEqual({ text: '最终结论', stopReason: 'stop' })
+  expect(requests.map(r => r.tool_choice)).toEqual([undefined, undefined, undefined, 'none'])
+  expect(drafts.at(-1)).toMatchObject({ text: '最终结论', phase: 'final' })
+})
+
+test('下一轮复用工具编号但参数无效时不发布虚假结束事件', async () => {
+  const { task, activity, requests } = scriptedConversation([
+    { name: 'search', args: { text: '检索' } }, { name: 'search', args: {} }, '完成',
+  ])
+  expect((await converseResult(task)).text).toBe('完成')
+  expect(requests).toHaveLength(3)
+  expect(activity).toEqual(['search/running', 'search/done'])
+})
+
+test.each(['update_artifact', 'remember'])('软超时保留一次合规写入 %s，忽略强行追加的最终工具调用', async winner => {
+  const choices: unknown[] = []
+  const events: string[] = []
+  const executed: string[] = []
+  const prepareMemory = vi.fn(async () => true)
+  const rounds = [['search'], ['search', 'remember', 'create_artifact', 'update_artifact'], ['search', 'remember']]
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const input = JSON.parse(String(init.body))
+    const calls = rounds[choices.length]!
+    choices.push(input.tool_choice)
+    const delta = { role: 'assistant', content: '过渡语', tool_calls: calls.map((name, index) => ({
+      id: 'call_' + index, index, type: 'function', function: { name, arguments: '{}' },
+    })) }
+    const payload = { choices: [{ index: 0, delta, finish_reason: 'tool_calls' }] }
+    return new Response('data: ' + JSON.stringify(payload) + '\n\ndata: [DONE]\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  })
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  const task: ConverseTask = {
+    system: '测试', history: [], prompt: '核实后交付', signal: new AbortController().signal,
+    config: { base: 'https://model.invalid/v1', key: 'test', model: 'sample' },
+    limits: { softMs: 0, maxTurns: 20 },
+    tools: rounds[1]!.map(name => ({
+      name, label: name, description: name, parameters: { type: 'object', properties: {} },
+      acceptsDelivery: name === 'remember' ? prepareMemory : async () => name !== 'create_artifact',
+      execute: async () => { executed.push(name); return '成功' },
+    })),
+    authorizeToolCall: info => info.toolName === 'update_artifact' && winner === 'remember'
+      ? { block: true, reason: '拒绝更新' } : undefined,
+    onTool: event => events.push(event.tool + '/' + event.status),
+  }
+  const result = await converseResult(task)
+  expect(choices).toEqual([undefined, undefined, 'none'])
+  expect(executed).toEqual(['search', winner])
+  expect(prepareMemory).toHaveBeenCalledTimes(winner === 'remember' ? 1 : 0)
+  expect(events).toEqual(['search/running', 'search/done', winner + '/running', winner + '/done'])
+  expect(result).toEqual({ text: '', stopReason: 'toolUse' })
+})
 
 const result = (id: string, chars: number) => ({
   role: 'toolResult' as const,

@@ -174,6 +174,199 @@ test('普通问答先显示部分内容，答完刷新保留同一条', async ({
   }
 })
 
+function toolRound(res: ServerResponse, name: string, args: object) {
+  const delta = { tool_calls: [{ index: 0, id: 'call_0', type: 'function', function: { name, arguments: JSON.stringify(args) } }] }
+  res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'tool_calls' }] }) + '\n\ndata: [DONE]\n\n')
+}
+
+test('澄清卡不预选、不锁输入框，确认、跳过和另提问题均保留原卡回显', async ({ page }) => {
+  const app = await chat(page, (res, n) => {
+    if (n % 2 === 0) return chunk(res, ['已按选择继续。', '默认假设采用通用配置。', '这是另一道题。'][n / 2 - 1]!, true)
+    toolRound(res, 'ask_user', {
+      intro: '先确认两项影响范围的条件。',
+      questions: [
+        { question: '覆盖范围？', recommendedIndex: 1, options: [{ label: '本组' }, { label: '跨组', description: '包含协作方' }] },
+        { question: '需要哪些材料？', multiSelect: true, options: [{ label: '概览' }, { label: '清单' }] },
+      ],
+    })
+  })
+  try {
+    await app.ask('帮我安排分享会')
+    const cards = page.locator('.clarification-card')
+    const card = cards.first()
+    const confirm = card.getByRole('button', { name: '确认并继续' })
+    await expect(card).toContainText('已选择 0 / 2 题')
+    await expect(card.locator('.clarify-rec-badge')).toHaveCount(1)
+    await expect(card.locator('.is-selected')).toHaveCount(0)
+    await expect(confirm).toBeDisabled()
+    await expect(page.getByLabel('输入消息', { exact: true })).toBeEditable()
+    await expect(page.getByRole('button', { name: '复制回答' })).toHaveCount(0)
+    await card.getByRole('button', { name: /跨组/ }).click()
+    await expect(confirm).toBeEnabled()
+    await card.getByRole('button', { name: /概览/ }).click()
+    await card.getByRole('button', { name: /清单/ }).click()
+    await card.getByLabel('需要哪些材料？ 自定义补充').fill('演示稿')
+    await expect(card).toContainText('已选择 2 / 2 题')
+    await page.getByLabel('临时交流（禁止写入记忆）', { exact: true }).check()
+    await confirm.click()
+    await expect(page.getByText('已按选择继续。')).toBeVisible()
+    await expect(page.locator('.chat-turn.latest .turn-tag')).toHaveText('临时交流')
+    expect(app.calls[1]!.at(-1)?.content).toContain('跨组（包含协作方）')
+    expect(app.calls[1]!.at(-1)?.content).toContain('概览、清单、演示稿')
+    await page.reload()
+    await expect(card).toContainText('已确认')
+    await expect(card.locator('[aria-disabled=true].is-selected')).toHaveCount(4)
+    await expect(card.locator('[aria-disabled=true].is-unselected')).toHaveCount(1)
+    await expect(card).toContainText('其他：演示稿')
+    await expect(card.getByRole('button')).toHaveCount(0)
+    await app.ask('再安排另一场')
+    await cards.nth(1).getByRole('button', { name: '跳过' }).click()
+    await expect(cards.nth(1)).toContainText('已跳过（按默认假设继续）')
+    await expect(page.getByText('默认假设采用通用配置。')).toBeVisible()
+    await app.ask('帮忙组织一次培训')
+    await expect(cards.nth(2)).toContainText('已选择 0 / 2 题')
+    await app.ask('解释一下多态')
+    await expect(cards.nth(2)).toContainText('已由后续提问接续')
+    await expect(cards.nth(2).locator('.clarify-option')).toHaveCount(4)
+    await expect(page.getByText('这是另一道题。')).toBeVisible()
+    expect(app.calls).toHaveLength(6)
+  } finally {
+    await app.close()
+  }
+})
+
+test('修改续答简码、跳过和自由补充时，已展示的原卡同步刷新', async ({ page }) => {
+  const app = await chat(page, (res, n) => n === 1
+    ? toolRound(res, 'ask_user', { questions: [
+      { question: '怎么出发？', options: [{ label: '步行' }, { label: '乘地铁' }] },
+    ] })
+    : chunk(res, '已更新方案' + n, true))
+  try {
+    const card = page.locator('.clarification-card')
+    const selected = card.locator('.is-selected')
+    await app.ask('规划路线')
+    await expect(card).toContainText('乘地铁')
+    await app.ask('1A')
+    await expect(selected).toContainText('步行')
+    const reply = page.locator('.chat-turn.latest')
+    for (const [index, text] of ['1B', '跳过', '改走沿江步道'].entries()) {
+      await expect(reply).toContainText('已更新方案' + (index + 2))
+      await reply.getByRole('button', { name: '编辑提问', exact: true }).click()
+      await reply.getByLabel('编辑提问内容', { exact: true }).fill(text)
+      await reply.getByRole('button', { name: '发送修改', exact: true }).click()
+      await expect(reply).toContainText('已更新方案' + (index + 3))
+      if (!index) await expect(selected).toContainText('乘地铁')
+      else {
+        await expect(selected).toHaveCount(0)
+        await expect(card).toContainText(index === 1 ? '已跳过' : '已由后续提问接续')
+      }
+    }
+  } finally {
+    await app.close()
+  }
+})
+
+test('关掉临时交流后输入简码仍继承原卡的无痕设置，本地搜索可定位卡片和选择', async ({ page }) => {
+  const app = await chat(page, (res, n) => n === 1
+    ? toolRound(res, 'ask_user', { questions: [
+      { question: '怎么出发？', options: [{ label: '步行' }, { label: '乘地铁' }] },
+    ] })
+    : chunk(res, '已按选择继续。', true))
+  try {
+    const toggle = page.getByLabel('临时交流（禁止写入记忆）', { exact: true })
+    await toggle.check()
+    await app.ask('规划路线')
+    await expect(page.locator('.clarification-card')).toContainText('乘地铁')
+    await toggle.uncheck()
+    await app.ask('1B')
+    await expect(page.getByText('已按选择继续。')).toBeVisible()
+    await expect(page.locator('.chat-turn.latest .turn-tag')).toHaveText('临时交流')
+    await page.getByLabel('搜索记录', { exact: true }).fill('乘地铁')
+    const hits = page.getByRole('button', { name: '定位消息', exact: true })
+    await expect(hits).toHaveCount(2)
+    await expect(hits.first()).toContainText(/1B.*乘地铁/s)
+    await expect(hits.last()).toContainText(/规划路线.*乘地铁/s)
+  } finally {
+    await app.close()
+  }
+})
+
+for (const { scenario, thinking, narration, selected, markdown } of [
+  { scenario: '有思考', thinking: true, narration: '检查现有委托', selected: '检查现有委托' },
+  { scenario: '无思考', narration: '检查现有委托', selected: '检查现有委托' },
+  { scenario: '无思考多段旁白', narration: '先核对第一项。\n\n再核对第二项。', selected: '再核对第二项。' },
+  { scenario: '无思考行内 Markdown', narration: '先**核对委托**。', selected: '核对委托', markdown: true },
+]) {
+  test(`首轮${scenario}，工具标记晚到 360 毫秒时草稿不可引用，轨迹保持展开`, async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+    let first!: ServerResponse
+    let last!: ServerResponse
+    const app = await chat(page, (res, n) => {
+      if (n === 1) {
+        first = res
+        if (thinking) res.write('data: {"choices":[{"index":0,"delta":{"reasoning_content":"确认工具范围"}}]}\n\n')
+      } else last = res
+    })
+    try {
+      await app.ask('列出目前的委托')
+      const turn = page.getByRole('article')
+      const trace = turn.locator('.cognitive-trajectory')
+      if (thinking) await expect(trace.getByText('确认工具范围')).toBeVisible()
+      await expect.poll(() => !!first).toBeTruthy()
+      const transitions = await turn.evaluateHandle((root, thinking) => {
+        const seen = { answer: false, collapsed: false, preview: false, quote: false }
+        const slot = thinking ? '.cognitive-trajectory .provisional-draft' : '.assistant-bubble > .provisional-draft'
+        const observer = new MutationObserver(() => {
+          seen.answer ||= !!root.querySelector('.answer-markdown')
+          seen.collapsed ||= !!root.querySelector('.cognitive-trajectory:not([open])')
+          seen.preview ||= !!root.querySelector(slot)
+          seen.quote ||= !!document.querySelector('.selection-quote')
+        })
+        observer.observe(document.body, {
+          subtree: true, childList: true, characterData: true, attributeFilter: ['open', 'class'],
+        })
+        return () => { observer.disconnect(); return seen }
+      }, thinking)
+      chunk(first, narration)
+      const draft = turn.locator('.provisional-draft')
+      const fragment = draft.getByText(selected, { exact: true })
+      await expect(fragment).toBeVisible()
+      if (markdown) await expect(draft.locator('strong')).toHaveText(selected)
+      await fragment.selectText()
+      // Hold the tool marker until the 120 ms selection debounce has elapsed.
+      await page.waitForTimeout(360)
+      expect(await page.evaluate(() => document.getSelection()?.toString().trim())).toBe(selected)
+      toolRound(first, 'list_delegations', {})
+      await expect(trace.getByText('✓ 查看我的委托')).toBeVisible()
+      expect(await transitions.evaluate(read => read())).toEqual({ answer: !!markdown, collapsed: false, preview: true, quote: false })
+      await expect(trace.locator('.trajectory-intent')).toHaveText(narration)
+      await expect.poll(() => !!last).toBeTruthy()
+      chunk(last, '还没有')
+      await expect(trace.locator('.provisional-draft')).toHaveText('还没有')
+      await expect(turn.locator('.answer-markdown')).toHaveCount(0)
+      await expect(trace).toHaveAttribute('open', '')
+      if (thinking) {
+        await trace.locator('summary').click()
+        await expect(trace).not.toHaveAttribute('open', '')
+        await trace.locator('summary').click()
+        await expect(trace.getByText('确认工具范围')).toBeVisible()
+      }
+      chunk(last, '委托。', true)
+      const copy = turn.getByRole('button', { name: '复制回答' })
+      await expect(copy).toBeVisible()
+      await expect(turn.locator('.answer-markdown')).toHaveText('还没有委托。')
+      if (thinking) await expect(trace.getByText('确认工具范围')).toBeVisible()
+      else await expect(trace).not.toHaveAttribute('open', '')
+      await copy.click()
+      expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('还没有委托。')
+      await turn.locator('.answer-markdown p').selectText()
+      await expect(page.getByRole('button', { name: '引用所选内容' })).toBeVisible()
+    } finally {
+      await app.close()
+    }
+  })
+}
+
 test('重发相同请求只生成一次，冲突请求被拒绝，访客无法查看消息', async ({
   page,
   request,
@@ -466,7 +659,8 @@ test('搜索对话：最新的排在前面并显示时间，点开后滚到匹�
   try {
     for (const q of ['问题一', '问题二', '问题三', '问题四']) {
       await app.ask(q)
-      await expect(page.getByRole('article').last().getByRole('button', { exact: true, name: '复制回答' })).toBeVisible()
+      const turn = page.getByRole('article').filter({ hasText: q })
+      await expect(turn.getByRole('button', { exact: true, name: '复制回答' })).toBeVisible()
     }
     await page.getByLabel('搜索记录', { exact: true }).fill('松鼠')
     const hits = page.getByRole('button', { exact: true, name: '定位消息' })

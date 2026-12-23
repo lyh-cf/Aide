@@ -752,6 +752,9 @@ export function openArtifacts(
     },
     remove,
     list,
+    has(id: string) {
+      return Boolean(db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(id))
+    },
     get,
     createText,
     updateText,

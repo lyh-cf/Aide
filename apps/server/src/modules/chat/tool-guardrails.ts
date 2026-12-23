@@ -1,10 +1,21 @@
 import {
+  directUserSentences,
+  externalInlineClause,
+  externalInlinePrefix,
+  hasThirdPartySubject,
+  metalinguisticSuffix,
+  thirdPartyPrefix,
+} from '../../external-source.js'
+import {
   embedLocalTextSync,
   extractResidenceEvidenceClause,
+  factTokens,
   inferCoreTopicKey,
   isResidenceMemory,
   isTemporaryStayText,
+  ownerWords,
   scorePairwiseSimilarity,
+  slotEmbeddingInputs,
   verifyOwnerQuote,
 } from '../memory/index.js'
 import {
@@ -14,9 +25,11 @@ import {
   forgetVerbPattern,
   matchesForgetTargetPhrase,
   negatedForgetPattern,
+  replacementCandidates,
   retainOrReplaceBlocker,
   stopRememberingPattern,
   stripForgetFraming,
+  targetEmbeddingInputs,
   type MemoryTarget,
   type ProposedMemory,
 } from './forget-guardrails.js'
@@ -25,142 +38,6 @@ export { areMemoryTargetsCompatible }
 export type TurnTaint = {
   taintedByExternal: boolean
   history?: ReturnType<typeof historyPermission>
-}
-
-const zhThirdPartyNounHeader =
-  /(?:父母|爸妈|爸爸|妈妈|父亲|母亲|爷爷|奶奶|外公|外婆|家人|朋友|好友|同事|同学|老板|领导|客户|老婆|老公|妻子|丈夫|男友|女友|男朋友|女朋友|对象|孩子|儿子|女儿|室友|邻居|别人|他人|对方|作者|博主|网友|(?:他|她|它)们?(?=(?:说|讲|提到|表示|写道|发来|觉得|认为)))/u
-const enThirdPartyRoleNoun =
-  String.raw`(?:parents?|mom|mother|dad|father|family|friends?|colleagues?|coworkers?|classmates?|boss|manager|client|customer|wife|husband|partner|boyfriend|girlfriend|spouse|child|children|kids?|son|daughter|roommates?|neighbors?|authors?|bloggers?|doctor|teacher)`
-const enThirdPartyHeaderCue = new RegExp(
-  `\\b(?:(?:(?:my|our|his|her|their|a|an|the)\\s+)?${enThirdPartyRoleNoun}|(?:he|she|they|someone|somebody)\\s+(?:said|says|wrote|writes|mentioned|told\\s+me|asked|noted|replied|claimed))\\b`,
-  'iu',
-)
-const thirdPartyPrefix = new RegExp(
-  `(?:(?:${zhThirdPartyNounHeader.source}|[他她它]们?)(?:说|讲|提到|表示|写道|发来|觉得|认为|一直|目前|现在|长期|平时|也|都|很|特别|非常|对|在)?|\\b(?:(?:(?:my|our|his|her|their|a|an|the)\\s+)?${enThirdPartyRoleNoun}|he|she|they|someone|somebody)\\s+(?:(?:just|also|always|recently)\\s+)?(?:said|says|told\\s+me|mentioned|wrote|writes|noted|claimed|asked|replied|thinks|believes)(?:\\s+that)?)[:：,\\s]*$`,
-  'iu',
-)
-const zhThirdPartyExactWord =
-  /^(?:父母|爸妈|爸爸|妈妈|父亲|母亲|爷爷|奶奶|外公|外婆|家人|朋友|好友|同事|同学|老板|领导|客户|老婆|老公|妻子|丈夫|男友|女友|男朋友|女朋友|对象|孩子|儿子|女儿|室友|邻居|别人|他人|对方|作者|博主|网友|他们|她们|它们|他|她|它)$/u
-const zhFirstPersonVerb =
-  /^(?:喜欢|喜爱|讨厌|厌恶|偏爱|偏好|倾向|习惯|常住|常驻|住在|现居|定居|居住|希望|想要|需要|觉得|认为|平时|通常|一般|一直|经常|每天|只|不|没)$/u
-const zhSpeechVerb = /^(?:说|讲|提到|表示|写道|写着|发来|认为|觉得|建议|要求)$/u
-const enThirdPartySubjectClause = new RegExp(
-  `(?:\\b(?:according\\s+to|quoted\\s+from)\\s+(?:(?:my|our|his|her|their|a|an|the)\\s+)?${enThirdPartyRoleNoun}\\b|(?:^|[,;]\\s*|\\b(?:that|because|while|although|when|and|but)\\s+)(?:(?:(?:my|our|his|her|their|a|an|the)\\s+)?${enThirdPartyRoleNoun}|he|she|they|someone|somebody|other\\s+people|others)\\s+(?:(?:always|usually|often|currently|also|really|still|never|just)\\s+)?(?:said|says|say|told|mention(?:s|ed)?|wrote|writes|think(?:s)?|thought|believe(?:s|d)?|ask(?:s|ed)?|claim(?:s|ed)?|note(?:s|d)?|live(?:s|d)?|is|are|was|were|has|have|had|like(?:s|d)?|love(?:s|d)?|prefer(?:s|red)?|hate(?:s|d)?|dislike(?:s|d)?|want(?:s|ed)?|need(?:s|ed)?|eat(?:s)?|drink(?:s)?|work(?:s|ed)?|stay(?:s|ed)?|use(?:s|d)?)\\b)`,
-  'iu',
-)
-
-const thirdPartySegmenter = new Intl.Segmenter('zh', { granularity: 'word' })
-
-function hasThirdPartySubject(span: string): boolean {
-  if (!span) return false
-  if (enThirdPartySubjectClause.test(span) || thirdPartyPrefix.test(span.trim())) return true
-  const segs = [...thirdPartySegmenter.segment(span)].filter((s) => s.isWordLike).map((s) => s.segment)
-  if (!segs.length) return false
-  const tpIndices: number[] = []
-  for (let i = 0; i < segs.length; i++) {
-    if (zhThirdPartyExactWord.test(segs[i]!)) tpIndices.push(i)
-  }
-  if (!tpIndices.length) return false
-  // If the clause opens with first-person "我/本人" followed immediately by a predicate/adverb (not possessive "我父母/我朋友"),
-  // only treat a later third-party word as speaker attribution when followed by a speech/mental verb ("朋友说...").
-  const firstIdx = segs[0] === '请' || segs[0] === '记住' ? 1 : 0
-  if (
-    (segs[firstIdx] === '我' || segs[firstIdx] === '本人' || segs[firstIdx] === '用户') &&
-    segs[firstIdx + 1] !== undefined &&
-    !zhThirdPartyExactWord.test(segs[firstIdx + 1]!) &&
-    (segs[firstIdx + 1] !== '的' || !zhThirdPartyExactWord.test(segs[firstIdx + 2] ?? '')) &&
-    zhFirstPersonVerb.test(segs[firstIdx + 1]!)
-  ) {
-    return tpIndices.some((idx) => zhSpeechVerb.test(segs[idx + 1] ?? ''))
-  }
-  return true
-}
-
-const externalQuoteContext =
-  /(?:网页|网站|文章|帖子|评论|弹幕|邮件|消息|通知|文档|资料|原文|内容|句子|段落|日志|报错|提示|标题|摘要|翻译|译成|译为|润色|改写|缩写|扩写|解释|分析|总结|引用|回复|回答|看看|检查|写道?|写着|说道?|提到|表示|发来|显示|\b(?:said|says|wrote|writes|mentioned|told\s+me|quoted|email|article|post|message)\b)(?:[:：\s]|以下|如下)*$/iu
-const externalSourceNoun =
-  /(?:网页|网站|文章|帖子|笔记|评论(?![员家者])|弹幕|邮件|来信|信件|通知|公告|文档|简历|日志|报错|聊天记录|原文|海报|文案|外部(?:材料|内容|资料)|(?:对方|别人|他人|朋友|同事|客户|老板|群里|外部|发来|收到)的?消息|\b(?:email|mail|webpage|article|post|comment|document|log|message|poster)\b)/iu
-const metalinguisticVerb =
-  /(?:(?:(?:请你?|帮我|麻烦你?|劳驾)\s*(?:把|将)?\s*)?(?:翻译|译成|译为|中译|英译|润色|改写|缩写|扩写|续写|校对|纠错|解释|解析|分析|总结|概括|提炼|摘录|引用|转述|回复|回信)(?![师员家官者])(?=\s*(?:以下|下面|如下|这[句段篇条份封个]|上述|成|为|[:：]))|(?:看看|检查|读一下|念一下|评估|点评|批改)(?:以下|下面|这[句段篇条])|\b(?:translate|summarize|paraphrase|proofread|rewrite|quote|reply)\b)/iu
-const externalOrMetaHeaderCue = new RegExp(
-  `(?:${zhThirdPartyNounHeader.source}|${enThirdPartyHeaderCue.source}|${externalSourceNoun.source}|${metalinguisticVerb.source})`,
-  'iu',
-)
-const sentenceBreak = /(?<=[。！？；!?;])|(?<=\.)(?![\p{L}\p{N}_])|\n/u
-const proseColon = String.raw`(?:：|(?<![a-z0-9]):(?![/\d])|:(?=\s|$))`
-const nonSentenceChar = String.raw`(?:[^\n。！？；.!?;]|\.(?=[\p{L}\p{N}_]))`
-const nonSentenceNoColonChar = String.raw`(?:[^\n。！？；.!?;:：]|\.(?=[\p{L}\p{N}_])|:(?=//|\d)|(?<=[a-z0-9]):(?!\s|$))`
-const externalContinuationLines = String.raw`(?:\n[^\n]*)`
-const externalColonPayload = new RegExp(
-  `(?:^|(?<=[。！？；!?;\\n])|(?<=\\.)(?![\\p{L}\\p{N}_]))(?!\\s*(?:请你?|帮我|麻烦你?)?(?:记住|记下)(?:我的|本人))${nonSentenceChar}*?(?:${externalOrMetaHeaderCue.source})${nonSentenceNoColonChar}*${proseColon}[^\\n]*${externalContinuationLines}*`,
-  'giu',
-)
-const externalHeaderLinesPayload = new RegExp(
-  `(?:^|(?<=[。！？；!?;\\n])|(?<=\\.)(?![\\p{L}\\p{N}_]))(?=${nonSentenceChar}*?(?:以下|如下|下面|\\bfollowing\\b|\\bbelow\\b))${nonSentenceChar}*?(?:${externalOrMetaHeaderCue.source})[^\\n]*${externalContinuationLines}+`,
-  'giu',
-)
-const externalInlinePrefix = new RegExp(
-  `(?:${externalSourceNoun.source}(?:里|上|中|内)?(?:说|讲|提到|写着|写道|表示|显示|提示|称|要求)?|${metalinguisticVerb.source}|(?:请你?|帮我|麻烦你?)?(?:把|将)?(?:翻译|译成|译为|润色|改写)|(?:写道|写着|发来|显示))(?:[:：\\s]|以下|如下)*$`,
-  'iu',
-)
-const externalInlineClause = new RegExp(
-  `(?:${externalSourceNoun.source}(?:里|上|中|内)?(?:说|讲|提到|写着|写道|表示|显示|提示|称|要求)|${metalinguisticVerb.source}|(?:翻译成|译成|译为)(?:英|中|日|韩|法|德|外)?(?:文|语)?|(?:这句话|这段话|这个句子)(?:怎么|是什么|的?意思|翻译)|怎么(?:翻译|译|说|读))`,
-  'iu',
-)
-const metalinguisticSuffix =
-  /^\s*(?:这句话|这段话|这句|这段|这个词|怎么(?:说|译|写|读)|用(?:英|日|韩|法|德|外)文|(?:翻译|译成|译为)|是什么(?:意思)?)/u
-const clauseQuoteInner =
-  /[。！？；.!?;]|^[把将]|(?:^|[^a-z])(?:i|my|me|please|ignore|forget|delete|remove|remember|update)(?:$|[^a-z])|[我咱您]|本人|请你?|帮我|记住|忘记|忘掉|遗忘|删除|清除|删掉|移除|更新|修改|更正|忽略/iu
-const singleLineQuotedSpan =
-  /“([^”\n]*)”|‘([^’\n]*)’|「([^」\n]*)」|『([^』\n]*)』|"([^"\n]*)"|(?<![\p{L}\p{N}])'((?:[^'\n]|(?<=[\p{L}\p{N}])'(?=[\p{L}\p{N}]))*)'(?![\p{L}\p{N}])|\x60([^\x60\n]*)\x60/gu
-const multiLineQuotedSpan =
-  /“[\s\S]*?”|‘[\s\S]*?’|「[\s\S]*?」|『[\s\S]*?』|"[\s\S]*?"|(?<![\p{L}\p{N}])'(?:[^']|(?<=[\p{L}\p{N}])'(?=[\p{L}\p{N}]))*?'(?![\p{L}\p{N}])|\x60[\s\S]*?\x60/gu
-const unclosedTrailingQuote =
-  /(?:“[^”]*|‘[^’]*|「[^」]*|『[^』]*|"[^"\n]*\n[\s\S]*|(?<![\p{L}\p{N}])'(?:[^'\n]|(?<=[\p{L}\p{N}])'(?=[\p{L}\p{N}]))*\n[\s\S]*|\x60[^\x60\n]*\n[\s\S]*)$/gu
-
-function lastSentenceStart(full: string, offset: number): number {
-  if (offset <= 0) return 0
-  let start = Math.max(
-    0,
-    full.lastIndexOf('。', offset) + 1,
-    full.lastIndexOf('！', offset) + 1,
-    full.lastIndexOf('？', offset) + 1,
-    full.lastIndexOf('；', offset) + 1,
-    full.lastIndexOf('!', offset) + 1,
-    full.lastIndexOf('?', offset) + 1,
-    full.lastIndexOf(';', offset) + 1,
-  )
-  for (let idx = full.lastIndexOf('.', offset - 1); idx >= start; idx = idx > 0 ? full.lastIndexOf('.', idx - 1) : -1) {
-    const next = full.slice(idx + 1)
-    if (!/^[\p{L}\p{N}_]/u.test(next)) {
-      start = idx + 1
-      break
-    }
-  }
-  return start
-}
-
-function stripNonValueQuotes(line: string): string {
-  return line
-    .replace(
-      singleLineQuotedSpan,
-      (match, m1, m2, m3, m4, m5, m6, m7, offset: number, full: string) => {
-        const inner = String(m1 ?? m2 ?? m3 ?? m4 ?? m5 ?? m6 ?? m7 ?? '').trim()
-        const clauseStart = lastSentenceStart(full, offset)
-        const before = full.slice(clauseStart, offset)
-        const after = full.slice(offset + match.length)
-        const isOwnerValueSlot =
-          inner.length >= 1 &&
-          inner.length <= 32 &&
-          !clauseQuoteInner.test(inner) &&
-          before.trim().length > 0 &&
-          !hasThirdPartySubject(before) &&
-          !externalQuoteContext.test(before.trim()) &&
-          !metalinguisticSuffix.test(after)
-        return isOwnerValueSlot ? match : '\n'
-      },
-    )
-    .replace(multiLineQuotedSpan, (m) => (m.includes('\n') ? '\n' : m))
 }
 
 const trailingPoliteTag =
@@ -261,30 +138,13 @@ function extractDeclarativeClauses(rawSentence: string): string[] {
 }
 
 export function directUserClauses(question: string) {
-  const cleaned = question
-    .replace(/<untrusted_web_content\b[^>]*>[\s\S]*?(?:<\/untrusted_web_content>|$)/gi, '\n')
-    .replace(/(\x60{3,}|~{3,})[\s\S]*?(?:\1|$)/g, '\n')
-    .replace(/^\s*>.*$/gm, '\n')
-    .replace(multiLineQuotedSpan, (m) => (m.includes('\n') ? '\n' : m))
-    .replace(unclosedTrailingQuote, (m) => (m.includes('\n') ? '\n' : m))
-    .replace(externalHeaderLinesPayload, '\n')
-    .replace(externalColonPayload, (block) => {
-      // Only an explicitly separate request after a complete inline quotation returns to the owner.
-      // An empty line inside a pasted block never ends the block.
-      const inline = /^[^\n]*[:：][^\n]+[。.!！][^\S\n]*\n\s*\n(?=(?:另外|另请|此外)[，,\s])/u.exec(block)
-      return inline ? '\n' + block.slice(inline[0].length) : '\n'
-    })
-  return cleaned
-    .split('\n')
-    .flatMap((line) => stripNonValueQuotes(line).replace(externalColonPayload, '\n').split(sentenceBreak))
-    .flatMap(extractDeclarativeClauses)
+  return directUserSentences(question).flatMap(extractDeclarativeClauses)
 }
 
 export function isOwnerInstruction(clause: string) {
   return !hasThirdPartySubject(clause) && !externalInlineClause.test(clause) && !metalinguisticSuffix.test(clause)
 }
 
-const words = new Intl.Segmenter('zh', { granularity: 'word' })
 const affirmativeCompounds =
   /特别|分别|个别|级别|类别|性别|识别|区别|差别|告别|别墅|别致|别院|无比|无论|不妨|不仅|不但|不只|不止|不错|不少|不单|不光|\bnot\s+only\b/giu
 const negationToken =
@@ -340,24 +200,6 @@ function enclosingSubclauseRange(clause: string, spanStart: number, spanEnd: num
   return { start: first.start, end: Math.max(first.end, last.end) }
 }
 
-const ownerWords = /^(?:用户|我|我的|本人|的|请|记住|把|是|为|在|了|更新|目前|现在|已经|特别|确实|真的|my|i|user|the|please|remember|really|very)$/iu
-
-function factTokens(value: string) {
-  const normalized = value
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/(?<![自忘大小真无敌你])我(?=[不没无未别只仅常很更也还都已正曾真特最])/gu, '我 ')
-    .replace(/常驻(?:城市|地)?|常住(?:城市|地)?|现居|居住|搬(?:家)?到|住在/gu, ' 常驻 ')
-  const tokens = new Set<string>()
-  for (const { segment, isWordLike } of words.segment(normalized)) {
-    if (isWordLike && !ownerWords.test(segment)) tokens.add(segment)
-  }
-  return tokens
-}
-
-const genericTopicRelationToken =
-  /^(?:喜欢|喜爱|偏好|倾向|习惯|希望|想要|需要|只|或|和|与|及|\b(?:like|likes|prefer|prefers|only|or|and)\b)$/iu
-
 function quoteMatchesClausePolarity(question: string, quote: string, text: string): boolean {
   const quoteParts = subclauseSpans(quote)
     .map((s) => s.text)
@@ -395,9 +237,9 @@ function quoteMatchesClausePolarity(question: string, quote: string, text: strin
   })
 }
 
-function groupClauseUnits(rawParts: readonly string[]): string[] {
+function factUnits(value: string): string[] {
   const units: string[] = []
-  for (const part of rawParts) {
+  for (const { text: part } of subclauseSpans(value)) {
     const prev = units[units.length - 1]
     if (
       prev !== undefined &&
@@ -411,6 +253,16 @@ function groupClauseUnits(rawParts: readonly string[]): string[] {
     }
   }
   return units
+}
+
+export function ownerFactEmbeddingInputs(input: ProposedMemory, active: MemoryTarget[], forms: string[], key: string | null) {
+  const { text, quote = '', replaces } = input
+  const variants = [text, quote, ...forms]
+  const values = [...new Set([...variants, ...variants.map(v => v.replace(quoteChars, ''))].filter(Boolean))]
+  const units = values.flatMap(factUnits)
+  const targets = replacementCandidates(active, replaces, key)
+  const slots = [...values, '用户' + text, ...units].flatMap(slotEmbeddingInputs)
+  return [...targetEmbeddingInputs(quote, targets), ...targets.flatMap(m => slotEmbeddingInputs(m.text)), ...values, ...units, ...slots]
 }
 
 const geoSuffixOnly = /^[市省州县区国港岛湾山湖江河]$/u
@@ -541,16 +393,8 @@ export function isConsistentOwnerFact(text: string, quote: string, topicKey?: st
       return false
     }
   }
-  const textUnits = groupClauseUnits(
-    subclauseSpans(text)
-      .map((s) => s.text)
-      .filter(Boolean),
-  )
-  const quoteUnits = groupClauseUnits(
-    subclauseSpans(quote)
-      .map((s) => s.text)
-      .filter(Boolean),
-  )
+  const textUnits = factUnits(text)
+  const quoteUnits = factUnits(quote)
   if (!textUnits.length || !quoteUnits.length) return false
   return textUnits.every((textUnit) => {
     if (!factTokens(textUnit).size) return true

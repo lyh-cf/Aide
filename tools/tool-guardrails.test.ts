@@ -9,6 +9,7 @@ import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { createChatRuntime } from '../apps/server/src/modules/chat/runtime.js'
+import { createClarifier } from '../apps/server/src/modules/chat/clarification.js'
 import { openActionTools } from '../apps/server/src/modules/chat/action-tools.js'
 import { openChat } from '../apps/server/src/modules/chat/index.js'
 import {
@@ -592,13 +593,41 @@ test('写入回答增量不刷新进度，活动、产物、停止、编辑和�
     db.exec("INSERT INTO turns(id,question,state) VALUES('t','问题','writing')")
     const version = () => Number(db.prepare('SELECT version FROM progress').pluck().get())
     const initial = version()
+    db.exec("INSERT INTO turn_output(turn_id) VALUES('t')")
+    for (const text of ['a', 'ab', 'abc']) {
+      db.prepare("UPDATE turn_output SET seq=seq+1,draft_json=? WHERE turn_id='t'").run(JSON.stringify({ text }))
+    }
     for (const answer of ['a', 'ab', 'abc']) db.prepare('UPDATE turns SET answer=?').run(answer)
     expect(version()).toBe(initial)
+    db.exec("UPDATE turn_output SET progress_json='[{}]'")
+    expect(version()).toBe(initial + 1)
+    db.exec("UPDATE turn_output SET generation=generation+1")
+    expect(version()).toBe(initial + 2)
     for (const field of ["activity='[1]'", "artifacts='[1]'", "question='编辑'", 'stopped=1', "state='done'", "answer='反馈'"]) {
       const before = version()
       db.exec('UPDATE turns SET ' + field)
       expect(version()).toBe(before + 1)
     }
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test.each(['PIN', 'CVC'])('授权后改为索取 %s 的澄清卡在执行时仍被拦截', async credential => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-clarification-'))
+  const db = openDatabase(home)
+  try {
+    db.exec("INSERT INTO turns(id,question,state) VALUES('t','规划路线','writing'); INSERT INTO turn_output(turn_id) VALUES('t')")
+    const runtime = createChatRuntime(db, openAccount(home, db).model, openDelegations(db))
+    const { tool, authorizeToolCall } = createClarifier(runtime, 't', 1, 0, { taintedByExternal: false })
+    const card = (question: string) => ({ questions: [{ question, options: [{ label: '自填' }, { label: '跳过' }] }] })
+    expect(authorizeToolCall({
+      toolName: 'ask_user', toolCallId: 'ask', batchToolNames: ['ask_user'],
+      args: card('从哪里出发？'), round: 0, phase: 'work',
+    })).toBeUndefined()
+    expect(await tool.execute(card(`Please enter your ${credential}.`), signal)).toContain('敏感凭据')
+    expect(db.prepare('SELECT id FROM turn_clarifications').all()).toEqual([])
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })
@@ -612,8 +641,10 @@ test.each(['click', 'scroll', 'press', 'wait'])('浏览器 %s 允许连续翻页
     execute: async (args) =>
       args.action === 'snapshot' ? { text: 'snap ' + Math.min(page, 5) } : { text: 'page ' + Math.min(++page, 5) },
   }])
-  const advance = () => browser!.execute(action === 'click' ? { action, ref: 'e12' } : { action }, signal)
+  const args = action === 'click' ? { action, ref: 'e12' } : { action }
+  const advance = () => browser!.execute(args, signal)
   for (let i = 1; i <= 6; i++) {
+    expect(await browser!.acceptsDelivery?.(args) ?? true).toBe(true)
     expect(await advance()).toMatchObject({ text: expect.stringContaining('page ' + Math.min(i, 5)) })
     if (action === 'click' && i <= 4) {
       expect(await browser!.execute({ action: 'snapshot' }, signal)).toMatchObject({
@@ -621,8 +652,25 @@ test.each(['click', 'scroll', 'press', 'wait'])('浏览器 %s 允许连续翻页
       })
     }
   }
+  expect(await browser!.acceptsDelivery?.(args) ?? true).toBe(false)
   await expect(advance()).rejects.toThrow('停止重复调用')
   expect(page).toBe(6)
+})
+
+test.each(['create_artifact', 'update_artifact', 'remember'])('%s 收尾预检不消耗次数，达到上限后不再准备写入', async name => {
+  const prepared: (AbortSignal | undefined)[] = []
+  const [tool] = guardTools([{
+    name, label: '', description: '', parameters: {},
+    acceptsDelivery: (_, signal) => { prepared.push(signal); return true },
+    execute: async () => '完成',
+  }])
+  const args = { title: '标题', text: '正文' }
+  for (let i = 0; i < 2; i++) {
+    expect(await tool!.acceptsDelivery!(args, signal)).toBe(true)
+    await tool!.execute(args, signal)
+  }
+  expect(await tool!.acceptsDelivery!({ text: '正文', title: '标题' })).toBe(false)
+  expect(prepared).toEqual([signal, signal])
 })
 
 test('无状态工具在第三次重复请求前拦截', async () => {

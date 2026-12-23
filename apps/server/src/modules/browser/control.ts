@@ -83,7 +83,7 @@ export function browserControl(
   async function gated(tab: BrowserSession, snap: ExtractedPageSnapshot, unattended: boolean) {
     if (snap.gate.kind === 'none') throw Error('页面无需人工接管')
     const site = sites.recordSiteGate(snap.url, snap.gate, unattended, tab.sessionId)
-    tab.refs.clear()
+    tab.clearReferences()
     tab.update(snap, site)
     if (!tab.needsHuman || tab.initialGateKind === 'none') {
       tab.initialGateKind = snap.gate.kind
@@ -115,7 +115,6 @@ export function browserControl(
       : sites.findSite(snap.url)
     tab.needsHuman = false
     tab.update(snap, site)
-    tab.refs = new Map(snap.refs.map((entry) => [entry.ref, entry]))
     tab.controlEpoch++
     tab.stream.visibility('all')
     if (tab.waiting) tab.waiting.finish(true)

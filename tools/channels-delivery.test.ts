@@ -14,12 +14,68 @@ import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { downloadFeishuResource, downloadTelegramFile, fetchFeishuWsEndpoint, openChannels } from '../apps/server/src/modules/channels/index.js'
-import { openChat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
+import { formatClarificationForChannel, openChat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { resolveChromeBinary, readRawBody, startScriptedSseModel } from './channels-fixture.js'
 import { startMockTelegramServer, startMockFeishuServer } from './channels-mocks.js'
+
+test('Telegram 和飞书逐字投递澄清卡，长卡分片后仍保留价格区间和标点', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-im-clarification-'))
+  const db = openDatabase(home)
+  const tg = await startMockTelegramServer()
+  const feishu = await startMockFeishuServer()
+  const intro = '按 *预算* _范围_ 选择 `代码` [A]'
+  const options = Array.from({ length: 6 }, (_, i) => ({
+    label: `${(i + 1) * 100}~${(i + 2) * 100}元`,
+    description: '含税及配送费用'.repeat(28),
+  }))
+  const questions = ['餐费', '交通', '住宿'].map(name => ({
+    question: name + '预算？' + '按人均金额计算。'.repeat(16), options,
+  }))
+  const model = await startScriptedSseModel(() => ({ tool: 'ask_user', args: { intro, questions } }))
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.origin + '/v1', model: 'sample', key: 'sk-test' }))
+  const attachments = openAttachments(db, home)
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, { home, attachments })
+  const channels = openChannels(db, home, chat, { attachments, telegramPollTimeoutSeconds: 0 })
+  try {
+    await channels.configureTelegram({
+      enabled: true, apiBase: tg.origin, botToken: tg.validToken, allowedChatIds: ['701'],
+    })
+    await channels.configureFeishu({
+      enabled: true, apiBase: feishu.origin, appId: feishu.validAppId, appSecret: feishu.validAppSecret,
+      allowedOpenIds: ['ou_1'],
+    })
+    for (const [channel, chatId] of [['telegram', '701'], ['feishu', 'ou_1']] as const) {
+      channels.enqueueInbound(channel, {
+        externalMessageId: randomUUID(), senderId: chatId, chatId, payload: { text: '安排周末出行', media: [] },
+      })
+      await channels.waitForIdle()
+    }
+    const prompt = formatClarificationForChannel(chat.timeline().at(-1)!.clarification!)
+    expect(prompt).toContain(intro)
+    expect(prompt).toContain('A. 100~200元')
+    expect(prompt).toContain('B. 200~300元')
+    expect(tg.sentMessages.length).toBeGreaterThan(1)
+    for (const part of tg.sentMessages) {
+      expect(part.entities).toBeUndefined()
+      expect(part.parseMode).toBeUndefined()
+      expect(part.text.length).toBeLessThanOrEqual(4096)
+    }
+    expect(tg.sentMessages.map(m => m.text).join('')).toBe(prompt)
+    expect(feishu.sentMessages.length).toBeGreaterThan(1)
+    for (const part of feishu.sentMessages) expect(part.msgType).toBe('text')
+    expect(feishu.sentMessages.map(m => m.content.text).join('')).toBe(prompt)
+  } finally {
+    await channels.shutdown()
+    await model.close()
+    await tg.close()
+    await feishu.close()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 test(
   '主动委托跨端推送与 session:main 串行 FIFO：周期委托新发现双端推送、NO_REPLY 严格 0 外发、免打扰安静时段延后投递与三端并发保序',

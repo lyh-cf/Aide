@@ -528,8 +528,8 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
             {isChat && (
               <ChatToolbar
                 topics={topics}
-                temporary={draft.temporary}
-                setTemporary={draft.setTemporary}
+                temporary={draft.memoryDisabled}
+                setTemporary={draft.setMemoryDisabled}
                 locate={(id, term) => setOrigin({ id, term })}
               />
             )}

@@ -254,6 +254,39 @@ test('免 Key 默认联网搜索开箱即用，配置 Tavily 后优先走 Tavily
   }
 })
 
+test('填入后输入框被替换时回显新快照，区分已填入与回车未确认，下一批可只按回车', async () => {
+  const site = await startHttpServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(`<input aria-label="关键词" oninput="this.replaceWith(this.cloneNode(true))"
+      onkeydown="if (event.key === 'Enter') document.title = '已查询' + this.value">`)
+  })
+  const home = mkdtempSync(join(tmpdir(), 'aide-browser-fill-'))
+  const db = openDatabase(home)
+  const pool = openBrowserPool(db, home, { allowLoopbackTest: true })
+  try {
+    await pool.executeAction({ action: 'open', url: site.origin })
+    const result = await pool.executeAction({
+      action: 'type', ref: 'e1', text: '示例', pressEnter: true, batchKey: 'entry',
+    })
+    expect(result.staleRef).toBe(true)
+    expect(result.observation?.origin).toBe('external_untrusted')
+    expect(result.text).toContain('[ref=e1] [textbox] 关键词 (value="示例")')
+    expect(result.text).toMatch(/已填入.*回车提交.*确认/)
+    expect(result.text).not.toContain('未执行')
+    const enter = { action: 'press', key: 'Enter', ref: 'e1' } as const
+    const blocked = await pool.executeAction({ ...enter, batchKey: 'entry' })
+    expect(blocked.staleRef).toBe(true)
+    expect(blocked.text).not.toContain('已查询')
+    pool.endBatch('entry')
+    expect((await pool.executeAction(enter)).text).toContain('页面标题：已查询示例')
+  } finally {
+    await pool.shutdown()
+    await site.close()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+}, 15_000)
+
 test(
   '受控浏览器渲染动态 SPA、提取紧凑 ARIA [ref=eN] 快照、内联动作快照、视口截图、并发排队上限 2、拦截不可逆付款按钮并隔离 SSRF',
   { timeout: 30_000 },

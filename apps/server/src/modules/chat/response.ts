@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { openSpillover, type Picture } from '../attachments/index.js'
 import {
@@ -11,11 +12,13 @@ import { buildCoreProfileSnapshot, memoryContext, recallEpisodicContext } from '
 
 import { type ChatRuntime, type ActivityItem, LIMITS, controlLabels } from './runtime.js'
 import { responseBudget } from './response-budget.js'
+import type { createClarifier } from './clarification.js'
+import { clarificationOwnerText } from '../memory/index.js'
+import { splitCitation, turnOutput, WRITING_GENERATION } from './turn-output.js'
 import type { WorkTool } from './tool-context.js'
 import {
   historyPermission,
   type TurnTaint,
-  EXTERNAL_TAINT_TOOL_NAMES,
   wrapToolsWithSpillover,
   guardTools,
 } from './tool-guardrails.js'
@@ -30,6 +33,7 @@ import {
 
 function activityLabel(tool: string, args: unknown) {
   const value = (args ?? {}) as Record<string, unknown>
+  if (tool === 'ask_user') return '确认关键偏好'
   if (tool === 'web_search') return `联网搜索：${String(value.query ?? '').slice(0, 60)}`
   if (tool === 'browser') {
     const act = String(value.action ?? '')
@@ -39,6 +43,10 @@ function activityLabel(tool: string, args: unknown) {
     if (act === 'request_human_takeover') return '请求接管受控浏览器'
     if (act === 'scroll') return `受控浏览器滚动：${value.direction === 'up' ? '向上' : '向下'}`
     if (act === 'screenshot') return '受控浏览器截图'
+    if (act === 'wait') return '受控浏览器等待'
+    if (act === 'extract') return '受控浏览器提取正文'
+    if (act === 'press') return value.key ? '受控浏览器按键：' + String(value.key).slice(0, 20) : '受控浏览器按键'
+    if (act === 'select') return '受控浏览器选择'
     return '受控浏览器快照'
   }
   if (tool === 'create_delegation') return `建立委托：${String(value.title ?? '').slice(0, 40)}`
@@ -63,9 +71,6 @@ function activityLabel(tool: string, args: unknown) {
   return tool
 }
 
-const CITATION = /\s*⟦记忆[:：][^⟦⟧]*(⟧|$)/g
-const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
-
 export function retainLatestBrowserThumbnails(activity: ActivityItem[]) {
   const seen = new Set<string>()
   for (let i = activity.length - 1; i >= 0; i--) {
@@ -80,27 +85,23 @@ export function retainLatestBrowserThumbnails(activity: ActivityItem[]) {
   }
 }
 
-/** 拆出回答里的记忆标注：返回去掉标注的正文与标注里的 id；还在写时，末尾没写完的标注也先藏起来。 */
-function splitCitation(raw: string, writing: boolean) {
-  const ids = [...raw.matchAll(CITATION)].flatMap((match) => match[0].match(UUID) ?? [])
-  let text = raw.replace(CITATION, '')
-  const open = text.lastIndexOf('⟦')
-  if (writing && open > text.lastIndexOf('⟧')) text = text.slice(0, open)
-  return { text, ids: ids.map((id) => id.toLowerCase()) }
-}
-
 export function openResponder(runtime: ChatRuntime) {
   const { db, model, memory, getProfile, options, chatClock } = runtime
   const nonVisionModels = new Set<string>()
-  function setActivity(id: string, activity: ActivityItem[]) {
-    db.prepare('UPDATE turns SET activity=?,tool_trace=?,tainted=MAX(tainted,?) WHERE id=?').run(
-      JSON.stringify(activity.map(({ id, ...item }) => item)),
-      JSON.stringify(activity.map(({ browser, ...item }) => item)),
-      Number(activity.some((item) => EXTERNAL_TAINT_TOOL_NAMES.has(item.tool))),
-      id,
-    )
-  }
+  const firstText = new EventTarget()
 
+  // Wake an existing subscription on the first text of each round. Keep the usual cadence for later deltas.
+  function waitForOutput(id: string, intervalMs: number) {
+    return new Promise<void>(resolve => {
+      function wake() {
+        clearTimeout(timer)
+        firstText.removeEventListener(id, wake)
+        resolve()
+      }
+      const timer = setTimeout(wake, intervalMs)
+      firstText.addEventListener(id, wake)
+    })
+  }
   function failureFor(cause: unknown, name: string, mode?: Picture['mode']) {
     const failure = describeModelFailure(cause, name)
     if (mode && failure.kind === 'other') {
@@ -177,7 +178,7 @@ export function openResponder(runtime: ChatRuntime) {
     const key = input.topic + (input.memoryScope ? ':memory' : ':private')
     const epoch = db.prepare('SELECT compaction_count FROM chat_topics WHERE id=?').pluck().get(input.topic)
     // Never include the turn source, live queue length, timestamps, or the episodic query in the prefix.
-    const signature = JSON.stringify([epoch, currentRevocation, context, names, capabilityConfiguration(snapshot)])
+    const signature = JSON.stringify(['tools-v171', epoch, currentRevocation, context, names, capabilityConfiguration(snapshot)])
     // Exchange-scoped overrides belong only to that question and must never enter the next turn.
     const exchange = input.memoryScope && 'exchange' in input.memoryScope ? input.memoryScope.exchange : undefined
     const privateExchange =
@@ -234,6 +235,7 @@ export function openResponder(runtime: ChatRuntime) {
       onActivity?: (activity: ActivityItem[]) => void
     },
     turnTaint?: TurnTaint,
+    foreground?: ReturnType<typeof createClarifier>,
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
@@ -244,8 +246,6 @@ export function openResponder(runtime: ChatRuntime) {
     }
     const now = chatClock()
     const activity: ActivityItem[] = []
-    const cite = !background
-    let raw = ''
     const { system, recalled, snapshot, names, knownCore, frozen, reused } = await resolveStableSystemPrefix({
       topic,
       turnId: id,
@@ -284,12 +284,14 @@ export function openResponder(runtime: ChatRuntime) {
     const hasRecalledExternal = Boolean(
       ('externalEntries' in recalled && recalled.externalEntries?.length) || episodic?.externalEntries.length,
     )
+    signal.throwIfAborted()
     if (turnTaint && hasRecalledExternal) {
       if (background) {
         turnTaint.taintedByExternal = true
-      } else {
-        const question = db.prepare('UPDATE turns SET tainted=1 WHERE id=? RETURNING question').pluck().get(id)
-        if (typeof question === 'string') turnTaint.history ??= historyPermission(question)
+      } else if (foreground) {
+        const question = db.prepare(`UPDATE turns SET tainted=1 WHERE ${WRITING_GENERATION} RETURNING question`)
+          .pluck().get(id, foreground.generation)
+        if (typeof question === 'string') turnTaint.history ??= historyPermission(clarificationOwnerText(db, id) ?? question)
       }
     }
     const updates =
@@ -321,13 +323,22 @@ export function openResponder(runtime: ChatRuntime) {
       ...recalled.entries.map((item) => item.id).filter((cid) => !staleSet.has(cid)),
       ...(episodic ? episodic.allEntries.map((item) => item.id) : []),
     ])
+    const output = foreground && turnOutput(db, id, foreground.generation, signal, () => {
+      firstText.dispatchEvent(new Event(id))
+    })
     const publishActivity = () => {
       if (signal.aborted) return
       retainLatestBrowserThumbnails(activity)
       if (streamSink) streamSink.onActivity?.(activity)
-      else setActivity(id, activity)
+      else output?.setActivity(activity)
     }
     const budget = responseBudget(signal, limits)
+    // Each response has a single browser session. Pi checks authorization again before each sequential call.
+    let browserBatch = { round: -1, key: '', stale: false }
+    function releaseBrowserBatch() {
+      if (browserBatch.key) options.browser?.endBatch?.(browserBatch.key)
+      browserBatch.key = ''
+    }
     const activeTools = tools.filter((tool) => names.includes(tool.name)).map((tool): WorkTool => {
       if (tool.name !== 'browser') return tool
       return {
@@ -335,7 +346,9 @@ export function openResponder(runtime: ChatRuntime) {
         execute(args, signal) {
           const item = activity.findLast((item) => item.tool === 'browser' && item.status === 'running')
           return tool.execute(args, signal, {
+            batchKey: browserBatch.key,
             onWaiting: budget.onWaiting,
+            onStaleRef() { browserBatch.stale = true },
             onActivity(browser) {
               if (!item || signal.aborted) return
               item.browser = browser
@@ -363,11 +376,22 @@ export function openResponder(runtime: ChatRuntime) {
       limits: budget.limits,
       onUsage,
       trace,
-      onText: (delta) => {
-        if (signal.aborted) return
-        if (streamSink) return streamSink.onText?.(delta)
-        raw += delta
-        db.prepare("UPDATE turns SET answer=? WHERE id=? AND state='writing'").run(splitCitation(raw, true).text, id)
+      onText: streamSink?.onText,
+      onDraft: output?.onDraft,
+      onRoundStep: output?.onRoundStep,
+      onRoundEnd: releaseBrowserBatch,
+      authorizeToolCall(info) {
+        if (info.toolName === 'browser') {
+          // Round numbers restart on every response, including retries on the same tab.
+          if (browserBatch.round !== info.round) browserBatch = { round: info.round, key: randomUUID(), stale: false }
+          const { action, ref, key, text } = info.args ?? {}
+          // Enter without a ref still acts on the focused element, which a failed type never changed.
+          const targetsElement = action === 'press' && (Boolean(ref) || String(key ?? text ?? '') === 'Enter')
+          if (browserBatch.stale && (action === 'click' || action === 'type' || action === 'select' || targetsElement)) {
+            return { block: true, reason: '同批次前序浏览器引用已失效并刷新了快照，本动作未执行；请按最新快照编号在下一轮操作。' }
+          }
+        }
+        return foreground?.authorizeToolCall(info)
       },
       onTool: (event) => {
         const existing = event.status !== 'running' && activity.findLast((item) => item.id === event.id)
@@ -383,28 +407,24 @@ export function openResponder(runtime: ChatRuntime) {
       },
     }).then(
       (result) => {
-        if (signal.aborted) return result
-        model.report(null)
-        if (cite) {
-          const { text, ids } = splitCitation(raw, false)
-          const used = [...citableIds].filter((cid) => ids.includes(cid))
-          db.prepare("UPDATE turns SET answer=?,memories=? WHERE id=? AND state='writing'").run(
-            text,
-            JSON.stringify(used),
-            id,
-          )
-        }
-        return result
+        if (!signal.aborted) model.report(null)
+        const { text, ids } = splitCitation(result.text)
+        const memories = [...citableIds].filter((cid) => ids.includes(cid))
+        return { ...result, text: background ? result.text : text, memories }
       },
       (cause) => {
         if (reportFailure) model.report(failureFor(cause, config.model, picture?.mode))
         throw cause
       },
-    ).finally(budget.dispose)
+    ).finally(() => {
+      releaseBrowserBatch()
+      budget.dispose()
+    })
   }
 
   return {
     respond,
+    waitForOutput,
     nonVisionModels,
     failureFor,
     resolveStableSystemPrefix,

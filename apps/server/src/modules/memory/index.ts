@@ -1,7 +1,9 @@
 import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { MemoryConsiderResult, MemoryDeletionImpact, MemoryOrigin, MemoryRecord, MemoryTier } from '@aide/contracts'
+import { memoryOptOut } from './consent.js'
 import { cjkBigrams, keywordFeatures } from '../../keywords.js'
+import { resolveClarificationReply } from '../clarification/index.js'
 import {
   LOCAL_MODEL_KEY,
   clearQueryEmbeddingCache,
@@ -69,7 +71,7 @@ export type MemoryInputValue = {
   validUntil?: number
   supersedes?: string
 }
-type ConsiderOptions = {
+export type ConsiderOptions = {
   fresh?: boolean
   origin?: MemoryOrigin
   fromCheckpoint?: boolean
@@ -96,6 +98,7 @@ export {
   normalizeTopicKey,
   sanitizeRequestedTopicKey,
 }
+export { candidateSlotKey, slotEmbeddingInputs } from './supersede.js'
 export type { CloudEmbedService, MemoryOptions } from './recall.js'
 
 const record = (row: unknown) => MemoryRecord.parse(row)
@@ -107,6 +110,16 @@ function currentRecord(row: unknown, now: number) {
 }
 
 const fingerprint = (text: string) => createHash('sha256').update(text.trim().toLowerCase()).digest('hex')
+
+/** A resolved option is task context. Only free text can serve as a verbatim owner statement. */
+export function clarificationOwnerText(db: Database.Database, turnId: string) {
+  return resolveClarificationReply(db, turnId)?.ownerText
+}
+
+export { memoryOptOut, stopRememberingPattern } from './consent.js'
+export { factTokens, normalizeFactText, ownerWords, substantiveFactTokens } from './facts.js'
+
+const sentenceBreak = /(?<=[。！？；!?;])|(?<=\.)(?![\p{L}\p{N}_])|\n/u
 
 export function verifyOwnerQuote(question: string, quote: string): boolean {
   if (!question || !quote) return false
@@ -252,10 +265,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     })
   }
 
-  function consider(
-    input: MemoryInputValue,
-    callOptions: ConsiderOptions = {},
-  ) {
+  function planWrite(input: MemoryInputValue, callOptions: ConsiderOptions) {
     const origin: MemoryOrigin = callOptions.origin ?? input.origin ?? 'owner'
     if (origin === 'owner' && input.source !== 'user')
       return MemoryConsiderResult.parse({
@@ -336,11 +346,13 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           reason: '临时交流禁止写入个人记忆；历史与附件仍保留',
         })
     }
+    const reply = input.sourceTurn ? resolveClarificationReply(db, input.sourceTurn) : undefined
+    const turnQuestion = reply ? reply.quoteContext(input.quote) : input.sourceTurn
+      ? (db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(input.sourceTurn) as string | undefined)
+      : undefined
     if (origin === 'owner' && input.sourceTurn) {
-      const question = db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(input.sourceTurn) as
-        | string
-        | undefined
-      if (typeof question !== 'string' || !verifyOwnerQuote(question, input.quote))
+      if (typeof turnQuestion !== 'string' || !verifyOwnerQuote(turnQuestion, input.quote) ||
+          memoryOptOut(reply?.scopeText ?? turnQuestion)(input.quote, input.text, input.topicKey))
         return MemoryConsiderResult.parse({
           status: 'rejected',
           memory: null,
@@ -379,15 +391,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     const tier: MemoryTier =
       origin !== 'owner' || scope !== 'global' || input.validUntil !== undefined ? 'episodic' : (input.tier ?? 'core')
 
-    const triggers = normalizeTriggers(input.triggers)
-    const importance = Math.min(10, Math.max(1, Math.round(input.importance ?? 5)))
-    const turnQuestion = input.sourceTurn
-      ? (db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(input.sourceTurn) as string | undefined)
-      : undefined
     const supportingSentence =
       turnQuestion && input.quote
         ? (turnQuestion
-            .split(/(?<=[。！？；!?;])|(?<=\.)(?![\p{L}\p{N}_])|\n/u)
+            .split(sentenceBreak)
             .find((part) => part.includes(input.quote)) ?? '')
         : ''
     const residenceClause = supportingSentence
@@ -411,6 +418,45 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       }
     }
 
+    // The delivery check reads targets now. Execution resolves them again under the write lock.
+    function replacements(now: number) {
+      const explicitOld = input.supersedes ? from(input.supersedes) : null
+      if (input.supersedes && (!explicitOld || explicitOld.status !== 'active')) return null
+
+      const matches = tier === 'core' ? matchingCore(input.text, effectiveTopicKey, now, '', residenceEvidence) : []
+      if (callOptions.fromCheckpoint && input.sourceTurn && matches.length) {
+        // An older checkpoint cannot roll back a later correction, including an inline edit or one made while the model was running.
+        const rowid = db.prepare('SELECT rowid FROM turns WHERE id=?').pluck()
+        const incoming = Number(rowid.get(input.sourceTurn))
+        if (
+          matches.some((item) => {
+            if (item.sourceTurn) {
+              if (item.validFrom > item.created && spokenAt !== undefined && item.validFrom > spokenAt) return true
+              return Number(rowid.get(item.sourceTurn)) > incoming
+            }
+            return Math.max(item.validFrom, item.created) >= (spokenAt ?? 0)
+          })
+        )
+          return null
+      }
+      const toSupersede = explicitOld ? [explicitOld, ...matches.filter((item) => item.id !== explicitOld.id)] : matches
+      if (callOptions.canSupersede && !toSupersede.every(callOptions.canSupersede)) return null
+      return { explicitOld, toSupersede }
+    }
+    return { origin, scope, scopeRef, tier, effectiveTopicKey, spokenAt, fpText, fpQuote, replacements }
+  }
+
+  function canConsider(input: MemoryInputValue, callOptions: ConsiderOptions = {}) {
+    const plan = planWrite(input, callOptions)
+    return !('status' in plan) && plan.replacements(clock()) !== null
+  }
+
+  function consider(input: MemoryInputValue, callOptions: ConsiderOptions = {}) {
+    const plan = planWrite(input, callOptions)
+    if ('status' in plan) return plan
+    const { origin, scope, scopeRef, tier, effectiveTopicKey, spokenAt, fpText, fpQuote } = plan
+    const triggers = normalizeTriggers(input.triggers)
+    const importance = Math.min(10, Math.max(1, Math.round(input.importance ?? 5)))
     const composedText = composeEmbeddingText(input.text, triggers)
     const immediateEmb = resolveImmediateEmbedding(composedText, tier)
 
@@ -418,31 +464,9 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     const id = randomUUID()
     const stored = db
       .transaction(() => {
-        const explicitOld = input.supersedes ? from(input.supersedes) : null
-        if (input.supersedes && (!explicitOld || explicitOld.status !== 'active')) {
-          return null
-        }
-
-        const matches = tier === 'core' ? matchingCore(input.text, effectiveTopicKey, now, '', residenceEvidence) : []
-        if (callOptions.fromCheckpoint && input.sourceTurn && matches.length) {
-          // An older checkpoint cannot roll back a later correction, including an inline edit or one made while the model was running.
-          const rowid = db.prepare('SELECT rowid FROM turns WHERE id=?').pluck()
-          const incoming = Number(rowid.get(input.sourceTurn))
-          if (
-            matches.some((item) => {
-              if (item.sourceTurn) {
-                if (item.validFrom > item.created && spokenAt !== undefined && item.validFrom > spokenAt) return true
-                return Number(rowid.get(item.sourceTurn)) > incoming
-              }
-              return Math.max(item.validFrom, item.created) >= (spokenAt ?? 0)
-            })
-          )
-            return null
-        }
-        const topicOld = matches[0]
-        const toSupersede = explicitOld ? [explicitOld, ...matches.filter((item) => item.id !== explicitOld.id)] : matches
-        // Check the exact replacement set under the write lock, including inferred matches.
-        if (callOptions.canSupersede && !toSupersede.every(callOptions.canSupersede)) return null
+        const targets = plan.replacements(now)
+        if (!targets) return null
+        const { explicitOld, toSupersede } = targets
         for (const oldItem of toSupersede) {
           db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(
             now,
@@ -458,7 +482,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           fpQuote,
         )
 
-        const primaryOld = explicitOld ?? topicOld
+        const primaryOld = toSupersede[0]
         const finalTopicKey =
           tier === 'core' && origin === 'owner' ? (effectiveTopicKey ?? primaryOld?.topicKey ?? null) : effectiveTopicKey
 
@@ -673,6 +697,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
 
   return {
     list,
+    canConsider,
     consider,
     considerAsync,
     suppressed,

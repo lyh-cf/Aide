@@ -249,7 +249,10 @@ test('常规浏览默认收起仅出对话内实时卡片，撞上抖音验证�
     await page.getByLabel('输入消息', { exact: true }).fill('帮我用浏览器看看公开行业动态')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await expect(page.getByText(/已读取公开行业动态/)).toBeVisible({ timeout: 20_000 })
+    const summary = page.locator('.cognitive-trajectory summary').first()
+    await summary.click()
     await expect(page.getByRole('list', { name: '工具调用' }).first()).toContainText('✓ 受控浏览器：')
+    await summary.click()
 
     const browserPanel = page.getByRole('complementary', { name: '受控浏览器', exact: true })
     await expect(browserPanel).toHaveCount(0)

@@ -9,13 +9,13 @@ export function useDraft(signedIn: boolean) {
   const [attachment, setAttachment] = useState<DraftAttachment | null>(null)
   const [id, setId] = useState(() => crypto.randomUUID())
   const [sending, setSending] = useState(false)
-  const [temporary, setTemporary] = useState(false)
+  const [memoryDisabled, setMemoryDisabled] = useState(false)
   useEffect(() => {
     if (signedIn) return
     setAttachment(null)
     setQuestion('')
     setId(crypto.randomUUID())
-    setTemporary(false)
+    setMemoryDisabled(false)
   }, [signedIn])
   return {
     question,
@@ -26,8 +26,8 @@ export function useDraft(signedIn: boolean) {
     setId,
     sending,
     setSending,
-    temporary,
-    setTemporary,
+    memoryDisabled,
+    setMemoryDisabled,
   }
 }
 
@@ -102,7 +102,7 @@ export function ChatComposer({
   const { attach, transfer } = upload
   const client = useQueryClient()
   const picker = useRef<HTMLInputElement>(null)
-  const { question, setQuestion, attachment, setAttachment, id, setId, sending, setSending, temporary } = draft
+  const { question, setQuestion, attachment, setAttachment, id, setId, sending, setSending, memoryDisabled } = draft
   const [stopping, setStopping] = useState(false)
   const trimmedQuestion = question.trim()
   const maxQuestionLength = 16000
@@ -121,7 +121,7 @@ export function ChatComposer({
   }, [question])
   return (
     <form
-      className={'chat-composer' + (temporary ? ' composer-incognito' : '')}
+      className={'chat-composer' + (memoryDisabled ? ' composer-incognito' : '')}
       onSubmit={async (e) => {
         e.preventDefault()
         if (writing || sending || transfer.busy || (!trimmedQuestion && !attachment)) return
@@ -168,7 +168,7 @@ export function ChatComposer({
                     },
                   ]
                 : undefined,
-            memoryDisabled: temporary,
+            memoryDisabled,
           }),
         }).catch(() => null)
         setSending(false)
@@ -253,7 +253,7 @@ export function ChatComposer({
               ? '想了解这张图片的什么内容？'
               : attachment?.kind === 'file'
                 ? '按 Enter 直接分析文件，或输入具体问题…'
-                : temporary
+                : memoryDisabled
                   ? '无痕交流 · 保留历史，不读写个人记忆…'
                   : '发消息，或交代一件要在后台完成的事…'
           }

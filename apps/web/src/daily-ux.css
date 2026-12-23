@@ -685,20 +685,6 @@
   border-color: var(--err-border);
   color: var(--err-fg);
 }
-.tool-activity-summary {
-  margin: 0 0 8px;
-}
-.tool-activity-summary > summary {
-  cursor: pointer;
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--text-muted);
-  overflow-wrap: anywhere;
-}
-.tool-activity-summary[open] > summary {
-  margin-bottom: 6px;
-}
-
 /* 了解你卡片：沿用助手回答的头像与气泡，占满一行 */
 .get-to-know {
   text-align: start;

@@ -3,6 +3,8 @@ import type { ConverseTool } from '../../adapters/pi/index.js'
 import type { ArtifactAttempt } from './artifact-attempt.js'
 
 type BrowserProgress = {
+  batchKey: string
+  onStaleRef: () => void
   onActivity: (activity: BrowserActivity) => void
   onWaiting: (waiting: boolean) => void
 }

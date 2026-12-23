@@ -67,6 +67,12 @@ test('全站展开态与滚中态视觉卫生硬约束（桌面/窄屏、明暗�
          VALUES(?, 1, 'chat', 'web', '帮我整理周末清静徒步方案', ?, 'done', ?, ?, ?, ?)`,
       ).run(turn1, longAnswer, now - 3000_000, activities, JSON.stringify([mem1]), artRefs)
 
+      const calls = JSON.parse(activities)
+      db.prepare('INSERT INTO turn_output(turn_id,progress_json) VALUES(?,?)').run(turn1, JSON.stringify([
+        { round: 0, narration: '查找适合周末的清静路线', thinking: '先结合已有的偏好缩小范围。', thinkingMs: 860, toolCalls: calls.slice(0, 2) },
+        { round: 1, narration: '核对开放时间，整理路线和装备', thinking: '核实路线信息与装备要求。', thinkingMs: 1280, toolCalls: calls.slice(2) },
+      ]))
+
       db.prepare(
         `INSERT INTO turns(id, topic, kind, sourceChannel, question, answer, state, created, activity, memories, artifacts)
          VALUES(?, ?, 'chat', 'web', '你是否已经连接我的飞书', ?, 'done', ?, '[]', '[]', '[]')`,
@@ -124,11 +130,38 @@ test('全站展开态与滚中态视觉卫生硬约束（桌面/窄屏、明暗�
         `INSERT INTO schedules(delegation, revision, status, plan, nextRun, lastRun, missed, schedule_version)
          VALUES(?, 1, 'active', ?, ?, ?, 0, 1)`,
       ).run(delId, plan, now + 43200_000, now - 600_000)
+
+      const questions = JSON.stringify([
+        { id: 'q1', question: '这次想走多久？', options: [
+          { id: 'a', label: '半天', description: '上午出发，午后返回', recommended: true },
+          { id: 'b', label: '一整天' },
+        ] },
+        { id: 'q2', question: '希望沿途有哪些体验？', multiSelect: true, options: [
+          { id: 'a', label: '溪边散步' }, { id: 'b', label: '林间野餐' },
+        ] },
+      ])
+      const insert = db.prepare("INSERT INTO turns(id,question,answer,state,created) VALUES(?,?,?,'done',?)")
+      const card = db.prepare(`INSERT INTO turn_clarifications
+        (id,topic,parent_turn_id,status,intro,questions_json,selection_json,reply_turn_id,created,updated)
+        VALUES(?,1,?,?,'确认这两项后，我会调整路线。',?,?,?,?,?)`)
+      const answered = randomUUID()
+      const reply = randomUUID()
+      const pending = randomUUID()
+      insert.run(answered, '换一条适合全家出发的路线', '', now - 3000)
+      insert.run(reply, '半天，沿途想在溪边散步和观鸟', '已把观鸟点安排在回程前。', now - 2000)
+      insert.run(pending, '再帮我给同事设计一条团建路线', '', now - 1000)
+      card.run(randomUUID(), answered, 'answered', questions, JSON.stringify([
+        { questionId: 'q1', optionIds: ['a'] }, { questionId: 'q2', optionIds: ['a'], custom: '观鸟' },
+      ]), reply, now - 3000, now - 2000)
+      card.run(randomUUID(), pending, 'pending', questions, '[]', null, now - 1000, now - 1000)
     } finally {
       db.close()
     }
 
     await page.reload()
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '主对话', exact: true }).click()
+    await expect(page.locator('.clarification-card')).toHaveCount(2)
+    await expect(page.locator('.cognitive-trajectory')).toHaveCount(1)
     const results = await auditLayout(page, evidenceDir, { strict: true })
     expect(results.length).toBeGreaterThan(0)
   } finally {

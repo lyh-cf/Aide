@@ -319,6 +319,7 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
       'remember',
       'forget_memory',
       'create_delegation',
+      'ask_user',
     ])
     expect(JSON.stringify(last.messages)).toContain('不要说自己无法联网')
     expect(app.server.logs()).not.toContain('tvly-test-key')
@@ -410,9 +411,10 @@ test('「每天早上推送 AI 圈新事」直接建立每天执行的后台委�
     await expect(card2.getByText('约定 v2')).toBeVisible()
 
     await app.ask('以后不要再推送 AI 圈早报了')
+    await expect(page.getByText('已取消「AI 圈早报」。')).toBeVisible()
+    await page.locator('.chat-turn.latest .cognitive-trajectory summary').click()
     await expect(page.getByText('✓ 查看我的委托')).toBeVisible()
     await expect(page.getByText('✓ 取消委托')).toBeVisible()
-    await expect(page.getByText('已取消「AI 圈早报」。')).toBeVisible()
     const after = (await (
       await page.request.get(app.server.address + '/api/private/delegations')
     ).json()) as typeof list
@@ -466,15 +468,16 @@ test('无痕模式的对话不会写入个人记忆', async ({ page }) => {
   }
 })
 
-test('重复工具调用被制止后，摘要显示成功和失败次数，点开才显示每一项；三次以内照常列出', async ({ page }) => {
+test('重复工具调用被制止后，轨迹摘要显示成功和失败次数，点开才显示每一项，单次显示工具名称', async ({ page }) => {
   const app = await boot(page)
   try {
     await app.ask('帮我反复核对委托')
     await expect(page.getByText('核对完了，目前没有委托。')).toBeVisible()
-    const group = page.getByRole('group', { exact: true, name: '工具调用摘要' })
-    await expect(group.locator('summary')).toHaveText('用了 4 次工具：查看我的委托 4 次（2 次失败）')
+    const group = page.getByRole('group', { exact: true, name: '思考与执行轨迹' })
+    await expect(group.locator('summary')).toContainText('4 步 · 用了 4 次工具：查看我的委托 4 次（2 次失败）')
     const chips = group.getByRole('list', { exact: true, name: '工具调用' })
-    await expect(chips).toBeHidden()
+    await expect(group).not.toHaveAttribute('open', '')
+    await expect(chips.first()).toBeHidden()
     await group.locator('summary').click()
     await expect(chips.getByRole('listitem')).toHaveCount(4)
 

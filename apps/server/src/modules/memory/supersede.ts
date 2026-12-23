@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { MemoryRecord, type MemoryInlineUpdate, type MemoryTier } from '@aide/contracts'
-import { embedLocalBatchSync, normalizeSemanticText, type ParsedTokenVector } from './embedder.js'
+import { embedLocalBatchSync, type ParsedTokenVector } from './embedder.js'
+import { normalizeFactText } from './facts.js'
 import { composeEmbeddingText, normalizeTriggers, type openRecall } from './recall.js'
 
 // Only intrinsic single-valued owner identity attributes auto-infer a canonical slot without an explicit topicKey.
@@ -31,12 +32,6 @@ function isVerifiedGeographicCity(rawTarget: string): boolean {
   return result
 }
 
-function isResidenceCityDeclaration(normalized: string): boolean {
-  const match = residenceCityFrame.exec(normalized)
-  if (!match) return false
-  const loc = (match[1] ?? match[2] ?? '').trim()
-  return Boolean(loc) && isVerifiedGeographicCity(loc)
-}
 const zhEquativeNameFrame = /^(?:我的|用户的?|本人的?)名字(?:是|叫|为)\s*(.+?)[。.\s]*$/u
 const enEquativeNameFrame = /^(?:[Mm]y|[Uu]ser(?:'s)?)\s+name\s+is\s+(.+?)[。.\s]*$/u
 const zhWordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' })
@@ -120,15 +115,6 @@ function isStructuredLatinPersonalName(rawTarget: string): boolean {
   if (nameTargetCache.size >= 512) nameTargetCache.clear()
   nameTargetCache.set(`en:${target}`, result)
   return result
-}
-
-function isPreferredNameDeclaration(normalized: string): boolean {
-  if (/[?？]/u.test(normalized)) return false
-  const zh = zhEquativeNameFrame.exec(normalized)
-  if (zh) return isStructuredChinesePersonalName(zh[1]!)
-  const en = enEquativeNameFrame.exec(normalized)
-  if (en) return isStructuredLatinPersonalName(en[1]!)
-  return false
 }
 
 const slotNames = new Set(['residence_city', 'preferred_name'])
@@ -217,12 +203,16 @@ export function sanitizeRequestedTopicKey(raw?: string | null, text?: string): s
   return normalized
 }
 
-export function canonicalSlotKey(rawKey?: string | null, text?: string): string | null {
+function explicitSlotKey(rawKey?: string | null, text?: string): string | null {
   const safe = sanitizeRequestedTopicKey(rawKey, text)
-  if (!safe) return text ? inferCoreTopicKey(text) : null
+  if (!safe) return null
   if (isResidenceTopicKey(safe)) return 'slot:residence_city'
   const bare = safe.startsWith('slot:') ? safe.slice(5) : safe
   return slotNames.has(bare) ? `slot:${bare}` : safe
+}
+
+export function canonicalSlotKey(rawKey?: string | null, text?: string): string | null {
+  return explicitSlotKey(rawKey, text) ?? (text ? inferCoreTopicKey(text) : null)
 }
 
 export function isResidenceMemory(topicKey?: string | null, text?: string): boolean {
@@ -230,23 +220,42 @@ export function isResidenceMemory(topicKey?: string | null, text?: string): bool
   return Boolean(text && inferCoreTopicKey(text) === 'slot:residence_city')
 }
 
-export function inferCoreTopicKey(text: string): string | null {
+function slotCandidate(text: string) {
   const normalized = text
     .normalize('NFKC')
     .trim()
     .replace(/^(?:请)?(?:帮我)?记住[,:，：\s]*/u, '')
   if (conditionalQualifierPattern.test(normalized)) return null
-  if (
-    !isTemporaryStayText(normalized) &&
-    !nonCityDwellingPattern.test(normalized) &&
-    isResidenceCityDeclaration(normalized)
-  ) {
-    return 'slot:residence_city'
-  }
-  if (isPreferredNameDeclaration(normalized)) {
-    return 'slot:preferred_name'
-  }
+  const city = residenceCityFrame.exec(normalized)
+  if (city && !isTemporaryStayText(normalized) && !nonCityDwellingPattern.test(normalized))
+    return { kind: 'city', key: 'slot:residence_city', value: (city[1] ?? city[2])! } as const
+  if (/[?？]/u.test(normalized)) return null
+  const zh = zhEquativeNameFrame.exec(normalized)
+  if (zh) return { kind: 'zhName', key: 'slot:preferred_name', value: zh[1]! } as const
+  const en = enEquativeNameFrame.exec(normalized)
+  if (en) return { kind: 'enName', key: 'slot:preferred_name', value: en[1]! } as const
   return null
+}
+
+// Shortlist before warming embeddings. Only canonicalSlotKey verifies a match.
+export function candidateSlotKey(rawKey: string | null | undefined, text: string) {
+  return explicitSlotKey(rawKey, text) ?? slotCandidate(text)?.key ?? null
+}
+
+export function slotEmbeddingInputs(text: string): string[] {
+  const candidate = slotCandidate(text)
+  if (!candidate) return []
+  if (candidate.kind === 'city') return [candidate.value]
+  const { target } = unquoteNameTarget(candidate.value)
+  return candidate.kind === 'zhName' && !cachedMetaTokens ? [target, NAME_META_CONCEPTS] : [target]
+}
+
+export function inferCoreTopicKey(text: string): string | null {
+  const candidate = slotCandidate(text)
+  if (!candidate) return null
+  const verify = candidate.kind === 'city' ? isVerifiedGeographicCity
+    : candidate.kind === 'zhName' ? isStructuredChinesePersonalName : isStructuredLatinPersonalName
+  return verify(candidate.value) ? candidate.key : null
 }
 
 export function openSupersession(
@@ -266,24 +275,21 @@ export function openSupersession(
         "SELECT * FROM memories WHERE tier='core' AND origin='owner' AND status='active' AND scope='global' AND scopeRef IS NULL AND id!=? AND (validUntil IS NULL OR validUntil>?) ORDER BY rowid DESC",
       )
       .all(except, now)
-    const normalized = normalizeSemanticText(text)
+    const normalized = normalizeFactText(text)
     const combinedEvidence = evidenceText === text ? text : `${text}\n${evidenceText}`
     const temporaryEvidence = isTemporaryStayText(combinedEvidence)
-    const safeKey = sanitizeRequestedTopicKey(key, combinedEvidence)
+    const safeKey = explicitSlotKey(key, combinedEvidence)
     const rawSlot = inferCoreTopicKey(text)
     const slot = rawSlot === 'slot:residence_city' && temporaryEvidence ? null : rawSlot
-    const newCanonical =
-      safeKey !== null ? canonicalSlotKey(safeKey, combinedEvidence) : slot
+    const newCanonical = safeKey ?? slot
     return rows.map((row) => MemoryRecord.parse(row)).filter((old) => {
       if (temporaryEvidence && isResidenceMemory(old.topicKey, old.text)) return false
-      const oldExplicit = sanitizeRequestedTopicKey(old.topicKey, old.text)
-      const oldCanonical = canonicalSlotKey(oldExplicit, old.text)
-      if (safeKey !== null && oldExplicit !== null) return oldCanonical === newCanonical
-      if (newCanonical !== null && oldCanonical !== null && newCanonical.startsWith('slot:') && oldCanonical === newCanonical) {
-        return true
-      }
-      if (normalized !== '' && normalized === normalizeSemanticText(old.text)) return true
-      return slot !== null && slot === inferCoreTopicKey(old.text)
+      const oldExplicit = explicitSlotKey(old.topicKey, old.text)
+      if (safeKey !== null && oldExplicit !== null) return oldExplicit === newCanonical
+      if (oldExplicit !== null && oldExplicit === newCanonical) return true
+      if (normalized !== '' && normalized === normalizeFactText(old.text)) return true
+      const candidate = slotCandidate(old.text)?.key ?? null
+      return candidate !== null && (candidate === slot || candidate === newCanonical) && candidate === inferCoreTopicKey(old.text)
     })
   }
 

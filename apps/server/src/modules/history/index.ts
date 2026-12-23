@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3'
 import { ftsQueryTokens, keywordFeatures } from '../../keywords.js'
+import { replayClarificationCard, replayClarificationReply } from '../clarification/index.js'
 
 export type SessionSearchInput = {
   query?: string | null
@@ -59,10 +60,65 @@ function truncate(text: string, query = '', max = 700) {
   return (start ? '…' : '') + clean.slice(start, start + max)
 }
 
-const searchable = `memoryDisabled=0 AND kind IN ('chat','task') AND state!='writing'
-  AND (state='done' OR answer!='')`
+// Keep replyCardId for provenance even after the parent changes. Only a current card can expand a reply.
+export const replayTurns = `(
+  SELECT t.rowid AS rowid, t.*, o.partial, o.generation, reply.id AS replyCardId,
+    CASE WHEN reply.parent_generation=COALESCE(po.generation,0)
+      THEN clarification_reply(t.question,reply.questions_json) ELSE t.question END AS replayQuestion,
+    CASE WHEN card.id IS NULL THEN t.answer
+      ELSE clarification_card(t.answer,card.questions_json,card.intro) END AS replayAnswer
+  FROM turns t LEFT JOIN turn_output o ON o.turn_id=t.id
+  LEFT JOIN turn_clarifications card ON card.parent_turn_id=t.id
+    AND card.parent_generation=COALESCE(o.generation,0) AND t.state='done'
+  LEFT JOIN turn_clarifications reply ON reply.reply_turn_id=t.id
+  LEFT JOIN turn_output po ON po.turn_id=reply.parent_turn_id
+)`
+
+export type ReplayText = {
+  state: string
+  stopped: number
+  partial: string | null
+  replayQuestion: string
+  replayAnswer: string
+}
+
+export function replayAssistantText(row: ReplayText) {
+  if (row.state === 'done') return row.replayAnswer
+  const text = (row.replayAnswer || row.partial || '').trim()
+  if (!text) return '（这次回答没有完成）'
+  const label = row.stopped ? '这次回答被用户停止，以上是停止前写出的部分' : '这次回答没有完成，以上是中断前写出的部分'
+  return `${text}\n（${label}）`
+}
+
+const searchable = `memoryDisabled=0 AND kind IN ('chat','task') AND state!='writing'`
 const indexRows = `INSERT INTO turns_fts(rowid,turn_id,question,answer,bigrams)
-  SELECT rowid,id,question,answer,cjk_bigrams(question||char(10)||answer) FROM turns WHERE ${searchable}`
+  SELECT rowid,id,replayQuestion,CASE WHEN state='done' THEN replayAnswer ELSE '' END,
+    cjk_bigrams(replayQuestion || CASE WHEN state='done' AND replayAnswer!='' THEN char(10)||replayAnswer ELSE '' END)
+  FROM ${replayTurns} WHERE ${searchable}`
+
+export function installTurnSearchIndex(db: Database.Database) {
+  db.function('clarification_reply', { deterministic: true }, replayClarificationReply)
+  db.function('clarification_card', { deterministic: true }, replayClarificationCard)
+  const old = db.prepare("SELECT sql FROM sqlite_schema WHERE name='turns_fts_update'").pluck().get() as string | undefined
+  db.exec(`DROP TRIGGER IF EXISTS turns_fts_insert;
+    DROP TRIGGER IF EXISTS turns_fts_update;`)
+  // Old databases may have kept an unfinished fragment in turns.answer. Keep only the question searchable.
+  const changedCards = old?.includes(indexRows) ? '' : `OR id IN (
+    SELECT parent_turn_id FROM turn_clarifications UNION SELECT reply_turn_id FROM turn_clarifications)`
+  const affected = `(state='interrupted' ${changedCards})`
+  db.exec(`DELETE FROM turns_fts WHERE rowid IN (SELECT rowid FROM turns WHERE ${affected});
+    ${indexRows} AND ${affected}`)
+  for (const [name, event] of [
+    ['insert', 'INSERT'],
+    ['update', 'UPDATE OF question,answer,kind,state,memoryDisabled'],
+  ]) {
+    const when = name === 'update' ? "WHEN OLD.state!='writing' OR NEW.state!='writing'" : ''
+    db.exec(`CREATE TRIGGER turns_fts_${name} AFTER ${event} ON turns ${when} BEGIN
+      DELETE FROM turns_fts WHERE rowid=NEW.rowid;
+      ${indexRows} AND rowid=NEW.rowid;
+    END;`)
+  }
+}
 
 export function syncTurnSearchIndex(db: Database.Database, turnId: string) {
   db.transaction(() => {
@@ -80,7 +136,8 @@ export function rebuildTurnSearchIndex(db: Database.Database) {
 
 type Row = Omit<SessionWindowTurn, 'compacted' | 'isTarget'> & { rowid: number; compacted: number }
 const fields = `t.rowid,t.id AS turnId,t.topic AS topicId,c.title AS topicTitle,
-  t.kind,t.compacted,t.created,t.question,t.answer`
+  t.kind,t.compacted,t.created,turns_fts.question AS question,
+  CASE WHEN t.state='done' THEN turns_fts.answer ELSE '（该轮回答未完成）' END AS answer`
 const indexed = `FROM turns_fts JOIN turns t ON t.rowid=turns_fts.rowid JOIN chat_topics c ON c.id=t.topic`
 
 export function sessionSearch(db: Database.Database, input: SessionSearchInput): SessionSearchResult {
@@ -153,7 +210,7 @@ export function sessionSearch(db: Database.Database, input: SessionSearchInput):
     }
     const probeStmt = db.prepare(
       `SELECT ${fields}, 1.0 AS bm25Score ${indexed} WHERE ${filter}
-        AND (instr(lower(t.question), @probe) OR instr(lower(t.answer), @probe))
+        AND (instr(lower(turns_fts.question), @probe) OR instr(lower(turns_fts.answer), @probe))
         ORDER BY t.rowid DESC LIMIT 60`,
     )
     const runProbeBatch = (probes: readonly string[]) => {
@@ -169,7 +226,7 @@ export function sessionSearch(db: Database.Database, input: SessionSearchInput):
       const rows = db
         .prepare(
           `SELECT ${fields}, 1.0 AS bm25Score ${indexed} WHERE ${filter}
-        AND (instr(lower(t.question), @needle) OR instr(lower(t.answer), @needle))
+        AND (instr(lower(turns_fts.question), @needle) OR instr(lower(turns_fts.answer), @needle))
         ORDER BY t.rowid DESC LIMIT 60`,
         )
         .all({ topic, exclude, originTopic, cutoffRowid, needle: rawQuery.toLowerCase() }) as Candidate[]

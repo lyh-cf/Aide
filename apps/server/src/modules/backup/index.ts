@@ -17,6 +17,7 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { openDatabase } from '../../database.js'
 import { cjkBigrams } from '../../keywords.js'
+import { recoverUnsettledTurns } from '../clarification/index.js'
 import { rebuildTurnSearchIndex } from '../history/index.js'
 import { embedLocalBatchSync, serializeEmbedding } from '../memory/index.js'
 
@@ -196,18 +197,12 @@ export function createBackup(db: Database.Database, home: string, target: string
   try {
     snapshot.exec('DELETE FROM media_uploads; DELETE FROM sessions;')
     snapshot.prepare('DELETE FROM sandbox_runs').run()
-    snapshot.prepare("UPDATE turns SET state='interrupted' WHERE state='writing'").run()
+    recoverUnsettledTurns(snapshot)
     snapshot
       .prepare(
         `UPDATE channel_inbound_dedup
          SET state = 'queued',
-             turnId = CASE
-               WHEN turnId IS NOT NULL AND EXISTS (
-                 SELECT 1 FROM turns WHERE turns.id = channel_inbound_dedup.turnId AND turns.state = 'done'
-               )
-               THEN turnId
-               ELSE NULL
-             END
+             turnId = (SELECT id FROM turns WHERE id = channel_inbound_dedup.turnId)
          WHERE state = 'running'`,
       )
       .run()

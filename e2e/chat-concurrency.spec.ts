@@ -14,6 +14,7 @@ async function controlledModel() {
   let releaseTask!: () => void
   const taskGate = new Promise<void>((resolve) => (releaseTask = resolve))
   const aborted: string[] = []
+  const requests: Message[][] = []
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     let raw = ''
     for await (const part of req) raw += part
@@ -23,6 +24,7 @@ async function controlledModel() {
       return
     }
     const messages: Message[] = input.messages
+    requests.push(messages)
     const question = String([...messages].reverse().find((m) => m.role === 'user')?.content ?? '')
     const results = messages.filter((m) => m.role === 'tool').map((m) => String(m.content))
     res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -53,6 +55,7 @@ async function controlledModel() {
     base: `http://127.0.0.1:${address.port}/v1`,
     releaseTask,
     aborted,
+    requests,
     close: () => (server.closeAllConnections(), server.close()),
   }
 }
@@ -142,10 +145,17 @@ test('回答过程中可以停止：保留已写出的部分并标为未完成�
     await expect(page.getByText('已停止，以下为停止前写出的部分')).toBeVisible()
     await expect(page.getByText('第一段已经写出。')).toBeVisible()
     await expect.poll(() => app.model.aborted.length).toBe(1)
-    const turns = (await (await page.request.get(app.server.address + '/api/private/chat')).json()) as { state: string; answer: string }[]
-    expect(turns.at(-1)).toMatchObject({ state: 'interrupted', answer: '第一段已经写出。' })
+    const turns = await (await page.request.get(app.server.address + '/api/private/chat')).json()
+    expect(turns.at(-1)).toMatchObject({ state: 'interrupted', answer: '', draft: null, partial: '第一段已经写出。' })
+    await expect(page.getByRole('button', { name: '复制回答' })).toHaveCount(0)
+    await page.reload()
+    await expect(page.getByText('第一段已经写出。')).toBeVisible()
     await send(page, '在吗')
     await expect(page.getByText('在的，随时可以聊。')).toBeVisible()
+    expect(app.model.requests.at(-1)).toContainEqual({
+      role: 'assistant',
+      content: '第一段已经写出。\n（这次回答被用户停止，以上是停止前写出的部分）',
+    })
   } finally {
     app.model.releaseTask()
     await app.server.stop()

@@ -27,6 +27,9 @@ export function beginArtifactAttempt(store: ArtifactService) {
     get size() {
       return writes.length
     },
+    has(id: string) {
+      return drafts.has(id) || store.has(id)
+    },
     createText(input: Parameters<ArtifactService['createText']>[0]) {
       const id = randomUUID()
       writes.push(() => store.createText(input, id))

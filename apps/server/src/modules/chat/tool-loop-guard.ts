@@ -55,7 +55,15 @@ function enclose(source: string, text: string) {
 export function guardTools(tools: ConverseTool[]): ConverseTool[] {
   const counts = new Map<string, number>()
   let last: { key: string; text: string; count: number } | undefined
+  const repeatLimit = 2
   const repeated = '相同工具和参数已调用两次。停止重复调用，依据已有结果综合回答或改用其他方案。'
+  function repetition(name: string, args: Record<string, unknown>) {
+    const key = name + '\n' + canonicalArgsJson(args)
+    const action = name === 'browser' ? String(args.action) : ''
+    const stateful = ['click', 'scroll', 'press', 'wait'].includes(action)
+    const previous = stateful ? (last?.key === key ? last.count : 0) : (counts.get(key) ?? 0)
+    return { key, action, stateful, previous, exhausted: previous >= repeatLimit }
+  }
   const clearBrowserState = (includeInputs = false) => {
     const pattern = includeInputs
       ? /"action":"(?:snapshot|screenshot|extract|type|select)"/
@@ -64,20 +72,18 @@ export function guardTools(tools: ConverseTool[]): ConverseTool[] {
   }
   return tools.map((tool) => ({
     ...tool,
+    acceptsDelivery(args, signal) {
+      if (repetition(tool.name, args).exhausted) return false
+      return tool.acceptsDelivery?.(args, signal) ?? true
+    },
     async execute(args, signal) {
-      const action = tool.name === 'browser' ? String(args.action) : ''
-      const key = tool.name + '\n' + canonicalArgsJson(args)
-      const stateful = tool.name === 'browser' && ['click', 'scroll', 'press', 'wait'].includes(action)
-      const readOnlyObservation = tool.name === 'browser' && ['snapshot', 'screenshot', 'extract'].includes(action)
+      const { key, action, stateful, previous, exhausted } = repetition(tool.name, args)
+      if (exhausted) throw Error(repeated)
       if (!stateful) {
-        if (!readOnlyObservation) last = undefined
-        const count = (counts.get(key) ?? 0) + 1
-        counts.set(key, count)
-        if (count >= 3) throw Error(repeated)
-      } else if (last?.key === key && last.count >= 2) {
-        throw Error(repeated)
+        if (!['snapshot', 'screenshot', 'extract'].includes(action)) last = undefined
+        counts.set(key, previous + 1)
       }
-      if (tool.name === 'browser' && ['open', 'type', 'select', 'request_human_takeover'].includes(action)) {
+      if (['open', 'type', 'select', 'request_human_takeover'].includes(action)) {
         clearBrowserState(action === 'open' || action === 'request_human_takeover')
       }
       const web = ['web_search', 'fetch_page', 'browser'].includes(tool.name)
@@ -88,7 +94,7 @@ export function guardTools(tools: ConverseTool[]): ConverseTool[] {
           const count = last?.key === key && last.text === text ? last.count + 1 : 1
           if (!last || last.key !== key || last.text !== text) clearBrowserState(true)
           last = { key, text, count }
-          if (count >= 3) throw Error(repeated)
+          if (count > repeatLimit) throw Error(repeated)
         }
         if (!web) return result
         if (typeof result === 'function')

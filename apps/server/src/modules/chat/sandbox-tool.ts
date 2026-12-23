@@ -185,7 +185,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
                         role,
                         content,
                       }))
-                      await respond(
+                      const wakeRes = await respond(
                         bgTurnId,
                         wakePrompt,
                         historyForWake,
@@ -204,12 +204,9 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
                         false,
                         undefined,
                         topic,
-                        {
-                          onText: (delta) => {
-                            summary += delta
-                          },
-                        },
+                        {},
                       )
+                      summary = wakeRes.text
                     } catch {
                       summary = ''
                     }

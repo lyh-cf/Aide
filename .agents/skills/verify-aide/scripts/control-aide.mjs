@@ -479,6 +479,42 @@ const server = createServer(async (req, res) => {
   }
 
   if (
+    lastUserText.includes('请帮我规划书房桌面布局方案') &&
+    toolNames.includes('ask_user')
+  ) {
+    sseReply(res, '先对齐桌面尺寸与预算约束。', {
+      name: 'ask_user',
+      args: {
+        intro: '确认这两项条件后，我为你定制桌面布局清单：',
+        questions: [
+          {
+            question: '桌面可用宽度大概是多少？',
+            multiSelect: false,
+            allowCustom: true,
+            options: [
+              { label: '120cm 标准书桌', description: '适合单屏或紧凑双屏', recommended: true },
+              { label: '160cm 宽幅升降桌', description: '可容纳双屏与音箱' },
+            ],
+          },
+        ],
+      },
+    })
+    return
+  }
+
+  if (lastUserText.includes('补充确认：') && lastUserText.includes('160cm 宽幅升降桌')) {
+    if (!turnTools.length && toolNames.includes('web_search')) {
+      sseReply(res, '我先核实 160cm 桌面双屏支架间距参数。', {
+        name: 'web_search',
+        args: { query: '160cm 升降桌 双屏支架 布局间距', max_results: 3 },
+      })
+      return
+    }
+    sseReply(res, '已按 160cm 宽幅升降桌确认方案：建议采用双悬臂支架搭配桌面理线槽。')
+    return
+  }
+
+  if (
     lastUserText.includes('回查之前关于网关限流的讨论') &&
     toolNames.includes('session_search')
   ) {
@@ -1712,7 +1748,7 @@ async function driveChatAndHistory(page, meta) {
   await page.screenshot({ path: join(meta.evidenceDir, 'search-limit.png') })
   await mainChatBtn.click()
 
-  // 7. 回查原文，并从搜索记录定位到同一轮对话
+  // 7. 回查原文，核验「思考与执行轨迹」完成后自动折叠、点击可展开查看「工具调用」，并核验高分叉澄清卡片与原卡打勾回显
   const historyQuestion = '回查之前关于网关限流的讨论'
   await input.fill(historyQuestion)
   await input.press('Enter')
@@ -1723,6 +1759,12 @@ async function driveChatAndHistory(page, meta) {
   await related
     .getByText('根据历史记录，之前讨论过网关限流与令牌桶策略。')
     .waitFor()
+  const relatedTrajectory = related.locator('details.cognitive-trajectory')
+  await relatedTrajectory.waitFor()
+  if (await relatedTrajectory.evaluate((el) => el.hasAttribute('open'))) {
+    throw Error('Settled cognitive trajectory should auto-collapse after answer completes')
+  }
+  await relatedTrajectory.locator('summary').click()
   const historyRegion = related.getByRole('list', { exact: true, name: '工具调用' })
   const label = '回查会话原文：网关限流'
   await historyRegion.getByText('✓ ' + label, { exact: true }).waitFor()
@@ -1734,6 +1776,30 @@ async function driveChatAndHistory(page, meta) {
   const lookup = historyTurn?.activity.find((item) => item.label === label)
   if (lookup?.tool !== 'session_search' || lookup.status !== 'done') throw Error('session_search 没有成功完成')
   await page.screenshot({ path: join(meta.evidenceDir, 'history-related.png') })
+
+  const clarifyPrompt = '请帮我规划书房桌面布局方案'
+  await input.fill(clarifyPrompt)
+  await input.press('Enter')
+  const clarifyArticle = page.getByRole('article').filter({ hasText: clarifyPrompt }).last()
+  const clarifyCard = clarifyArticle.getByRole('region', { exact: true, name: '确认关键偏好' })
+  await clarifyCard.waitFor()
+  await clarifyCard.scrollIntoViewIfNeeded()
+  await assertInViewport(clarifyCard, viewport, '高分叉偏好澄清卡片')
+  const recBtn = clarifyCard.locator('button.clarify-option', { hasText: '120cm 标准书桌' })
+  if ((await recBtn.getAttribute('aria-pressed')) === 'true') {
+    throw Error('Recommended option must only show badge and must NOT pre-select by default')
+  }
+  await clarifyCard.locator('button.clarify-option', { hasText: '160cm 宽幅升降桌' }).click()
+  await clarifyCard.getByRole('button', { exact: true, name: '确认并继续' }).click()
+  await clarifyCard.getByText('已确认', { exact: true }).waitFor()
+  const followupArticle = page.getByRole('article').last()
+  await followupArticle
+    .getByText('已按 160cm 宽幅升降桌确认方案：建议采用双悬臂支架搭配桌面理线槽。')
+    .waitFor()
+  const followupBody = await followupArticle.locator('.answer-markdown').innerText()
+  if (followupBody.includes('我先核实 160cm 桌面双屏支架间距参数')) {
+    throw Error('Intermediate tool narration leaked into formal answer body')
+  }
   await page.getByLabel('搜索记录', { exact: true }).fill('请总结这份网关限流文档')
   await page.getByRole('button', { exact: true, name: '定位消息' }).click()
   await page.waitForFunction((id) => document.activeElement?.id === id, docTurnId)

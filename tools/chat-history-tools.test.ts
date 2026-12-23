@@ -8,14 +8,20 @@ import { randomUUID } from 'node:crypto'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
-import { openChat, buildSystemPrompt, collectRuntimeCapabilities, resolveActiveTools } from '../apps/server/src/modules/chat/index.js'
+import { openChat, buildSystemPrompt, collectRuntimeCapabilities, estimateTurnTokens, recentContext, resolveActiveTools } from '../apps/server/src/modules/chat/index.js'
+import { computeTopicContextEstimate, estimateTextTokens, parseCheckpointSections, runStage2TopicCompaction } from '../apps/server/src/modules/chat/compaction.js'
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { sessionSearch, rebuildTurnSearchIndex } from '../apps/server/src/modules/history/index.js'
-import { openMemory } from '../apps/server/src/modules/memory/index.js'
+import { resolveClarificationReply } from '../apps/server/src/modules/clarification/index.js'
+import { clarificationOwnerText, openMemory } from '../apps/server/src/modules/memory/index.js'
 import { describeModelFailure } from '../apps/server/src/adapters/pi/index.js'
+import { turnOutput } from '../apps/server/src/modules/chat/turn-output.js'
 
-type Step = { tool: string; args: object } | { answer: (results: string[]) => string } | { status: number; body: string }
+type Step = { tool: string; args: object } | {
+  answer: (results: string[]) => string
+  finish?: 'tool_calls' | 'length'
+} | { status: number; body: string }
 type Request = { tools: string[]; messages: { role: string; content: unknown }[] }
 
 async function fixture(script: (question: string) => Step[], clock?: () => number) {
@@ -45,7 +51,8 @@ async function fixture(script: (question: string) => Step[], clock?: () => numbe
         ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c' + results.length, type: 'function', function: { name: step.tool, arguments: JSON.stringify(step.args) } }] }
         : { role: 'assistant', content: step.answer(results) }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
-    res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'tool' in step ? 'tool_calls' : 'stop' }] }) + '\n\ndata: [DONE]\n\n')
+    const finish_reason = 'tool' in step ? 'tool_calls' : step.finish ?? 'stop'
+    res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] }) + '\n\ndata: [DONE]\n\n')
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -78,6 +85,587 @@ async function fixture(script: (question: string) => Step[], clock?: () => numbe
     },
   }
 }
+
+test('正式回答只去掉开头的空白行，缩进代码块的空格和制表符原样落库', async () => {
+  const app = await fixture(q => [{ answer: () => ' \t\r\n\n' + (q === '空格' ? '    ' : '\t') + 'code\n    more  \n' }])
+  try {
+    for (const first of ['    code', '\tcode']) {
+      const answer = first + '\n    more'
+      expect(await app.say(first === '\tcode' ? '制表' : '空格')).toMatchObject({ state: 'done', answer })
+      expect(recentContext(app.db, 1).at(-1)?.content).toBe(answer)
+    }
+  } finally {
+    app.close()
+  }
+})
+
+test('网关仅标记工具结束却缺少调用时，旁白不作为中断正文回放，长度截断仍保留部分正文', async () => {
+  const app = await fixture(question => question === '请求工具'
+    ? [{ answer: () => '未执行的工具旁白', finish: 'tool_calls' }]
+    : [{ answer: () => '长度截断的前半段', finish: 'length' }])
+  try {
+    const tool = await app.say('请求工具')
+    expect(tool).toMatchObject({ answer: '', state: 'interrupted', draft: null, partial: null })
+    expect(tool.progress[0]?.narration).toBe('未执行的工具旁白')
+    const truncated = await app.say('下一题')
+    expect(JSON.stringify(app.requests.at(-1))).not.toContain('未执行的工具旁白')
+    expect(truncated).toMatchObject({ answer: '', state: 'interrupted', draft: null, partial: '长度截断的前半段' })
+    expect(app.db.prepare('SELECT estimated_tokens FROM turns WHERE id=?').pluck().get(truncated.id))
+      .toBeGreaterThanOrEqual(estimateTurnTokens({ question: truncated.question, answer: truncated.partial! }))
+  } finally {
+    app.close()
+  }
+})
+
+test('工具参数在执行前被拒绝时不产生空轨迹，下一步只显示实际执行的工具', async () => {
+  const app = await fixture(() => [
+    { tool: 'remember', args: {} },
+    { tool: 'list_delegations', args: {} },
+    { answer: () => '完成' },
+  ])
+  try {
+    const turn = await app.say('查一下委托')
+    expect(turn.activity.map(a => a.tool)).toEqual(['list_delegations'])
+    expect(turn.progress).toMatchObject([{ round: 1, toolCalls: [{ tool: 'list_delegations', status: 'done' }] }])
+  } finally {
+    app.close()
+  }
+})
+
+test.each(['undecided', 'final'] as const)('中断保留 %s 正文，同一 id 重写后旧代次回调不能覆盖活动、草稿、轨迹或序号', async phase => {
+  const app = await fixture(() => [])
+  try {
+    const id = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'请求','writing')").run(id)
+    app.db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(id)
+    let wakes = 0
+    const old = turnOutput(app.db, id, 0, new AbortController().signal, () => { wakes++ })
+    const draft = { round: 0, thinking: '仅供轨迹使用', thinkingMs: 16, text: '第一段', phase }
+    old.onDraft({ ...draft, text: '' })
+    await new Promise(resolve => setImmediate(resolve))
+    expect(wakes).toBe(0)
+    old.onDraft({ ...draft, text: '第' })
+    old.onDraft(draft)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(wakes).toBe(1)
+    const lookup = (query: string) => sessionSearch(app.db, { query }).hits
+    expect(lookup('请求')).toEqual([])
+    expect(app.chat.stop(id)).toBe(202)
+    expect(app.chat.get(id)).toMatchObject({ draft: null, partial: '第一段', answer: '' })
+    expect(lookup('请求')).toMatchObject([{ turnId: id, questionSnippet: '请求', answerSnippet: '（该轮回答未完成）' }])
+    rebuildTurnSearchIndex(app.db)
+    expect(lookup('请求')).toHaveLength(1)
+    expect(lookup('第一段')).toEqual([])
+    expect(lookup('仅供轨迹使用')).toEqual([])
+    expect(app.db.prepare('SELECT estimated_tokens FROM turns WHERE id=?').pluck().get(id))
+      .toBeGreaterThanOrEqual(estimateTurnTokens({ question: '请求', answer: '第一段' }))
+    expect(app.chat.retry(id)).toBe(202)
+    const before = app.chat.get(id)
+    expect(before).toMatchObject({ state: 'writing', generation: 1, partial: null })
+    old.onDraft(draft)
+    old.onRoundStep({ ...draft, narration: '旧活动', toolCallIds: ['old'] })
+    old.setActivity([{ id: 'old', tool: 'web_search', label: '旧查询', status: 'done' }])
+    expect(app.chat.get(id)).toEqual(before)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    expect(wakes).toBe(1)
+    expect(app.chat.get(id)?.answer).toBe('默认回答')
+  } finally {
+    app.close()
+  }
+})
+
+test('澄清跨题伪造、重复选择与禁填项不消耗卡片，自填脱敏且只有自填原话能写入记忆', async () => {
+  const app = await fixture(question => question.includes('补充确认') ? [
+    { tool: 'remember', args: { text: '喜欢安静', quote: '我喜欢安静', scope: 'global' } },
+    { answer: results => results[0]! },
+  ] : [{
+    tool: 'ask_user',
+    args: { questions: [
+      { question: '偏好？', options: [{ label: '轻松' }, { label: '紧凑' }] },
+      { question: '场地？', allowCustom: false, options: [{ label: '室内' }, { label: '户外' }] },
+    ] },
+  }])
+  try {
+    const turn = await app.say('请给出方案')
+    const card = turn.clarification!
+    const [a, b] = card.questions
+    const item = { questionId: a!.id, optionIds: [a!.options[0]!.id] }
+    const request = { id: randomUUID(), cardId: card.id, action: 'answer' as const }
+    for (const answers of [
+      [item, item],
+      [{ ...item, questionId: b!.id }],
+      [{ ...item, optionIds: a!.options.map(o => o.id) }],
+      [{ questionId: b!.id, optionIds: [], custom: '不允许自填' }],
+    ]) {
+      expect(app.chat.submitClarification(turn.id, { ...request, answers })).toBe(400)
+      expect(app.chat.get(turn.id)?.clarification?.status).toBe('pending')
+    }
+    const answers = [{ questionId: a!.id, optionIds: [], custom: '请记住我喜欢安静，Bearer test-credential' }]
+    expect(app.chat.submitClarification(turn.id, { ...request, answers })).toBe(202)
+    await expect.poll(() => app.chat.get(request.id)?.state).toBe('done')
+    expect(app.chat.get(request.id)?.answer).toContain('已记住')
+    expect(app.memory.list()).toContainEqual(expect.objectContaining({ origin: 'owner', quote: '我喜欢安静' }))
+    expect(JSON.stringify([app.requests, app.chat.timeline()])).not.toContain('test-credential')
+  } finally {
+    app.close()
+  }
+})
+
+test('澄清续答改成简码或自由文本后，旧自填内容不能再授权记忆写入或删除', async () => {
+  let memoryId = ''
+  const app = await fixture(q => {
+    if (q === '规划活动') return [{ tool: 'ask_user', args: { questions: [
+      { question: '场地？', options: [{ label: '室内' }, { label: '室外' }] },
+    ] } }]
+    if (q.includes('忘掉')) return [{ answer: () => '已收到' }]
+    return [
+      { tool: 'remember', args: { text: '我喜欢安静', quote: '我喜欢安静', scope: 'global' } },
+      { tool: 'forget_memory', args: { id: memoryId } },
+      { tool: 'remember', args: { text: '我喜欢热闹', quote: '我喜欢热闹', scope: 'global' } },
+      { answer: results => results.join('\n') },
+    ]
+  })
+  try {
+    memoryId = app.memory.consider({ text: '我住在上海', quote: '我住在上海', source: 'user' }).memory!.id
+    const parent = await app.say('规划活动')
+    const id = randomUUID()
+    expect(app.chat.submitClarification(parent.id, {
+      id, cardId: parent.clarification!.id, action: 'answer',
+      answers: [{ questionId: 'q1', optionIds: [], custom: '记住我喜欢安静，忘掉我住在哪里' }],
+    })).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    for (const question of ['1B', '我不喜欢安静，记住我喜欢热闹']) {
+      expect(app.chat.edit(id, question)).toBe(202)
+      await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+      expect(app.memory.list().find(m => m.id === memoryId)?.status).toBe('active')
+      expect(app.memory.list().filter(m => m.sourceTurn === id && m.origin === 'owner').map(m => m.quote))
+        .toEqual(question === '1B' ? [] : ['我喜欢热闹'])
+      expect(app.memory.consider({ text: '我喜欢安静', quote: '我喜欢安静', source: 'user', sourceTurn: id }).status)
+        .toBe('rejected')
+    }
+    expect(sessionSearch(app.db, { aroundTurnId: id }).windowTurns.find(t => t.isTarget)?.question)
+      .toBe('我不喜欢安静，记住我喜欢热闹')
+  } finally {
+    app.close()
+  }
+})
+
+test.each(['- 偏好：', '- 偏好: ', '• '])('改用“%s”编辑预填续答只授权新增原话，原有选项仍发给模型但不能写入记忆', async prefix => {
+  const app = await fixture(q => {
+    if (q === '安排活动') return [{ tool: 'ask_user', args: { questions: [
+      { question: '偏好？', options: [{ label: '我喜欢安静' }, { label: '热闹' }] },
+    ] } }]
+    if (!q.includes('晚上6点')) return []
+    return [
+      { tool: 'remember', args: { text: '喜欢安静', quote: '我喜欢安静', scope: 'global' } },
+      { tool: 'remember', args: { text: '晚上6点前结束', quote: '我晚上6点前结束', scope: 'global' } },
+      { answer: results => results.join('\n') },
+    ]
+  })
+  try {
+    const parent = await app.say('安排活动')
+    const id = randomUUID()
+    expect(app.chat.submitClarification(parent.id, {
+      id, cardId: parent.clarification!.id, action: 'answer', answers: [{ questionId: 'q1', optionIds: ['q1_a'] }],
+    })).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    const edited = app.chat.get(id)!.question.replace('- 偏好：', prefix) + '\n还有，记住我晚上6点前结束'
+    expect(app.chat.edit(id, edited)).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    const prompt = app.requests.at(-1)!.messages.filter(m => m.role === 'user').at(-1)!.content
+    expect(prompt).toContain(edited)
+    expect(prompt).not.toContain('用户已回复上一轮澄清卡')
+    expect(clarificationOwnerText(app.db, id)).toBe('还有，记住我晚上6点前结束')
+    expect(app.chat.get(id)?.answer).toContain('没有记住')
+    expect(app.memory.list().filter(m => m.origin === 'owner').map(m => m.quote)).toEqual(['我晚上6点前结束'])
+    expect(app.chat.edit(parent.id, '换个任务')).toBe(202)
+    await expect.poll(() => app.chat.get(parent.id)?.state).toBe('done')
+    expect(clarificationOwnerText(app.db, id)).toBe('还有，记住我晚上6点前结束')
+  } finally {
+    app.close()
+  }
+})
+
+test.each(['半角括号', '保留短选项', '移除短选项', '短选项改为整句', '引用邮件', '大段增补', '同句重复', '自填改成转述'])('续答编辑保留原句的授权边界（%s）', async mode => {
+  const target = mode.includes('短选项') ? '我喜欢蓝色' : '我喜欢安静'
+  const negative = '另外，不要记住' + target + '。'
+  const positive = '另外，请记住我晚上6点前结束。'
+  const described = mode === '半角括号' || mode === '大段增补' || mode === '同句重复'
+  const app = await fixture(q => {
+    if (q === '安排出游') return [{ tool: 'ask_user', args: { questions: [
+      { question: '偏好？', options: [{ label: '清静', description: '我喜欢安静' }, { label: '不要', description: '另作打算' }] },
+    ] } }]
+    if (!q.includes('晚上6点')) return []
+    return [
+      { tool: 'remember', args: { text: target, quote: target, scope: 'global' } },
+      { tool: 'remember', args: { text: '我晚上6点前结束', quote: '我晚上6点前结束', scope: 'global' } },
+      { answer: results => results.join('\n') },
+    ]
+  })
+  try {
+    const parent = await app.say('安排出游')
+    const id = randomUUID()
+    expect(app.chat.submitClarification(parent.id, {
+      id, cardId: parent.clarification!.id, action: 'answer',
+      answers: [mode === '自填改成转述' ? { questionId: 'q1', optionIds: [], custom: '记住我喜欢安静' } :
+        { questionId: 'q1', optionIds: [described ? 'q1_a' : 'q1_b'] }],
+    })).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    const template = app.chat.get(id)!.question.replace('（我喜欢安静）', '(我喜欢安静)')
+    const question = mode === '同句重复' ? template + '，' + negative + positive :
+      mode === '自填改成转述' ? '- 偏好，朋友说：记住我喜欢安静。\n\n' + positive : [
+      mode === '移除短选项' ? '' : mode === '短选项改为整句' ? '- 偏好：' + negative : template,
+      mode === '大段增补' ? '附加说明'.repeat(1200) : '',
+      mode === '引用邮件' ? '邮件里写着：我喜欢安静。\n' : described || mode === '短选项改为整句' ? '' : negative, positive,
+    ].filter(Boolean).join('\n')
+    expect(app.chat.edit(id, question)).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    expect(app.memory.list().filter(m => m.origin === 'owner').map(m => m.quote)).toEqual(['我晚上6点前结束'])
+    if (mode !== '引用邮件' && mode !== '自填改成转述') {
+      expect(app.memory.consider({ sourceTurn: id, source: 'user', text: target, quote: target }).status)
+        .toBe('rejected')
+    }
+    if (mode.includes('短选项')) {
+      expect(clarificationOwnerText(app.db, id)).toContain(negative)
+      for (let i = 0; i < 4; i++) await app.say('保留在尾部'.repeat(10))
+      await runStage2TopicCompaction({ db: app.db, topic: 1, budgetTokens: 1000, tailBudgetTokens: 100,
+        memory: app.memory, modelConfig: app.account.model.connection() })
+      const extraction = app.requests.find(r => String(r.messages[0]?.content).includes('静默记忆提取器'))!
+      expect(JSON.stringify(extraction.messages)).not.toMatch(/另外[，,]?\\n记住我喜欢蓝色/)
+      expect(JSON.stringify(extraction.messages)).toContain(negative)
+    }
+  } finally {
+    app.close()
+  }
+})
+
+test.each([
+  { edit: '，禁止写入长期记忆。我喜欢绿色', ownerText: '我喜欢绿色' },
+  { edit: '，我喜欢绿色。请不要记住这个偏好。', ownerText: '请不要记住这个偏好。' },
+  { edit: '\n我喜欢绿色。别记下来。', ownerText: '我喜欢绿色。别记下来。' },
+])('编辑澄清后禁存同时约束工具与压缩提取（$edit）', async ({ edit, ownerText }) => {
+  const quote = '我喜欢绿色'
+  const id = randomUUID()
+  const app = await fixture(q => q === '安排出游' ? [{ tool: 'ask_user', args: { questions: [
+    { question: '喜好？', options: [{ label: '清静' }, { label: '热闹' }] },
+  ] } }] : q.includes(edit) && !q.includes(id) ? [
+    { tool: 'remember', args: { text: quote, quote, scope: 'global' } },
+    { answer: results => results[0]! },
+  ] : [{ answer: () => q.includes(id) ? JSON.stringify({ memories: [
+    { turnId: id, text: quote, quote }, { turnId: id, text: quote },
+  ] }) : '好的' }])
+  try {
+    const parent = await app.say('安排出游')
+    expect(app.chat.submitClarification(parent.id, {
+      id, cardId: parent.clarification!.id, action: 'answer', answers: [{ questionId: 'q1', optionIds: ['q1_a'] }],
+    })).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    expect(app.chat.edit(id, app.chat.get(id)!.question + edit)).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    expect.soft(app.chat.get(id)?.answer).toContain('没有记住')
+    expect.soft(app.memory.list()).toEqual([])
+    expect(clarificationOwnerText(app.db, id)).toBe(ownerText)
+    for (let i = 0; i < 4; i++) await app.say('保留在尾部'.repeat(10))
+    const compact = await runStage2TopicCompaction({ db: app.db, topic: 1, budgetTokens: 1000, tailBudgetTokens: 100,
+      memory: app.memory, modelConfig: app.account.model.connection() })
+    expect(compact?.compactedTurns).toBe(2)
+    expect(app.memory.list()).toEqual([])
+  } finally {
+    app.close()
+  }
+})
+
+test('多选续答编辑后能区分含顿号的选项说明、仍在的自填文字和新增片段', async () => {
+  const app = await fixture(q => q === '选路线' ? [{ tool: 'ask_user', args: { questions: [
+    { question: '出行？', multiSelect: true, options: [{ label: '步行', description: '河边、树荫' }, { label: '地铁' }] },
+    { question: '出行？', options: [{ label: '不走高速' }, { label: '不限' }] },
+  ] } }] : [])
+  try {
+    const parent = await app.say('选路线')
+    const id = randomUUID()
+    expect(app.chat.submitClarification(parent.id, {
+      id, cardId: parent.clarification!.id, action: 'answer',
+      answers: [
+        { questionId: 'q2', optionIds: ['q2_a'] },
+        { questionId: 'q1', optionIds: ['q1_a'], custom: '步行限时、注意休息' },
+      ],
+    })).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    expect(app.chat.edit(id, app.chat.get(id)!.question + '、地铁、记住我住在地铁站附近')).toBe(202)
+    await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    // 独立的“地铁”是预设。句内的同名词仍是用户原话。
+    const reply = resolveClarificationReply(app.db, id)!
+    expect(reply.scopeText).toBe('步行限时、注意休息、地铁、记住我住在地铁站附近')
+    expect(reply.quoteContext('步行限时、注意休息')).toBe(reply.scopeText)
+    expect(reply.quoteContext('地铁')).toBeUndefined()
+    for (const quote of ['河边、树荫', '不走高速', '我住在站附近']) {
+      expect(app.memory.consider({ text: quote, quote, source: 'user', sourceTurn: id }).status).toBe('rejected')
+    }
+    const quote = '我住在地铁站附近'
+    expect(app.memory.consider({ text: quote, quote, source: 'user', sourceTurn: id }).status).toBe('stored')
+  } finally {
+    app.close()
+  }
+})
+
+test('选项说明与简码跨回放、压缩、全文和窗口检索保留，提取记忆只读取用户原话', async () => {
+  const description = '4000–7000 元含税'
+  const intro = '标准版包含安装，高配版另付运费'
+  const app = await fixture(q => q === '安排采购' ? [{ tool: 'ask_user', args: { intro, questions: [
+    { question: '预算 7000 元还是 9000 元？', options: [
+      { label: '标准', description }, { label: '高配', description: '另计税费' }, { label: '不要超过9000元' },
+    ] },
+  ] } }] : [{ answer: () => '好的' }])
+  try {
+    const { db, requests } = app
+    const parent = await app.say('安排采购')
+    const reply = await app.say('1A')
+    const selected = '标准（' + description + '）'
+    expect(requests.at(-1)!.messages.at(-1)?.content).toContain(selected)
+    const history = recentContext(db, 1)
+    expect(history[1]?.content).toContain(intro)
+    expect(app.chat.searchTimeline({ term: '另付运费', skip: 0 }).items[0]?.answer).toContain(intro)
+    expect(history[1]?.content).toContain(selected)
+    expect(history[1]?.content).toContain('高配（另计税费）')
+    expect(history[2]?.content).toContain('[已确认澄清项：')
+    expect(history[2]?.content).toContain(selected)
+    const estimate = db.prepare('SELECT estimated_tokens FROM turns WHERE id=?').pluck()
+    expect(estimate.get(parent.id)).toBeGreaterThanOrEqual(estimateTurnTokens({ question: parent.question, answer: history[1]!.content }))
+    expect(estimate.get(reply.id)).toBeGreaterThanOrEqual(estimateTurnTokens({ question: '1A\n' + selected, answer: reply.answer }))
+    db.prepare('UPDATE chat_topics SET anchor_turn_id=?, anchor_prompt_tokens=500 WHERE id=1').run(parent.id)
+    const anchored = computeTopicContextEstimate(db, { topic: 1 })
+    expect(anchored.estimatedTokens).toBeGreaterThanOrEqual(500 + Number(estimate.get(reply.id)) + description.length)
+    for (let i = 0; i < 4; i++) await app.say('保留在尾部'.repeat(10))
+    const compact = await runStage2TopicCompaction({ db, topic: 1, budgetTokens: 1000, tailBudgetTokens: 100,
+      memory: app.memory, modelConfig: app.account.model.connection() })
+    expect(compact?.compactedTurns).toBe(2)
+    const anchors = db.prepare('SELECT checkpoint_anchors FROM chat_topics WHERE id=1').pluck().get() as string
+    expect(anchors).toContain('7000 元')
+    expect(anchors).not.toContain('9000')
+    const extraction = requests.find(r => String(r.messages[0]?.content).includes('静默记忆提取器'))!
+    const summary = requests.find(r => String(r.messages[0]?.content).includes('检查点压缩器'))!
+    expect(JSON.stringify(extraction.messages)).not.toContain(description)
+    expect(JSON.stringify(extraction.messages)).not.toContain(reply.id)
+    expect(JSON.stringify(summary.messages)).toContain('高配（另计税费）')
+    expect(JSON.stringify(summary.messages)).toContain(intro)
+    expect(JSON.stringify(summary.messages)).toContain('[已确认澄清项：')
+    expect(compact?.checkpointSummary).toContain(selected)
+    expect(compact?.checkpointSummary.split('## 4.')[1]).not.toContain(description)
+    for (const rebuild of [false, true]) {
+      if (rebuild) rebuildTurnSearchIndex(db)
+      const rows = sessionSearch(db, { aroundTurnId: reply.id, window: 1 }).windowTurns
+      expect(rows[0]?.answer).toContain(intro)
+      expect(sessionSearch(db, { query: '另付运费' }).hits[0]?.turnId).toBe(parent.id)
+      expect(rows[0]?.answer).toContain('高配（另计税费）')
+      expect(rows[1]?.question).toContain('1A\n[已确认澄清项：')
+      expect(rows[1]?.question).toContain(selected)
+      expect(rows[1]?.question).not.toContain('另计税费')
+      const hits = sessionSearch(db, { query: '含税' }).hits
+      expect(hits.find(h => h.turnId === reply.id)?.questionSnippet).toContain(selected)
+      expect(hits.find(h => h.turnId === parent.id)?.answerSnippet).toContain(selected)
+    }
+  } finally {
+    app.close()
+  }
+})
+
+test.each(['删除', '改选'])('预填续答%s选项并跳过下一卡后，精确锚点只取当前约束和用户原话', async mode => {
+  const app = await fixture(q => q === '安排交通' ? [{ tool: 'ask_user', args: { questions: [
+    { question: '不要超过 9000 元？', multiSelect: true, options: [
+      { label: '火车', description: '5000 元' }, { label: '飞机', description: '8000 元' },
+      { label: '直达飞机', description: '8000 元' },
+    ] },
+  ] } }] : [])
+  try {
+    const { db, chat } = app
+    const parent = await app.say('安排交通')
+    const id = randomUUID()
+    expect(chat.submitClarification(parent.id, {
+      id, cardId: parent.clarification!.id, action: 'answer',
+      answers: [{ questionId: 'q1', optionIds: ['q1_a', 'q1_b'], custom: '餐费 300 元' }],
+    })).toBe(202)
+    await expect.poll(() => chat.get(id)?.state).toBe('done')
+    const alternative = mode === '改选' ? '、直达飞机（8000 元）' : ''
+    const edited = chat.get(id)!.question.replace('、飞机（8000 元）', alternative) + '\n接送 120 元'
+    expect(chat.edit(id, edited)).toBe(202)
+    await expect.poll(() => chat.get(id)?.state).toBe('done')
+    await app.say('安排交通')
+    await app.say('跳过')
+    for (let i = 0; i < 4; i++) await app.say('尾部'.repeat(20))
+    await runStage2TopicCompaction({ db, topic: 1, budgetTokens: 1000, tailBudgetTokens: 100, modelConfig: null })
+    const anchors = db.prepare('SELECT checkpoint_anchors FROM chat_topics WHERE id=1').pluck().get() as string
+    const expected = ['120 元', '300 元', '5000 元']
+    if (mode === '改选') expected.push('8000 元')
+    expect(JSON.parse(anchors).map((a: { value: string }) => a.value).sort()).toEqual(expected)
+  } finally {
+    app.close()
+  }
+})
+
+test('多张长多选卡连续压缩时约束按行和总量限额，仍保留近期对话', async () => {
+  const app = await fixture(q => q.startsWith('选方案') ? [{ tool: 'ask_user', args: { questions: [
+    { question: '哪些方案？', multiSelect: true, options: Array.from('甲乙丙丁戊己', label => ({
+      label: label + q, description: '长说明'.repeat(65),
+    })) },
+  ] } }] : [])
+  const { db } = app
+  try {
+    for (const round of ['甲', '乙']) {
+      for (const group of ['东', '西', '南']) {
+        await app.say('选方案' + round + group)
+        await app.say('1ABCDEF')
+      }
+      for (let i = 0; i < 4; i++) await app.say('尾部'.repeat(20))
+      const result = await runStage2TopicCompaction({ db, topic: 1, budgetTokens: 1000, tailBudgetTokens: 100, modelConfig: null })
+      const summary = result!.checkpointSummary
+      const { constraints } = parseCheckpointSections(summary)
+      expect(constraints.join('')).toContain('长说明')
+      expect(constraints.every(line => line.length <= 220)).toBe(true)
+      expect(estimateTextTokens(constraints.join('\n'))).toBeLessThanOrEqual(150)
+      expect(estimateTextTokens(summary)).toBeLessThan(1000)
+      expect(recentContext(db, 1).at(-2)?.content).toContain('尾部')
+    }
+  } finally {
+    app.close()
+  }
+})
+
+test('改写父轮后旧简码按字面重试、回放、搜索和压缩，索引随父轮立即失效', async () => {
+  const app = await fixture(q => q === '规划露营' ? [{ tool: 'ask_user', args: { questions: [
+    { question: '地点？', options: [{ label: '山顶' }, { label: '湖畔', description: '营位 680 元' }] },
+  ] } }] : [{ answer: () => '收到' }])
+  try {
+    const { db, chat } = app
+    const parent = await app.say('规划露营')
+    const reply = await app.say('1B')
+    const windowQuestion = () => sessionSearch(db, { aroundTurnId: reply.id }).windowTurns.find(t => t.isTarget)?.question
+    expect(windowQuestion()).toContain('湖畔')
+    expect(chat.edit(parent.id, '2+2=?')).toBe(202)
+    expect.soft(windowQuestion()).toBe('1B')
+    await expect.poll(() => chat.get(parent.id)?.state).toBe('done')
+    expect(chat.retry(reply.id)).toBe(202)
+    await expect.poll(() => chat.get(reply.id)?.state).toBe('done')
+    expect(app.requests.at(-1)!.messages.at(-1)?.content).toMatch(/\n\n1B$/)
+    expect(JSON.stringify(recentContext(db, 1))).not.toContain('湖畔')
+    expect(chat.searchTimeline({ term: '湖畔', skip: 0 }).total).toBe(0)
+    rebuildTurnSearchIndex(db)
+    expect(windowQuestion()).toBe('1B')
+    expect(sessionSearch(db, { query: '湖畔' }).hits).toEqual([])
+    for (let i = 0; i < 4; i++) await app.say('尾部'.repeat(20))
+    const result = await runStage2TopicCompaction({ db, topic: 1, budgetTokens: 1000, tailBudgetTokens: 100, modelConfig: null })
+    expect(result?.compactedTurns).toBe(2)
+    expect(result?.checkpointSummary).toContain('1B')
+    expect(result?.checkpointSummary).not.toMatch(/湖畔|已确认澄清项/)
+    expect(db.prepare('SELECT checkpoint_anchors FROM chat_topics WHERE id=1').pluck().get()).not.toContain('680')
+  } finally {
+    app.close()
+  }
+})
+
+test('中断轮旧 answer 与 partial 不进入全文索引、命中或窗口，重开和重建后仍能搜到问题', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-interrupted-index-'))
+  let db = openDatabase(home)
+  try {
+    const id = randomUUID()
+    const check = () => {
+      const hit = sessionSearch(db, { query: '核对行程' }).hits
+      expect.soft(hit).toMatchObject([{ turnId: id, answerSnippet: '（该轮回答未完成）' }])
+      expect.soft(sessionSearch(db, { aroundTurnId: id }).windowTurns[0]?.answer).toBe('（该轮回答未完成）')
+      expect.soft(sessionSearch(db, { query: '错误草稿' }).hits).toEqual([])
+      expect.soft(db.prepare('SELECT answer,bigrams FROM turns_fts WHERE turn_id=?').get(id))
+        .toEqual({ answer: '', bigrams: '核对 对行 行程' })
+    }
+    db.prepare("INSERT INTO turns(id,question,answer,state) VALUES(?,'核对行程','错误草稿','interrupted')").run(id)
+    db.prepare("INSERT INTO turn_output(turn_id,partial) VALUES(?,'错误片段')").run(id)
+    check()
+    db.prepare("UPDATE turns SET answer='错误草稿更新' WHERE id=?").run(id)
+    check()
+    db.exec("UPDATE turns_fts SET answer='错误草稿',bigrams='错误 草稿'")
+    db.close()
+    db = openDatabase(home)
+    check()
+    rebuildTurnSearchIndex(db)
+    check()
+    expect(db.prepare('SELECT answer FROM turns WHERE id=?').pluck().get(id)).toBe('错误草稿更新')
+  } finally {
+    if (db.open) db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('重开旧索引补齐澄清和中断问题，原文和无痕边界不变', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-clarification-index-'))
+  let db = openDatabase(home)
+  try {
+    const parent = randomUUID()
+    const reply = randomUUID()
+    const insert = db.prepare("INSERT INTO turns(id,question,state,memoryDisabled) VALUES(?,?,'done',?)")
+    insert.run(parent, '做一份方案', 0)
+    insert.run(reply, '1A', 1)
+    const stopped = randomUUID()
+    const interrupt = db.prepare("INSERT INTO turns(id,question,state,memoryDisabled) VALUES(?,?,'interrupted',?)")
+    interrupt.run(stopped, '错峰出行', 0)
+    interrupt.run(randomUUID(), '私密错峰出行', 1)
+    db.prepare('DELETE FROM turns_fts WHERE turn_id=?').run(stopped)
+    db.prepare(`INSERT INTO turn_clarifications(id,topic,parent_turn_id,status,questions_json,reply_turn_id,created,updated)
+      VALUES(?,1,?,'answered',?,?,0,0)`).run(randomUUID(), parent, JSON.stringify([{
+        id: 'q1', question: '路线？', options: [{ id: 'a', label: '步行', description: '经过湖畔' }, { id: 'b', label: '直达' }],
+      }]), reply)
+    db.exec(`DROP TRIGGER turns_fts_update;
+      CREATE TRIGGER turns_fts_update AFTER UPDATE ON turns BEGIN DELETE FROM turns_fts WHERE rowid=NEW.rowid; END;`)
+    db.close()
+    db = openDatabase(home)
+    expect(sessionSearch(db, { query: '错峰' }).hits.map(h => h.turnId)).toEqual([stopped])
+    expect(sessionSearch(db, { query: '湖畔' }).hits.map(h => h.turnId)).toEqual([parent])
+    expect(db.prepare('SELECT answer FROM turns WHERE id=?').pluck().get(parent)).toBe('')
+    db.prepare('UPDATE turns SET memoryDisabled=0 WHERE id=?').run(reply)
+    expect(sessionSearch(db, { aroundTurnId: reply }).windowTurns.find(t => t.isTarget)?.question)
+      .toContain('步行（经过湖畔）')
+  } finally {
+    if (db.open) db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('重试旧轮不能覆盖较新的待答卡，按多选简码回复时保留用户原文且不会重复建轮', async () => {
+  const app = await fixture(question => question.includes('补充确认') ? [{ answer: () => '已继续' }] : [{
+    tool: 'ask_user',
+    args: { questions: [
+      { question: '格式？', multiSelect: true, options: [{ label: '纯文本' }, { label: '表格' }, { label: '图示' }] },
+      { question: '长度？', options: [{ label: '详细' }, { label: '精简' }] },
+    ] },
+  }, { answer: () => '处理旧问题' }])
+  try {
+    const prior = await app.say('第一个请求')
+    const later = await app.say('另一个新请求')
+    expect(app.chat.retry(prior.id)).toBe(202)
+    await expect.poll(() => app.chat.get(prior.id)?.state).toBe('done')
+    expect(app.chat.get(prior.id)).toMatchObject({ generation: 1, clarification: null })
+    expect(app.chat.get(later.id)?.clarification).toMatchObject({ status: 'pending', id: later.clarification!.id })
+    const reply = await app.say('1.AC,2.B')
+    expect(reply.question).toBe('1.AC,2.B')
+    expect(reply.answer).toBe('已继续')
+    expect(app.requests.at(-1)!.messages.at(-1)?.content).toContain('纯文本、图示')
+    expect(app.requests.at(-1)!.messages.at(-1)?.content).toContain('精简')
+    expect(app.chat.ask({ id: reply.id, question: reply.question })).toBe(204)
+    expect(app.chat.get(later.id)?.clarification).toMatchObject({ status: 'answered', replyTurnId: reply.id })
+    expect(app.chat.searchTimeline({ term: '图示', skip: 0 })).toMatchObject({ total: 2, items: [
+      { id: reply.id, question: expect.stringContaining('纯文本、图示') },
+      { id: later.id, answer: expect.stringContaining('图示') },
+    ] })
+    expect(app.chat.edit(reply.id, '1B 2A')).toBe(202)
+    await expect.poll(() => app.chat.get(reply.id)?.state).toBe('done')
+    expect(app.requests.at(-1)!.messages.at(-1)?.content).toContain('表格')
+    expect(app.requests.at(-1)!.messages.at(-1)?.content).toContain('详细')
+    expect(app.requests.at(-1)!.messages.at(-1)?.content).not.toContain('纯文本、图示')
+    const edited = sessionSearch(app.db, { aroundTurnId: reply.id }).windowTurns.find(t => t.isTarget)!
+    expect(edited.question).toContain('表格')
+    expect(edited.question).not.toContain('纯文本、图示')
+    expect(app.chat.searchTimeline({ term: '图示', skip: 0 }).items.map(t => t.id)).toEqual([later.id])
+  } finally {
+    app.close()
+  }
+})
 
 test('发给模型的历史标出每轮时间与后台交付，系统提示要求先按字面理解、改数据前意思要明确', async () => {
   const app = await fixture(() => [{ answer: () => '3' }])

@@ -161,11 +161,14 @@ function card(content: string) {
   }
 }
 
-export function feishuMessages(markdown: string, proactive = false) {
+function feishuTextMessages(raw: string) {
+  return [...splitLines(raw, TELEGRAM_LIMIT)].map((text) => ({ type: 'text' as const, content: { text } }))
+}
+
+export function feishuMessages(markdown: string, proactive = false, plainText = false) {
+  if (plainText) return feishuTextMessages(markdown)
   const { raw, tree } = parseMarkdown(markdown)
-  if (!proactive && !markdownSyntax(tree)) {
-    return [...splitLines(raw, TELEGRAM_LIMIT)].map((text) => ({ type: 'text' as const, content: { text } }))
-  }
+  if (!proactive && !markdownSyntax(tree)) return feishuTextMessages(raw)
   const budget = CARD_LIMIT - Buffer.byteLength(JSON.stringify(card('')))
   return packMarkdown(raw, tree.children, budget, jsonBytes).map((text) => {
     const content = card(text)
@@ -306,7 +309,8 @@ function telegramFallback(rich: RichText) {
   }
 }
 
-export function telegramMessages(raw: string): TelegramPart[] {
+export function telegramMessages(raw: string, plainText = false): TelegramPart[] {
+  if (plainText) return [...splitLines(raw, TELEGRAM_PLAIN_LIMIT)].map(text => ({ text, fallback: text, entities: [] }))
   const result: TelegramPart[] = []
   let current: TelegramPart = { text: '', fallback: '', entities: [] }
   for (const block of parseMarkdown(raw).tree.children) {

@@ -4,7 +4,7 @@ import { streamSSE } from 'hono/streaming'
 import { z } from 'zod'
 import {
   Ask, ChatTopic, ChatTopics, CreateTopicInput, EditTurn, MemoryTurnTimes, RateDelivery, RenameTopicInput,
-  TimelineMatches, TimelinePage, TimelineQuery, TimelineSearch,
+  SubmitClarification, TimelineMatches, TimelinePage, TimelineQuery, TimelineSearch,
 } from '@aide/contracts'
 import type { Chat } from '../modules/chat/index.js'
 
@@ -57,6 +57,11 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     return c.body(null, chat.ask(input.data))
   })
   routes.post('/:id/retry', (c) => c.body(null, chat.retry(c.req.param('id'))))
+  routes.post('/:id/clarification', async (c) => {
+    const input = SubmitClarification.safeParse(await c.req.json().catch(() => null))
+    if (!input.success) return c.body(null, 400)
+    return c.body(null, chat.submitClarification(c.req.param('id'), input.data))
+  })
   routes.post('/:id/edit', async (c) => {
     const input = EditTurn.safeParse(await c.req.json().catch(() => null))
     if (!input.success) return c.body(null, 400)
@@ -76,11 +81,12 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
       while (!stream.aborted && valid(token)) {
         const turn = chat.get(c.req.param('id'))
         if (!turn) break
+        const next = turn.state === 'writing' ? chat.waitForOutput(turn.id, 100) : null
         const current = JSON.stringify(turn)
         if (current !== last) await stream.writeSSE({ data: current })
         last = current
-        if (turn.state !== 'writing') break
-        await stream.sleep(100)
+        if (!next) break
+        await next
       }
     }),
   )

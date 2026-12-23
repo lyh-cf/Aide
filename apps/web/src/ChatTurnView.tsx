@@ -8,10 +8,11 @@ import { formatClock } from './time.js'
 import { formatFileSize } from './AttachedImage.js'
 import { AnswerMemories } from './TurnMemories.js'
 import { BrowserCards } from './BrowserCard.js'
+import { ClarificationCard, CognitiveTrajectory } from './CognitiveFlowView.js'
 import type { MemoryItem } from './Memories.js'
 import { ActionIcon, ICONS } from './ChatIcons.js'
 import { api, notifyExpiredSession } from './chatApi.js'
-import Markdown from 'react-markdown'
+import Markdown, { type Options as MarkdownOptions } from 'react-markdown'
 import gfm from 'remark-gfm'
 function fileBadgeKind(mime: string): string {
   if (mime.startsWith('video/')) return '视频'
@@ -20,14 +21,26 @@ function fileBadgeKind(mime: string): string {
 }
 
 /** 一轮回答的 Markdown；只在正文变化时重新解析，输入框每打一个字整页重绘时不再逐轮解析。 */
-const AnswerMarkdown = React.memo(function AnswerMarkdown({ text }: { text: string }) {
-  return (
-    <div className="answer-markdown">
-      <Markdown skipHtml remarkPlugins={[gfm]}>
-        {text}
-      </Markdown>
-    </div>
-  )
+const TurnMarkdown = React.memo(function TurnMarkdown({ text, preview }: {
+  text: string
+  preview?: 'standalone' | 'trajectory'
+}) {
+  const options: MarkdownOptions['remarkRehypeOptions'] = {
+    handlers: {
+      root(state, node) {
+        const children = state.wrap(state.all(node))
+        const classes = ['turn-markdown']
+        if (preview) classes.push('provisional-draft')
+        // 用渲染结果区分 Markdown 与纯文本分段，流式更新只解析一次。
+        const formatted = preview === 'standalone' && children.some(block =>
+          block.type === 'element' && (block.tagName !== 'p' || block.children.some(child => child.type === 'element')),
+        )
+        if (!preview || formatted) classes.push('answer-markdown')
+        return { type: 'element', tagName: 'div', properties: { className: classes }, children }
+      },
+    },
+  }
+  return <Markdown skipHtml remarkPlugins={[gfm]} remarkRehypeOptions={options}>{text}</Markdown>
 })
 
 export function useTurnActions(
@@ -112,6 +125,7 @@ export function useTurnActions(
 
 export function ChatTurnView({
   turn: t,
+  memoryDisabled,
   actions,
   writing,
   sending,
@@ -119,8 +133,11 @@ export function ChatTurnView({
   agreements,
   memories,
   artifactsQuery,
+  onSubmitted,
+  setNote,
 }: {
   turn: typeof Turn._output
+  memoryDisabled: boolean
   actions: ReturnType<typeof useTurnActions>
   writing?: string
   sending: boolean
@@ -128,9 +145,17 @@ export function ChatTurnView({
   agreements: ReturnType<typeof useDelegations>
   memories?: MemoryItem[]
   artifactsQuery: ReturnType<typeof useArtifacts>
+  onSubmitted: () => Promise<unknown>
+  setNote: (message: string) => void
 }) {
   const { retrying, editingTurn, setEditingTurn, editDraft, setEditDraft, editBusy, regenerate, submitEdit } = actions
   const client = useQueryClient()
+  const live = t.state === 'writing' && !t.answer ? t.draft : null
+  const hasTrajectory = t.progress.length > 0 || t.activity.length > 0 || !!live?.thinking || live?.phase === 'tool'
+  const prose = t.answer || (live?.phase === 'final' ? live.text : t.state === 'interrupted' ? t.partial : '')
+  const preview = live?.phase === 'undecided' && live.text && (
+    <TurnMarkdown text={live.text} preview={hasTrajectory ? 'trajectory' : 'standalone'} />
+  )
   return (
     <>
       <div className="turn-user-row">
@@ -240,23 +265,19 @@ export function ChatTurnView({
         )}
       </div>
 
-      {(t.answer || t.artifacts.length > 0 || t.state === 'writing' || t.activity.length > 0) && (
+      {(prose || t.artifacts.length > 0 || t.state === 'writing' || hasTrajectory || t.clarification || t.partial) && (
         <div className="turn-assistant-row">
           <span className="assistant-mini-avatar" aria-hidden="true">
             {profile?.avatar ?? '🌿'}
           </span>
           <div className="assistant-bubble">
-            {t.activity.length > 0 &&
-              (t.state !== 'writing' && t.activity.length > 3 ? (
-                <details className="tool-activity-summary" aria-label="工具调用摘要">
-                  <summary>{activitySummary(t.activity)}</summary>
-                  <ToolChips activity={t.activity} />
-                </details>
-              ) : (
-                <ToolChips activity={t.activity} />
-              ))}
+            {hasTrajectory && <CognitiveTrajectory key={t.generation} turn={t}>{preview}</CognitiveTrajectory>}
             {t.activity.length > 0 && <BrowserCards turn={t} />}
-            {t.answer ? <AnswerMarkdown text={t.answer} /> : null}
+            {prose ? <TurnMarkdown text={prose} /> : !hasTrajectory && preview}
+            {t.clarification && (
+              <ClarificationCard key={t.clarification.id} turn={t} memoryDisabled={memoryDisabled}
+                writing={writing} onSubmitted={onSubmitted} setNote={setNote} />
+            )}
             {t.artifacts.length > 0 && (
               <div className="turn-artifacts-list" aria-label="本轮生成产物">
                 {t.artifacts.map((ref) => {
@@ -304,7 +325,7 @@ export function ChatTurnView({
               </div>
             )}
             {t.state === 'writing' && (
-              <small className="writing-pill">{t.image && !t.answer ? '正在处理图片并回答…' : '正在思考与撰写…'}</small>
+              <small className="writing-pill">{t.image && !prose && !preview ? '正在处理图片并回答…' : '正在思考与撰写…'}</small>
             )}
             {t.state === 'done' && <AnswerMemories turn={t.id} used={t.memories} all={memories ?? []} />}
             {t.delivery && (
@@ -381,8 +402,6 @@ export function ChatTurnView({
     </>
   )
 }
-type Activity = { label: string; status: 'running' | 'done' | 'error' }[]
-
 function TurnImage({ id }: { id: string }) {
   const [failed, setFailed] = useState(false)
   if (failed) return <small className="turn-image-missing">原图已删除</small>
@@ -443,39 +462,6 @@ function CopyAnswer({ text }: { text: string }) {
       <ActionIcon d={state === 'copied' ? ICONS.done : ICONS.copy} />
       {state === 'copied' ? '已复制' : state === 'failed' ? '复制失败' : '复制'}
     </button>
-  )
-}
-
-function ToolChips({ activity }: { activity: Activity }) {
-  return (
-    <ul className="tool-activity" aria-label="工具调用">
-      {activity.map((item, index) => (
-        <li key={index} className={'tool-chip ' + item.status}>
-          {item.status === 'running' ? '⏳ ' : item.status === 'error' ? '⚠️ ' : '✓ '}
-          {item.label}
-        </li>
-      ))}
-    </ul>
-  )
-}
-
-/** 一轮工具调用的一行摘要，例如“用了 13 次工具：读取网页 11 次、需要提醒 1 次（4 次失败）”。 */
-function activitySummary(activity: Activity) {
-  const counts = new Map<string, number>()
-  for (const item of activity) {
-    const kind = item.label.split('：')[0]!
-    counts.set(kind, (counts.get(kind) ?? 0) + 1)
-  }
-  const kinds = [...counts].sort((a, b) => b[1] - a[1])
-  const failed = activity.filter((item) => item.status === 'error').length
-  return (
-    `用了 ${activity.length} 次工具：` +
-    kinds
-      .slice(0, 3)
-      .map(([kind, n]) => `${kind} ${n} 次`)
-      .join('、') +
-    (kinds.length > 3 ? ' 等' : '') +
-    (failed ? `（${failed} 次失败）` : '')
   )
 }
 

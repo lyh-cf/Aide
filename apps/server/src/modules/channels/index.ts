@@ -6,7 +6,7 @@ import { z } from 'zod'
 import { ArtifactRef, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
 import type { ArtifactService } from '../artifacts/index.js'
 import type { AttachmentService } from '../attachments/index.js'
-import type { Chat, MainDeliveryEvent } from '../chat/index.js'
+import { formatClarificationForChannel, type Chat, type MainDeliveryEvent } from '../chat/index.js'
 import { nextAllowedDeliveryAt, type NotificationService } from '../notifications/index.js'
 import {
   createFeishuTokenProvider,
@@ -104,7 +104,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
 
   const pairing = openPairing(db, home, nowFn, (channel, id) => {
     runtime[channel].lastMessageAt = nowFn()
-    void deliverReplyToChannel(channel, id, '已完成主人配对，后续私聊消息将与桌面主对话实时同步。', []).catch(() => {})
+    void deliverReplyToChannel(channel, id, { text: '已完成主人配对，后续私聊消息将与桌面主对话实时同步。' }).catch(() => {})
   })
   const { readCursor, writeCursor, deleteCursor, bumpProgress } = pairing
   const {
@@ -266,20 +266,17 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
   async function deliverReplyToChannel(
     channel: 'telegram' | 'feishu',
     recipientId: string,
-    text: string,
-    artifacts: readonly ArtifactRef[],
+    reply: { text: string; plainText?: boolean; artifacts?: readonly ArtifactRef[] },
   ) {
-    if (!text.trim() && artifacts.length === 0) return
+    if (!reply.text.trim() && !reply.artifacts?.length) return
+    const content = { ...reply, artifactService: options.artifacts, fetchImpl: options.fetchImpl }
     if (channel === 'telegram') {
       if (!pairing.secret.telegram.botToken) return
       await deliverTelegramContent({
         apiBase: pairing.secret.telegram.apiBase,
         botToken: pairing.secret.telegram.botToken,
         chatId: recipientId,
-        text,
-        artifacts,
-        artifactService: options.artifacts,
-        fetchImpl: options.fetchImpl,
+        ...content,
       })
       return
     }
@@ -289,10 +286,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       apiBase: pairing.secret.feishu.apiBase,
       getToken: (sig) => tokenProvider.getToken(sig),
       openId: recipientId,
-      text,
-      artifacts,
-      artifactService: options.artifacts,
-      fetchImpl: options.fetchImpl,
+      ...content,
     })
   }
 
@@ -312,7 +306,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       .immediate()
   }
 
-  async function processInboxRow(row: ChannelInboxRow): Promise<void> {
+  async function askInbound(row: ChannelInboxRow) {
     let payload: ChannelInboxPayload
     try {
       payload = JSON.parse(row.payload) as ChannelInboxPayload
@@ -320,47 +314,37 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       payload = { text: '', media: [] }
     }
 
+    const { imageId, files } = await resolvePayloadMedia(row.id, payload)
+    const question = (payload.text.trim() || defaultPromptForInboundMedia(Boolean(imageId), files)).slice(0, 16_000)
+    if (!question) {
+      if (db.open) db.prepare("UPDATE channel_inbound_dedup SET state='done' WHERE id=?").run(row.id)
+      return
+    }
+    return chat.askAndWait(
+      {
+        id: randomUUID(), topic: MAIN_TOPIC_ID, question,
+        ...(imageId ? { image: { id: imageId, mode: 'vision' as const } } : {}),
+        ...(files.length > 0 ? { files } : {}),
+      },
+      {
+        sourceChannel: row.channel,
+        unattended: true,
+        onTurnInserted: (insertedId) => {
+          db.prepare('UPDATE channel_inbound_dedup SET turnId=? WHERE id=?').run(insertedId, row.id)
+        },
+      },
+    )
+  }
+
+  async function processInboxRow(row: ChannelInboxRow): Promise<void> {
     let settledTurn = row.turnId ? chat.get(row.turnId) : undefined
-    let activeTurnId = row.turnId
-
-    if (!settledTurn || settledTurn.state !== 'done') {
-      const { imageId, files } = await resolvePayloadMedia(row.id, payload)
-      const question = (payload.text.trim() || defaultPromptForInboundMedia(Boolean(imageId), files)).slice(0, 16_000)
-      if (!question) {
-        if (db.open) {
-          db.prepare("UPDATE channel_inbound_dedup SET state='done' WHERE id=?").run(row.id)
-        }
-        return
-      }
-
-      const turnId = randomUUID()
-      activeTurnId = turnId
-      const result = await chat.askAndWait(
-        {
-          id: turnId,
-          topic: MAIN_TOPIC_ID,
-          question,
-          ...(imageId ? { image: { id: imageId, mode: 'vision' as const } } : {}),
-          ...(files.length > 0 ? { files } : {}),
-        },
-        {
-          sourceChannel: row.channel,
-          unattended: true,
-          onTurnInserted: (insertedId) => {
-            if (db.open) {
-              db.prepare('UPDATE channel_inbound_dedup SET turnId=? WHERE id=?').run(insertedId, row.id)
-            }
-          },
-        },
-      )
-
+    if (settledTurn?.state !== 'done' && !settledTurn?.stopped) {
+      const result = settledTurn ? await chat.retryAndWait(settledTurn.id) : await askInbound(row)
+      if (!result) return
       if (result.status === 422) {
-        await deliverReplyToChannel(
-          row.channel,
-          row.chatId,
-          'Aide 尚未连接主对话模型，请先在桌面端「设置 → 模型服务」完成模型配置。',
-          [],
-        ).catch(() => {})
+        await deliverReplyToChannel(row.channel, row.chatId, {
+          text: 'Aide 尚未连接主对话模型，请先在桌面端「设置 → 模型服务」完成模型配置。',
+        }).catch(() => {})
         if (db.open) {
           db.prepare("UPDATE channel_inbound_dedup SET state='failed' WHERE id=?").run(row.id)
         }
@@ -377,21 +361,24 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       return
     }
 
-    const answerText =
-      (settledTurn.answer.trim() && settledTurn.answer) ||
+    const card = !settledTurn.stopped && settledTurn.clarification?.status === 'pending' ? settledTurn.clarification : null
+    let answerText =
+      (settledTurn.stopped && '本轮回答已在工作台手动停止。') ||
+      (settledTurn.state === 'done' && settledTurn.answer.trim() && settledTurn.answer) ||
       (settledTurn.artifacts.length > 0
         ? `已生成产物：${settledTurn.artifacts.map((a) => a.title).join('、')}`
         : settledTurn.failure?.message
           ? `本轮处理未完成：${settledTurn.failure.message}`
           : '')
+    if (!answerText && settledTurn.state !== 'done')
+      answerText = '本轮回答因输出过长或连接中断未能完整生成，请缩小范围或重试一次。'
 
-    await deliverReplyToChannel(row.channel, row.chatId, answerText, settledTurn.artifacts)
+    await deliverReplyToChannel(row.channel, row.chatId, card
+      ? { text: formatClarificationForChannel(card), plainText: true }
+      : { text: answerText, artifacts: settledTurn.stopped ? [] : settledTurn.artifacts })
 
     if (db.open) {
-      db.prepare("UPDATE channel_inbound_dedup SET state='done', turnId=? WHERE id=?").run(
-        activeTurnId ?? settledTurn.id,
-        row.id,
-      )
+      db.prepare("UPDATE channel_inbound_dedup SET state='done', turnId=? WHERE id=?").run(settledTurn.id, row.id)
     }
   }
 
@@ -543,18 +530,8 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
 
   async function startup(): Promise<void> {
     if (shuttingDown || !db.open) return
-    const orphaned = db.prepare("SELECT id, turnId FROM channel_inbound_dedup WHERE state='running'").all() as {
-      id: string
-      turnId: string | null
-    }[]
-    for (const item of orphaned) {
-      const turnDone = Boolean(item.turnId && chat.get(item.turnId)?.state === 'done')
-      db.prepare('UPDATE channel_inbound_dedup SET state=?, turnId=? WHERE id=?').run(
-        'queued',
-        turnDone ? item.turnId : null,
-        item.id,
-      )
-    }
+    db.exec(`UPDATE channel_inbound_dedup SET state='queued',
+      turnId=(SELECT id FROM turns WHERE id=channel_inbound_dedup.turnId) WHERE state='running'`)
     await Promise.all([startTelegramRuntimeIfEnabled(), startFeishuRuntimeIfEnabled()])
     await drainInbox()
     await flushDeferred()

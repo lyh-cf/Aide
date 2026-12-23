@@ -379,6 +379,9 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
           })
         } else input.onActivity?.(tab.activity('正在查看页面'))
         const before = tab.page.url()
+        // Preserve what the model saw, even if a scroll or snapshot precedes the first click.
+        // After an explicit open, the next action starts from the newly opened document.
+        tab.beginBatch(input.action === 'open' ? undefined : input.batchKey)
         const action = await performAction(tab, input, assertAllowedBrowserUrl, operationTimeoutMs)
         if ('text' in action) {
           input.onActivity?.(tab.activity(action.blockedIrreversible ? '已拦截敏感操作' : '操作未完成'))
@@ -397,6 +400,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
         tab.broadcast()
         await sites.observe(ctx, snap)
         const result = await observationResult(tab, input, snap, summary, documentStatus.get(tab.page))
+        if (action.staleRef) result.staleRef = true
         if (input.onActivity) {
           const preview = result.observation && input.action === 'open' && !snap.hasLoggedInIndicator
             ? await thumbnail(tab) : undefined
@@ -423,7 +427,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     return runInPool(() => tab.exclusive(async () => {
       if (tab.page !== page || tab.state !== 'AGENT_CONTROL' || tab.claiming) return gateResult(site, true)
       await assertAllowedBrowserUrl(page.url())
-      const snap = await tab.snapshot(page)
+      const snap = await tab.snapshot(page, input.action !== 'extract')
       if (snap.gate.kind !== 'none') {
         const blocked = await control.gated(tab, snap, false)
         input.onActivity?.(tab.activity('仍需验证，已改用公开搜索'))
@@ -482,6 +486,9 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
       await runInPool(async () => (await ensureHeadlessContext()).addCookies(cookies))
     },
     executeAction,
+    endBatch(key: string) {
+      for (const tab of tabs.values()) tab.endBatch(key)
+    },
     async executeTool(input: BrowserActionInput, signal?: AbortSignal) {
       const result = await executeAction(input, signal, Boolean(input.onWaiting))
       return { ...result, snapshot: result.text }

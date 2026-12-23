@@ -53,6 +53,8 @@ function fixture(options: BrowserPoolOptions = {}) {
   }
   const goto = vi.fn()
   const evaluate = vi.fn(async () => pageState)
+  const click = vi.fn()
+  const handles: { node: object; dispose: ReturnType<typeof vi.fn> }[] = []
   const pages: ReturnType<typeof makePage>[] = []
   function makePage(initial: string) {
     let url = initial, closed = false
@@ -63,7 +65,21 @@ function fixture(options: BrowserPoolOptions = {}) {
       title: async () => pageState.title, mainFrame: () => main, setViewportSize: vi.fn(async () => {}),
       navigate(target: string) { url = target; events.emit('framenavigated', main) },
       async goto(target: string) { goto(target); url = pageState.url = target },
-      async evaluate() { return { ...await evaluate(), url } },
+      async evaluate(_fn?: unknown, pair?: { node: object }[]) {
+        if (pair) return pair[0]!.node === pair[1]!.node
+        return { ...await evaluate(), url }
+      },
+      async evaluateHandle() {
+        const data = structuredClone({ ...await evaluate(), url })
+        const props = new Map<string, unknown>()
+        props.set('data', { jsonValue: async () => data, dispose: async () => {} })
+        for (const node of pageState.rawRefs) {
+          const handle = { node, click, evaluate: async () => {}, dispose: vi.fn(async () => {}) }
+          handles.push(handle)
+          props.set(node.ref, { asElement: () => handle, dispose: handle.dispose })
+        }
+        return { getProperties: async () => props, dispose: async () => {} }
+      },
       async waitForLoadState() {}, async waitForTimeout() {}, async bringToFront() {},
       async close() { closed = true; events.emit('close') },
     })
@@ -109,7 +125,7 @@ function fixture(options: BrowserPoolOptions = {}) {
     pageState.title = '搜索结果'
     pageState.textBlocks = ['原页实例标识']
   }
-  return { home, db, pool, site, pageState, cookies, sources, calls, goto, evaluate, launch, peer, unlock, pages, fakePage }
+  return { home, db, pool, site, pageState, cookies, sources, calls, goto, evaluate, launch, peer, unlock, pages, fakePage, click, handles }
 }
 
 test('短标题、指令和挑战地址与长文分开判断', () => {
@@ -390,6 +406,7 @@ test('DOM 提取在标签和值中都隐藏敏感字段，普通查询仍可见'
   }))
   const page = {
     evaluate: (script: string) => runInNewContext(script, {
+      crypto,
       document: { querySelectorAll: (s: string) => s.startsWith('a[href], button') ? inputs : [] },
       window: { getComputedStyle: () => ({ opacity: 1 }) }, location: { href: address }, innerHeight: 800, innerWidth: 1280,
     }),
@@ -413,7 +430,7 @@ test.each(['insertText', 'key'] as const)('接管 %s 后交还和后续读取都
   unlock()
   for (const tagName of ['input', 'textarea']) pageState.rawRefs.push({
     ref: tagName, tagName, inputType: 'text', role: 'textbox', label: 'field', href: null,
-    value: 'synthetic', checked: null, selected: null, disabled: false, selector: 'input',
+    value: 'synthetic', checked: null, selected: null, disabled: false,
   })
   await a.receive({ type: 'release', sessionId, leaseId })
   for (const result of [await pending, await pool.executeAction({ action: 'snapshot' })]) {
@@ -607,18 +624,56 @@ test('点击后跨站被拦仅限制目标站，允许再次打开公开来源�
   expect(execute).toHaveBeenCalledTimes(3)
 })
 
+test('一轮内保留起始与已返回快照的节点，批次结束、导航和关闭后释放旧句柄', async () => {
+  const { pool, pageState, pages, unlock, handles, click } = fixture()
+  unlock()
+  pageState.rawRefs.push({ ref: 'e1', tagName: 'button', inputType: null, role: 'button', label: '下一步',
+    href: null, value: null, checked: null, selected: null, disabled: false })
+  await pool.executeAction({ action: 'open', url: address })
+  const live = () => handles.filter(h => !h.dispose.mock.calls.length)
+  const initial = live()[0]
+  for (let i = 0; i < 2; i++) {
+    await pool.executeAction({ action: 'click', ref: 'e1', batchKey: 'round' })
+    expect(live()).toEqual([initial, handles.at(-1)])
+  }
+  expect(click).toHaveBeenCalledTimes(2)
+  pool.endBatch('round')
+  expect(live()).toEqual([handles.at(-1)])
+  pages[0]!.navigate(address + '/other')
+  expect(live()).toHaveLength(0)
+  await pool.executeAction({ action: 'snapshot' })
+  expect(live()).toHaveLength(1)
+  await pool.shutdown()
+  for (const handle of handles) expect(handle.dispose).toHaveBeenCalledTimes(1)
+})
+
+test('截图失败未返回新编号时，旧引用不能激活替换后的控件', async () => {
+  const { pool, pageState, pages, unlock, click, handles } = fixture()
+  unlock()
+  pageState.rawRefs.push({ ref: 'e1', tagName: 'button', inputType: null, role: 'button', label: '下一步',
+    href: null, value: null, checked: null, selected: null, disabled: false })
+  await pool.executeAction({ action: 'open', url: address })
+  pageState.rawRefs[0] = { ...pageState.rawRefs[0]! }
+  Object.assign(pages[0]!, {
+    locator: vi.fn(), screenshot: async () => { throw Error('截图失败') },
+  })
+  await expect(pool.executeAction({ action: 'screenshot' })).rejects.toThrow('截图失败')
+  expect(handles[0]!.dispose).not.toHaveBeenCalled()
+  expect(handles[1]!.dispose).toHaveBeenCalledOnce()
+  expect(await pool.executeAction({ action: 'click', ref: 'e1' })).toMatchObject({ staleRef: true })
+  expect(click).not.toHaveBeenCalled()
+})
+
 test('点击跳转后的挑战超时，重新打开来源页不会恢复目标站的等待', async () => {
-  const { pool, pageState, pages, unlock } = fixture({ takeoverWaitTimeoutMs: 50 })
+  const { pool, pageState, pages, unlock, click } = fixture({ takeoverWaitTimeoutMs: 50 })
   vi.useFakeTimers()
   unlock()
   const target = 'http://localhost/challenge'
   pageState.rawRefs.push({ ref: 'e1', tagName: 'a', inputType: null, role: 'link', label: '详情', href: target,
-    value: null, checked: null, selected: null, disabled: false, selector: 'a' })
+    value: null, checked: null, selected: null, disabled: false })
   await pool.executeAction({ action: 'open', url: address })
   const page = pages[0]!
-  Object.assign(page, { locator: () => ({ first: () => ({
-    count: async () => 1, evaluate: async () => {}, click: async () => page.navigate(target),
-  }) }) })
+  click.mockImplementation(() => page.navigate(target))
   const clicked = pool.executeAction({ action: 'click', ref: 'e1' })
   await vi.advanceTimersByTimeAsync(55)
   expect((await clicked).gated?.mode).toBe('remote_fallback')
