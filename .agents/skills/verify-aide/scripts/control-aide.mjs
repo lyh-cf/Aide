@@ -1430,14 +1430,12 @@ async function checkTimelineWindow(page, meta, viewport) {
     db.transaction(() => {
       for (const id of ids) if (id) remove.run(id)
       db.prepare('UPDATE turns SET compacted = 0 WHERE topic = 1').run()
-      try {
-        db.prepare('DELETE FROM checkpoint_anchors WHERE topic = 1').run()
-      } catch {}
       db.prepare(
         `UPDATE chat_topics
          SET compacted_through_rowid = 0,
              compaction_count = 0,
              checkpoint_summary = '',
+             checkpoint_anchors = '[]',
              anchor_turn_id = NULL,
              anchor_prompt_tokens = 0,
              estimated_tokens = 0
