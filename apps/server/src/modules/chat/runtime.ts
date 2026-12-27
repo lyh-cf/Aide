@@ -11,6 +11,7 @@ import type { SearchService } from '../search/index.js'
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import type { Observer } from '../../adapters/langfuse/index.js'
 import type { trackSecrets } from '../../inference-guard.js'
+import type { CheckpointAttempt } from './checkpoint-request.js'
 
 export type ActivityItem = typeof ToolActivity._output & { id: string }
 
@@ -70,6 +71,7 @@ export type ChatOptions = {
   observer?: Observer
   compactionBudget?: number
   compactionTailTokens?: number
+  onCheckpointAttempt?: (attempt: CheckpointAttempt) => void
 }
 
 export const controlLabels: Record<string, string> = {

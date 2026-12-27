@@ -48,7 +48,8 @@ function tokenFields<K extends string>(...keys: K[]) {
 // Merge cumulative fields first. A later compatibility alias cannot override the provider's own counter.
 export function requestUsage() {
   const raw = tokenFields('prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens',
-    'cache_read_input_tokens', 'cache_creation_input_tokens', 'prompt_cache_hit_tokens', 'cached_tokens')
+    'cache_read_input_tokens', 'cache_creation_input_tokens', 'prompt_cache_hit_tokens', 'cached_tokens',
+    'cache_read_tokens', 'cache_write_tokens')
   const details = tokenFields('cached_tokens', 'cache_creation_tokens', 'cache_write_tokens')
   let measured = false
   const hasUsage = (usage: unknown) => raw.positive(usage) || (record(usage) && details.positive(usage.prompt_tokens_details))
@@ -56,6 +57,21 @@ export function requestUsage() {
     if (!record(usage)) return
     raw.merge(usage)
     details.merge(usage.prompt_tokens_details)
+  }
+  const cacheRead = () => raw.counts.cache_read_input_tokens ?? details.counts.cached_tokens ??
+    raw.counts.prompt_cache_hit_tokens ?? raw.counts.cached_tokens ?? raw.counts.cache_read_tokens
+  const cacheWrite = () => raw.counts.cache_creation_input_tokens ?? details.counts.cache_creation_tokens ??
+    details.counts.cache_write_tokens ?? raw.counts.cache_write_tokens
+  function finish(fallback: TokenCounts): ConverseUsage {
+    const usage = raw.counts
+    const read = cacheRead() ?? tokens(fallback.cacheRead) ?? 0
+    const write = cacheWrite() ?? tokens(fallback.cacheWrite) ?? 0
+    const output = usage.completion_tokens ?? usage.output_tokens ?? tokens(fallback.output) ?? 0
+    const input = usage.prompt_tokens === undefined ? usage.input_tokens ?? tokens(fallback.input) ?? 0
+      : Math.max(0, usage.prompt_tokens - read - write)
+    const promptTokens = usage.prompt_tokens ?? (usage.input_tokens === undefined ? 0 : input + read + write)
+    return { input, output, cache: read, cacheRead: read, cacheWrite: write, promptTokens,
+      completionTokens: output, totalTokens: input + read + write + output }
   }
   return {
     observe(event: unknown) {
@@ -67,18 +83,20 @@ export function requestUsage() {
       merge(choice)
       merge(event.usage)
     },
-    finish(fallback: TokenCounts): ConverseUsage {
-      const usage = raw.counts
-      const cacheRead = usage.cache_read_input_tokens ?? details.counts.cached_tokens ??
-        usage.prompt_cache_hit_tokens ?? usage.cached_tokens ?? tokens(fallback.cacheRead) ?? 0
-      const cacheWrite = usage.cache_creation_input_tokens ?? details.counts.cache_creation_tokens ??
-        details.counts.cache_write_tokens ?? tokens(fallback.cacheWrite) ?? 0
-      const output = usage.completion_tokens ?? usage.output_tokens ?? tokens(fallback.output) ?? 0
-      const input = usage.prompt_tokens === undefined ? usage.input_tokens ?? tokens(fallback.input) ?? 0
-        : Math.max(0, usage.prompt_tokens - cacheRead - cacheWrite)
-      const promptTokens = usage.prompt_tokens ?? (usage.input_tokens === undefined ? 0 : input + cacheRead + cacheWrite)
-      return { input, output, cache: cacheRead, cacheRead, cacheWrite, promptTokens,
-        completionTokens: output, totalTokens: input + cacheRead + cacheWrite + output }
+    finish,
+    // Experiments must distinguish a missing provider counter from a measured zero.
+    reported(fallback: TokenCounts): Partial<ConverseUsage> {
+      const usage = finish(fallback)
+      const hasInput = raw.counts.prompt_tokens !== undefined || raw.counts.input_tokens !== undefined
+      const read = cacheRead() ?? (usage.cacheRead || undefined)
+      return {
+        // An inclusive prompt count alone cannot establish net input.
+        input: read === undefined ? raw.counts.input_tokens : hasInput ? usage.input : undefined,
+        promptTokens: hasInput ? usage.promptTokens : undefined,
+        output: raw.counts.completion_tokens ?? raw.counts.output_tokens ?? (usage.output || undefined),
+        cacheRead: read,
+        cacheWrite: cacheWrite() ?? (usage.cacheWrite || undefined),
+      }
     },
   }
 }

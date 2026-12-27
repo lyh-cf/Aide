@@ -5,6 +5,7 @@ import { searchArtifactPointers } from '../artifacts/index.js'
 import { safeSessionSearch } from './history-secrets.js'
 import type { ChatRuntime } from './runtime.js'
 import type { TurnTaint } from './tool-guardrails.js'
+import type { ParentSources } from './parent-sources.js'
 
 const SessionSearchArgs = z
   .object({
@@ -16,7 +17,9 @@ const SessionSearchArgs = z
   })
   .refine((v) => Boolean(v.query || v.around_turn_id), '必须提供 query 或 around_turn_id')
 
-export function sessionSearchTool(runtime: ChatRuntime, origin: string, currentTopic: number, turnTaint: TurnTaint): ConverseTool {
+export function sessionSearchTool(
+  runtime: ChatRuntime, origin: string, currentTopic: number, turnTaint: TurnTaint, sources?: ParentSources,
+): ConverseTool {
   const { db } = runtime
   const formatAt = (at: number) =>
     at > 0
@@ -71,35 +74,40 @@ export function sessionSearchTool(runtime: ChatRuntime, origin: string, currentT
         throw Error('session_search 参数无效：请提供 query 或 around_turn_id')
       }
       const secrets = runtime.answering.get(origin)?.secrets.refresh() ?? runtime.forbiddenSecrets()
-      const res = safeSessionSearch(db, {
-        query: parsed.data.query ?? null,
-        scope: parsed.data.scope ?? null,
-        currentTopic,
-        excludeTurnId: origin,
-        aroundTurnId: parsed.data.around_turn_id ?? null,
-        window: parsed.data.window ?? null,
-        limit: parsed.data.limit ?? null,
-      }, secrets)
-      const limit = parsed.data.limit ?? 8
-      const artifacts = res.mode === 'query' && parsed.data.query
-        ? searchArtifactPointers(db, parsed.data.query, origin, currentTopic, parsed.data.scope === 'topic', limit)
-        : []
-      // Interleave the two ranked sources, preferring this topic and exact title hits at a tie.
-      const ranked = [
-        ...res.hits.map((hit, rank) => ({ hit, rank, local: Number(hit.topicId === currentTopic), titleMatch: 0 })),
-        ...artifacts.map((artifact, rank) => ({ artifact, rank, local: artifact.local, titleMatch: artifact.titleMatch })),
-      ].sort((a, b) => b.local - a.local || a.rank - b.rank || b.titleMatch - a.titleMatch).slice(0, limit)
-      const retrieved = res.mode === 'window' ? res.windowTurns : ranked.flatMap(r => 'hit' in r ? [r.hit] : [])
-      const tainted = db
-        .prepare(
-          "SELECT 1 FROM turns WHERE topic=? AND rowid<=(SELECT rowid FROM turns WHERE id=?) AND (tainted=1 OR history_tainted=1 OR image IS NOT NULL OR files!='[]') LIMIT 1",
-        )
-        .pluck()
-      if (ranked.some(r => 'artifact' in r && Boolean(r.artifact.tainted)) ||
-          retrieved.some((item) => Boolean(tainted.get(item.topicId, item.turnId)))) {
-        turnTaint.taintedByExternal = true
-        db.prepare('UPDATE turns SET tainted=1 WHERE id=?').run(origin)
-      }
+      // The returned snippets and their replay permissions must describe the same SQLite snapshot.
+      const { res, ranked, retrieved } = db.transaction(() => {
+        const res = safeSessionSearch(db, {
+          query: parsed.data.query ?? null,
+          scope: parsed.data.scope ?? null,
+          currentTopic,
+          excludeTurnId: origin,
+          aroundTurnId: parsed.data.around_turn_id ?? null,
+          window: parsed.data.window ?? null,
+          limit: parsed.data.limit ?? null,
+        }, secrets)
+        const limit = parsed.data.limit ?? 8
+        const artifacts = res.mode === 'query' && parsed.data.query
+          ? searchArtifactPointers(db, parsed.data.query, origin, currentTopic, parsed.data.scope === 'topic', limit)
+          : []
+        // Interleave the two ranked sources, preferring this topic and exact title hits at a tie.
+        const ranked = [
+          ...res.hits.map((hit, rank) => ({ hit, rank, local: Number(hit.topicId === currentTopic), titleMatch: 0 })),
+          ...artifacts.map((artifact, rank) => ({ artifact, rank, local: artifact.local, titleMatch: artifact.titleMatch })),
+        ].sort((a, b) => b.local - a.local || a.rank - b.rank || b.titleMatch - a.titleMatch).slice(0, limit)
+        const retrieved = res.mode === 'window' ? res.windowTurns : ranked.flatMap(r => 'hit' in r ? [r.hit] : [])
+        sources?.history(db, retrieved)
+        const tainted = db
+          .prepare(
+            "SELECT 1 FROM turns WHERE topic=? AND rowid<=(SELECT rowid FROM turns WHERE id=?) AND (tainted=1 OR history_tainted=1 OR image IS NOT NULL OR files!='[]') LIMIT 1",
+          )
+          .pluck()
+        if (ranked.some(r => 'artifact' in r && Boolean(r.artifact.tainted)) ||
+            retrieved.some((item) => Boolean(tainted.get(item.topicId, item.turnId)))) {
+          turnTaint.taintedByExternal = true
+          db.prepare('UPDATE turns SET tainted=1 WHERE id=?').run(origin)
+        }
+        return { res, ranked, retrieved }
+      })()
       if (res.mode === 'window') {
         if (!res.windowTurns.length) {
           return '未找到该 turn_id 对应的非无痕历史轮次。'
@@ -118,6 +126,7 @@ export function sessionSearchTool(runtime: ChatRuntime, origin: string, currentT
       const results = ranked.map((item, index) => {
         if ('artifact' in item) {
           const a = item.artifact
+          sources?.artifact(a)
           return `[产物] ${redactSecrets(a.title, secrets).replace(/\s+/gu, ' ')} (artifact_id=${a.id}, v${a.currentVersion})`
         }
         const { hit } = item

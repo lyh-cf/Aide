@@ -36,6 +36,7 @@ import { clarificationOwnerText } from '../memory/index.js'
 import { replayAssistantText, replayTurns } from '../history/index.js'
 import { redactReplay, redactTopic, type GuardedAsk, type StoredReplay } from './history-secrets.js'
 import { redactTurnOutput, turnUsage, WRITING_GENERATION } from './turn-output.js'
+import { activeWindow, ParentSources } from './parent-sources.js'
 
 export function formatMediaPointer(
   file: MediaRef,
@@ -64,8 +65,8 @@ export function openTurnRunner(
   const { respond, nonVisionModels, failureFor, resolveStableSystemPrefix } = responder
   const checkpoint = db.prepare('SELECT compaction_count,compacted_through_rowid FROM chat_topics WHERE id=?')
   const readCheckpoint = (topic: number) => checkpoint.get(topic) as { compaction_count: number; compacted_through_rowid: number }
-  const recent = db.transaction((topic: number, id: string, secrets: readonly string[]) => ({
-    messages: recentContext(db, topic, id, secrets),
+  const recent = db.transaction((topic: number, id: string, secrets: readonly string[], sources: ParentSources) => ({
+    messages: recentContext(db, topic, id, secrets, sources),
     epoch: readCheckpoint(topic).compaction_count,
   }))
   const compactingTopics = new Map<number, Promise<CompactionRunResult | null>>()
@@ -79,6 +80,7 @@ export function openTurnRunner(
 
   function repairBlockedHistory(topic: number, cause: unknown, tracked = trackSecrets(runtime.forbiddenSecrets)) {
     if (!db.open || !(cause instanceof Error) || cause.message !== SECRET_TRIPWIRE) return
+    responder.discardParents(topic)
     const secrets = tracked.forSettlement()
     db.transaction(() => {
       redactTopic(db, topic, secrets)
@@ -112,7 +114,11 @@ export function openTurnRunner(
     } = {},
   ): Promise<CompactionRunResult | null> {
     const existing = compactingTopics.get(topic)
-    if (existing) return existing
+    if (existing) {
+      // A private hard-limit turn can join a background job while its request is in flight.
+      if (params.memoryDisabled) responder.discardParents(topic, 'memory')
+      return existing
+    }
     const budgetTokens = params.budgetTokens ?? resolveTopicContextBudget(options.compactionBudget)
     const tailBudgetTokens = params.tailBudgetTokens ?? resolveTailTokenBudget(budgetTokens, options.compactionTailTokens)
     const job = runStage2TopicCompaction({
@@ -123,10 +129,20 @@ export function openTurnRunner(
       systemTokens: params.systemTokens,
       toolsTokens: params.toolsTokens,
       memory,
-      modelConfig: model.connection(),
+      get modelConfig() { return model.connection() },
+      onCheckpointAttempt: options.onCheckpointAttempt,
       forbiddenSecrets: runtime.forbiddenSecrets,
       excludeTurnId: params.excludeTurnId,
+      selectParent: (turns, epoch) => {
+        const last = turns.at(-1)!
+        if (params.memoryDisabled && !last.memoryDisabled) return
+        return responder.compactionParent(topic, Boolean(last.memoryDisabled), activeWindow(turns, epoch), last.id, turns.length)
+      },
     })
+      .then(result => {
+        if (result) responder.discardParents(topic)
+        return result
+      })
       .catch(cause => {
         repairBlockedHistory(topic, cause)
         return null
@@ -266,7 +282,14 @@ export function openTurnRunner(
         activeMode = picture.mode
       }
 
-      let history = recent(current.topic, input.id, secrets.refresh())
+      const sources = new ParentSources()
+      const loadHistory = () => {
+        // A safety-net compaction can replace the initial projection before any tool runs.
+        sources.media.clear()
+        sources.artifacts.clear()
+        return recent(current.topic, input.id, secrets.refresh(), sources)
+      }
+      let history = loadHistory()
       const safeNames = topicSafeFileNames(current.topic, turnFiles, input.id)
       const currentPointers = turnFiles.length ? await resolvePointersForFiles(turnFiles, safeNames) : []
       if (stop.signal.aborted || !db.open) return
@@ -302,7 +325,7 @@ export function openTurnRunner(
       )
       const observations = createObservationLog(secrets.refresh)
       const activeTools = chatTools(
-        controlTask, input.id, temporary, current.topic, turnFiles, turnTaint, turnUnattended, observations,
+        controlTask, input.id, temporary, current.topic, turnFiles, turnTaint, turnUnattended, observations, sources,
       )
       const foreground = createClarifier(runtime, input.id, current.topic, generation, turnTaint)
       activeTools.push(foreground.tool)
@@ -321,7 +344,7 @@ export function openTurnRunner(
       const budgetTokens = resolveTopicContextBudget(options.compactionBudget)
       const tailBudgetTokens = resolveTailTokenBudget(budgetTokens, options.compactionTailTokens)
       if (history.epoch !== readCheckpoint(current.topic).compaction_count) {
-        history = recent(current.topic, input.id, secrets.refresh())
+        history = loadHistory()
         expandedPrompt = promptForHistory()
       }
       const preEstimate = computeTopicContextEstimate(db, {
@@ -348,7 +371,7 @@ export function openTurnRunner(
           excludeTurnId: input.id,
         })
         if (stop.signal.aborted || !db.open) return
-        history = recent(current.topic, input.id, secrets.refresh())
+        history = loadHistory()
         expandedPrompt = promptForHistory()
       }
 
@@ -385,6 +408,12 @@ export function openTurnRunner(
       }
       if (history.messages.some(message => message.taintedArtifact))
         turnTaint.history ??= historyPermission(clarificationOwnerText(db, input.id) ?? input.question)
+      if (input.image) sources.media.add(input.image.id)
+      for (const file of turnFiles) sources.media.add(file.id)
+      // Pin the revisions read in the same transaction as the rendered messages, before inference.
+      const revisions = history.messages.flatMap(m => m.turnId ? [{ id: m.turnId, generation: m.generation ?? null }] : [])
+      revisions.push({ id: input.id, generation })
+      const parentWindow = activeWindow(revisions, history.epoch)
       let usage = turnUsage()
       const recordTurnUsage = (call: ConverseUsage) => {
         if (stop.signal.aborted || !db.open) return
@@ -548,6 +577,12 @@ export function openTurnRunner(
           systemTokens,
           toolsTokens,
         })
+        // An archived edit, a trimmed replay or a concurrent compaction may not cover the
+        // archive range. Only a complete, settled foreground request can seed a fork.
+        if (result.parent && parentWindow === activeWindow(postEstimate.activeTurns, postEstimate.compactionCount)) {
+          sources.memories = result.parent.memories
+          responder.rememberParent(current.topic, temporary, result.parent.frozen, parentWindow, result.parent.request, sources)
+        }
         if (
           postEstimate.estimatedTokens >= budgetTokens * STAGE2_PREPARED_RATIO &&
           postEstimate.activeTurns.length > MIN_RECENT_TURNS

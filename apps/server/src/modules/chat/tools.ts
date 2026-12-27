@@ -103,7 +103,7 @@ function fetchPageTool(fetchPage: NonNullable<ChatOptions['fetchPage']>, observa
   }
 }
 
-function libraryTool(store: Pick<AttachmentService, 'listLibrary'>, access: MediaAccess): ConverseTool {
+function libraryTool(store: Pick<AttachmentService, 'listLibrary'>, access: MediaAccess, sources?: ArtifactToolContext['sources']): ConverseTool {
   return {
     name: 'list_library',
     label: '查看资料库',
@@ -120,6 +120,7 @@ function libraryTool(store: Pick<AttachmentService, 'listLibrary'>, access: Medi
         type,
         sandboxPath: paths.get(id),
       }))
+      for (const file of files) sources?.media.add(file.attachment_id)
       return files.length ? JSON.stringify(files) : '资料库暂无文件。'
     },
   }
@@ -343,6 +344,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       if (!store || !store.has(id)) return
       const pointer = visibleArtifact(db, id, privateTopic, cutoffTurnId)
       if (!pointer) return
+      context?.sources?.artifact(pointer)
       const { currentVersion, title } = pointer
       if (editing) return pointer.head === currentVersion ? store.current(id) : undefined
       const content = store.readVersion(id, currentVersion)
@@ -408,6 +410,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
             turnId: context.turnId ?? null,
             delegationId: context.delegationId ?? null,
           })
+          context.sources?.artifact({ id: created.artifact.id, currentVersion: created.version.version, attachmentId: null })
           return `已生成《${created.artifact.title}》（artifact_id=${created.artifact.id}，版本 v${created.version.version}）。ID 仅供后续工具调用，无需告诉用户。回复只需简述要点。`
         },
       },
@@ -440,6 +443,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
           if (!updated) {
             return '找不到该 artifact_id 对应的产物，请核对编号或改用 create_artifact 新建。'
           }
+          context.sources?.artifact({ id: updated.artifact.id, currentVersion: updated.version.version, attachmentId: null })
           return `已将产物《${updated.artifact.title}》更新至 v${updated.version.version}（artifact_id=${updated.artifact.id}，旧版完整保留）。ID 仅供后续工具调用，无需告诉用户。`
         },
       },
@@ -570,7 +574,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       const store = options.attachments
       const access = mediaAccess(db, store, topic, artifactContext)
       tools.push(
-        libraryTool(store, access),
+        libraryTool(store, access, artifactContext?.sources),
         fileReadTool(readArtifact, store, access),
         inspectMediaTool(store, access),
         inspectMediaTool(store, access, true),

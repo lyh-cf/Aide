@@ -4,9 +4,8 @@ import { canReadArtifactFile } from '../artifacts/index.js'
 import type { AttachmentService } from '../attachments/index.js'
 import { artifactScope, type ArtifactToolContext } from './tool-context.js'
 
-export function mediaAccess(
+export function mediaReader(
   db: Database.Database,
-  store: AttachmentService,
   current: number,
   context?: ArtifactToolContext,
 ) {
@@ -20,6 +19,40 @@ export function mediaAccess(
   const maxRowid = cutoffTurnId
     ? Number(db.prepare('SELECT rowid FROM turns WHERE id=?').pluck().get(cutoffTurnId) ?? 0)
     : undefined
+  const attachment = db.prepare('SELECT in_library FROM attachments WHERE id=?').pluck()
+  function canReadMedia(id: string) {
+    if (context?.attempt?.outputs.has(id)) return true
+    const inLibrary = attachment.get(id)
+    if (inLibrary === undefined) return false
+    if (inLibrary) return true
+    if (
+      topic !== undefined &&
+      db
+        .prepare(
+          `SELECT 1 FROM turns WHERE topic=@topic AND (@maxRowid IS NULL OR rowid<=@maxRowid) AND (
+      json_extract(image,'$.id')=@id OR EXISTS (SELECT 1 FROM json_each(files) f WHERE f.value->>'id'=@id)
+    ) LIMIT 1`,
+        )
+        .get({ topic, id, maxRowid: maxRowid ?? null })
+    )
+      return true
+    return canReadArtifactFile(db, id, privateTopic, cutoffTurnId, delegation)
+  }
+  return { topic, maxRowid, canReadMedia }
+}
+
+export function mediaAccess(
+  db: Database.Database,
+  store: AttachmentService,
+  current: number,
+  context?: ArtifactToolContext,
+) {
+  const { topic, maxRowid, canReadMedia: allowed } = mediaReader(db, current, context)
+  function canReadMedia(id: string) {
+    if (!allowed(id)) return false
+    context?.sources?.media.add(id)
+    return true
+  }
   // Use the same reservation order as sandbox staging, including names of deleted inputs.
   function inputs() {
     const rows = db
@@ -58,21 +91,6 @@ export function mediaAccess(
       if (!refs.has(file.id)) reserveFile(file)
     }
     return { refs: [...refs.values()].filter((ref) => paths.has(ref.id)), paths }
-  }
-  function canReadMedia(id: string) {
-    if (store.find(id)?.inLibrary || context?.attempt?.outputs.has(id)) return true
-    if (
-      topic !== undefined &&
-      db
-        .prepare(
-          `SELECT 1 FROM turns WHERE topic=@topic AND (@maxRowid IS NULL OR rowid<=@maxRowid) AND (
-      json_extract(image,'$.id')=@id OR EXISTS (SELECT 1 FROM json_each(files) f WHERE f.value->>'id'=@id)
-    ) LIMIT 1`,
-        )
-        .get({ topic, id, maxRowid: maxRowid ?? null })
-    )
-      return true
-    return canReadArtifactFile(db, id, privateTopic, cutoffTurnId, delegation)
   }
   function correctPath(id: string, text: string) {
     const file = store.find(id)

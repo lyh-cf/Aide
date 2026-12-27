@@ -6,6 +6,8 @@ export {
   type ConverseRoundStep,
   type ToolAuthorization,
   completeTextViaPi,
+  completeForkedTextViaPi,
+  type PiCacheFork,
   TOOL_RESULT_BUDGET,
   type ConverseHistoryMessage,
   type ConverseImage,

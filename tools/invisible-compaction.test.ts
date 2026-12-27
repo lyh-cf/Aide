@@ -43,6 +43,9 @@ test('长摘要的推理输出有独立余量，输入保留最靠近活跃窗�
   })
   const payload = request()
   expect(payload.max_tokens ?? payload.max_completion_tokens).toBe(16_384)
+  expect(payload.tools).toBeUndefined()
+  expect(payload.messages).toHaveLength(2)
+  expect(payload.messages[0].content).toContain('检查点压缩器')
   const prompt = payload.messages[1].content
   expect(prompt).toContain('上一代摘要')
   expect(prompt).toMatch(/待合并归档的新一轮历史对话：\n\[轮次 /)
@@ -86,14 +89,20 @@ type CapturedStreamRequest = {
   messages: { role: string; content: unknown }[]
 }
 
+function messageText(content: unknown) {
+  return Array.isArray(content) ? content.map(part => part.type === 'text' ? part.text : '').join('') : String(content ?? '')
+}
+
 async function createCompactionFixture(options: {
   compactionBudget?: number
   compactionTailTokens?: number
   script: (question: string, results: string[], messages: { role: string; content: unknown }[]) => Step
   summaryFinish?: 'length' | 'stop'
+  rejectFork?: boolean
   compactionLlmSummary?: (prompt: string) => string | null
 }) {
   const requests: CapturedStreamRequest[] = []
+  const forks: { parent: CapturedStreamRequest; request: CapturedStreamRequest }[] = []
   let compactionCalls = 0
   const flushBatches: string[][] = []
   const summaryPaths: string[] = []
@@ -104,13 +113,27 @@ async function createCompactionFixture(options: {
     for await (const chunk of req) raw += chunk
     const input = JSON.parse(raw)
 
-    const system = String(input.messages?.[0]?.content ?? '')
-    const prompt = String(input.messages?.[1]?.content ?? '')
-    if (system.includes('检查点压缩器') || system.includes('静默记忆提取器')) {
+    const system = messageText(input.messages?.[0]?.content)
+    const last = input.messages?.at(-1)
+    const prompt = messageText(last?.content)
+    const isFork = last?.role === 'user' && prompt.startsWith('[Aide 滚动检查点]')
+    const isSummary = isFork || system.includes('检查点压缩器')
+    const captured = {
+      rawTools: input.tools ?? [],
+      tools: (input.tools ?? []).map((t: { function: { name: string } }) => t.function.name),
+      messages: input.messages,
+    }
+    if (isSummary || system.includes('静默记忆提取器')) {
       let content = ''
-      if (system.includes('检查点压缩器')) {
+      if (isSummary) {
+        if (isFork) forks.push({ parent: requests.at(-1)!, request: captured })
         compactionCalls++
         summaryPaths.push(req.url ?? '')
+        if (isFork && options.rejectFork) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'context length exceeded' } }))
+          return
+        }
         content = options.compactionLlmSummary?.(prompt) ?? 'OK'
       } else {
         const batch = JSON.parse(prompt) as { turnId: string; question: string }[]
@@ -123,7 +146,7 @@ async function createCompactionFixture(options: {
         )
         content = JSON.stringify({ memories })
       }
-      const finish = system.includes('检查点压缩器') ? (options.summaryFinish ?? 'stop') : 'stop'
+      const finish = isSummary ? (options.summaryFinish ?? 'stop') : 'stop'
       const chunk = { choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: finish }] }
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.end('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n')
@@ -135,11 +158,7 @@ async function createCompactionFixture(options: {
       return
     }
 
-    requests.push({
-      rawTools: input.tools ?? [],
-      tools: (input.tools ?? []).map((t: { function: { name: string } }) => t.function.name),
-      messages: input.messages,
-    })
+    requests.push(captured)
 
     const lastUserIndex = input.messages.map((m: { role: string }) => m.role).lastIndexOf('user')
     const question = String(lastUserIndex >= 0 ? input.messages[lastUserIndex]?.content ?? '' : '')
@@ -271,6 +290,7 @@ async function createCompactionFixture(options: {
     memory,
     attachments,
     requests,
+    forks,
     compactionCalls: () => compactionCalls,
     flushBatches,
     summaryPaths,
@@ -563,6 +583,12 @@ test('单话题连续触发 3 次自动压缩：会话 ID 与时间线完整不�
     expect(status.compactionCount).toBeGreaterThanOrEqual(3)
     expect(status.compactedTurns).toBeGreaterThanOrEqual(12)
     expect(status.activeTurns).toBeGreaterThanOrEqual(4)
+    expect(app.forks.length).toBeGreaterThanOrEqual(3)
+    for (const { parent, request } of app.forks) {
+      expect(JSON.stringify(request.rawTools)).toBe(JSON.stringify(parent.rawTools))
+      expect(JSON.stringify(request.messages.slice(0, parent.messages.length))).toBe(JSON.stringify(parent.messages))
+      expect(request.messages.at(-1)?.content).toContain('禁止调用任何工具')
+    }
 
     const topics = app.chat.listTopics()
     expect(topics[0]!.id).toBe(1)
@@ -671,6 +697,31 @@ test('单话题连续触发 3 次自动压缩：会话 ID 与时间线完整不�
         (h) => h.turnId === editableTurn.id,
       ),
     ).toBe(true)
+  } finally {
+    await app.close()
+  }
+})
+
+test('手动压缩遇到 HTTP 400 后只请求一次独立摘要，仍能回查精确锚点', async () => {
+  const app = await createCompactionFixture({
+    compactionTailTokens: 100,
+    script: () => ({ answer: () => '已核对' }),
+    rejectFork: true,
+    compactionLlmSummary: () => '## 1. 当前目标与待办\n- 合并发票\n## 2. 已确认结论与约束\n- 会议行程不变',
+  })
+  try {
+    const first = await app.say('订单 ORD-20261228-55，预算 ¥1,220，绝不改期。')
+    for (let i = 0; i < 4; i++) await app.say('核对行程 ' + i)
+    const result = await app.chat.compactTopic()
+    expect(app.compactionCalls()).toBe(2)
+    expect(app.forks).toHaveLength(1)
+    const { request, parent } = app.forks[0]!
+    expect(JSON.stringify(request.rawTools)).toBe(JSON.stringify(parent.rawTools))
+    expect(JSON.stringify(request.messages.slice(0, parent.messages.length))).toBe(JSON.stringify(parent.messages))
+    for (const text of ['合并发票', 'ORD-20261228-55', '¥1,220', '绝不改期'])
+      expect(result?.checkpointSummary).toContain(text)
+    expect(sessionSearch(app.db, { aroundTurnId: first.id }).windowTurns[0])
+      .toMatchObject({ question: first.question, compacted: true })
   } finally {
     await app.close()
   }

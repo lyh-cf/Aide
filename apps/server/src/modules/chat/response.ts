@@ -7,12 +7,15 @@ import {
   describeModelFailure,
   type ConverseHistoryMessage,
   type ConverseUsage,
+  type PiCacheFork,
 } from '../../adapters/pi/index.js'
 import type { RunTrace } from '../../adapters/langfuse/index.js'
 import { buildCoreProfileSnapshot, memoryContext, recallEpisodicContext } from './memory-context.js'
 
 import { type ChatRuntime, type ActivityItem, LIMITS, controlLabels } from './runtime.js'
 import { responseBudget } from './response-budget.js'
+import { PROMPT_CACHE_TTL_MS } from './compaction.js'
+import { windowStillCurrent, type ParentSources } from './parent-sources.js'
 import { imageTextContext, quarantineMedia } from './recent-context.js'
 import type { createClarifier } from './clarification.js'
 import { clarificationOwnerText } from '../memory/index.js'
@@ -117,16 +120,74 @@ export function openResponder(runtime: ChatRuntime) {
 
   const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
   const MAX_TOPIC_PREFIX_CACHE = 32
+  // Bound the total serialized copies separately from the small frozen profiles.
+  const MAX_FORK_BYTES = 16 * 1024 * 1024
+  const prefixKey = (topic: number, disabled: boolean) => topic + (disabled ? ':private' : ':memory')
+  const privateTurn = db.prepare(`SELECT 1 FROM turns WHERE topic=? AND kind='chat' AND memoryDisabled=1
+    AND (state='writing' OR rowid >= (SELECT rowid FROM turns WHERE id=?)) LIMIT 1`)
   const topicPrefixCache = new Map<
     string,
     {
       signature: string
+      profileSignature: string
       system: string
       frozen: RuntimeCapabilitySnapshot
       knownCore: Set<string>
       recalled: ReturnType<typeof memoryContext>
+      parent?: { window: string; request: PiCacheFork; sources: ParentSources }
     }
   >()
+
+  function withinCacheLifetime(request: PiCacheFork, now: number) {
+    const age = now - request.capturedAt
+    return age >= 0 && age < PROMPT_CACHE_TTL_MS
+  }
+
+  function rememberParent(
+    topic: number, disabled: boolean, frozen: RuntimeCapabilitySnapshot,
+    window: string, request: PiCacheFork, sources: ParentSources,
+  ) {
+    const entry = topicPrefixCache.get(prefixKey(topic, disabled))
+    if (entry?.frozen !== frozen) return
+    delete entry.parent
+    if (request.bytes > MAX_FORK_BYTES || !withinCacheLifetime(request, chatClock())) return
+    entry.parent = { window, request, sources }
+    let remaining = MAX_FORK_BYTES - request.bytes
+    for (const other of [...topicPrefixCache.values()].reverse()) {
+      if (other === entry || !other.parent) continue
+      if (other.parent.request.bytes > remaining) delete other.parent
+      else remaining -= other.parent.request.bytes
+    }
+  }
+
+  function discardParents(topic: number, scope: 'all' | 'memory' = 'all') {
+    for (const disabled of [false, true]) {
+      if (disabled && scope === 'memory') continue
+      const entry = topicPrefixCache.get(prefixKey(topic, disabled))
+      if (entry) delete entry.parent
+    }
+  }
+
+  function compactionParent(topic: number, disabled: boolean, window: string, origin: string, count: number) {
+    const key = prefixKey(topic, disabled)
+    const entry = topicPrefixCache.get(key)
+    const parent = entry?.parent
+    if (!entry || parent?.window !== window) return
+    const stillAvailable = db.transaction((now: number) =>
+      entry.profileSignature === JSON.stringify(getProfile?.() ?? null) &&
+      (disabled || !privateTurn.get(topic, origin)) &&
+      windowStillCurrent(runtime, topic, count, window) && parent.sources.available(runtime, topic, origin, now))
+    // A concurrent turn may replace the last request during the memory flush. Pin this one,
+    // but respect eviction, especially an explicit revocation of a frozen memory.
+    return (phase: 'send' | 'commit') => {
+      if (topicPrefixCache.get(key) !== entry || !entry.parent || !db.open) return
+      const now = chatClock()
+      // Provider cache lifetime matters at send time. Source permissions also apply at commit.
+      if ((phase === 'commit' || withinCacheLifetime(parent.request, now)) && stillAvailable(now)) return parent.request
+      if (entry.parent === parent) delete entry.parent
+    }
+  }
+
   memory?.onRevoke((sourceTurn) => {
     // In-chat corrections travel in the dynamic message until this topic's next checkpoint.
     const frozen = sourceTurn && db.prepare('SELECT topic FROM turns WHERE id=?').pluck().get(sourceTurn)
@@ -161,6 +222,7 @@ export function openResponder(runtime: ChatRuntime) {
       sourceChannel: sourceChannel === 'telegram' || sourceChannel === 'feishu' ? sourceChannel : 'web',
     })
     const profile = getProfile?.()
+    const profileSignature = JSON.stringify(profile ?? null)
     const context = {
       name: profile?.name.trim() || 'Aide',
       nickname: profile?.nickname?.trim(),
@@ -171,7 +233,7 @@ export function openResponder(runtime: ChatRuntime) {
       prefixOnly: true,
     }
     const names = resolveActiveTools(snapshot, context)
-    const key = input.topic + (input.memoryScope ? ':memory' : ':private')
+    const key = prefixKey(input.topic, !input.memoryScope)
     const epoch = db.prepare('SELECT compaction_count FROM chat_topics WHERE id=?').pluck().get(input.topic)
     // Never include the turn source, live queue length, timestamps, or the episodic query in the prefix.
     const signature = JSON.stringify(['tools-v171', epoch, context, names, capabilityConfiguration(snapshot)])
@@ -182,16 +244,17 @@ export function openResponder(runtime: ChatRuntime) {
       db.prepare("SELECT 1 FROM memories WHERE scope='exchange' AND scopeRef=? AND status='active' LIMIT 1").get(exchange)
     const cacheable = !input.background && !privateExchange && epoch !== undefined
     const previous = cacheable && topicPrefixCache.get(key)
-    if (previous && previous.signature === signature) {
+    if (previous && previous.signature === signature && previous.profileSignature === profileSignature) {
       topicPrefixCache.delete(key)
       topicPrefixCache.set(key, previous)
-      return { ...previous, snapshot, names, reused: true }
+      const { system, recalled, knownCore, frozen } = previous
+      return { system, recalled, knownCore, frozen, snapshot, names, reused: true }
     }
 
     const items = memory && input.memoryScope ? [...memory.modelCandidates({ ...input.memoryScope, at: input.now })] : []
     const candidates = () => items
     const query = input.memoryScope && 'query' in input.memoryScope ? input.memoryScope.query : input.prompt
-    const recalled = input.background
+    const recalled: ReturnType<typeof memoryContext> = input.background
       ? memoryContext(candidates, query, input.now, memory)
       : buildCoreProfileSnapshot(candidates, query, input.now, memory)
     const knownCore = new Set(recalled.entries.map((entry) => entry.id))
@@ -201,7 +264,7 @@ export function openResponder(runtime: ChatRuntime) {
     })
     if (cacheable) {
       if (topicPrefixCache.has(key)) topicPrefixCache.delete(key)
-      topicPrefixCache.set(key, { signature, system, recalled, knownCore, frozen: snapshot })
+      topicPrefixCache.set(key, { signature, profileSignature, system, recalled, knownCore, frozen: snapshot })
       while (topicPrefixCache.size > MAX_TOPIC_PREFIX_CACHE) {
         const oldestKey = topicPrefixCache.keys().next().value
         if (oldestKey === undefined) break
@@ -280,12 +343,10 @@ export function openResponder(runtime: ChatRuntime) {
       picture?.mode === 'text'
         ? `${imageTextContext(picture)}\n\n用户问题：${prompt}`
         : prompt
-    const hasRecalledExternal = Boolean(
-      ('externalEntries' in recalled && recalled.externalEntries?.length) || episodic?.externalEntries.length,
-    )
+    const hasRecalledExternal = Boolean(recalled.externalEntries?.length || episodic?.externalEntries.length)
     signal.throwIfAborted()
     if (turnTaint && hasRecalledExternal) {
-      for (const entry of [...('externalEntries' in recalled ? recalled.externalEntries ?? [] : []), ...episodic?.externalEntries ?? []])
+      for (const entry of [...(recalled.externalEntries ?? []), ...(episodic?.externalEntries ?? [])])
         turnTaint.urls?.observe(entry.line)
       if (background) {
         turnTaint.taintedByExternal = true
@@ -359,11 +420,17 @@ export function openResponder(runtime: ChatRuntime) {
         },
       }
     })
+    let cacheFork: PiCacheFork | undefined
     return converseResult({
       system,
       get forbiddenSecrets() { return secrets.refresh() },
       reportTools: background ? ['notify_user', 'create_artifact', 'update_artifact'] : undefined,
       ...(background ? {} : { sessionId: `topic-${topic}` }),
+      clock: chatClock,
+      onCacheFork: foreground ? request => {
+        // A raw external tool result belongs only to this turn, even if its source is still readable.
+        cacheFork = turnTaint?.taintedByExternal ? undefined : request
+      } : undefined,
       history,
       prompt: effectivePrompt,
       image: picture?.mode === 'vision' ? { data: picture.jpeg, mimeType: picture.mimeType ?? 'image/jpeg' } : undefined,
@@ -420,7 +487,11 @@ export function openResponder(runtime: ChatRuntime) {
         if (!signal.aborted) model.report(null)
         const { text, ids } = splitCitation(result.text)
         const memories = [...citableIds].filter((cid) => ids.includes(cid))
-        return { ...result, text: secrets.redact(background ? result.text : text), memories }
+        // Same-topic corrections can leave the old profile frozen until compaction.
+        const parent = !turnTaint?.taintedByExternal && cacheFork && {
+          request: cacheFork, frozen, memories: [...recalled.entries, ...changes, ...(episodic?.allEntries ?? [])],
+        }
+        return { ...result, text: secrets.redact(background ? result.text : text), memories, ...(parent && { parent }) }
       },
       (cause) => {
         if (cause instanceof Error) {
@@ -442,6 +513,9 @@ export function openResponder(runtime: ChatRuntime) {
     nonVisionModels,
     failureFor,
     resolveStableSystemPrefix,
+    rememberParent,
+    compactionParent,
+    discardParents,
     evictTopicPrefix,
     cachedTopicPrefixCount: () => topicPrefixCache.size,
     spilloverStore,

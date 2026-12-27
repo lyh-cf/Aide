@@ -101,6 +101,8 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
             : options.artifacts?.registerAttachment(input)
           if (!registered) throw Error('沙盒产物登记失败，本次未能交付。')
           const { artifact, version } = registered
+          if (artifactContext?.turnId === turnId)
+            artifactContext.sources?.artifact({ id: artifact.id, currentVersion: version.version, attachmentId: f.id })
           const names = buildDownloadFilenames(artifact.title, f.mime, version.version, artifact.id)
           assertSafeModelText(names.filename, secrets)
           assertSafeModelText(names.asciiFilename, secrets)
@@ -226,6 +228,8 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
             timeoutSeconds: effectiveTimeout,
             includeLibrary: true,
             inputFiles,
+            // Any staged input can contribute to the foreground tool result.
+            onInput: id => { artifactContext?.sources?.media.add(id) },
             ...(artifactContext?.runId
               ? { delegationRun: artifactContext.runId, foregroundWaitMs: effectiveTimeout * 1000 }
               : { topic, turnId: artifactContext?.turnId ?? null, background: Boolean(parsed.data.background) }),

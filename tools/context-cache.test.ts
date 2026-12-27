@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { InMemorySpanExporter } from '@opentelemetry/sdk-trace-base'
 import { openObserver } from '../apps/server/src/adapters/langfuse/index.js'
+import type { ConverseTool } from '../apps/server/src/adapters/pi/index.js'
 import { requestUsage } from '../apps/server/src/adapters/pi/prompt-cache.js'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
@@ -15,8 +16,9 @@ import { openSandboxTool } from '../apps/server/src/modules/chat/sandbox-tool.js
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { sessionSearch } from '../apps/server/src/modules/history/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
+import { compare } from '../experiments/compaction-cache/run.js'
 
-function session(exporter?: InMemorySpanExporter) {
+function session(exporter?: InMemorySpanExporter, extraTools?: ConverseTool[]) {
   const home = mkdtempSync(join(tmpdir(), 'aide-context-'))
   const db = openDatabase(home)
   const transport = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('unexpected request'))
@@ -34,7 +36,7 @@ function session(exporter?: InMemorySpanExporter) {
   const memory = openMemory(db)
   const delegations = openDelegations(db, memory)
   const chat = openChat(db, openAccount(home, db).model, delegations, memory, undefined, {
-    home, observer, picture: async () => ({ mode: 'vision', jpeg: 'AA==', mimeType: 'image/jpeg' }),
+    home, observer, extraTools, picture: async () => ({ mode: 'vision', jpeg: 'AA==', mimeType: 'image/jpeg' }),
   })
   const ask = (question: string) => chat.askAndWait({ id: randomUUID(), question })
   const patrol = () => delegations.createScheduled(randomUUID(), {
@@ -52,6 +54,300 @@ function reply(content: string | { name: string; args: object }, usage?: object)
     headers: { 'content-type': 'text/event-stream' },
   })
 }
+
+const summaryText = '## 1. 当前目标与待办\n- 整理合成票据\n## 2. 已确认结论与约束\n- 保留原件\n## 3. 精确锚点\n- 见原件\n## 4. 关键用户原话\n- 核对票据'
+const directive = '[Aide 滚动检查点]'
+
+test.each([true, false])('合成基准以同一父轮比较净输入，显式零值和缺报分开，冷组先跑=%s', async coldFirst => {
+  const { home, transport } = session()
+  const key = 'synthetic-eval-token'
+  const file = join(home, 'model.secret')
+  writeFileSync(file, JSON.stringify({ base: 'https://model.invalid/v1', model: 'sample', key }))
+  transport.mockImplementation(async (_, init) => {
+    const body = String(init?.body)
+    if (body.includes(directive)) return reply(summaryText, {
+      input_tokens: 280, cache_read_input_tokens: 7400, cache_creation_input_tokens: 120, output_tokens: 25,
+    })
+    if (body.includes('检查点压缩器')) return reply(summaryText, {
+      prompt_tokens: 5000, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens: 30,
+    })
+    return reply('已核对', { prompt_tokens: 7520, completion_tokens: 8 })
+  })
+  const pair = await compare(file, coldFirst ? 8 : 96, coldFirst)
+  expect(transport).toHaveBeenCalledTimes(3)
+  expect(JSON.stringify(pair)).not.toContain(key)
+  expect(pair.comparable).toBe(true)
+  if (!coldFirst) expect(pair.fork.archived_turns).toBeGreaterThan(64)
+  expect(pair.cold.attempts[0]).toMatchObject({ path: 'standalone', cache_read_tokens: 0, cache_write_tokens: null })
+  expect(pair.fork.attempts[0]).toMatchObject({ path: 'fork', cache_read_tokens: 7400, cache_write_tokens: 120 })
+  expect(pair.net_input_saved).toBe(4720)
+  for (const arm of [pair.cold, pair.fork]) expect(arm.anchors_retained).toBe(arm.anchors_expected)
+})
+
+test('只报提示总量时基准不推算节省量，兼容网关直接上报的读写分项', async () => {
+  const { home, transport } = session()
+  transport.mockResolvedValueOnce(reply('已核对', { prompt_tokens: 7520 }))
+    .mockResolvedValueOnce(reply(summaryText, { prompt_tokens: 5000 }))
+    .mockResolvedValueOnce(reply(summaryText, { prompt_tokens: 7800, cache_read_tokens: 7400, cache_write_tokens: 120 }))
+  const pair = await compare(join(home, 'model.secret'), 8, true)
+  expect(pair.cold.attempts[0]).toMatchObject({ prompt_tokens: 5000, input_tokens: null, cache_read_tokens: null })
+  expect(pair.fork.attempts[0]).toMatchObject({ input_tokens: 280, cache_read_tokens: 7400, cache_write_tokens: 120 })
+  expect(pair).toMatchObject({ comparable: false, net_input_saved: null, latency_saved_ms: null })
+})
+
+test.each(['手动', '75% 后台', '85% 兜底'])('%s压缩逐字节复用父请求、媒体、工具和缓存断点', async mode => {
+  const { chat, home, db, memory, transport, ask } = session()
+  const claude = mode !== '85% 兜底'
+  vi.stubEnv('PI_CACHE_RETENTION', 'long')
+  onTestFinished(() => { vi.unstubAllEnvs() })
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({
+    base: claude ? 'https://model.invalid/v1' : 'https://api.openai.com/v1',
+    model: claude ? 'claude-sample' : 'sample', key: 'synthetic-model-key',
+  }))
+  const canary = readFileSync(join(home, '.canary.secret'), 'utf8').trim()
+  const first = randomUUID()
+  const imageId = randomUUID()
+  const fileId = randomUUID()
+  const asset = db.prepare('INSERT INTO attachments(id,name,type,bytes,digest,created) VALUES(?,?,?,80,?,0)')
+  asset.run(imageId, 'photo.jpg', 'image/jpeg', 'a'.repeat(64))
+  asset.run(fileId, 'ticket.pdf', 'application/pdf', 'b'.repeat(64))
+  db.prepare("INSERT INTO turns(id,question,answer,state,image,files) VALUES(?,?,?,'done',?,?)").run(
+    first, '采购单 ORD-20261228-44 ' + canary, '版本 v4.2.8',
+    JSON.stringify({ id: imageId, mode: 'vision' }),
+    JSON.stringify([{ id: fileId, name: 'ticket.pdf', mime: 'application/pdf', size: 80 }]),
+  )
+  memory.consider({ text: '我住在上海', quote: '我住在上海', source: 'user' })
+  for (let i = 1; i <= 3; i++) {
+    transport.mockResolvedValueOnce(reply('收到 ' + i))
+    expect((await ask('整理票据 ' + i)).turn?.state).toBe('done')
+  }
+  memory.consider({ text: '我喜欢红茶', quote: '我喜欢红茶', source: 'user' })
+  const prompt_tokens = mode === '75% 后台' ? 96_000 : 94_000
+  transport.mockResolvedValueOnce(reply('核对完成', { prompt_tokens, completion_tokens: 10 }))
+    .mockResolvedValueOnce(reply('{"memories":[]}')).mockResolvedValueOnce(reply(summaryText))
+  expect((await ask('核对票据')).turn?.state).toBe('done')
+  if (mode === '手动') await chat.compactTopic()
+  if (mode === '85% 兜底') {
+    transport.mockResolvedValueOnce(reply('已继续', { prompt_tokens: 3000 }))
+    expect((await ask('本次新增' + '项'.repeat(15_000))).turn?.state).toBe('done')
+  }
+  await chat.waitForCompaction()
+  const bodies = transport.mock.calls.map(([, init]) => String(init?.body))
+  expect(bodies.some(body => body.includes(canary) || body.includes('synthetic-model-key'))).toBe(false)
+  const parent = JSON.parse(bodies[3]!)
+  const fork = JSON.parse(bodies[5]!)
+  expect(JSON.stringify(fork.messages[0]) === JSON.stringify(parent.messages[0])).toBe(true)
+  expect(JSON.stringify(parent.messages[0])).toContain('我住在上海')
+  expect(JSON.stringify(parent.messages[0])).not.toContain('我喜欢红茶')
+  expect(JSON.stringify(parent.messages.at(-1))).toContain('我喜欢红茶')
+  expect(parent.tools.at(-1).function.name).toBe('ask_user')
+  expect(JSON.stringify(fork.tools)).toBe(JSON.stringify(parent.tools))
+  expect(JSON.stringify(fork.messages.slice(1, parent.messages.length))).toBe(JSON.stringify(parent.messages.slice(1)))
+  expect(fork.messages.at(-2)).toEqual({ role: 'assistant', content: '核对完成' })
+  expect(fork.messages.at(-1)).toMatchObject({ role: 'user', content: expect.stringContaining(directive) })
+  const instruction = fork.messages.at(-1).content
+  for (const fragment of [first, '第 1 至 1 轮', '保留', '禁止调用', '## 3. 精确锚点', '## 4. 关键用户原话'])
+    expect(instruction).toContain(fragment)
+  expect(instruction).not.toContain('采购单')
+  expect(bodies[5]).toContain('image_url')
+  expect(bodies[5]).toContain('/inputs/ticket.pdf')
+  expect(bodies[5]).toContain('[REDACTED_SECRET]')
+  expect(bodies[5]).not.toContain('本次新增')
+  expect(fork.tool_choice).toBeUndefined()
+  expect(fork.max_tokens ?? fork.max_completion_tokens).toBe(16_384)
+  expect(fork.prompt_cache_key).toBe(parent.prompt_cache_key)
+  if (claude) expect(bodies[5]!.match(/"cache_control"/gu)).toHaveLength(4)
+  else {
+    expect(fork.prompt_cache_key).toBe('topic-1')
+    expect(bodies[5]).not.toContain('cache_control')
+  }
+  expect(chat.topicStatus()?.checkpointSummary).toContain('整理合成票据')
+  expect(chat.topicStatus()?.checkpointSummary).toContain('ORD-20261228-44')
+})
+
+function seedArchive(db: ReturnType<typeof openDatabase>) {
+  const anchors = ['ORD-20261228-48', 'v2.7.1', 'src/cache.ts:42', 'https://example.invalid/check', '¥1,240', '绝不改期']
+  const insert = db.prepare("INSERT INTO turns(id,question,answer,state) VALUES(?,?,?,'done')")
+  insert.run(randomUUID(), anchors.join('；'), '合成明细'.repeat(900) + '尾款')
+  for (let i = 0; i < 3; i++) insert.run(randomUUID(), '备忘 ' + i, '已收录')
+  return anchors
+}
+
+test('主话题和无痕独立话题分别复用自己的上一轮及工具', async () => {
+  const { chat, memory, ask, transport, db } = session()
+  const topic = chat.createTopic('合成话题').id
+  memory.consider({ text: '我住在深圳', quote: '我住在深圳', source: 'user' })
+  seedArchive(db)
+  const insert = db.prepare("INSERT INTO turns(id,topic,memoryDisabled,question,answer,state) VALUES(?,?,1,?,'收到','done')")
+  for (let i = 0; i < 4; i++) insert.run(randomUUID(), topic, '临时笔记 ' + i)
+  transport.mockResolvedValueOnce(reply('主会话回答')).mockResolvedValueOnce(reply('临时回答'))
+    .mockResolvedValueOnce(reply('{"memories":[]}')).mockResolvedValueOnce(reply(summaryText))
+    .mockResolvedValueOnce(reply(summaryText))
+  await ask('主会话问题')
+  await chat.askAndWait({ topic, id: randomUUID(), question: '临时问题', memoryDisabled: true })
+  expect((await chat.compactTopic())?.compactedTurns).toBe(1)
+  expect((await chat.compactTopic(topic))?.compactedTurns).toBe(1)
+  const [main, side, , mainFork, sideFork] = transport.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+  for (const [parent, fork] of [[main, mainFork], [side, sideFork]]) {
+    expect(fork.messages.slice(0, parent.messages.length)).toEqual(parent.messages)
+    expect(fork.tools).toEqual(parent.tools)
+  }
+  expect(JSON.stringify(mainFork)).toContain('我住在深圳')
+  expect(JSON.stringify(mainFork)).not.toContain('临时问题')
+  expect(JSON.stringify(sideFork)).not.toContain('我住在深圳')
+  expect(JSON.stringify(sideFork)).not.toContain('主会话问题')
+  expect(JSON.stringify(sideFork.tools)).not.toContain('remember')
+})
+
+test('静默提取时撤销画像，不重发旧系统或冻结动态提示', async () => {
+  const { chat, memory, ask, transport, db } = session()
+  seedArchive(db)
+  const core = memory.consider({ text: '我住在深圳', quote: '我住在深圳', source: 'user' }).memory!
+  transport.mockResolvedValueOnce(reply('收到')).mockImplementationOnce(async () => {
+    memory.forget(core.id)
+    return reply('{"memories":[]}')
+  }).mockResolvedValueOnce(reply(summaryText))
+  await ask('继续')
+  expect(String(transport.mock.calls[0]?.[1]?.body)).toContain(core.text)
+  expect((await chat.compactTopic())?.compactedTurns).toBe(1)
+  expect(transport).toHaveBeenCalledTimes(3)
+  expect(String(transport.mock.calls[2]?.[1]?.body)).toContain('检查点压缩器')
+  expect(String(transport.mock.calls[2]?.[1]?.body)).not.toContain(core.text)
+})
+
+test.each(['base', 'model'])('切换 %s 后仅发送有界摘要，不重放原服务收到的尾部', async field => {
+  const { home, db, chat, ask, transport } = session()
+  seedArchive(db)
+  transport.mockResolvedValueOnce(reply('已核对')).mockResolvedValueOnce(reply('{"memories":[]}'))
+    .mockResolvedValueOnce(reply(summaryText))
+  await ask('仅保留在原服务的尾部')
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({
+    base: field === 'base' ? 'https://other.invalid/v1' : 'https://model.invalid/v1',
+    model: field === 'model' ? 'other' : 'sample', key: 'new-synthetic-key',
+  }))
+  expect((await chat.compactTopic())?.compactedTurns).toBe(1)
+  expect(transport).toHaveBeenCalledTimes(3)
+  expect(String(transport.mock.calls[2]?.[1]?.body)).toContain('检查点压缩器')
+  expect(transport.mock.calls.slice(1).some(([, init]) => String(init?.body).includes('仅保留在原服务的尾部'))).toBe(false)
+})
+
+test.each(['超窗', '工具调用', '空文本', '缺少标题', '两次均失败'])('分支%s时仅降级一次，保留精确锚点且不执行工具', async failure => {
+  const execute = vi.fn(async () => '意外执行')
+  const { db, chat, ask, transport } = session(undefined, [{
+    name: 'write_note', label: '记录', description: '写入备忘', parameters: { type: 'object', properties: {} }, execute,
+  }])
+  const anchors = seedArchive(db)
+  const overflow = () => Response.json({ error: { message: 'context length exceeded' } }, { status: 400 })
+  transport.mockResolvedValueOnce(reply('已完成'))
+    .mockResolvedValueOnce(reply('{"memories":[]}'))
+    .mockResolvedValueOnce(failure === '工具调用' ? reply({ name: 'write_note', args: {} })
+      : failure === '空文本' ? reply('') : failure === '缺少标题' ? reply(summaryText.replaceAll('## ', '')) : overflow())
+    .mockResolvedValueOnce(failure === '两次均失败' ? overflow() : reply(summaryText))
+  await ask('继续')
+  const result = await chat.compactTopic()
+  expect(result?.compactedTurns).toBe(1)
+  expect(execute).not.toHaveBeenCalled()
+  expect(transport).toHaveBeenCalledTimes(4)
+  const [parent, , fork, fallback] = transport.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+  expect(fork.tools).toEqual(parent.tools)
+  expect(fork.messages.at(-1).content).toContain(directive)
+  expect(fallback.tools).toBeUndefined()
+  expect(fallback.messages[0].content).toContain('检查点压缩器')
+  expect(fallback.messages[1].content).toContain('尾款')
+  expect(fallback.messages[1].content).not.toContain('合成明细'.repeat(300))
+  expect(fallback.max_completion_tokens ?? fallback.max_tokens).toBe(16_384)
+  expect(result!.checkpointSummary.includes('整理合成票据')).toBe(failure !== '两次均失败')
+  for (const anchor of anchors) expect(result!.checkpointSummary).toContain(anchor)
+})
+
+test('分支传输迟迟不响应取消时，超时后仍能独立归档', async () => {
+  const { chat, ask, db, transport } = session()
+  const anchors = seedArchive(db)
+  const deadline = new AbortController()
+  let release!: () => void
+  transport.mockResolvedValueOnce(reply('收到')).mockImplementationOnce(async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal)
+    onTestFinished(() => { timeout.mockRestore() })
+    return reply('{"memories":[]}')
+  }).mockImplementationOnce(async () => {
+    // This transport ignores the signal and returns headers only after the fallback finishes.
+    setImmediate(() => deadline.abort())
+    return new Promise<Response>(resolve => { release = () => resolve(reply('迟到的摘要')) })
+  }).mockResolvedValueOnce(reply(summaryText))
+  await ask('继续')
+  const pending = chat.compactTopic()
+  try {
+    await expect.poll(() => transport.mock.calls.length, { timeout: 1000 }).toBe(4)
+    expect(String(transport.mock.calls[3]?.[1]?.body)).toContain('检查点压缩器')
+    const result = await pending
+    expect(result?.checkpointSummary).toContain('整理合成票据')
+    for (const anchor of anchors) expect(result?.checkpointSummary).toContain(anchor)
+  } finally {
+    release?.()
+    await pending
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  expect(chat.topicStatus()).toMatchObject({ compactionCount: 1, checkpointSummary: expect.stringContaining('整理合成票据') })
+})
+
+test('上一代检查点只在原位置出现一次，父轮工具批次与回执原样保留', async () => {
+  const { chat, ask, db, transport } = session()
+  seedArchive(db)
+  for (let i = 0; i < 2; i++) {
+    if (i) transport.mockResolvedValueOnce(reply({ name: 'session_search', args: { query: '备忘' } }))
+    transport.mockResolvedValueOnce(reply('已完成')).mockResolvedValueOnce(reply('{"memories":[]}'))
+      .mockResolvedValueOnce(reply(summaryText))
+    await ask('继续 ' + i)
+    expect((await chat.compactTopic())?.compactionCount).toBe(i + 1)
+  }
+  const [, parent, , fork] = transport.mock.calls.slice(-4).map(([, init]) => JSON.parse(String(init?.body)))
+  expect(parent.messages.at(-1).role).toBe('tool')
+  const first = JSON.parse(String(transport.mock.calls[0]?.[1]?.body))
+  expect(parent.messages[0]).toEqual(first.messages[0])
+  expect(parent.tools).toEqual(first.tools)
+  expect(JSON.stringify(fork.messages.slice(0, parent.messages.length))).toBe(JSON.stringify(parent.messages))
+  expect(fork.messages[1].content).toContain('历史对话压缩检查点')
+  expect(fork.messages.at(-1).content).toContain('跳过该问答对')
+  expect(fork.messages.at(-1).content).not.toContain('整理合成票据')
+  expect(fork.messages.at(-1).content).toContain(directive)
+})
+
+test.each(['尾部', '工具说明'])('静默提取时新凭据命中父请求%s，压缩分支在传输前熔断', async field => {
+  const rotated = 'synthetic-rotated-credential'
+  const { home, db, chat, ask, transport } = session(undefined, [{
+    name: 'read_note', description: field === '工具说明' ? rotated : '读取', label: '读取',
+    parameters: { type: 'object', properties: {} }, execute: async () => '已读取',
+  }])
+  seedArchive(db)
+  transport.mockResolvedValueOnce(reply('已完成')).mockImplementationOnce(async () => {
+    writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: rotated }))
+    return reply('{"memories":[]}')
+  })
+  await ask(field === '尾部' ? rotated : '继续')
+  expect(String(transport.mock.calls[0]?.[1]?.body)).toContain(rotated)
+  expect(await chat.compactTopic()).toBeNull()
+  expect(transport).toHaveBeenCalledTimes(2)
+  expect(chat.topicStatus()?.compactedTurns).toBe(0)
+  writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: 'synthetic-next-credential' }))
+  transport.mockResolvedValueOnce(reply('{"memories":[]}')).mockResolvedValueOnce(reply(summaryText))
+  expect((await chat.compactTopic())?.compactedTurns).toBe(1)
+  expect(transport.mock.calls.slice(2).some(([, init]) => String(init?.body).includes(rotated))).toBe(false)
+})
+
+test('分支超窗期间轮换密钥，独立降级请求重新检查归档内容', async () => {
+  const { home, db, chat, ask, transport } = session()
+  const [rotated] = seedArchive(db)
+  transport.mockResolvedValueOnce(reply('已完成')).mockResolvedValueOnce(reply('{"memories":[]}'))
+    .mockImplementationOnce(async () => {
+      writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: rotated }))
+      return new Response('', { status: 400 })
+    })
+  await ask('继续')
+  expect(await chat.compactTopic()).toBeNull()
+  expect(transport).toHaveBeenCalledTimes(3)
+  expect(String(transport.mock.calls.at(-1)?.[1]?.body)).toContain(directive)
+  expect(JSON.stringify(chat.timeline())).not.toContain(rotated)
+})
 
 test('SSE 全零尾帧即使换用高优先级别名也不抹去本次请求的用量', () => {
   const meter = requestUsage()
@@ -253,7 +549,7 @@ test.each([0.78, 0.86])('水位 %d 下前台只在硬上限等待静默提取，
       return reply('{"memories":[]}')
     }).mockImplementation(async (_, init) => {
       const body = String(init?.body)
-      if (body.includes('会话检查点压缩器')) return reply('## 1. 当前目标与待办\n- 合并\n## 2. 已确认结论与约束\n- 归档')
+      if (body.includes('会话检查点压缩器') || body.includes(directive)) return reply(summaryText)
       foreground(body)
       await chat.waitForCompaction()
       return reply('本轮已答', { prompt_tokens: 5000, completion_tokens: 12 })

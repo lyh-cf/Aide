@@ -231,7 +231,8 @@ export async function startAcceptanceServices() {
 
     const tools = (parsed.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean)
     const messages = parsed.messages ?? []
-    if (/检查点压缩器|静默记忆提取器/.test(String(messages[0]?.content))) {
+    if (/检查点压缩器|静默记忆提取器/.test(String(messages[0]?.content)) ||
+        (messages.at(-1)?.role === 'user' && extractUserText(messages.at(-1)?.content).startsWith('[Aide 滚动检查点]'))) {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.end(ssePayload({ role: 'assistant', content: '{"memories":[]}' }, 'stop'))
       return

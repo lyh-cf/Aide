@@ -23,7 +23,11 @@ export type WorkTool = Omit<ConverseTool, 'execute'> & {
   ) => ReturnType<ConverseTool['execute']>
 }
 
+export type ArtifactSource = { id: string; currentVersion: number; attachmentId: string | null }
+export type ReadSources = { media: Set<string>; artifact(source: ArtifactSource): void }
+
 export type ArtifactToolContext = {
+  sources?: ReadSources
   turnId?: string
   cutoffTurnId?: string
   delegationId?: string

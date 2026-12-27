@@ -23,6 +23,7 @@ import { delegationPermission } from './delegation-intent.js'
 import { delegationUrlProvenance } from './delegation-urls.js'
 import { canSupersedeForDirective, extractOwnerMemoryDirectives, factIdentity } from './owner-directive.js'
 import type { WorkTools } from './tools.js'
+import type { ParentSources } from './parent-sources.js'
 
 const DelegationArgs = z.object({
   title: z.string().trim().min(1).max(80),
@@ -120,7 +121,7 @@ const stateLabels: Record<string, string> = {
 // 完整的标注，或写在全文末尾、漏了结尾括号的标注
 export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
   const { db, delegations, memory, options, chatClock } = runtime
-  function delegationTools(controlTask: ControlTask, origin: string, turnTaint: TurnTaint): ConverseTool[] {
+  function delegationTools(controlTask: ControlTask, origin: string, turnTaint: TurnTaint, sources?: ParentSources): ConverseTool[] {
     const tools: ConverseTool[] = [
       {
         name: 'list_delegations',
@@ -129,6 +130,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         parameters: { type: 'object', properties: {} },
         async execute() {
           const items = delegations.listScheduled()
+          sources?.listing(items)
           if (!items.length) return '目前没有委托。'
           const hasTaintedDelegation = Boolean(
             db
@@ -581,15 +583,16 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     turnTaint: TurnTaint = { taintedByExternal: false },
     unattended = false,
     observations?: ObservationLog,
+    sources?: ParentSources,
   ): ConverseTool[] {
     turnTaint.urls ??= delegationUrlProvenance(db, origin)
     const urls = turnTaint.urls
     const tools: ConverseTool[] = [
-      ...workTools(topic, inputFiles, { turnId: origin, unattended }, turnTaint, observations),
-      ...delegationTools(controlTask, origin, turnTaint),
+      ...workTools(topic, inputFiles, { turnId: origin, unattended, sources }, turnTaint, observations),
+      ...delegationTools(controlTask, origin, turnTaint, sources),
       updateTool(origin, turnTaint, urls),
     ]
-    if (!memoryDisabled) tools.push(sessionSearchTool(runtime, origin, topic, turnTaint))
+    if (!memoryDisabled) tools.push(sessionSearchTool(runtime, origin, topic, turnTaint, sources))
     if (memory && !memoryDisabled) tools.push(...memoryTools(origin, turnTaint))
     tools.push({
       name: 'create_delegation',

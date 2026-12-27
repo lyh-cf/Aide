@@ -19,6 +19,7 @@ export type InputScope = ({ topic: number } | { delegationRun: string } | { sess
   turnId?: string | null
   inputFiles?: readonly MediaRef[]
   includeLibrary?: boolean
+  onInput?: (attachmentId: string) => void
   extraReadPaths?: readonly string[]
 }
 
@@ -80,7 +81,9 @@ export function inputPlan(db: Database.Database, home: string, attachments: Atta
     const file = attachments.find(id)
     if (!file || /\.secret(?:\.|$)/i.test(name) || /\.secret(?:\.|$)/i.test(file.name)) continue
     const source = join(home, 'attachments', file.id)
-    if (checkedMediaSource(home, source)?.size === file.bytes) plan.set(name, source)
+    if (checkedMediaSource(home, source)?.size !== file.bytes) continue
+    plan.set(name, source)
+    input.onInput?.(file.id)
   }
   assertSafeExtraReadPaths(input.extraReadPaths ?? [], new Set(plan.values()))
   return plan

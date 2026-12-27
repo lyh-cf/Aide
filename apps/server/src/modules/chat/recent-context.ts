@@ -8,6 +8,7 @@ import type { Picture } from '../attachments/index.js'
 import { linkedArtifacts } from '../artifacts/index.js'
 import { fenceExternal, stripInvisibleUnicode } from '../../untrusted-content.js'
 import { estimateTextTokens, resolveTopicContextBudget } from './compaction.js'
+import type { ReadSources } from './tool-context.js'
 export const ACTIVE_MEDIA_TURNS = 3
 export const ARCHIVED_REPLAY_MAX_BYTES = 64 * 1024
 
@@ -32,6 +33,7 @@ export function isArchivedReplayTurn(db: Database.Database, topic: number, id?: 
 
 export type RecentMessage = {
   turnId?: string
+  generation?: number | null
   role: 'user' | 'assistant'
   content: string
   image?: { id: string; mode: 'text' | 'vision' }
@@ -171,7 +173,9 @@ function retireMedia(db: Database.Database, topic: number, cutoff: number, raw: 
 }
 
 // No id means the latest settled history, including the turn that launched a background job.
-export function recentContext(db: Database.Database, topic: number, id?: string, secrets: readonly string[] = []): RecentMessage[] {
+export function recentContext(
+  db: Database.Database, topic: number, id?: string, secrets: readonly string[] = [], sources?: ReadSources,
+): RecentMessage[] {
   const selfRow =
     id === undefined
       ? undefined
@@ -199,20 +203,21 @@ export function recentContext(db: Database.Database, topic: number, id?: string,
   let remaining = ARCHIVED_REPLAY_MAX_BYTES
   const rows = db
     .prepare(
-      `SELECT t.id,t.question,t.kind,t.topic,t.created,t.state,t.stopped,t.image,t.files,t.artifacts,t.answer,t.failure,
+      `SELECT t.id,t.generation,t.question,t.kind,t.topic,t.created,t.state,t.stopped,t.image,t.files,t.artifacts,t.answer,t.failure,
           t.partial,t.replayQuestion,t.replayAnswer FROM ${replayTurns} t
         WHERE t.topic=? AND t.rowid>? AND t.rowid<? AND (?=0 OR t.compacted=0)
           AND t.kind IN ('chat','task') AND t.state!='writing' ORDER BY t.rowid` +
         (replay ? ' DESC LIMIT 20' : ''),
     )
-    .all(topic, floor, cutoff, floor) as (StoredReplay & { image: string | null })[]
+    .all(topic, floor, cutoff, floor) as (StoredReplay & { generation: number | null; image: string | null })[]
   const metadata = db.prepare('SELECT name,type FROM attachments WHERE id=?')
   const pointers = linkedArtifacts(db, rows.map(row => row.id), topic, cutoff)
   for (const row of rows) {
     redactReplay(db, row, secrets)
     const t = Turn.parse({ ...row, image: row.image ? JSON.parse(row.image) : undefined })
     const source = t.kind === 'task' ? '，后台委托到点执行，这不是用户发来的消息' : ''
-    const user: RecentMessage = { turnId: t.id, role: 'user', content: '（' + clock(t.created) + source + '）' + row.replayQuestion }
+    const user: RecentMessage = { turnId: t.id, generation: row.generation, role: 'user',
+      content: '（' + clock(t.created) + source + '）' + row.replayQuestion }
     const archived = new Set<string>()
     if (t.failure?.message === SECRET_TRIPWIRE) {
       t.image = undefined
@@ -220,6 +225,7 @@ export function recentContext(db: Database.Database, topic: number, id?: string,
       pointers.delete(t.id)
     }
     if (t.image && retired.has(quarantinePrefix + t.image.id)) t.image = undefined
+    if (t.image) sources?.media.add(t.image.id)
     if (t.image && retired.has(t.id + ':' + t.image.id)) {
       const file = metadata.get(t.image.id) as { name: string; type: string } | undefined
       user.content += '\n' + archivedImageMarker(t.image.id, file?.name, file?.type)
@@ -227,6 +233,7 @@ export function recentContext(db: Database.Database, topic: number, id?: string,
     } else if (t.image) user.image = t.image
     for (const file of t.files) {
       if (retired.has(quarantinePrefix + file.id)) continue
+      sources?.media.add(file.id)
       if (isRasterImage(file.mime) && retired.has(t.id + ':' + file.id)) {
         if (!archived.has(file.id)) user.content += '\n' + archivedImageMarker(file.id, file.name, file.mime)
       } else (user.files ??= []).push(file)
@@ -234,6 +241,7 @@ export function recentContext(db: Database.Database, topic: number, id?: string,
     let answer = replayAssistantText(row)
     const linked = pointers.get(t.id) ?? []
     for (const a of linked) {
+      sources?.artifact(a)
       const title = a.title.replace(/\s+/gu, ' ')
       const attachment = a.attachmentId ? ', attachment_id=' + a.attachmentId : ''
       const pointer = fenceExternal('artifact',

@@ -1,14 +1,16 @@
 import type { LiveDraft } from '@aide/contracts'
 import { runAgentLoop, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
-import { normalizeContext, validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
+import { validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { assertSafeModelText, containsSecret, SECRET_TRIPWIRE, SECRET_UNAVAILABLE } from '../../inference-guard.js'
 import { fenceExternal, truncateToolText } from '../../untrusted-content.js'
 import { recognizeImagePart } from '../../modules/attachments/index.js'
 import { isVisionUnsupportedError } from './failure.js'
 import { markHistoryBoundary, requestUsage, type ConverseUsage } from './prompt-cache.js'
-import type { AssistantMessage, Context, ImageContent, Model } from '@earendil-works/pi-ai'
+import { MAX_OUTPUT_TOKENS, piModel, PiCacheFork } from './text-completion.js'
+import type { AssistantMessage, Context, ImageContent } from '@earendil-works/pi-ai'
 
+export { completeTextViaPi, completeForkedTextViaPi, type PiCacheFork } from './text-completion.js'
 export type { ConverseUsage }
 
 /** 一次模型请求的结果，usage 中 input 不含缓存读取和写入。 */
@@ -166,6 +168,8 @@ export type ConverseTask = {
   system: string
   forbiddenSecrets?: readonly string[]
   sessionId?: string
+  clock?: () => number
+  onCacheFork?: (parent: PiCacheFork) => void
   history: ConverseHistoryMessage[]
   prompt: string
   jpeg?: string
@@ -190,9 +194,6 @@ export type ConverseTask = {
   trace?: ConverseTrace
 }
 
-/** 推理模型的思考也计入输出上限，留足空间才不会只剩思考、没有正文。 */
-const MAX_OUTPUT_TOKENS = 16384
-const CONTEXT_WINDOW = 128000
 /** 工具结果在上下文中保留的总字数；超出时从最早的结果开始替换为占位说明。 */
 export const TOOL_RESULT_BUDGET = 48000
 
@@ -245,23 +246,6 @@ const emptyUsage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 }
 
-function piModel(config: ConverseTask['config'], allowImages: boolean): Model<'openai-completions'> {
-  return {
-    api: 'openai-completions',
-    provider: 'aide',
-    compat: /claude|^anthropic\//i.test(config.model) || /(?:^|[./])anthropic\.com(?=[:/]|$)|\/anthropic(?:\/|$)/i.test(config.base)
-      ? { cacheControlFormat: 'anthropic' } : undefined,
-    baseUrl: config.base,
-    id: config.model,
-    name: config.model,
-    reasoning: false,
-    input: allowImages ? ['text', 'image'] : ['text'],
-    contextWindow: CONTEXT_WINDOW,
-    maxTokens: MAX_OUTPUT_TOKENS,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  }
-}
-
 function checkContext(context: Context, secrets: readonly string[]) {
   if (!secrets.length) return
   assertSafeModelText(context.systemPrompt ?? '', secrets)
@@ -274,38 +258,6 @@ function checkContext(context: Context, secrets: readonly string[]) {
         if (part.type === 'toolCall') checkToolCall(part.id, part.name, secrets, part.arguments)
       }
     }
-  }
-}
-
-// Stateless auxiliary passes share the foreground provider, credential and redirect policy.
-// Never commit a partial or refused summary, even when the gateway returns HTTP 200.
-export async function completeTextViaPi(input: {
-  config: ConverseTask['config']
-  forbiddenSecrets?: readonly string[]
-  system: string
-  prompt: string
-  maxTokens?: number
-  signal?: AbortSignal
-}): Promise<string | null> {
-  const context = normalizeContext({
-    systemPrompt: input.system,
-    messages: [{ role: 'user', content: input.prompt, timestamp: Date.now() }],
-  })
-  checkContext(context, [...(input.forbiddenSecrets ?? []), input.config.key])
-  try {
-    const result = await streamSimple(piModel(input.config, false), context, {
-      apiKey: input.config.key,
-      maxTokens: input.maxTokens ?? MAX_OUTPUT_TOKENS,
-      maxRetries: 0,
-      signal: input.signal ?? AbortSignal.timeout(15_000),
-      fetch: (url, init) => fetch(url, { ...init, redirect: 'error' }),
-    }).result()
-    if (result.stopReason !== 'stop' || result.errorMessage) return null
-    const value = textOf(result.content).trim()
-    if (!value || /^(?:sorry|i (?:am sorry|can['’]?t|cannot)|抱歉|对不起|很抱歉|我无法)/iu.test(value)) return null
-    return value
-  } catch {
-    return null
   }
 }
 
@@ -674,7 +626,11 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
             maxTokens: MAX_OUTPUT_TOKENS,
             ...(phase === 'final' ? { toolChoice: 'none' as const } : {}),
             fetch: async (url, init) => {
+              const capturedAt = task.clock?.() ?? Date.now()
               const response = await fetch(url, { ...init, redirect: 'error' })
+              if (response.ok && task.sessionId && task.onCacheFork && typeof init?.body === 'string') {
+                task.onCacheFork(new PiCacheFork(task.config, task.sessionId, init.body, capturedAt))
+              }
               onStatus?.(response.status)
               return response
             },

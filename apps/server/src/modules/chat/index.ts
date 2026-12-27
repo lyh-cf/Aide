@@ -65,6 +65,7 @@ export {
 }
 
 export { extractExactAnchors, type ExactAnchors } from './anchors.js'
+export type { CheckpointAttempt } from './checkpoint-request.js'
 
 import { createChatRuntime, type ChatOptions, type MainDeliveryEvent, type AskTurnOptions } from './runtime.js'
 import { openResponder } from './response.js'
