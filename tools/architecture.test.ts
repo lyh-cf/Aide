@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
@@ -16,26 +16,32 @@ import { openSearch } from '../apps/server/src/modules/search/index.js'
 import { scriptedServer } from '../e2e/model-fixture.js'
 import { expect, test } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve, dirname, join } from 'node:path'
 import { runArchitectureCheck } from './check-architecture.mjs'
 
-test('工程检查能逐条定位绕过模块入口、循环、路由直连库和泄漏的 SDK 类型', () => {
+function writeFixtureFiles(root: string, files: Record<string, string>) {
+  for (const [path, source] of Object.entries(files)) {
+    const file = join(root, path)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, source)
+  }
+}
+
+test('工程检查能逐条定位绕过模块入口、循环、路由直连库、宿主子进程和泄漏的 SDK 类型', () => {
   const root = mkdtempSync(join(tmpdir(), 'aide-imports-'))
   try {
-    const files = {
+    writeFixtureFiles(root, {
       'apps/server/src/modules/chat/index.ts': "import '../media/private.js'",
       'apps/server/src/modules/media/private.ts': "import '../chat/index.js'",
       'apps/server/src/routes/media.ts':
         "import { DatabaseSync } from 'node:sqlite'; new DatabaseSync('a.db').exec('DELETE FROM media')",
+      'apps/server/src/routes/bad.ts': "import 'node:child_process'",
+      'apps/server/src/modules/chat/bad.ts': "import 'child_process'",
       'packages/contracts/src/index.ts':
         "export type { Agent } from '@earendil-works/pi-agent-core'",
-    }
-    for (const [path, source] of Object.entries(files)) {
-      mkdirSync(dirname(join(root, path)), { recursive: true })
-      writeFileSync(join(root, path), source)
-    }
+    })
     const result = spawnSync(
       resolve('node_modules/.bin/depcruise'),
       ['--config', resolve('.dependency-cruiser.cjs'), 'apps', 'packages'],
@@ -45,9 +51,68 @@ test('工程检查能逐条定位绕过模块入口、循环、路由直连库�
     for (const rule of ['module-entry', 'cycle', 'route-db', 'pi-isolation']) {
       expect(output).toContain(rule)
     }
+    expect(output.match(/host-subprocess-allowlist/g)).toHaveLength(2)
     expect(result.status).toBeGreaterThan(0)
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('仅可信入口可标记主人记忆，类型声明、注释和字符串不算赋值', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aide-boundaries-'))
+  try {
+    const owner = "save({ origin: 'owner' })"
+    const route = 'apps/server/src/routes/bad.tsx'
+    writeFixtureFiles(root, {
+      'apps/server/src/routes/memory.ts': owner,
+      'apps/server/src/modules/memory/index.ts': owner,
+      'apps/server/src/modules/chat/memory-flush.ts': owner,
+      'apps/server/src/modules/chat/capability-registry.ts': '',
+      'apps/server/src/routes/types.ts': `type T = { origin: 'owner' }\n// ${owner}\nconst sample = "${owner}"`,
+      [route]: "save({ origin: 'external_untrusted' })",
+    })
+    const check = () => runArchitectureCheck({ root, skipDepcruise: true }).violations
+    expect(check()).toEqual([])
+    for (const code of [
+      owner,
+      "save({ 'origin': 'owner' })",
+      "save({ ['origin']: `owner` })",
+      'save({ [`origin`]: "owner" })',
+      "save({ origin: 'owner' as const })",
+    ]) {
+      writeFileSync(join(root, route), code)
+      expect(check()).toEqual([expect.objectContaining({ rule: 'unapproved-owner-memory-origin', file: route })])
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('调度模型指纹变化、文件缺失、路径越界及符号链接越界均须报告', () => {
+  const work = mkdtempSync(join(tmpdir(), 'aide-formal-'))
+  const root = join(work, 'root')
+  try {
+    const tracked = 'apps/server/src/modules/scheduler/index.ts'
+    const source = 'export const version = 1'
+    const hash = createHash('sha256').update(source).digest('hex')
+    writeFixtureFiles(root, {
+      [tracked]: source,
+      'formal/manifest.json': JSON.stringify({ [tracked]: hash }),
+    })
+    const check = () => runArchitectureCheck({ root, skipDepcruise: true }).violations
+    expect(check()).toEqual([])
+    writeFileSync(join(root, tracked), source + '\n')
+    const violation = (file: string) => expect.objectContaining({ rule: 'formal-model-unsynced', file })
+    expect(check()).toEqual([violation(tracked)])
+    rmSync(join(root, tracked))
+    writeFileSync(join(work, 'outside.ts'), source)
+    symlinkSync('../outside.ts', join(root, 'linked.ts'))
+    writeFileSync(join(root, 'formal/manifest.json'), JSON.stringify({
+      [tracked]: hash, '../outside.ts': hash, 'linked.ts': hash,
+    }))
+    expect(check()).toEqual([violation(tracked), violation('../outside.ts'), violation('linked.ts')])
+  } finally {
+    rmSync(work, { recursive: true, force: true })
   }
 })
 
@@ -55,7 +120,7 @@ test('结构收窄护栏：100% 拦截超大上帝文件、v1 遗留模块、旧
   const root = mkdtempSync(join(tmpdir(), 'aide-narrowing-'))
   try {
     const oversized = Array.from({ length: 781 }, (_, i) => `export const x${i} = ${i}`).join('\n')
-    const files: Record<string, string> = {
+    writeFixtureFiles(root, {
       'apps/web/src/AuthScreen.tsx': 'const row = 1\n'.repeat(221),
       'apps/web/src/Chat.tsx': 'const row = 1\n'.repeat(700),
       'apps/web/src/chat-view.css': '.row {}\n'.repeat(1001),
@@ -71,11 +136,7 @@ test('结构收窄护栏：100% 拦截超大上帝文件、v1 遗留模块、旧
         "if (process.env.AIDE_BROWSER_HANDOFF_MODE === 'mock') {}\nif (cookies.length > 0) { /* SET status = 'logged_in' */ }\n",
       'apps/server/src/modules/chat/recent-context.ts':
         "export const mid = '（回答中段已省略...）'\n",
-    }
-    for (const [rel, src] of Object.entries(files)) {
-      mkdirSync(dirname(join(root, rel)), { recursive: true })
-      writeFileSync(join(root, rel), src)
-    }
+    })
 
     const report = runArchitectureCheck({ root, skipDepcruise: true })
     expect(report.ok).toBe(false)
@@ -193,6 +254,39 @@ test('新建、领取和交付后台委托均不产生用户独立话题', async
   }
 })
 
+test('openDatabase 启用 WAL，新增和修改附件时允许合法文件名并拒绝内联数据、无效结构和超过 64 KiB 的元数据', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-turn-files-'))
+  const db = openDatabase(home)
+  try {
+    expect(db.pragma('journal_mode', { simple: true })).toBe('wal')
+    expect(db.pragma('synchronous', { simple: true })).toBe(1)
+    expect(db.pragma('busy_timeout', { simple: true })).toBe(5000)
+    const insert = db.prepare("INSERT INTO turns(id,question,state,files) VALUES(?,'附件','done',?)")
+    const update = db.prepare("UPDATE turns SET files=? WHERE id='valid'")
+    const ref = { id: randomUUID(), name: 'report;base64,examples.csv', mime: 'text/csv', size: 1 }
+    const valid = JSON.stringify([ref])
+    insert.run('valid', valid)
+    const localized = JSON.stringify([{ ...ref, name: '图.csv' }])
+    const boundary = localized + ' '.repeat(65536 - Buffer.byteLength(localized))
+    expect(Buffer.byteLength(boundary)).toBe(65536)
+    update.run(boundary)
+    update.run(valid)
+    const reason = 'inline base64 or oversized files metadata forbidden in turns'
+    for (const files of [
+      boundary + ' ', '[', '{}', '[null]', '[123]', '["text"]', '[[]]',
+      '[{"data":"AA=="}]', '[{"base64":"AA=="}]', '[{"url":"data:image/png;base64,AA=="}]',
+      '[{"id":"DATA:text/plain,hello"}]', '[{"localPath":"data:,hello"}]',
+    ]) {
+      expect(() => insert.run('bad', files)).toThrow(reason)
+      expect(() => update.run(files)).toThrow(reason)
+    }
+    expect(db.prepare('SELECT files FROM turns').pluck().all()).toEqual([valid])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('openDatabase 明确拒绝不兼容的旧版 v1 数据库与未知高版本数据库，并给出独立目录启动指引', () => {
   const v1Home = mkdtempSync(join(tmpdir(), 'aide-v1-incompatible-'))
   const futureHome = mkdtempSync(join(tmpdir(), 'aide-future-incompatible-'))
@@ -200,12 +294,17 @@ test('openDatabase 明确拒绝不兼容的旧版 v1 数据库与未知高版本
     const legacyDb = new Database(join(v1Home, 'aide.sqlite'))
     legacyDb.exec('CREATE TABLE attachments(id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT NULL, created INTEGER NOT NULL)')
     legacyDb.close()
+    const legacyBytes = readFileSync(join(v1Home, 'aide.sqlite'))
     expect(() => openDatabase(v1Home)).toThrow(/AIDE_HOME/)
+    expect(readFileSync(join(v1Home, 'aide.sqlite')).equals(legacyBytes)).toBe(true)
 
     const validV2 = openDatabase(futureHome)
     validV2.prepare('UPDATE schema_meta SET schema_version = 99 WHERE id = 1').run()
+    validV2.pragma('journal_mode = DELETE')
     validV2.close()
+    const futureBytes = readFileSync(join(futureHome, 'aide.sqlite'))
     expect(() => openDatabase(futureHome)).toThrow(/高于当前 Aide v2\.0 支持的版本/)
+    expect(readFileSync(join(futureHome, 'aide.sqlite')).equals(futureBytes)).toBe(true)
   } finally {
     rmSync(v1Home, { recursive: true, force: true })
     rmSync(futureHome, { recursive: true, force: true })

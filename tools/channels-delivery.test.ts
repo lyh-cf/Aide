@@ -1,8 +1,8 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,6 +20,27 @@ import { openNotifications } from '../apps/server/src/modules/notifications/inde
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { resolveChromeBinary, readRawBody, startScriptedSseModel } from './channels-fixture.js'
 import { startMockTelegramServer, startMockFeishuServer } from './channels-mocks.js'
+
+test.skipIf(process.platform !== 'darwin')('Chromium 包缺少框架或框架目录为空时直接回退系统浏览器', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aide-chrome-'))
+  const contents = join(root, 'Chromium.app/Contents')
+  const binary = join(contents, 'MacOS/Chromium')
+  const bundled = vi.spyOn(chromium, 'executablePath').mockReturnValue(binary)
+  try {
+    const fallback = resolveChromeBinary()
+    expect(fallback).not.toBe(binary)
+    mkdirSync(join(contents, 'MacOS'), { recursive: true })
+    writeFileSync(binary, '')
+    expect(resolveChromeBinary()).toBe(fallback)
+    mkdirSync(join(contents, 'Frameworks'))
+    expect(resolveChromeBinary()).toBe(fallback)
+    writeFileSync(join(contents, 'Frameworks/Chromium.framework'), '')
+    expect(resolveChromeBinary()).toBe(binary)
+  } finally {
+    bundled.mockRestore()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('Telegram 和飞书逐字投递澄清卡，长卡分片后仍保留价格区间和标点', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-im-clarification-'))

@@ -98,7 +98,7 @@ export async function prepareImage(
     !/^[0-9a-f]{64}$/.test(file.digest)
   )
     return invalid
-  const cache = options.cacheDir && join(options.cacheDir, `${file.digest}-${mode}.${text ? 'txt' : 'jpg'}`)
+  const cache = options.cacheDir && join(options.cacheDir, `${file.digest}-${text ? 'text-v2.txt' : `${mode}.jpg`}`)
   if (cache) {
     const entry = await lstat(cache).catch(() => null)
     if (entry?.isFile() && entry.size <= maxVisionBytes) {

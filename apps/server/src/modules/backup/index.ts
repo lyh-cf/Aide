@@ -97,6 +97,10 @@ function pathInfo(path: string) {
   }
 }
 
+function existingDatabaseFile(home: string) {
+  return ['aide.sqlite', 'aide.sqlite-wal', 'aide.sqlite-shm'].find(name => pathInfo(join(home, name)) !== null)
+}
+
 function rejectNestedSymlinks(root: string, destination: string) {
   const resolvedRoot = resolve(root)
   const rel = relative(resolvedRoot, destination)
@@ -187,9 +191,9 @@ function syncMemoriesEmbeddingsIfNeeded(db: Database.Database) {
 }
 
 export function createBackup(db: Database.Database, home: string, target: string) {
+  const existing = existingDatabaseFile(target)
+  if (existing) throw Error(`目标目录已有 ${existing}`)
   mkdirSync(target, { recursive: true, mode: 0o700 })
-  if (existsSync(join(target, 'aide.sqlite')))
-    throw Error('目标目录已有 aide.sqlite')
   const database = join(target, 'aide.sqlite')
   db.prepare('VACUUM INTO ?').run(database)
   const files: { path: string; digest: string; size: number }[] = []
@@ -245,6 +249,8 @@ export function createBackup(db: Database.Database, home: string, target: string
         throw Error('产物原件不可用')
       files.push({ path, digest: ver.digest, size: ver.size })
     }
+    snapshot.pragma('wal_checkpoint(TRUNCATE)')
+    snapshot.pragma('journal_mode = DELETE')
   } finally {
     snapshot.close()
   }
@@ -329,8 +335,8 @@ export function verifyHome(home: string) {
 }
 
 export function restoreBackup(source: string, targetHome: string) {
-  if (existsSync(join(targetHome, 'aide.sqlite')))
-    throw Error('目标环境已有数据库，拒绝覆盖')
+  const existing = existingDatabaseFile(targetHome)
+  if (existing) throw Error(`目标环境已有数据库，拒绝覆盖（${existing}）`)
   const manifest = JSON.parse(
     readFileSync(join(source, 'manifest.json'), 'utf8'),
   ) as {

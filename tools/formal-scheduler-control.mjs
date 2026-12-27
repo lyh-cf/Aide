@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SPEC_DIR = join(ROOT, 'formal', 'scheduler-control')
-const TLA_VERSION = 'v1.8.0'
+const TLA_VERSION = 'v1.7.4'
 const TLA_URL = `https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar`
-const TLA_SHA256 = 'b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7'
+const TLA_SHA256 = '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
 const CACHE_DIR = join(process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'aide-formal')
 const JAR = join(CACHE_DIR, `tla2tools-${TLA_VERSION}.jar`)
 
@@ -87,7 +87,6 @@ async function main() {
         '-cleanup',
         '-workers',
         '1',
-        '-noGenerateSpecTE',
         '-config',
         'SchedulerControl.cfg',
         '-metadir',

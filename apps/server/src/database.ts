@@ -350,9 +350,12 @@ function assertCompatibleDatabase(db: Database.Database, home: string) {
 export function openDatabase(home: string): Database.Database {
   mkdirSync(home, { recursive: true, mode: 0o700 })
   const db = new Database(join(home, 'aide.sqlite'))
-  db.function('cjk_bigrams', { deterministic: true }, cjkBigrams)
   try {
+    db.function('cjk_bigrams', { deterministic: true }, cjkBigrams)
     assertCompatibleDatabase(db, home)
+    db.pragma('journal_mode = WAL')
+    db.pragma('synchronous = NORMAL')
+    db.pragma('busy_timeout = 5000')
     // SQLite cannot change a CHECK in place. Preserve rowids used by FTS and compaction.
     const prior = db.prepare("SELECT sql FROM sqlite_schema WHERE name='turns'").pluck().get() as string | undefined
     const rebuild = prior?.includes("topic=1 AND state='done'")
@@ -400,6 +403,22 @@ export function openDatabase(home: string): Database.Database {
         ['github', 'GitHub', 'github.com', 'https://github.com'],
       ]) seed.run(key, label, domain, url, now)
 
+      for (const [name, event] of [['insert', 'INSERT'], ['update', 'UPDATE OF files']]) {
+        const trigger = `guard_turns_no_inline_base64_${name}`
+        db.exec(`DROP TRIGGER IF EXISTS ${trigger};
+          CREATE TRIGGER ${trigger} BEFORE ${event} ON turns
+          WHEN octet_length(NEW.files) > 65536 OR json_valid(NEW.files) = 0 OR json_type(NEW.files) != 'array'
+            OR EXISTS (
+              SELECT 1 FROM json_each(NEW.files)
+              WHERE type != 'object'
+                OR json_extract(value, '$.data') IS NOT NULL
+                OR json_extract(value, '$.base64') IS NOT NULL
+                OR COALESCE(json_extract(value, '$.url'), '') LIKE 'data:%'
+                OR COALESCE(json_extract(value, '$.id'), '') LIKE 'data:%'
+                OR COALESCE(json_extract(value, '$.localPath'), '') LIKE 'data:%'
+            )
+          BEGIN SELECT RAISE(ABORT, 'inline base64 or oversized files metadata forbidden in turns'); END;`)
+      }
       for (const [name, event] of [['insert', 'INSERT'], ['update', 'UPDATE OF turn']]) {
         db.exec(`CREATE TRIGGER IF NOT EXISTS task_delivery_${name} BEFORE ${event} ON task_runs
           WHEN NEW.turn IS NOT NULL AND NOT EXISTS(

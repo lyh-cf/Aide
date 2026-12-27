@@ -89,19 +89,20 @@ export async function fixture(script: (prompt: string) => Step[], fetchPage?: (u
   writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: model.origin + '/v1', model: 'sample', key: 'sk-test' }), { mode: 0o600 })
   writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: 'tvly-test-key' }), { mode: 0o600 })
   const account = openAccount(home, db)
-  const delegations = openDelegations(db)
+  const clock = { now: Date.parse('2026-12-17T00:30:00Z') }
+  const memory = openMemory(db, { clock: () => clock.now })
+  const delegations = openDelegations(db, memory)
   const notifications = openNotifications(db)
   const attachments = openAttachments(db, home)
-  const memory = openMemory(db)
   const profile = { current: null as null | { name: string; avatar: '🌿'; nickname: string; instructions?: string } }
   const chat = openChat(db, account.model, delegations, memory, () => profile.current, {
+    clock: () => clock.now,
     search: openSearch(home),
     fetchPage,
     attachments, home,
-    notify: (input) => notifications.enqueue(input),
+    notify: (input) => notifications.enqueue(input, clock.now),
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
   })
-  const clock = { now: Date.parse('2026-12-17T00:30:00Z') }
   const scheduler = openScheduler(db, { clock: () => clock.now })
   scheduler.register('agent', (delegation, at) => chat.runDelegation(delegation, at))
   scheduler.onExpire((delegation) => chat.notifyExpired(delegation))

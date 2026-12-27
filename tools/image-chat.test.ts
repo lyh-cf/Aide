@@ -478,6 +478,25 @@ test.each([
   }
 })
 
+test.skipIf(process.platform !== 'darwin')('本机识字使用新版缓存，忽略旧版缺列文本', async () => {
+  const cacheDir = mkdtempSync(join(tmpdir(), 'aide-ocr-cache-'))
+  try {
+    const path = join(cacheDir, 'table.png')
+    const digest = createHash('sha256').update(TINY_PNG).digest('hex')
+    const file = {
+      id: randomUUID(), name: 'table.png', type: 'image/png' as const, bytes: TINY_PNG.length,
+      digest, created: Date.now(), inLibrary: false, title: '', note: '',
+    }
+    writeFileSync(path, TINY_PNG)
+    writeFileSync(join(cacheDir, `${digest}-text.txt`), '410957')
+    writeFileSync(join(cacheDir, `${digest}-text-v2.txt`), 'PARK\t410957')
+    expect(await prepareImage(path, file, 'text', AbortSignal.timeout(5000), { cacheDir }))
+      .toEqual({ mode: 'text', text: 'PARK\t410957', truncated: false })
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true })
+  }
+})
+
 test('107 MiB BMP 直接从磁盘缩放，Node RSS 增量小于 30 MiB，ffmpeg 路径也生成 JPEG', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-large-bmp-'))
   const db = openDatabase(home)

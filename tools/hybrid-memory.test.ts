@@ -590,6 +590,20 @@ test('Episodic 情景记忆支持 TTL 自动过期、30 天半衰期指数衰减
   }
 })
 
+test.skipIf(process.platform !== 'darwin')('独立脚本等到向量请求全部返回后能自行退出', { timeout: 10000 }, () => {
+  const script = `
+    import { invokeNativeAsyncForTest } from './apps/server/src/modules/memory/index.ts'
+    const ping = () => invokeNativeAsyncForTest({ ping: true })
+    const replies = await Promise.all([ping(), ping()])
+    replies.push(await ping())
+    console.log(replies.filter(reply => reply?.ok).length)
+  `
+  const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    timeout: 7000, encoding: 'utf8',
+  })
+  expect(output.trim()).toBe('3')
+})
+
 test('text-embed --serve 请求携带唯一 id 关联响应，发生超时后自动重启子进程且绝不错位后续并发向量', async () => {
   await warmLocalSemanticAsync()
   clearQueryEmbeddingCache()

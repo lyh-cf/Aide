@@ -1,29 +1,11 @@
 import { once } from 'node:events'
-import { existsSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { chromium } from 'playwright-core'
 
 type ScriptedStep =
   | { tool: string; args: Record<string, unknown>; say?: string }
   | { answer: (toolOutputs: string[]) => string }
 
-export function resolveChromeBinary(): string | undefined {
-  const bundled = chromium.executablePath()
-  if (bundled && existsSync(bundled)) return bundled
-  const candidates =
-    process.platform === 'darwin'
-      ? [
-          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-          '/Applications/Chromium.app/Contents/MacOS/Chromium',
-        ]
-      : [
-          '/usr/bin/chromium',
-          '/usr/bin/chromium-browser',
-          '/usr/bin/google-chrome',
-          '/usr/bin/google-chrome-stable',
-        ]
-  return candidates.find((item) => existsSync(item))
-}
+export { resolveSystemChromePath as resolveChromeBinary } from '../apps/server/src/modules/browser/index.js'
 
 export async function startHttpServer(
   handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,

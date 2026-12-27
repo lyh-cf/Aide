@@ -7,6 +7,30 @@ struct Cell {
     let text: String
 }
 
+func recognize(_ image: CGImage, level: VNRequestTextRecognitionLevel) -> [VNRecognizedTextObservation]? {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = level
+    request.usesLanguageCorrection = false
+    if level == .accurate {
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    } else {
+        request.minimumTextHeight = 0.009
+    }
+    do {
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        return request.results ?? []
+    } catch {
+        return nil
+    }
+}
+
+func overlaps(_ a: CGRect, _ b: CGRect) -> Bool {
+    let intersection = a.intersection(b)
+    if intersection.isEmpty { return false }
+    let smaller = min(a.width * a.height, b.width * b.height)
+    return intersection.width * intersection.height >= 0.25 * smaller
+}
+
 func readingOrder(_ observations: [Cell]) -> [String] {
     let cells = observations.sorted { $0.box.midY < $1.box.midY }
     var lines: [String] = []
@@ -55,30 +79,18 @@ if args[1] == "vision" {
     }
     exit(3)
 }
-do {
-    let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-    request.usesLanguageCorrection = false
-    try VNImageRequestHandler(cgImage: image).perform([request])
-    var results = request.results ?? []
-    // Dense columns of short identifiers can yield no observations in accurate mode.
-    if results.isEmpty {
-        let fallback = VNRecognizeTextRequest()
-        fallback.recognitionLevel = .fast
-        fallback.minimumTextHeight = 0.009
-        fallback.usesLanguageCorrection = false
-        try VNImageRequestHandler(cgImage: image).perform([fallback])
-        results = fallback.results ?? []
-    }
-    let cells = results.compactMap { item -> Cell? in
-        guard let text = item.topCandidates(1).first?.string else { return nil }
-        let b = item.boundingBox
-        return Cell(box: CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height), text: text)
-    }
-    let text = readingOrder(cells).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { exit(4) }
-    FileHandle.standardOutput.write(Data(text.prefix(12001).utf8))
-} catch {
-    exit(5)
+let primary = recognize(image, level: .accurate)
+let fast = recognize(image, level: .fast)
+guard primary != nil || fast != nil else { exit(5) }
+let accurate = primary ?? []
+let results = accurate + (fast ?? []).filter { candidate in
+    !accurate.contains { overlaps($0.boundingBox, candidate.boundingBox) }
 }
+let cells = results.compactMap { item -> Cell? in
+    guard let text = item.topCandidates(1).first?.string else { return nil }
+    let b = item.boundingBox
+    return Cell(box: CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height), text: text)
+}
+let text = readingOrder(cells).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+guard !text.isEmpty else { exit(4) }
+FileHandle.standardOutput.write(Data(text.prefix(12001).utf8))

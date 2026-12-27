@@ -8,7 +8,6 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { chromium } from 'playwright-core'
 import { expect } from 'vitest'
 import { assertSafeSandboxMounts, startSandboxProxy } from '../apps/server/src/modules/sandbox/index.js'
 
@@ -40,23 +39,7 @@ export type ToolPlan = {
   args: Record<string, unknown>
 }
 
-export function resolveChromeBinary(): string | undefined {
-  const bundled = chromium.executablePath()
-  if (bundled && existsSync(bundled)) return bundled
-  const candidates =
-    process.platform === 'darwin'
-      ? [
-          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-          '/Applications/Chromium.app/Contents/MacOS/Chromium',
-        ]
-      : [
-          '/usr/bin/chromium',
-          '/usr/bin/chromium-browser',
-          '/usr/bin/google-chrome',
-          '/usr/bin/google-chrome-stable',
-        ]
-  return candidates.find((candidate) => existsSync(candidate))
-}
+export { resolveSystemChromePath as resolveChromeBinary } from '../apps/server/src/modules/browser/index.js'
 
 export async function readBody(req: IncomingMessage): Promise<Buffer> {
   const parts: Buffer[] = []

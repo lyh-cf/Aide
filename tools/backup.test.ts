@@ -1,6 +1,7 @@
+import Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -40,6 +41,13 @@ test('备份保留资料库、遗忘记录和重试状态，排除登录会话�
     db.prepare('UPDATE task_runs SET calls=1,inputTokens=31,outputTokens=7 WHERE id=?').run(run)
     openNotifications(db).enqueue({ delegation: task.id, title: '待处理', body: '摘要', kind: 'task', dedupeKey: run })
     createBackup(db, home, target)
+    expect(readdirSync(target).filter(name => name.startsWith('aide.sqlite'))).toEqual(['aide.sqlite'])
+    const snapshot = new Database(join(target, 'aide.sqlite'), { readonly: true })
+    try {
+      expect(snapshot.pragma('journal_mode', { simple: true })).toBe('delete')
+      expect(snapshot.prepare('SELECT state FROM task_runs').pluck().get()).toBe('retry')
+    } finally { snapshot.close() }
+    expect(db.pragma('journal_mode', { simple: true })).toBe('wal')
     expect(restoreBackup(target, restored)).toMatchObject({
       libraryItems: 1, memorySuppressions: 1, pendingRuns: 1, missingAttachments: [],
     })
@@ -60,6 +68,32 @@ test('备份保留资料库、遗忘记录和重试状态，排除登录会话�
     expect(openDiagnostics(db).overview().runs[0]).toMatchObject({ state: 'running' })
     writeFileSync(join(restored, 'attachments', file.id), '损坏')
     expect(verifyHome(restored).missingAttachments).toEqual([file.id])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test.each(['aide.sqlite-wal', 'aide.sqlite-shm'])('主库移走后仍有 %s 时，备份和恢复均不改写目标目录', async (name) => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-backup-sidecar-'))
+  const db = openDatabase(home)
+  const snapshot = join(home, 'snapshot')
+  const target = join(home, 'target')
+  try {
+    await openAttachments(db, home).createNote({ title: '合成资料', content: '备份内容' })
+    const manifest = createBackup(db, home, snapshot)
+    restoreBackup(snapshot, target)
+    renameSync(join(target, 'aide.sqlite'), join(target, 'previous.sqlite'))
+    const attachment = join(target, manifest.files[0]!.path)
+    writeFileSync(attachment, '目标已有内容')
+    const sidecar = readFileSync(join(home, name))
+    writeFileSync(join(target, name), sidecar)
+    const before = walkRelativePaths(target).sort()
+    expect(() => restoreBackup(snapshot, target)).toThrow(name)
+    expect(() => createBackup(db, home, target)).toThrow(name)
+    expect(walkRelativePaths(target).sort()).toEqual(before)
+    expect(readFileSync(join(target, name)).equals(sidecar)).toBe(true)
+    expect(readFileSync(attachment, 'utf8')).toBe('目标已有内容')
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })

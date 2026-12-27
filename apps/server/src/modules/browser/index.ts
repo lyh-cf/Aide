@@ -21,7 +21,7 @@ import { wrapUntrustedWebContent } from './snapshot.js'
 
 export type { BrowserActionName, BrowserActionInput, BrowserActionResult } from './actions.js'
 export type { BrowserLivePeer } from './screencast.js'
-export { BrowserGuardError }
+export { BrowserGuardError, resolveSystemChromePath }
 export { hasAuthenticatedSession } from './auth-detect.js'
 export {
   detectIrreversibleAction,

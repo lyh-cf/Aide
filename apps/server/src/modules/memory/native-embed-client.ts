@@ -46,7 +46,10 @@ type PendingServeJob = {
   timer: ReturnType<typeof setTimeout>
 }
 
-let serveChild: ChildProcessByStdio<Writable, Readable, null> | null = null
+type ServeChild = ChildProcessByStdio<Writable, Readable, null>
+type ServePipe = { ref?(): void; unref?(): void }
+
+let serveChild: ServeChild | null = null
 let serveRl: ReadlineInterface | null = null
 let nextServeReqId = 0
 const servePending = new Map<number, PendingServeJob>()
@@ -111,7 +114,13 @@ function parseRawNativeLine(line: string | null): RawNativeResponse | null {
   }
 }
 
-function ensureServeChild(): ChildProcessByStdio<Writable, Readable, null> | null {
+function setChildRef(child: ServeChild, active: boolean) {
+  const method = active ? 'ref' : 'unref'
+  child[method]()
+  for (const pipe of [child.stdin, child.stdout]) (pipe as ServePipe)[method]?.()
+}
+
+function ensureServeChild(): ServeChild | null {
   if (localAvailability === 'unavailable') return null
   if (process.platform !== 'darwin' || !existsSync(executablePath)) {
     localAvailability = 'unavailable'
@@ -125,8 +134,8 @@ function ensureServeChild(): ChildProcessByStdio<Writable, Readable, null> | nul
       stdio: ['pipe', 'pipe', 'ignore'],
       env: { PATH: '/usr/bin:/bin' },
     })
-    child.unref()
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    setChildRef(child, false)
     const teardown = () => {
       if (serveChild === child) {
         serveChild = null
@@ -158,9 +167,7 @@ function ensureServeChild(): ChildProcessByStdio<Writable, Readable, null> | nul
           job.resolve(raw.ok ? raw : null)
         }
       }
-      if (servePending.size === 0) {
-        child.unref()
-      }
+      if (servePending.size === 0) setChildRef(child, false)
     })
     serveChild = child
     serveRl = rl
@@ -200,14 +207,14 @@ export async function invokeNativeAsync(
       }, timeoutMs),
     }
     job.timer.unref?.()
-    child.ref()
     servePending.set(reqId, job)
+    if (servePending.size === 1) setChildRef(child, true)
     try {
       child.stdin.write(`${JSON.stringify({ id: reqId, ...payload })}\n`)
     } catch {
       servePending.delete(reqId)
       clearTimeout(job.timer)
-      if (servePending.size === 0) child.unref()
+      if (servePending.size === 0) setChildRef(child, false)
       resolve(null)
     }
   })
@@ -252,6 +259,7 @@ export function shutdownLocalEmbedder() {
   }
   drainServeQueueWithNull()
   if (child && child.exitCode === null) {
+    setChildRef(child, false)
     try {
       child.stdin.end()
     } catch {}

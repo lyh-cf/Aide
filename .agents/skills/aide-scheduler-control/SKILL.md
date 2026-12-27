@@ -32,7 +32,7 @@ npm run formal:scheduler-control
 - 退出码 `1`：TLC 找到反例（输出写明违反的不变量与轨迹）。若代码已变，先对照代码判断是真实竞态缺陷还是模型过时。
 - 退出码 `2`：工具或配置错误，例如 Java 低于 11、下载失败或规格语法错误。
 
-工具是 TLA+ `v1.8.0`。`tools/formal-scheduler-control.mjs` 下载并校验固定 SHA-256 的官方 `tla2tools.jar` 到 `~/.cache/aide-formal/`（或 `$XDG_CACHE_HOME/aide-formal/`），并自动选择本机 Java 11+ JDK。
+固定使用 TLA+ `v1.7.4`（TLC 2.19），不跟随滚动构建。`tools/formal-scheduler-control.mjs` 下载并校验固定 SHA-256 的官方 `tla2tools.jar` 到 `~/.cache/aide-formal/`（或 `$XDG_CACHE_HOME/aide-formal/`），并自动选择本机 Java 11+ JDK。
 
 真实 TypeScript 代码回放用于验证当前服务端实现：
 
@@ -49,7 +49,7 @@ npm run formal:scheduler-control:repro
 |---|---|
 | `BeginTick` | `openScheduler.tick`（`scheduler/index.ts:251-297`）同步执行 `syncCompleted(at)`、到期 `SELECT`、第一项立即事务认领和第一次 `await handler` |
 | `Claimable` | `openScheduler.tick` 立即认领事务（`scheduler/index.ts:274-286`）复查 `current.status === 'active' && current.nextRun === row.nextRun` |
-| `AgentPause`、`AgentCancel`、`AgentStopFuture` | `openDelegationRunner.controlTask`（`chat/delegation-runner.ts:585-677`）立即事务将 `schedules.status` 改为 `paused`、`cancelled` 或 `future_stopped` |
+| `AgentPause`、`AgentCancel`、`AgentStopFuture` | `openDelegationRunner.controlTask`（`chat/delegation-runner.ts:570-662`）立即事务将 `schedules.status` 改为 `paused`、`cancelled` 或 `future_stopped` |
 | `ReconfigureFuture` | `openScheduler.configure`（`scheduler/index.ts:163-203`）在等待期间更新 `schedules.nextRun` 至未来时刻并递增 `schedule_version` |
 | `FinishFirstClaimsSecond` | 第一个 `await handler` 返回后继续旧到期数组；认领复查通过时才推进 `nextRun/lastRun` 并调用第二个处理器 |
 | `FinishFirstSkipsSecond` | 认领复查发现状态已非 `active` 或 `nextRun` 已变化，事务返回 `null`，跳过旧快照项 |
@@ -66,28 +66,24 @@ npm run formal:scheduler-control:repro
 
 1. 先运行 `npm run formal:scheduler-control` 和 `npm run formal:scheduler-control:repro`，对照代码区分真实缺陷与模型偏移。
 2. 若改动触及覆盖映射中的认领条件或控制状态转移，从代码出发更新 `SchedulerControl.tla`、`SchedulerControl.cfg`、`SchedulerControl.view.mjs` 与 `repro.ts`，并在临时目录做破坏实验验证不变量仍能变红抓出故障。
-3. 确认通过后同步更新下方覆盖同步记录与 SHA-256 指纹。
+3. 确认通过后同步更新 `formal/manifest.json` 和下方 SHA-256 指纹。运行 `npm run check`，若出现 `formal-model-unsynced`，先复核对应实现与模型的关系。`npm run verify` 在烟测前执行 TLC。
 
 ## 覆盖同步记录
 
-- 最后确认日期：`2026-12-22`。
-- 基线提交：`35fa647`（含 ADR 169 工作区改动）。
-- 自上次同步（`0fab9a5`）以来的核对结论：
+- `2026-12-27` 核对 `a1b7d92` 及 Wave 0 工作区。`tick` 的认领条件未变，`controlTask` 与 `35fa647` 的函数体逐字一致。执行器内的任务去重和结算仍在模型边界外。
+- `2026-12-22` 在 `35fa647` 和 ADR 169 工作区核对了自 `0fab9a5` 以来的变更。
   - `d9990ed`、`35fa647`（ADR 165 / ADR 168）：清退删除了 `apps/server/src/modules/research/index.ts`、`runs` 表与 `purpose='observe'`，`SchedulePlan.purpose` 仅保留 `'agent'`，`controlTask` 迁至 `apps/server/src/modules/chat/delegation-runner.ts`。模型同步移除已不存在的 `observe / runs.control / NoDispatchAfterControlIntent` 分支。
   - ADR 169：网页管理卡将「取消委托 / 只停未来」按钮合并为「结束委托」（调用 `cancel`），底层 `controlTask` 完整保留 `pause | resume | cancel | stop_future` 四种动作；新增 `ReconfigureFuture` 与 `NoStaleDispatchAfterReconfigure` 覆盖异步等待期间改期到未来的认领复查，并在 `repro.ts` 增加 `reconfigure_future` 真实代码回放。
-- 破坏实验（在 `/tmp` 临时副本执行，不改仓库）：去掉 `Claimable` 中的 `scheduleStatus[d] = "active"` 时 TLC 以退出码 `12` 报 `NoDispatchAfterAgentStop` 违反；去掉 `currentSlot[d] = snapshotSlot[d]` 时 TLC 以退出码 `12` 报 `NoStaleDispatchAfterReconfigure` 违反。
-- 当前验证结果：`npm run formal:scheduler-control` 退出 `0`（339 个生成状态、137 个不同状态、深度 6）；`npm run formal:scheduler-control:repro` 四个场景均未误派发并按约定退出 `1`。
-- 下列哈希任一变化，都表示需要重新核对模型是否仍描述代码：
+- 在临时副本分别移除 `Claimable` 的状态复查和时刻复查，TLC 依次报告 `NoDispatchAfterAgentStop` 和 `NoStaleDispatchAfterReconfigure` 违反，检查脚本均退出 `1`。
+- 单机沙盒禁止 RMI 监听。临时禁用 RMI 网络传输后，`npm run formal:scheduler-control` 退出 `0`（339 个生成状态、137 个不同状态、深度 6）。原版 TLC 的 `-dfid 10` 也检查了 137 个不同状态。TypeScript 回放四个场景均未误派发，按约定退出 `1`。
+- 下列七项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
 
 ```text
 3b7e7298addc6ce9f4cf6748c434c0b4de252fa5035559e239b2cb98ef62be29  apps/server/src/modules/scheduler/index.ts
-82f42f541ad4fa4f659561a12b4deb904f775e50252a89ef350800b6041c9d22  apps/server/src/modules/chat/delegation-runner.ts
-684ce3225e869b5d8855c605446d72eba81471ade7cf62d355379081e266e187  tools/scheduler.test.ts
-6fadacc60e63afb7beaaacf1763849e80911ba51681c155e7d0f0a06cf5dcd2c  docs/adr/028.md
-2349c448f831812e24747b2e646200b6151f89cca14d3d0e1ace6fafa1d93b28  docs/adr/045.md
+99692136ad050de3a055e94a782312bea1235a50be2d296250cf791dac31bc4b  apps/server/src/modules/chat/delegation-runner.ts
 c2a22a9690a45cd573e5a805035d4f434d59936a001b6fd59d40762e30b2202e  formal/scheduler-control/SchedulerControl.tla
 4771278456f65654ce7ddb79e61f6026171da01080c2ad62b4401453891dc299  formal/scheduler-control/SchedulerControl.cfg
 e7531964e35c25ab0d10708de4e9cc87442f2671cdf37bc1697837c46a92ce9b  formal/scheduler-control/SchedulerControl.view.mjs
 0320d934265bdc9bf3b5f0870fb3b28391ea19ff9f57ec88900c0b151a0f4271  formal/scheduler-control/repro.ts
-716b25293e4acc574b885c183403d521319d16c873ffa7b597e39ecc27e8f477  tools/formal-scheduler-control.mjs
+f2296462a24f2a9b7995514a57bbc4b7d5773c2f8067312a38b77f3b868833d3  tools/formal-scheduler-control.mjs
 ```

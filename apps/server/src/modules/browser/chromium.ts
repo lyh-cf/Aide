@@ -1,11 +1,21 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readlinkSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readlinkSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { chromium, type Page } from 'playwright-core'
 
+function isUsableChromeBinary(candidate: string): boolean {
+  if (!existsSync(candidate)) return false
+  if (process.platform !== 'darwin' || !candidate.includes('.app/Contents/MacOS/')) return true
+  try {
+    return readdirSync(join(candidate, '../../Frameworks')).length > 0
+  } catch {
+    return false
+  }
+}
+
 export function resolveSystemChromePath(): string | undefined {
   const bundled = chromium.executablePath()
-  if (bundled && existsSync(bundled)) return bundled
+  if (bundled && isUsableChromeBinary(bundled)) return bundled
   const candidates =
     process.platform === 'darwin'
       ? [
@@ -13,7 +23,7 @@ export function resolveSystemChromePath(): string | undefined {
           '/Applications/Chromium.app/Contents/MacOS/Chromium',
         ]
       : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
-  return candidates.find((candidate) => existsSync(candidate))
+  return candidates.find(isUsableChromeBinary)
 }
 
 export async function settlePage(page: Page): Promise<void> {

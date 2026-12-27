@@ -275,7 +275,7 @@ test('未入库文件不出现在委托的资料列表中', async () => {
 test('用户指定了时刻的提醒在免打扰时段按时送达；立即开始的后台执行仍按免打扰延后', async () => {
   const app = await fixture(() => [{ answer: () => '该吃药了。' }])
   try {
-    const local = new Date(Date.now() + 8 * 3600000)
+    const local = new Date(app.clock.now + 8 * 3600000)
     const hhmm = (h: number) => String((h + 24) % 24).padStart(2, '0') + ':' + String(local.getUTCMinutes()).padStart(2, '0')
     expect(app.notifications.configure({ timezone: 'Asia/Shanghai', dndStart: hhmm(local.getUTCHours() - 1), dndEnd: hhmm(local.getUTCHours() + 2), digestMinutes: 0 })).toBe(true)
     app.delegations.createScheduled(
@@ -292,7 +292,7 @@ test('用户指定了时刻的提醒在免打扰时段按时送达；立即开�
     )
     app.clock.now += 2000
     await app.scheduler.tick()
-    app.notifications.dispatch()
+    app.notifications.dispatch(app.clock.now)
     const overview = app.notifications.overview()
     expect(overview.items.map((item) => item.title)).toEqual(['吃药提醒 已完成'])
     expect(overview.pending).toBe(1)

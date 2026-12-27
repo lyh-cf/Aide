@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { dirname, extname, join, relative, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -35,7 +37,39 @@ const BANNED_LEGACY_PATHS = [
   'apps/web/src/materialText.ts',
 ]
 
+function assignsOwnerOrigin(file, content) {
+  if (!/\.tsx?$/u.test(file)) return false
+  const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest)
+  function literalText(node) {
+    while (
+      ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) ||
+      ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)
+    ) node = node.expression
+    return ts.isStringLiteralLike(node) ? node.text : undefined
+  }
+  function visit(node) {
+    if (ts.isTypeNode(node)) return
+    if (ts.isPropertyAssignment(node) && literalText(node.initializer) === 'owner') {
+      const { name } = node
+      if (ts.isIdentifier(name) && name.text === 'origin') return true
+      if (literalText(ts.isComputedPropertyName(name) ? name.expression : name) === 'origin') return true
+    }
+    return ts.forEachChild(node, visit)
+  }
+  return visit(source) === true
+}
+
 const BANNED_SERVER_PATTERNS = [
+  {
+    id: 'unapproved-owner-memory-origin',
+    matches: assignsOwnerOrigin,
+    excludeFiles: [
+      'apps/server/src/routes/memory.ts',
+      'apps/server/src/modules/chat/memory-flush.ts',
+      'apps/server/src/modules/memory/',
+    ],
+    message: 'Only trusted memory entry points may assign owner origin',
+  },
   {
     id: 'legacy-system-prompt-channel-denial',
     regex: /不能发邮件、微信、飞书|结果只能投递到\s*Aide\s*站内/u,
@@ -91,6 +125,35 @@ function walkFiles(dir, out = []) {
     else if (entry.isFile()) out.push(full)
   }
   return out
+}
+
+function checkFormalManifest(root, violations) {
+  const manifest = 'formal/manifest.json'
+  if (root !== defaultRoot && !existsSync(join(root, manifest))) return
+  const realRoot = realpathSync(root) + sep
+  const unsynced = (file, detail) => violations.push({ rule: 'formal-model-unsynced', file, detail })
+  function readTracked(file) {
+    const path = resolve(root, file)
+    if (!path.startsWith(root + sep) || !existsSync(path)) {
+      unsynced(file, 'Missing file or path outside the repository')
+      return
+    }
+    const target = realpathSync(path)
+    if (!target.startsWith(realRoot) || !statSync(target).isFile()) {
+      unsynced(file, 'Expected a regular file inside the repository')
+      return
+    }
+    return readFileSync(target)
+  }
+  const contents = readTracked(manifest)
+  if (!contents) return
+  const hashes = JSON.parse(contents.toString('utf8'))
+  for (const [file, expected] of Object.entries(hashes)) {
+    const bytes = readTracked(file)
+    if (!bytes) continue
+    const actual = createHash('sha256').update(bytes).digest('hex')
+    if (actual !== expected) unsynced(file, `SHA-256 differs from ${manifest} (expected ${expected}, got ${actual})`)
+  }
 }
 
 export function runArchitectureCheck(options = {}) {
@@ -157,8 +220,8 @@ export function runArchitectureCheck(options = {}) {
     if (rel.startsWith('apps/server/src/')) {
       for (const pat of BANNED_SERVER_PATTERNS) {
         if (pat.files && !pat.files.includes(rel)) continue
-        if (pat.excludeFiles?.some((prefix) => rel.startsWith(prefix))) continue
-        if (pat.regex.test(content)) {
+        if (pat.excludeFiles?.some((path) => path.endsWith('/') ? rel.startsWith(path) : rel === path)) continue
+        if (pat.matches ? pat.matches(rel, content) : pat.regex.test(content)) {
           violations.push({
             rule: pat.id,
             file: rel,
@@ -182,6 +245,8 @@ export function runArchitectureCheck(options = {}) {
         'Chat module must derive systemPrompt and tool schemas from a single RuntimeCapabilityRegistry',
     })
   }
+
+  checkFormalManifest(root, violations)
 
   return {
     ok: violations.length === 0,

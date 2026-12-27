@@ -92,13 +92,16 @@ test('多列截图多轮追问无需重复附图，上一轮图片在后续轮�
     await expect(page.getByText(`对应编号 ${rows[3]!.value}`, { exact: true })).toBeVisible({ timeout: 10000 })
 
     await page.reload()
-    await input.fill('那 GOLD 呢？')
-    await input.press('Enter')
-    await expect(page.getByText(`对应编号 ${rows[7]!.value}`, { exact: true })).toBeVisible({ timeout: 10000 })
+    for (const row of [rows[4]!, rows[7]!]) {
+      await input.fill(`那 ${row.name} 呢？`)
+      await input.press('Enter')
+      await expect(page.getByText(`对应编号 ${row.value}`, { exact: true })).toBeVisible({ timeout: 10000 })
+    }
 
-    const [first, second] = await (await page.request.get(server.address + '/api/private/chat')).json()
+    const [first, second, third] = await (await page.request.get(server.address + '/api/private/chat')).json()
     expect(first.image.id).toBeTruthy()
     expect(second.image).toBeUndefined()
+    expect(third.image).toBeUndefined()
   } finally {
     await server.stop()
     provider.close()

@@ -32,10 +32,11 @@ npm run service -- install
 
 常用开发、验收与自托管运维命令：
 - `npm run build`：编译 TypeScript 工程引用、本机辅助二进制与 Vite 前端产物（`apps/web/dist`）。
-- `npm run check`：运行 `dependency-cruiser` 校验 `apps/` 与 `packages/` 模块依赖边界。
-- `npm test`：运行全量 Vitest 测试套件与静态依赖检查（默认不调用真实付费模型）。
+- `npm run check` 检查模块依赖、实验代码类型、服务端写入边界和[调度模型指纹](formal/manifest.json)。
+- `npm test` 运行全量 Vitest 测试套件和 `npm run check`（默认不调用真实付费模型）。
+- `npm run formal:scheduler-control` 使用 TLA+ v1.7.4 检查暂停、取消、只停未来及改期后的调度行为。需要 Java 11 或更高版本，首次运行会下载并校验官方工具包。
 - `npm run smoke`：在临时端口与隔离数据目录上使用 Chromium 运行 Playwright 端到端冒烟套件。
-- `npm run verify`：按顺序完整执行 `npm run build && npm test && npm run smoke`。
+- `npm run verify` 依次执行 `npm run build && npm test && npm run formal:scheduler-control && npm run smoke`。
 - `npm run service -- <install|restart|status|print|uninstall>`：安装、无损热重启、巡检或卸载本机用户态常驻服务（日志默认写入 `~/.aide/logs/server.log`，自动过滤明文密钥变量）。
 
 环境变量（可参考 [.env.example](.env.example) 复制为 `~/.aide/aide.env` 或本地 `.env` 按需设置）：

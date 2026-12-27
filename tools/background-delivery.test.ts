@@ -503,7 +503,7 @@ test('只改结束时间时保留原来的执行规律，卡片上的执行规�
       app.origin('每天早上给我搬家清单'),
       terms('搬家清单', '列出今天要做的搬家准备'),
       { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '08:00', firstBehavior: 'notify' },
-      Date.now(),
+      app.clock.now,
     )!
     holder.id = created.id
     const id = randomUUID()
@@ -523,7 +523,7 @@ test('隔了很久的后台交付仍汇入置顶主对话（不静默切话题�
   const app = await fixture(() => [{ answer: () => '要点：一、二。' }])
   try {
     const created = daily(app, '开源模型简报', '列出过去一天开源大模型的重要动态')
-    app.db.prepare('UPDATE turns SET created=?').run(Date.now() - 8 * 3600_000)
+    app.db.prepare('UPDATE turns SET created=?').run(app.clock.now - 8 * 3600_000)
     await runAt(app, '2026-12-17T01:00:01Z')
     const [delivered] = deliveries(app)
     const origin = app.chat.timeline().find((t) => t.id === app.db.prepare('SELECT origin FROM delegations WHERE id=?').pluck().get(created.id))!

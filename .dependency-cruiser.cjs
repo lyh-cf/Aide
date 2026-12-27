@@ -9,6 +9,10 @@ module.exports = {
     }),
     rule('cycle', {}, {circular:true}),
     rule('route-db', {path:'/routes/'}, {path:'(^|/)(node:sqlite|better-sqlite3|drizzle-orm|db|storage)(/|[.]|$)'}),
+    rule('host-subprocess-allowlist', {
+      path:'^apps/server/src/',
+      pathNot:'^apps/server/src/modules/(sandbox/container|attachments/image-input|attachments/inspect|memory/native-embed-client|browser/chromium)[.]ts$'
+    }, {path:'(^|/)node:child_process$|^child_process$'}),
     rule('pi-isolation', {pathNot:'^apps/server/src/adapters/pi/'}, {path:'(^|/)(@earendil-works|@mariozechner)/pi-'}),
     rule('contracts-independent', {path:'^packages/contracts/'}, {path:'^apps/'}),
     rule('separate-clients', {path:'^apps/web/'}, {path:'^apps/server/'}),
