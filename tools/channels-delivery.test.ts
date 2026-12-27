@@ -14,7 +14,8 @@ import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { downloadFeishuResource, downloadTelegramFile, fetchFeishuWsEndpoint, openChannels } from '../apps/server/src/modules/channels/index.js'
-import { formatClarificationForChannel, openChat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
+import { channelFailure, channelTransportError, ChannelAuthError, ChannelFormatError, ChannelUpstreamError } from '../apps/server/src/modules/channels/shared.js'
+import { formatClarificationForChannel, openChat, type Chat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
@@ -23,6 +24,68 @@ import { startMockTelegramServer, startMockFeishuServer } from './channels-mocks
 
 const morning = Date.parse('2031-03-04T07:00:00+08:00')
 const ack = () => Response.json({ ok: true, result: { message_id: 1 } })
+
+test('通道识别原始网络异常、嵌套原因和超时，明确拒绝优先且诊断脱敏', () => {
+  const codes = [
+    'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'EPIPE',
+    'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  ]
+  for (const code of codes) {
+    const cause = Object.assign(Error('private-detail'), { code })
+    for (const error of [cause, Error('private-detail', { cause }), Error('read ' + code)]) {
+      expect(channelFailure(error).retryable, code).toBe(true)
+      expect(channelFailure(error).message).not.toContain('private-detail')
+    }
+  }
+  for (const error of [
+    TypeError('fetch failed'), Error('Network error'), Error('socket hang up'),
+    new DOMException('timeout', 'AbortError'), new DOMException('expired', 'TimeoutError'),
+    new AggregateError([Object.assign(Error('socket'), { code: 'ECONNREFUSED' })]),
+  ]) expect(channelFailure(error).retryable, error.message).toBe(true)
+  const circular = Object.assign(Error('invalid'), { cause: {} })
+  circular.cause = circular
+  for (const error of [
+    new ChannelAuthError('fetch failed'), new ChannelFormatError('network'),
+    new ChannelUpstreamError('timeout', 400), new ChannelUpstreamError('network', 403),
+    TypeError('fetch failed', { cause: new ChannelAuthError() }),
+    Object.assign(Error('fetch failed'), { status: 401 }), Error('invalid payload'), circular,
+  ]) expect(channelFailure(error).retryable).toBe(false)
+})
+
+test('通道传输包装重建嵌套错误，保留拒绝类型、状态和限流码且不带上游原文', () => {
+  for (const original of [
+    new ChannelAuthError('private-detail'), new ChannelUpstreamError('private-detail', 403),
+    new ChannelFormatError('private-detail', 400), new ChannelUpstreamError('private-detail', 400, 230020),
+  ]) {
+    const wrapped = new TypeError('fetch failed', { cause: new AggregateError([original]) })
+    const safe = channelTransportError(wrapped, '网络中断')
+    expect(safe).not.toBe(original)
+    expect(safe).toBeInstanceOf(original.constructor)
+    expect(safe.message).toBe(original instanceof ChannelAuthError ? '通道认证失败' : '通道请求失败')
+    expect(safe.cause).toBeUndefined()
+    if (original instanceof ChannelUpstreamError)
+      expect(safe).toMatchObject({ status: original.status, code: original.code })
+    expect(channelFailure(safe)).toEqual(channelFailure(original))
+  }
+})
+
+function deliveryHooks(db: ReturnType<typeof openDatabase>, chat: Chat) {
+  let enqueue!: Parameters<Chat['onMainDeliveryInTx']>[0]
+  let wake!: Parameters<Chat['onMainDelivery']>[0]
+  return {
+    chat: {
+      ...chat,
+      onMainDeliveryInTx(fn) { enqueue = fn; return () => {} },
+      onMainDelivery(fn) { wake = fn; return () => {} },
+    } satisfies Chat,
+    enqueue: (event: MainDeliveryEvent) => enqueue(event),
+    wake: (event: MainDeliveryEvent) => wake(event),
+    deliver(event: MainDeliveryEvent) {
+      db.transaction(() => enqueue(event)).immediate()
+      return wake(event)
+    },
+  }
+}
 
 function deliveryFixture(telegram = ['owner'], feishu: string[] = []) {
   const home = mkdtempSync(join(tmpdir(), 'aide-outbox-'))
@@ -45,17 +108,15 @@ function deliveryFixture(telegram = ['owner'], feishu: string[] = []) {
     telegram: { enabled: telegram.length > 0, botToken: 'test-token', allowedChatIds: telegram },
     feishu: { enabled: feishu.length > 0, appId: 'test-app', appSecret: 'test-secret', allowedOpenIds: feishu },
   }))
-  let emit!: Parameters<typeof chat.onMainDelivery>[0]
-  const open = () => openChannels(db, home, {
-    ...chat, onMainDelivery(fn) { emit = fn; return () => {} },
-  }, { attachments, artifacts, notifications, clock: () => clock.now, fetchImpl })
+  const hooks = deliveryHooks(db, chat)
+  const open = () => openChannels(db, home, hooks.chat, { attachments, artifacts, notifications, clock: () => clock.now, fetchImpl })
   let channels = open()
   onTestFinished(async () => {
     await channels.shutdown()
     db.close()
     rmSync(home, { recursive: true, force: true })
   })
-  const deliver = (event: Partial<MainDeliveryEvent> = {}) => emit({
+  const deliver = (event: Partial<MainDeliveryEvent> = {}) => hooks.deliver({
     turnId: randomUUID(), delegationId: randomUUID(), recurring: true, at: clock.now,
     question: '巡检', answer: '发现更新', artifacts: [], ...event,
   })
@@ -65,8 +126,130 @@ function deliveryFixture(telegram = ['owner'], feishu: string[] = []) {
     channels = open()
     await channels.startup()
   }
-  return { home, db, clock, artifacts, send, get channels() { return channels }, deliver, rows, restart }
+  return { home, db, clock, artifacts, send, get channels() { return channels }, hooks, deliver, rows, restart }
 }
+
+test('发件箱在事务内按轮次和收件人去重，提交后的回调只唤醒已有记录', async () => {
+  const { db, hooks, send, rows } = deliveryFixture(['same', 'other'], ['same'])
+  const event = {
+    turnId: randomUUID(), delegationId: randomUUID(), recurring: true, question: '巡检', answer: '发现更新', artifacts: [],
+  }
+  await hooks.wake(event)
+  expect(rows()).toEqual([])
+  db.transaction(() => {
+    hooks.enqueue(event)
+    hooks.enqueue(event)
+    expect(rows()).toMatchObject([
+      { channel: 'telegram', recipientId: 'same', state: 'pending' },
+      { channel: 'telegram', recipientId: 'other', state: 'pending' },
+      { channel: 'feishu', recipientId: 'same', state: 'pending' },
+    ])
+    expect(send).not.toHaveBeenCalled()
+  }).immediate()
+  expect(send).not.toHaveBeenCalled()
+  await Promise.all([hooks.wake(event), hooks.wake(event)])
+  await hooks.deliver(event)
+  expect(send).toHaveBeenCalledTimes(3)
+  expect(rows()).toMatchObject(Array(3).fill({ state: 'sent' }))
+})
+
+test('发件箱第二位收件人写入失败时撤销整批，恢复后可安全补交', async () => {
+  const { db, deliver, rows, send } = deliveryFixture(['a', 'b'])
+  db.exec(`CREATE TRIGGER refuse_b BEFORE INSERT ON channel_outbox WHEN NEW.recipientId='b'
+    BEGIN SELECT RAISE(ABORT,'模拟磁盘写入失败'); END`)
+  const turnId = randomUUID()
+  expect(() => deliver({ turnId })).toThrow('通道消息入队失败')
+  expect(rows()).toEqual([])
+  expect(send).not.toHaveBeenCalled()
+  db.exec('DROP TRIGGER refuse_b')
+  await deliver({ turnId })
+  expect(rows()).toMatchObject([{ state: 'sent' }, { state: 'sent' }])
+})
+
+test('发件箱保留传输层的明确拒绝，网络字样不触发 400 或认证重试', async () => {
+  const { send, deliver, rows } = deliveryFixture()
+  send.mockRejectedValueOnce(new ChannelUpstreamError('network', 400))
+    .mockRejectedValueOnce(new ChannelAuthError('fetch failed'))
+    .mockRejectedValueOnce(Object.assign(Error('socket hang up'), { statusCode: 403 }))
+  await deliver()
+  await deliver()
+  await deliver()
+  expect(rows()).toMatchObject(Array(3).fill({ state: 'failed', attempts: 1 }))
+})
+
+test('发件箱传输包装和混合聚合错误保留深层认证与协议拒绝', async () => {
+  const { send, deliver, rows } = deliveryFixture()
+  const cases = [
+    new ChannelAuthError('private-detail'),
+    new ChannelUpstreamError('private-detail', 400),
+    { status: 401 }, { statusCode: 403 }, { status: 404 },
+  ]
+  for (const cause of cases) {
+    const nested = new TypeError('fetch failed', { cause })
+    const aggregate = new AggregateError([nested, new ChannelUpstreamError('time out', 503)])
+    send.mockRejectedValueOnce(nested).mockRejectedValueOnce(aggregate)
+    await deliver()
+    await deliver()
+  }
+  expect(rows()).toMatchObject(Array(2 * cases.length).fill({ state: 'failed', attempts: 1 }))
+  expect(JSON.stringify(rows())).not.toContain('private-detail')
+  expect(send).toHaveBeenCalledTimes(2 * cases.length)
+  const wrapper = Object.assign(new ChannelUpstreamError('network'), { cause: new ChannelFormatError() })
+  expect(channelFailure(wrapper).retryable).toBe(false)
+  send.mockRejectedValueOnce(Error('fetch failed', { cause: new ChannelUpstreamError('限流', 400, 230020) }))
+  await deliver()
+  expect(rows().at(-1)).toMatchObject({ state: 'retry', attempts: 1 })
+})
+
+test('收件箱传输层识别嵌套在网络异常里的永久拒绝，首次即停止', async () => {
+  const { db, clock, channels, send } = deliveryFixture()
+  const turnId = randomUUID()
+  db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'提问','done','答复')").run(turnId)
+  db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,replyJson,createdAt)
+    VALUES(?,'telegram','message','owner','owner','{}',?,?,?)`)
+    .run(randomUUID(), turnId, JSON.stringify({ text: '答复' }), clock.now)
+  send.mockRejectedValueOnce(new TypeError('fetch failed', { cause: new AggregateError([{ statusCode: 403 }]) }))
+  await channels.drainInbox()
+  expect(db.prepare('SELECT state,attempts,lastError FROM channel_inbound_dedup').get())
+    .toEqual({ state: 'failed', attempts: 1, lastError: '通道请求失败（HTTP 403）' })
+  expect(send).toHaveBeenCalledOnce()
+})
+
+test.each(['发件箱', '收件箱'] as const)('%s附件读取中断后只重试未确认的文件，原始异常不进诊断', async queue => {
+  const app = deliveryFixture()
+  const { db, artifacts, send, clock } = app
+  const { ref } = artifacts.createText({ title: '速递', content: '摘要', kind: 'markdown' })
+  const failure = Object.assign(Error('private-detail'), { code: 'UND_ERR_SOCKET' })
+  vi.spyOn(artifacts, 'download').mockRejectedValueOnce(Error('读取失败', { cause: failure }))
+  if (queue === '发件箱') {
+    await app.deliver({ artifacts: [ref] })
+    expect(app.rows()).toMatchObject([{ state: 'retry', attempts: 1, deliverAt: clock.now + 30_000 }])
+    expect(JSON.stringify(app.rows())).not.toContain('private-detail')
+    clock.now += 30_000
+    await app.channels.flushDeferred()
+    expect(app.rows()).toMatchObject([{ state: 'sent', attempts: 1 }])
+  } else {
+    const turnId = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'提问','done','已答复')").run(turnId)
+    db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,replyJson,createdAt)
+      VALUES(?,'telegram','message','owner','owner','{}',?,?,?)`)
+      .run(randomUUID(), turnId, JSON.stringify({ text: '已答复', artifacts: [ref] }), clock.now)
+    const state = () => db.prepare('SELECT state,attempts,receiptsJson,lastError FROM channel_inbound_dedup').get()
+    vi.useFakeTimers()
+    try {
+      const drain = app.channels.drainInbox()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(state()).toMatchObject({ state: 'queued', attempts: 1, receiptsJson: '["text:0"]' })
+      expect(JSON.stringify(state())).not.toContain('private-detail')
+      await vi.advanceTimersByTimeAsync(150)
+      await drain
+      expect(state()).toMatchObject({ state: 'done', attempts: 1 })
+    } finally {
+      vi.useRealTimers()
+    }
+  }
+  expect(send.mock.calls.map(([url]) => String(url).split('/').pop())).toEqual(['sendMessage', 'sendDocument'])
+})
 
 test('发件箱免打扰结束只补发未确认收件人，重启后按时重试并拒绝重复事件', async () => {
   const app = deliveryFixture(['a', 'b'])
@@ -498,7 +681,7 @@ test(
       notify: (input) => notifications.enqueue(input, clock.now),
       configureSchedule: (d, p) => scheduler.configure(d, p),
     })
-    scheduler.register('agent', (d, at) => chat.runDelegation(d, at))
+    scheduler.register('agent', chat.runDelegation, { onClaim: chat.claimScheduledRun })
 
     const channels = openChannels(db, home, chat, {
       attachments,
@@ -996,25 +1179,13 @@ test('交互式长耗时 sandbox_exec 转入后台完成后，无 delegationId �
   const delegations = openDelegations(db)
   const notifications = openNotifications(db)
 
-  let deliverHook: (ev: MainDeliveryEvent) => void = () => {}
   const baseChat = openChat(db, account.model, delegations, undefined, undefined, {
     home,
     attachments,
     artifacts,
-    onMainDelivery: (ev) => deliverHook(ev),
   })
-  const chatWithHook = {
-    ...baseChat,
-    onMainDelivery: (fn: (ev: MainDeliveryEvent) => void | Promise<void>) => {
-      deliverHook = (ev) => {
-        void fn(ev)
-      }
-      return () => {
-        deliverHook = () => {}
-      }
-    },
-  }
-  const channels = openChannels(db, home, chatWithHook, {
+  const hooks = deliveryHooks(db, baseChat)
+  const channels = openChannels(db, home, hooks.chat, {
     attachments,
     artifacts,
     notifications,
@@ -1035,7 +1206,7 @@ test('交互式长耗时 sandbox_exec 转入后台完成后，无 delegationId �
       title: '后台沙盒汇总.csv',
       content: 'item,count\nwidgets,128\n',
     })
-    deliverHook({
+    await hooks.deliver({
       turnId: randomUUID(),
       question: '后台沙盒任务（python）',
       answer: '长耗时脚本执行完毕，已输出《后台沙盒汇总.csv》。',

@@ -96,9 +96,21 @@ export function createChatRuntime(
   const { home } = options
   if (home) ensureCanarySecret(home)
   const chatClock = options.clock ?? Date.now
+  const transactionalListeners = new Set<(delivery: MainDeliveryEvent) => void>()
   const mainDeliveryListeners = new Set<(delivery: MainDeliveryEvent) => void | Promise<void>>()
   if (options.onMainDelivery) {
     mainDeliveryListeners.add(options.onMainDelivery)
+  }
+
+  function onMainDeliveryInTx(listener: (delivery: MainDeliveryEvent) => void) {
+    transactionalListeners.add(listener)
+    return () => { transactionalListeners.delete(listener) }
+  }
+
+  function emitMainDeliveryInTx(delivery: MainDeliveryEvent) {
+    if (!db.inTransaction) throw Error('后台交付必须在结算事务内登记')
+    // Synchronous writes participate in settlement. A failure must roll back the turn too.
+    for (const listener of transactionalListeners) listener(delivery)
   }
 
   function emitMainDelivery(delivery: MainDeliveryEvent) {
@@ -154,6 +166,8 @@ export function createChatRuntime(
     getProfile,
     options: resolvedOptions,
     chatClock,
+    onMainDeliveryInTx,
+    emitMainDeliveryInTx,
     mainDeliveryListeners,
     emitMainDelivery,
     answering,

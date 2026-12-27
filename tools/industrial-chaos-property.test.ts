@@ -8,7 +8,9 @@ import { expect, onTestFinished, test, vi } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { SECRET_TRIPWIRE } from '../apps/server/src/inference-guard.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
-import { decodePbbp2Frame, decodePbbp2PayloadJson, deliverTelegramContent, encodePbbp2Frame } from '../apps/server/src/modules/channels/index.js'
+import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
+import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
+import { decodePbbp2Frame, decodePbbp2PayloadJson, deliverTelegramContent, encodePbbp2Frame, openChannels } from '../apps/server/src/modules/channels/index.js'
 import { feishuMessages, telegramMessages } from '../apps/server/src/modules/channels/markdown.js'
 import { openOutbox } from '../apps/server/src/modules/channels/outbox.js'
 import { openPairing } from '../apps/server/src/modules/channels/pairing.js'
@@ -16,7 +18,8 @@ import { createPbbp2Assembler } from '../apps/server/src/modules/channels/pbbp2.
 import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
-import { nextRunFor } from '../apps/server/src/modules/scheduler/index.js'
+import { nextRunFor, openScheduler } from '../apps/server/src/modules/scheduler/index.js'
+import { terms } from './background-fixture.js'
 
 function generator(seed: number) {
   return (limit: number) => {
@@ -134,6 +137,225 @@ function tempHome() {
   return home
 }
 
+test('旧 v2 库升级后同时接续排队、运行中和到期重试，未来重试保持原时刻', async () => {
+  const home = tempHome()
+  let db = openDatabase(home)
+  const at = 1_000_000
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: 'https://model.invalid/v1', model: 'mock', key: 'mock-key' }))
+  const model = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => answer('完成'))
+  onTestFinished(() => { model.mockRestore(); if (db.open) db.close() })
+  const tasks = openDelegations(db)
+  for (const id of ['queued', 'running', 'due', 'later']) {
+    const task = tasks.createScheduled(randomUUID(), terms(id, '合成任务'), { kind: 'once' }, at)!
+    db.prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES(?,?,?,'queued',?)")
+      .run(id, task.id, at, at)
+  }
+  db.exec(`UPDATE schedules SET nextRun=NULL;
+    UPDATE task_runs SET state='running',attempts=1 WHERE id!='queued';
+    UPDATE task_runs SET state='retry',retryAt=scheduledAt+(id='later') WHERE id IN ('due','later');
+    DROP TRIGGER attempt_started;
+    ALTER TABLE task_runs DROP COLUMN claimed_revision;
+    ALTER TABLE task_runs DROP COLUMN claimed_schedule_version;
+    ALTER TABLE task_runs DROP COLUMN claimed_schedule_plan;`)
+  db.close()
+  db = openDatabase(home)
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, { clock: () => at })
+  await chat.recoverDelegations(at)
+  expect(db.prepare('SELECT id,state,attempts FROM task_runs ORDER BY rowid').all()).toEqual([
+    { id: 'queued', state: 'succeeded', attempts: 1 }, { id: 'running', state: 'succeeded', attempts: 2 },
+    { id: 'due', state: 'succeeded', attempts: 2 }, { id: 'later', state: 'retry', attempts: 1 },
+  ])
+  await chat.recoverDelegations(at + 1)
+  expect(model).toHaveBeenCalledTimes(4)
+  expect(db.prepare("SELECT count(*) FROM delegation_attempts WHERE state='succeeded' AND revision=1 AND schedule_version=1")
+    .pluck().get()).toBe(4)
+  expect(db.pragma('foreign_key_check')).toEqual([])
+})
+
+test.each(['领取后', '交付后'] as const)('%s切断处理器，重开库只执行一次并补发同一轮提醒', async cut => {
+  const home = tempHome()
+  const at = Date.parse('2031-03-04T00:10:00+08:00')
+  const clock = () => at
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { enabled: true, botToken: 'fixture-token', allowedChatIds: ['owner'] },
+  }))
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: 'https://model.invalid/v1', model: 'mock', key: 'mock-key' }))
+  const model = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('重复请求模型')).mockResolvedValueOnce(answer('到时提醒'))
+  const sends: string[] = []
+  let db = openDatabase(home)
+  const connect = () => {
+    const tasks = openDelegations(db)
+    const chat = openChat(db, openAccount(home, db).model, tasks, undefined, undefined, { clock })
+    // Drop the wake-up completely. Recovery must work with only the committed SQLite records.
+    const channels = openChannels(db, home, { ...chat, onMainDelivery: () => () => {} }, {
+      clock, notifications: openNotifications(db), attachments: openAttachments(db, home),
+      fetchImpl: async (_, init) => {
+        sends.push(JSON.parse(String(init?.body)).text)
+        return Response.json({ ok: true, result: { message_id: 1 } })
+      },
+    })
+    return { tasks, chat, channels }
+  }
+  let app = connect()
+  onTestFinished(async () => {
+    model.mockRestore()
+    await app.channels.shutdown()
+    if (db.open) db.close()
+  })
+  const task = app.tasks.createScheduled(randomUUID(), terms('约定时间', '提醒我'), { kind: 'at', at }, at - 1000)!
+  const scheduler = openScheduler(db, { clock })
+  scheduler.register('agent', (id, when, claimedRunId) => {
+    if (cut === '领取后') throw Error('处理器未启动')
+    return app.chat.runDelegation(id, when, { claimedRunId })
+  }, { onClaim: app.chat.claimScheduledRun })
+  await scheduler.tick()
+  expect(scheduler.state(task.id)?.nextRun).toBeNull()
+  const before = db.prepare<[], { id: string; state: string; attempts: number }>('SELECT id,state,attempts FROM task_runs').get()!
+  expect(before).toMatchObject(cut === '领取后' ? { state: 'queued', attempts: 0 } : { state: 'succeeded', attempts: 1 })
+  expect(db.prepare('SELECT state FROM channel_outbox').all()).toEqual(cut === '领取后' ? [] : [{ state: 'pending' }])
+  expect(sends).toEqual([])
+  await app.channels.shutdown()
+  db.close()
+  db = openDatabase(home)
+  app = connect()
+  await Promise.all([app.chat.recoverDelegations(at), app.chat.recoverDelegations(at)])
+  await app.chat.recoverDelegations(at)
+  await Promise.all([app.channels.flushDeferred(), app.channels.flushDeferred()])
+  expect(db.prepare(`SELECT r.id,r.attempts,r.outcome,o.state,o.onTime FROM task_runs r
+    JOIN turns t ON t.id=r.turn JOIN channel_outbox o ON o.deliveryId=t.id`).all())
+    .toEqual([{ id: before.id, attempts: 1, outcome: 'delivered', state: 'sent', onTime: 1 }])
+  expect(model).toHaveBeenCalledOnce()
+  expect(sends).toEqual([expect.stringContaining('到时提醒')])
+})
+
+test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第二人入箱失败后重启', '暂存失败后换钥'])('沙盒后台交付（%s）保留原件并按话题结算', async target => {
+  const home = tempHome()
+  let db = openDatabase(home)
+  const interrupt = target.startsWith('第二人')
+  const rotate = target === '暂存失败后换钥'
+  const summary = rotate ? 'synthetic-rotation-sample' : '文件已完成'
+  const recipients = interrupt ? ['owner', 'second'] : ['owner']
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { enabled: true, botToken: 'fixture-token', allowedChatIds: recipients },
+  }))
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: 'https://model.invalid/v1', model: 'mock', key: 'mock-key' }))
+  const attachments = openAttachments(db, home)
+  const artifacts = openArtifacts(db, home, { attachments })
+  const path = join(home, 'summary.txt')
+  writeFileSync(path, '合成样本')
+  const file = (await attachments.saveFromPath(path, 'summary.txt'))!
+  const outputs = [{ id: file.id, name: file.name, size: file.bytes, mime: file.type, url: '/file', createdByAttempt: true }]
+  const completed = { ok: true, timedOut: false, exitCode: 0, stdout: 'done', stderr: '', outputs }
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, {
+    home, attachments, artifacts,
+    sandbox: {
+      status: async () => ({ available: true, runtime: 'docker', version: null, image: 'test', imageReady: true,
+        activeContainers: 0, proxyRunning: false, message: '' }),
+      exec: async () => ({ ...completed, degraded: false, backgrounded: true, jobId: 'sample', completion: Promise.resolve(completed) }),
+      reapIdle: vi.fn(), reconcileOrphans: vi.fn(), waitForBackgroundJobs: vi.fn(), shutdown: vi.fn(), stagingRoot: '',
+    },
+  })
+  const tool_calls = [{ id: 't1', index: 0, type: 'function', function: {
+    name: 'sandbox_exec', arguments: JSON.stringify({ language: 'python', code: 'print(1)', background: true }),
+  } }]
+  const transport = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('模型调用超出脚本'))
+    .mockResolvedValueOnce(new Response(event({ tool_calls }, 'tool_calls') + 'data: [DONE]\n\n', { headers: streamHeaders }))
+    .mockResolvedValueOnce(answer('已转入后台')).mockResolvedValueOnce(answer(summary))
+  const sends: boolean[] = []
+  const fetchImpl = async () => {
+    sends.push(db.inTransaction)
+    return Response.json({ ok: true, result: { message_id: 1 } })
+  }
+  let channels = openChannels(db, home, chat, { attachments, artifacts, fetchImpl })
+  const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {})
+  onTestFinished(async () => { diagnostic.mockRestore(); transport.mockRestore(); await channels.shutdown(); db.close() })
+  const stages: unknown[] = []
+  function observe(instance: typeof chat) {
+    instance.onMainDeliveryInTx(delivery => {
+      stages.push([db.inTransaction, delivery.backgroundJobId, db.prepare(`SELECT count(*) FROM turns t
+        JOIN channel_outbox o ON o.deliveryId=t.id WHERE t.id=? AND o.artifactsJson=t.artifacts AND o.state='pending'`)
+        .pluck().get(delivery.turnId)])
+    })
+    instance.onMainDelivery(delivery => { stages.push([db.inTransaction, delivery.artifacts.length]) })
+  }
+  observe(chat)
+  const main = target !== '独立话题'
+  const topic = main ? 1 : chat.createTopic('独立汇总').id
+  const failedTurns: string[] = []
+  if (interrupt) {
+    db.function('record_refusal', (id) => { failedTurns.push(String(id)); return 1 })
+    db.exec(`CREATE TEMP TRIGGER refuse_second BEFORE INSERT ON channel_outbox
+      WHEN NEW.recipientId='second' AND EXISTS(SELECT 1 FROM channel_outbox WHERE deliveryId=NEW.deliveryId)
+      BEGIN SELECT record_refusal(NEW.deliveryId); SELECT RAISE(ABORT,'模拟第二人入箱失败'); END`)
+  }
+  if (rotate) db.exec(`CREATE TEMP TRIGGER refuse_stage BEFORE INSERT ON sandbox_completions
+    BEGIN SELECT RAISE(ABORT,'private-detail'); END`)
+  await chat.askAndWait({ id: randomUUID(), topic, question: '在后台生成文件' })
+  if (rotate) {
+    await expect.poll(() => diagnostic.mock.calls.length).toBe(1)
+    expect(diagnostic.mock.calls.flat().join('')).not.toContain('private-detail')
+    expect(attachments.verifiedPath(file.id)).toBeTruthy()
+    expect(attachments.list()).toEqual([])
+    expect(sends).toEqual([])
+    db.exec('DROP TRIGGER refuse_stage')
+    await expect.poll(() => db.prepare('SELECT count(*) FROM sandbox_completions').pluck().get()).toBe(1)
+    writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: summary }))
+    await chat.recoverSandboxCompletions()
+    await channels.waitForIdle()
+    expect(db.prepare("SELECT answer,artifacts FROM turns WHERE kind='task'").all())
+      .toEqual([{ answer: SECRET_TRIPWIRE, artifacts: '[]' }])
+    expect(db.prepare('SELECT text FROM channel_outbox').pluck().all()).toEqual([expect.stringContaining(SECRET_TRIPWIRE)])
+    expect(db.prepare('SELECT turnId FROM sandbox_completions').all()).toEqual([])
+    expect(attachments.find(file.id)).toBeNull()
+    expect(transport).toHaveBeenCalledTimes(3)
+    expect(sends).toEqual([false])
+    return
+  }
+  if (interrupt) {
+    await expect.poll(() => failedTurns.length).toBeGreaterThan(0)
+    expect(db.prepare("SELECT id FROM turns WHERE kind='task'").all()).toEqual([])
+    expect(db.prepare('SELECT id FROM channel_outbox').all()).toEqual([])
+    expect(artifacts.list()).toEqual([])
+    expect(attachments.list()).toEqual([])
+    expect(attachments.remove(file.id)).toBe(false)
+    expect(sends).toEqual([])
+    expect(diagnostic).toHaveBeenCalledWith('沙盒后台结果结算失败，将重试交付')
+    expect(attachments.verifiedPath(file.id)).toBeTruthy()
+    expect(readFileSync(join(home, 'attachments', file.id), 'utf8')).toBe('合成样本')
+    await expect(chat.recoverSandboxCompletions()).rejects.toThrow('通道消息入队失败')
+    expect(failedTurns).toEqual([failedTurns[0], failedTurns[0]])
+    expect(db.prepare('SELECT turnId FROM sandbox_completions').pluck().all()).toEqual([failedTurns[0]])
+    expect(db.prepare('SELECT id FROM channel_outbox').all()).toEqual([])
+    expect(attachments.verifiedPath(file.id)).toBeTruthy()
+    let producer = chat
+    if (target.endsWith('重启')) {
+      await channels.shutdown()
+      db.close()
+      db = openDatabase(home)
+      const store = openAttachments(db, home)
+      const restored = openArtifacts(db, home, { attachments: store })
+      producer = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined,
+        { home, attachments: store, artifacts: restored })
+      channels = openChannels(db, home, producer, { attachments: store, artifacts: restored, fetchImpl })
+      observe(producer)
+      expect(store.verifiedPath(file.id)).toBeTruthy()
+    }
+    db.exec('DROP TRIGGER IF EXISTS refuse_second')
+    await Promise.all([producer.recoverSandboxCompletions(), producer.recoverSandboxCompletions()])
+    expect(db.prepare("SELECT id FROM turns WHERE kind='task'").pluck().all()).toEqual([failedTurns[0]])
+    expect(db.prepare('SELECT turnId FROM sandbox_completions').all()).toEqual([])
+  }
+  await expect.poll(() => db.prepare("SELECT topic,answer,json_array_length(artifacts) AS files FROM turns WHERE kind='task'").all())
+    .toEqual([{ topic, answer: '文件已完成', files: 1 }])
+  await channels.waitForIdle()
+  expect(transport).toHaveBeenCalledTimes(3)
+  expect(db.prepare('SELECT version,attachmentId FROM artifact_versions').all()).toEqual([{ version: 1, attachmentId: file.id }])
+  expect(stages).toEqual(main ? [[true, 'sample', recipients.length], [false, 1]] : [])
+  expect(sends).toEqual(main ? Array(2 * recipients.length).fill(false) : [])
+  expect(db.prepare('SELECT state,recipientId FROM channel_outbox ORDER BY rowid').all())
+    .toEqual(main ? recipients.map(recipientId => ({ state: 'sent', recipientId })) : [])
+})
+
 test('免打扰后第二片收到 502，重试途中进程退出，重开数据库只补未确认片段', async () => {
   const home = tempHome()
   writeFileSync(join(home, 'channels.secret'), JSON.stringify({
@@ -166,7 +388,13 @@ test('免打扰后第二片收到 502，重试途中进程退出，重开数据�
   const state = () => db.prepare('SELECT state,attempts,deliverAt,receiptsJson FROM channel_outbox').get()
   const text = '甲'.repeat(4000) + '乙'.repeat(4000) + '尾段'
   let outbox = open()
-  await outbox.broadcast('event', text, [], false)
+  expect(outbox.enqueueInTx('event', text, [], false)).toBe(false)
+  db.transaction(() => {
+    expect(outbox.enqueueInTx('event', text, [], false)).toBe(true)
+    expect(state()).toMatchObject({ state: 'pending', deliverAt: morning })
+    expect(attempts).toEqual([])
+  }).immediate()
+  await outbox.broadcast('event', '重复唤醒不覆盖原快照', [], true)
   expect(await outbox.flushDeferred()).toBe(0)
   expect(attempts).toEqual([])
   expect(state()).toMatchObject({ state: 'pending', deliverAt: morning })

@@ -38,13 +38,29 @@ export function openOutbox(db: Database.Database, pairing: ReturnType<typeof ope
   const insert = db.prepare(`INSERT INTO channel_outbox(
       id,deliveryId,channel,recipientId,text,artifactsJson,state,onTime,deliverAt,createdAt,updatedAt
     ) VALUES(?,?,?,?,?,?,'pending',?,?,?,?) ON CONFLICT(deliveryId,channel,recipientId) DO NOTHING`)
-  const enqueue = db.transaction((items: z.infer<typeof DeferredDelivery>[], recipients: Target[], now: number) => {
+  function enqueue(items: z.infer<typeof DeferredDelivery>[], recipients: Target[], now: number) {
     for (const item of items) {
       const artifacts = JSON.stringify(item.artifacts)
       for (const { channel, recipientId } of recipients)
         insert.run(randomUUID(), item.id, channel, recipientId, item.text, artifacts, Number(item.onTime), item.deliverAt, now, now)
     }
-  })
+  }
+
+  // deliveryId is the main turn ID. Duplicate deliveries preserve receipts and retry state.
+  // The caller owns the transaction and must abort settlement if any recipient cannot be queued.
+  function enqueueInTx(id: string, text: string, artifacts: ArtifactRef[], onTime: boolean) {
+    try {
+      if (!db.inTransaction) return false
+      const now = clock()
+      const recipients = targets()
+      if (!recipients.length) return true
+      const deliverAt = onTime ? now : allowedAt(now)
+      enqueue([{ id, text, artifacts, onTime, deliverAt }], recipients, now)
+      return true
+    } catch {
+      return false
+    }
+  }
 
   const migrate = db.transaction(() => {
     const raw = pairing.readCursor('outbox:deferred')
@@ -135,15 +151,15 @@ export function openOutbox(db: Database.Database, pairing: ReturnType<typeof ope
   }
 
   async function broadcast(id: string, text: string, artifacts: ArtifactRef[], onTime: boolean) {
-    const now = clock()
-    const deliverAt = onTime ? now : allowedAt(now)
-    enqueue.immediate([{ id, text, artifacts, onTime, deliverAt }], targets(), now)
-    if (deliverAt <= now) await flushDeferred(now)
+    db.transaction(() => {
+      if (!enqueueInTx(id, text, artifacts, onTime)) throw Error('通道消息入队失败')
+    }).immediate()
+    await flushDeferred()
   }
 
   async function waitForIdle() {
     while (flushing) await flushing
   }
 
-  return { broadcast, flushDeferred, recover, revoke, waitForIdle }
+  return { enqueueInTx, broadcast, flushDeferred, recover, revoke, waitForIdle }
 }

@@ -55,15 +55,66 @@ export function feishuThrottled(code?: number) {
   return code === 230020 || code === 99991400 || code === 99991401
 }
 
-export function channelFailure(error: unknown) {
-  if (error instanceof ChannelAuthError) return { retryable: false, message: '通道认证失败' }
-  if (error instanceof ChannelUpstreamError) {
-    const { status, code } = error
-    const retryable = !(error instanceof ChannelFormatError) &&
-      (status === undefined || status === 408 || status === 429 || status >= 500 && status < 600 || feishuThrottled(code))
-    return { retryable, message: status ? `通道请求失败（HTTP ${status}）` : '通道请求失败' }
+function protocolError(error: unknown) {
+  if (error instanceof ChannelAuthError || error instanceof ChannelUpstreamError) return error
+  if (!error || typeof error !== 'object') return
+  const fields = error as Record<string, unknown>
+  const status = numericCode(fields.status) ?? numericCode(fields.statusCode)
+  if (status !== undefined && Number.isInteger(status) && status >= 100 && status < 600)
+    return new ChannelUpstreamError('通道请求失败', status, numericCode(fields.code))
+}
+
+function retryableProtocol(error: ChannelAuthError | ChannelUpstreamError) {
+  if (error instanceof ChannelAuthError || error instanceof ChannelFormatError) return false
+  const { status, code } = error
+  return status === undefined || status === 408 || status === 429 || status >= 500 && status < 600 ||
+    (status === 400 || status === 200) && feishuThrottled(code)
+}
+
+const transientNetwork = /\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|EPIPE|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT)|fetch failed|network(?:error)?|socket hang up|timed?\s*out)\b/i
+
+// Inspect the whole chain before a transport wrapper can erase a permanent rejection.
+function inspectFailure(error: unknown) {
+  let network = false
+  let protocol: ChannelUpstreamError | undefined
+  const pending = [error]
+  const seen = new Set<unknown>()
+  while (pending.length) {
+    const cause = pending.pop()
+    if (typeof cause === 'string') network ||= transientNetwork.test(cause)
+    if (!cause || typeof cause !== 'object' || seen.has(cause)) continue
+    seen.add(cause)
+    const rejection = protocolError(cause)
+    if (rejection) {
+      if (!retryableProtocol(rejection)) return { protocol: rejection, network }
+      if (protocol?.status === undefined) protocol = rejection
+    }
+    const info = cause as Record<string, unknown>
+    network ||= info.name === 'AbortError' || info.name === 'TimeoutError' ||
+      typeof info.code === 'string' && transientNetwork.test(info.code) ||
+      typeof info.message === 'string' && transientNetwork.test(info.message)
+    if (info.cause) pending.push(info.cause)
+    if (cause instanceof AggregateError) for (const nested of cause.errors) pending.push(nested)
   }
-  return { retryable: false, message: '通道消息处理失败' }
+  return { protocol, network }
+}
+
+export function channelTransportError(error: unknown, fallback: string) {
+  const { protocol } = inspectFailure(error)
+  if (!protocol) return new ChannelUpstreamError(fallback)
+  if (protocol instanceof ChannelAuthError) return new ChannelAuthError('通道认证失败')
+  const Rejection = protocol instanceof ChannelFormatError ? ChannelFormatError : ChannelUpstreamError
+  return new Rejection('通道请求失败', protocol.status, protocol.code)
+}
+
+export function channelFailure(error: unknown) {
+  const { protocol, network } = inspectFailure(error)
+  if (protocol instanceof ChannelAuthError) return { retryable: false, message: '通道认证失败' }
+  if (protocol) {
+    const message = protocol.status ? `通道请求失败（HTTP ${protocol.status}）` : '通道请求失败'
+    return { retryable: retryableProtocol(protocol), message }
+  }
+  return { retryable: network, message: network ? '通道网络请求中断' : '通道消息处理失败' }
 }
 
 export function channelFetch(fetchImpl: typeof fetch = fetch): typeof fetch {
@@ -71,8 +122,7 @@ export function channelFetch(fetchImpl: typeof fetch = fetch): typeof fetch {
     try {
       return await fetchImpl(url, init)
     } catch (error) {
-      if (error instanceof ChannelAuthError || error instanceof ChannelUpstreamError) throw error
-      throw new ChannelUpstreamError('通道网络请求中断')
+      throw channelTransportError(error, '通道网络请求中断')
     }
   }
 }

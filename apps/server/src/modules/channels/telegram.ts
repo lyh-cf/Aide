@@ -7,6 +7,7 @@ import {
   ChannelUpstreamError,
   ChannelFormatError,
   channelFetch,
+  channelTransportError,
   deliverParts,
   numericCode,
   streamResponseToTempFile,
@@ -109,9 +110,8 @@ async function callTelegramJson<T>(input: {
       body: input.body ? JSON.stringify(input.body) : undefined,
     })
   } catch (error) {
-    if (input.signal?.aborted || error instanceof ChannelAuthError) throw error
-    if (timeout.aborted) throw new ChannelUpstreamError('连接 Telegram 服务超时')
-    throw new ChannelUpstreamError('无法连接 Telegram 服务，请检查网络或代理配置')
+    if (input.signal?.aborted) throw error
+    throw channelTransportError(error, timeout.aborted ? '连接 Telegram 服务超时' : '无法连接 Telegram 服务，请检查网络或代理配置')
   }
   const text = await response.text().catch(() => { throw new ChannelUpstreamError('Telegram 响应中断') })
   let parsed: TelegramApiEnvelope<T> | null = null

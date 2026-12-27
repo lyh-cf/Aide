@@ -19,6 +19,8 @@ description: "改动 Aide 持续调度 tick、计划认领、计划改期（conf
 
 - `NoDispatchAfterAgentStop`：后台委托（`purpose='agent'`）在一个已经开始的调度轮询等待前序处理器期间被用户暂停（`pause`）、取消/结束（`cancel`）或只停未来（`stop_future`）后，不得再从旧到期快照启动尚未认领的处理器。`controlTask` 在立即事务里直接修改 `delegations.state`、`schedules.status` 与 `task_runs`，认领事务通过复查 `current.status === 'active'` 拦截旧快照。
 - `NoStaleDispatchAfterReconfigure`：在调度轮询等待前序处理器期间，若用户通过 `scheduler.configure` 将另一到期委托改期到新的未来时刻（`current.nextRun` 推进且 `schedule_version` 递增），认领事务通过复查 `current.nextRun === row.nextRun` 拦截旧快照，防止按已作废的旧时刻提前触发。
+- `AdvanceMatchesDispatch`：计划时隙仅在 `onClaim` 接受领取并实际派发、显式改期或 `after_completion` 手动完成顺延时推进，忙碌拒领或旧快照跳过不会提交无效 `UPDATE` 或丢失一次性时隙。
+- `NoDispatchAfterManualCompletion`：在调度轮询等待前序处理器期间，若另一 `after_completion` 委托的手动运行已完成，认领事务在内部复查并顺延下次时刻，不再按旧到期快照额外派发一次自动运行。
 
 （注：早期 v1 研究观察路径 `apps/server/src/modules/research/index.ts`、`runs.control` 与 `purpose='observe'` 已在 ADR 165 / ADR 168 中正式清退删除，旧不变量 `NoDispatchAfterControlIntent` 对应代码已不存在，现已从模型中移除并由上述两条 v2 真实代码不变量完整覆盖。）
 
@@ -56,6 +58,8 @@ npm run formal:scheduler-control:repro
 | `FinishSecond`、`Done` | 第二个处理器返回与本轮 `tick` 结束 |
 | `NoDispatchAfterAgentStop` | `docs/adr/028.md`、`docs/adr/045.md` 停止后不从旧快照启动新执行 |
 | `NoStaleDispatchAfterReconfigure` | `docs/adr/028.md`、`docs/adr/169.md` 改期到未来后不按作废旧快照提前触发 |
+| `AdvanceMatchesDispatch` | `docs/adr/177.md` 同事务先 `onClaim` 再单次推进 `schedules`，拒领不写计划 |
+| `NoDispatchAfterManualCompletion` | `docs/adr/177.md` 认领事务内复查 `after_completion` 手动完成，顺延不补发 |
 
 ## 边界
 
@@ -70,6 +74,7 @@ npm run formal:scheduler-control:repro
 
 ## 覆盖同步记录
 
+- `2026-12-28` 核对 Phase 2 / Wave 6（ADR 177）工作区。`openScheduler.tick` 在单个立即事务内复查 `status`、`nextRun`、`revision`、`schedule_version` 与 `after_completion` 手动完成时间，先同步调用 `onClaim` 登记 `task_runs(state='queued')`，确认返回 `runId` 后才执行单次 `UPDATE schedules` 推进时隙；忙碌拒领零次写库。模型新增 `AdvanceMatchesDispatch` 与 `NoDispatchAfterManualCompletion` 不变量及 `ManualFinishes` / `FinishFirstSkipsSecond` 分支（691 个生成状态、273 个不同状态、深度 7），`repro.ts` 覆盖 `pause`、`cancel`、`stop_future`、`reconfigure_future`、`busy` 与 `manual_finished` 六场景（全通过，退出码 `1`）。在 `/tmp` 副本分别破坏 `status`、`slot`、拒领推进与手动完成复查四条守卫，TLC 依次以退出码 `12` 检出对应不变量反例。
 - `2026-12-27` 核对 `42996de` 及 Wave 2（ADR 174）工作区。`openScheduler.tick` 采用按委托 ID 粒度的 `inFlight` 互斥集合避免慢巡检阻塞其他到期提醒，认领事务条件（`current.status === 'active' && current.nextRun === row.nextRun`）与 `controlTask` 状态转移保持逐字等价，模型判定 `in sync`。
 - `2026-12-22` 在 `35fa647` 和 ADR 169 工作区核对了自 `0fab9a5` 以来的变更。
   - `d9990ed`、`35fa647`（ADR 165 / ADR 168）：清退删除了 `apps/server/src/modules/research/index.ts`、`runs` 表与 `purpose='observe'`，`SchedulePlan.purpose` 仅保留 `'agent'`，`controlTask` 迁至 `apps/server/src/modules/chat/delegation-runner.ts`。模型同步移除已不存在的 `observe / runs.control / NoDispatchAfterControlIntent` 分支。
@@ -79,11 +84,11 @@ npm run formal:scheduler-control:repro
 - 下列七项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
 
 ```text
-c1b0aa84f144ea81457e8b658e50ecd1527513df879c142bc68181800b43054e  apps/server/src/modules/scheduler/index.ts
-743a2ad004c6cfc1bc65a1ecca66ec53330b57eb7bbe61d2991bddeb5671a63e  apps/server/src/modules/chat/delegation-runner.ts
-c2a22a9690a45cd573e5a805035d4f434d59936a001b6fd59d40762e30b2202e  formal/scheduler-control/SchedulerControl.tla
-4771278456f65654ce7ddb79e61f6026171da01080c2ad62b4401453891dc299  formal/scheduler-control/SchedulerControl.cfg
-e7531964e35c25ab0d10708de4e9cc87442f2671cdf37bc1697837c46a92ce9b  formal/scheduler-control/SchedulerControl.view.mjs
-0320d934265bdc9bf3b5f0870fb3b28391ea19ff9f57ec88900c0b151a0f4271  formal/scheduler-control/repro.ts
-f2296462a24f2a9b7995514a57bbc4b7d5773c2f8067312a38b77f3b868833d3  tools/formal-scheduler-control.mjs
+169116ef5f98fa076cc362b0e367ce8cc3ddc057cb542f844dc4d9848b883431  apps/server/src/modules/scheduler/index.ts
+07a6880500e6679beaa2b4e708ad3ec01ab58020b465e6a1a2aef9747f8cd19a  apps/server/src/modules/chat/delegation-runner.ts
+1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf  formal/scheduler-control/SchedulerControl.tla
+e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f  formal/scheduler-control/SchedulerControl.cfg
+f16d2defe37c0ef9d3a2b97add4d5abd4ec673e5cdc17c7e741a27f976b3ebf4  formal/scheduler-control/SchedulerControl.view.mjs
+f19b7ef968802729e70a635de72b7155d9272b1753cc07d30d776c94388ef514  formal/scheduler-control/repro.ts
+6a24a271aa9576de86be768746e4f44566335a055549ada4a0ef7934f9ea2a14  tools/formal-scheduler-control.mjs
 ```

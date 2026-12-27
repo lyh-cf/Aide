@@ -33,7 +33,7 @@ function fixture() {
     )
   }
   return {
-    db, chat, scheduler, create, calls,
+    db, chat, tasks, scheduler, create, calls,
     close() {
       db.close()
       rmSync(home, { recursive: true, force: true })
@@ -55,6 +55,122 @@ test('计划与首版约定只保存一次，并发扫描与重启不会重复�
     expect(calls).toEqual([task.id])
     expect(openScheduler(db).state(task.id)).toMatchObject({ nextRun: null, lastRun: at })
     expect((await scheduler.tick(at + hour)).triggered).toEqual([])
+  } finally {
+    close()
+  }
+})
+
+test.each(['at', 'once'] as const)('%s 在领取事务中入队，处理器启动即中断也保留唯一待执行记录', async kind => {
+  const { db, scheduler, chat, create, close } = fixture()
+  try {
+    const at = start + hour
+    const { id, nextRun } = create(kind === 'at' ? { kind, at } : { kind })!
+    const stages: unknown[] = []
+    scheduler.register('agent', (delegation, when, runId) => {
+      stages.push([db.inTransaction, delegation, when, runId])
+      throw Error('模拟提交后中断')
+    }, {
+      onClaim(delegation, when) {
+        stages.push([db.inTransaction, scheduler.state(delegation)?.nextRun])
+        return chat.claimScheduledRun(delegation, when)
+      },
+    })
+    await Promise.all([scheduler.tick(at), scheduler.tick(at)])
+    expect(db.prepare('SELECT delegation,scheduledAt,state,attempts FROM task_runs').all())
+      .toEqual([{ delegation: id, scheduledAt: at, state: 'queued', attempts: 0 }])
+    const runId = db.prepare('SELECT id FROM task_runs').pluck().get()
+    expect(stages).toEqual([[true, nextRun], [false, id, at, runId]])
+    expect(scheduler.state(id)).toMatchObject({ nextRun: null, lastRun: at })
+    expect(chat.claimScheduledRun(id, at)).toBeNull()
+  } finally {
+    close()
+  }
+})
+
+test('退避期间连续 50 次拒绝领取，不写计划或推进轮询版本', async () => {
+  const { db, scheduler, chat, create, calls, close } = fixture()
+  try {
+    const { id, nextRun } = create({ kind: 'fixed_interval', everyMs: hour })!
+    const run = chat.claimScheduledRun(id, start)!
+    db.prepare("UPDATE task_runs SET state='running',attempts=1 WHERE id=?").run(run)
+    db.prepare("UPDATE task_runs SET state='retry',retryAt=? WHERE id=?").run(nextRun + 60_000, run)
+    const before = scheduler.state(id)
+    const version = db.prepare('SELECT version FROM progress').pluck()
+    const initial = version.get()
+    scheduler.register('agent', task => { calls.push(task); return true }, { onClaim: chat.claimScheduledRun })
+    for (let i = 0; i < 50; i++) await scheduler.tick(nextRun + i * 1000)
+    expect(calls).toEqual([])
+    expect(scheduler.state(id)).toEqual(before)
+    expect(version.get()).toBe(initial)
+  } finally {
+    close()
+  }
+})
+
+test('领取后推进计划被数据库忽略时，排队记录也回滚', async () => {
+  const { db, scheduler, chat, create, calls, close } = fixture()
+  try {
+    const { id, nextRun } = create({ kind: 'once' })!
+    db.exec('CREATE TRIGGER block_advance BEFORE UPDATE OF nextRun ON schedules BEGIN SELECT RAISE(IGNORE); END')
+    scheduler.register('agent', task => { calls.push(task); return true }, { onClaim: chat.claimScheduledRun })
+    await expect(scheduler.tick(nextRun)).rejects.toThrow()
+    expect(calls).toEqual([])
+    expect(scheduler.state(id)).toMatchObject({ nextRun, lastRun: null })
+    expect(db.prepare('SELECT id FROM task_runs').all()).toEqual([])
+  } finally {
+    close()
+  }
+})
+
+test('领取被拒不消耗到期提醒，领取抛错同时回滚入队和计划，下一次扫描可重试', async () => {
+  const { db, scheduler, chat, create, calls, close } = fixture()
+  try {
+    const at = start + hour
+    const { id } = create({ kind: 'at', at })!
+    const handler = (task: string) => { calls.push(task); return true }
+    scheduler.register('agent', handler, { onClaim: () => null })
+    await scheduler.tick(at)
+    expect(calls).toEqual([])
+    expect(scheduler.state(id)).toMatchObject({ nextRun: at, lastRun: null, missed: 0 })
+    scheduler.register('agent', handler, {
+      onClaim(task, when) {
+        chat.claimScheduledRun(task, when)
+        throw Error('模拟入队后事务失败')
+      },
+    })
+    await expect(scheduler.tick(at)).rejects.toThrow('模拟入队后事务失败')
+    expect(calls).toEqual([])
+    expect(db.prepare('SELECT id FROM task_runs').all()).toEqual([])
+    expect(scheduler.state(id)).toMatchObject({ nextRun: at, lastRun: null, missed: 0 })
+    scheduler.register('agent', handler, { onClaim: chat.claimScheduledRun })
+    await scheduler.tick(at)
+    expect(calls).toEqual([id])
+    expect(db.prepare('SELECT state FROM task_runs').all()).toEqual([{ state: 'queued' }])
+  } finally {
+    close()
+  }
+})
+
+test('单个委托入队失败不阻塞同轮其他提醒，重扫只补失败的委托', async () => {
+  const { db, chat, scheduler, create, calls, close } = fixture()
+  try {
+    const at = start + hour
+    const ids = [create({ kind: 'at', at })!.id, create({ kind: 'at', at })!.id]
+    let failed: string | undefined
+    scheduler.register('agent', id => { calls.push(id); return true }, {
+      onClaim(id, when) {
+        if (!failed) {
+          failed = id
+          throw Error('模拟第一项写入失败')
+        }
+        return chat.claimScheduledRun(id, when)
+      },
+    })
+    await expect(scheduler.tick(at)).rejects.toThrow('模拟第一项写入失败')
+    expect(calls).toEqual(ids.filter(id => id !== failed))
+    expect(db.prepare('SELECT delegation FROM task_runs').pluck().all()).toEqual(calls)
+    await scheduler.tick(at)
+    expect(calls).toEqual([ids.find(id => id !== failed), failed])
   } finally {
     close()
   }
@@ -112,7 +228,7 @@ test('处理器抛错仍释放委托，旧时隙不重跑，下个时隙可领�
 })
 
 test.each(['pause', 'cancel', 'stop_future', 'configure'] as const)('首个处理器等待期间 %s 后原扫描和重入扫描都不派发旧时隙', async action => {
-  const { scheduler, chat, create, calls, close } = fixture()
+  const { db, scheduler, chat, create, calls, close } = fixture()
   const at = start + hour
   const ids = [create({ kind: 'at', at })!.id, create({ kind: 'at', at })!.id]
   let release!: () => void
@@ -121,7 +237,7 @@ test.each(['pause', 'cancel', 'stop_future', 'configure'] as const)('首个处�
     calls.push(id)
     if (calls.length === 1) await gate
     return true
-  })
+  }, { onClaim: chat.claimScheduledRun })
   const first = scheduler.tick(at)
   try {
     expect(calls).toHaveLength(1)
@@ -135,9 +251,36 @@ test.each(['pause', 'cancel', 'stop_future', 'configure'] as const)('首个处�
     expect(results.map(r => r.triggered.length)).toEqual([1, 0])
     expect(scheduler.state(other)?.lastRun).toBeNull()
     expect(calls).toHaveLength(1)
+    expect(db.prepare('SELECT delegation FROM task_runs').pluck().all()).toEqual(calls)
   } finally {
     release()
     await first
+    close()
+  }
+})
+
+test.each(['改约', '改期'])('等待首个处理器时%s且时刻不变，旧快照跳过，新扫描仅领取新版', async edit => {
+  const { db, scheduler, chat, tasks, create, calls, close } = fixture()
+  const at = start + hour
+  const ids = [create({ kind: 'at', at })!.id, create({ kind: 'at', at })!.id]
+  scheduler.register('agent', id => { calls.push(id); return true }, { onClaim: chat.claimScheduledRun })
+  try {
+    const pending = scheduler.tick(at)
+    expect(calls).toHaveLength(1)
+    const other = ids.find(id => id !== calls[0])!
+    if (edit === '改约') {
+      expect(tasks.reviseTask(other, { goal: '新版', deliverable: '摘要', acceptance: '按时' })).toBe(204)
+    } else {
+      expect(scheduler.configure(other, SchedulePlan.parse({ kind: 'after_completion', everyMs: hour }), at)).toBe(true)
+    }
+    await pending
+    expect(scheduler.state(other)).toMatchObject({ nextRun: at, lastRun: null })
+    expect(calls).toHaveLength(1)
+    await scheduler.tick(at)
+    expect(calls[1]).toBe(other)
+    expect(db.prepare('SELECT claimed_revision,claimed_schedule_version FROM task_runs WHERE delegation=?').all(other))
+      .toEqual([{ claimed_revision: edit === '改约' ? 2 : 1, claimed_schedule_version: edit === '改期' ? 2 : 1 }])
+  } finally {
     close()
   }
 })
@@ -159,6 +302,44 @@ test('重复间隔跳过积压，过期后只通知一次，单次委托立即�
     expect(calls).toHaveLength(2)
     expect(scheduler.state(daily.id)).toMatchObject({ status: 'expired', nextRun: null })
   } finally {
+    close()
+  }
+})
+
+test.each(['succeeded', 'failed'])('等待首个处理器期间另一项手动运行 %s，领取前重算完成后间隔', async outcome => {
+  const { db, scheduler, chat, create, close } = fixture()
+  const ids = [0, 1].map(() => create({ kind: 'after_completion', everyMs: hour })!.id)
+  const claims: string[] = []
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  scheduler.register('agent', async () => { await gate; return true }, {
+    onClaim(id, at) {
+      claims.push(id)
+      return chat.claimScheduledRun(id, at)
+    },
+  })
+  const at = start + 50
+  const tick = scheduler.tick(at)
+  try {
+    expect(claims).toHaveLength(1)
+    const other = ids.find(id => id !== claims[0])!
+    const finished = at + 25
+    db.prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,created,manual) VALUES('manual',?,?,'queued',?,1)")
+      .run(other, start + 1, start + 1)
+    db.exec("UPDATE task_runs SET state='running',attempts=1 WHERE id='manual'")
+    db.prepare("UPDATE task_runs SET state=?,finished=? WHERE id='manual'").run(outcome, finished)
+    release()
+    await tick
+    expect(claims).toHaveLength(1)
+    expect(scheduler.state(other)).toMatchObject({ nextRun: finished + hour, missed: 0 })
+    expect(db.prepare('SELECT count(*) FROM task_runs WHERE delegation=? AND manual=0').pluck().get(other)).toBe(0)
+    await scheduler.tick(finished + hour - 1)
+    expect(claims).toHaveLength(1)
+    await scheduler.tick(finished + hour)
+    expect(claims[1]).toBe(other)
+  } finally {
+    release()
+    await tick
     close()
   }
 })

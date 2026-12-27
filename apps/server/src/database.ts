@@ -44,6 +44,7 @@ const taskRunsTable = `CREATE TABLE IF NOT EXISTS task_runs(
   rating TEXT CHECK(rating IN ('useful','not_useful')), note TEXT NOT NULL DEFAULT '',
   outcome TEXT CHECK(outcome IN ('delivered','no_change','read_failed','failed','cap_paused')),
   manual INTEGER NOT NULL DEFAULT 0,
+  claimed_revision INTEGER, claimed_schedule_version INTEGER, claimed_schedule_plan TEXT,
   snapshot TEXT, snapshotTainted INTEGER NOT NULL DEFAULT 0,
   CHECK(turn IS NULL OR state='succeeded'),
   UNIQUE(delegation,scheduledAt)
@@ -188,23 +189,6 @@ CREATE TABLE IF NOT EXISTS delegation_attempts(
   tool_trace TEXT NOT NULL DEFAULT '[]', schedule_version INTEGER NOT NULL DEFAULT 1,
   schedule_plan TEXT, PRIMARY KEY(run,attempt)
 );
-CREATE TRIGGER IF NOT EXISTS attempt_started AFTER UPDATE OF state ON task_runs
-WHEN NEW.state='running' AND OLD.state!='running' BEGIN
-  INSERT INTO delegation_attempts(run,attempt,revision,state,started,schedule_version,schedule_plan)
-  SELECT NEW.id,NEW.attempts,
-    COALESCE((SELECT revision FROM delegation_attempts WHERE run=NEW.id AND attempt=1), revision),
-    'running',CAST(unixepoch('subsec')*1000 AS INTEGER),
-    COALESCE(
-      (SELECT schedule_version FROM delegation_attempts WHERE run=NEW.id AND attempt=1),
-      (SELECT schedule_version FROM schedules WHERE delegation=NEW.delegation),
-      1
-    ),
-    COALESCE(
-      (SELECT schedule_plan FROM delegation_attempts WHERE run=NEW.id AND attempt=1),
-      (SELECT plan FROM schedules WHERE delegation=NEW.delegation)
-    )
-  FROM delegations WHERE id=NEW.delegation;
-END;
 CREATE TRIGGER IF NOT EXISTS attempt_finished AFTER UPDATE OF state ON task_runs
 WHEN OLD.state='running' AND NEW.state!='running' BEGIN
   UPDATE delegation_attempts SET state=NEW.state,error=NEW.lastError,
@@ -256,6 +240,10 @@ CREATE TABLE IF NOT EXISTS sandbox_runs(
   id TEXT PRIMARY KEY, scope TEXT NOT NULL, containerId TEXT, stagingDir TEXT NOT NULL,
   pid INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('starting','active','stopped')),
   created INTEGER NOT NULL, lastUsed INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sandbox_completions(
+  turnId TEXT PRIMARY KEY, topic INTEGER NOT NULL REFERENCES chat_topics(id) ON DELETE CASCADE,
+  payload TEXT NOT NULL CHECK(json_valid(payload))
 );
 CREATE TABLE IF NOT EXISTS browser_sites(
   siteKey TEXT PRIMARY KEY, label TEXT NOT NULL, domain TEXT NOT NULL, url TEXT NOT NULL,
@@ -403,7 +391,9 @@ export function openDatabase(home: string): Database.Database {
           input_tokens: 'INTEGER NOT NULL DEFAULT 0', output_tokens: 'INTEGER NOT NULL DEFAULT 0',
           cache_read_tokens: 'INTEGER NOT NULL DEFAULT 0', cache_write_tokens: 'INTEGER NOT NULL DEFAULT 0',
         },
-        task_runs: cacheColumns,
+        task_runs: {
+          ...cacheColumns, claimed_revision: 'INTEGER', claimed_schedule_version: 'INTEGER', claimed_schedule_plan: 'TEXT',
+        },
         delegation_attempts: cacheColumns,
         artifact_versions: {
           title: 'TEXT', turnGeneration: 'INTEGER NOT NULL DEFAULT 0', priorTurnRowid: 'INTEGER NOT NULL DEFAULT 0',
@@ -447,6 +437,20 @@ export function openDatabase(home: string): Database.Database {
               ) AND (version>1 OR (SELECT turnId FROM artifacts WHERE id=artifactId) IS NULL);
           END;`)
       }
+      // A scheduled run can survive a restart and a plan edit before its first attempt.
+      // Manual and pre-upgrade rows without a claim still bind on first execution.
+      db.exec(`DROP TRIGGER IF EXISTS attempt_started;
+        CREATE TRIGGER attempt_started AFTER UPDATE OF state ON task_runs
+        WHEN NEW.state='running' AND OLD.state!='running' BEGIN
+          INSERT INTO delegation_attempts(run,attempt,revision,state,started,schedule_version,schedule_plan)
+          SELECT NEW.id,NEW.attempts,COALESCE(a.revision,NEW.claimed_revision,d.revision),
+            'running',CAST(unixepoch('subsec')*1000 AS INTEGER),
+            COALESCE(a.schedule_version,NEW.claimed_schedule_version,s.schedule_version,1),
+            COALESCE(a.schedule_plan,NEW.claimed_schedule_plan,s.plan)
+          FROM delegations d LEFT JOIN schedules s ON s.delegation=d.id
+            LEFT JOIN delegation_attempts a ON a.run=NEW.id AND a.attempt=1
+          WHERE d.id=NEW.delegation;
+        END;`)
       db.exec(`DROP TRIGGER IF EXISTS attempt_usage;
         CREATE TRIGGER attempt_usage AFTER UPDATE OF calls ON task_runs WHEN NEW.state='running' BEGIN
           UPDATE delegation_attempts SET calls=calls+NEW.calls-OLD.calls,

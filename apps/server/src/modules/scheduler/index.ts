@@ -123,20 +123,22 @@ function advance(plan: Plan, due: number, now: number) {
   return { nextRun: next, missed }
 }
 
-type Handler = (delegation: string, at: number) => boolean | Promise<boolean>
+type Handler = (delegation: string, at: number, claimedRunId?: string) => boolean | Promise<boolean>
+type ClaimOptions = { onClaim?: (delegation: string, at: number) => string | null }
+type DueSlot = { delegation: string; plan: string; nextRun: number; revision: number; schedule_version: number }
 
 export function openScheduler(
   db: Database.Database,
   options: { clock?: () => number } = {},
 ) {
   const clock = options.clock ?? Date.now
-  const handlers = new Map<Purpose, Handler>()
+  const handlers = new Map<Purpose, ClaimOptions & { handler: Handler }>()
   const inFlight = new Set<string>()
   // 计划到了结束时间、刚变为已到期时调用一次
   let expired: (delegation: string) => void = () => {}
 
-  function register(purpose: Purpose, handler: Handler) {
-    handlers.set(purpose, handler)
+  function register(purpose: Purpose, handler: Handler, { onClaim }: ClaimOptions = {}) {
+    handlers.set(purpose, { handler, onClaim })
   }
 
   function onExpire(handler: (delegation: string) => void) {
@@ -146,7 +148,7 @@ export function openScheduler(
   function scheduleRow(delegation: string) {
     return db
       .prepare(
-        `SELECT s.status,s.plan,s.nextRun,s.lastRun,s.missed,s.revision
+        `SELECT s.status,s.plan,s.nextRun,s.lastRun,s.missed,s.revision,s.schedule_version
          FROM schedules s WHERE s.delegation=?`,
       )
       .get(delegation) as
@@ -157,6 +159,7 @@ export function openScheduler(
           lastRun: number | null
           missed: number
           revision: number
+          schedule_version: number
         }
       | undefined
   }
@@ -203,27 +206,27 @@ export function openScheduler(
     return true
   }
 
+  // The latest run may have finished during another handler's await. Use the same
+  // completion and version checks both before the due scan and under the claim lock.
+  const completedIntervals = `SELECT s.delegation,s.nextRun,s.revision,s.schedule_version,
+      t.finished + (s.plan->>'everyMs') AS following
+    FROM schedules s JOIN delegations d ON d.id=s.delegation
+    JOIN task_runs t ON t.rowid=(SELECT MAX(rowid) FROM task_runs WHERE delegation=s.delegation)
+    LEFT JOIN delegation_attempts a ON a.run=t.id AND a.attempt=1
+    WHERE s.status='active' AND d.state='Active' AND s.plan->>'kind'='after_completion'
+      AND t.state IN ('succeeded','failed') AND t.finished IS NOT NULL
+      AND (s.nextRun IS NULL OR (s.nextRun<=@at AND t.finished>=s.nextRun
+        AND COALESCE(a.schedule_version,t.claimed_schedule_version,s.schedule_version)=s.schedule_version
+        AND COALESCE(a.revision,t.claimed_revision,s.revision)=s.revision))`
+  const syncIntervals = (filter: string) => db.prepare(`UPDATE schedules AS current SET nextRun=slot.following
+    FROM (${completedIntervals} ${filter}) AS slot
+    WHERE current.delegation=slot.delegation AND current.nextRun IS slot.nextRun
+      AND current.revision=slot.revision AND current.schedule_version=slot.schedule_version`)
+  const syncAllIntervals = syncIntervals('')
+  const syncDueInterval = syncIntervals('AND s.delegation=@delegation')
+
   function syncCompleted(at: number) {
-    const rows = db
-      .prepare(
-        `SELECT s.delegation,s.plan FROM schedules s JOIN delegations d ON d.id=s.delegation
-         WHERE s.status='active' AND d.state='Active' AND s.plan IS NOT NULL AND s.nextRun IS NULL`,
-      )
-      .all() as { delegation: string; plan: string }[]
-    for (const row of rows) {
-      const plan = SchedulePlan.parse(JSON.parse(row.plan))
-      if (plan.kind !== 'after_completion' || !plan.everyMs) continue
-      const latest = db
-        .prepare(
-          "SELECT state,finished FROM task_runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(row.delegation) as { state: string; finished: number | null } | undefined
-      if ((latest?.state === 'succeeded' || latest?.state === 'failed') && latest.finished) {
-        db.prepare(
-          "UPDATE schedules SET nextRun=? WHERE delegation=? AND status='active' AND nextRun IS NULL",
-        ).run(latest.finished + plan.everyMs, row.delegation)
-      }
-    }
+    syncAllIntervals.run({ at })
     for (const row of db
       .prepare(
         `SELECT s.delegation,s.plan FROM schedules s JOIN delegations d ON d.id=s.delegation
@@ -249,54 +252,68 @@ export function openScheduler(
     }
   }
 
+  const claimSlot = db.transaction((
+    row: DueSlot, at: number, kind: Plan['kind'], next: ReturnType<typeof advance>, onClaim: ClaimOptions['onClaim'],
+  ) => {
+    const current = scheduleRow(row.delegation)
+    if (
+      !current || current.status !== 'active' ||
+      current.nextRun !== row.nextRun ||
+      current.revision !== row.revision ||
+      current.schedule_version !== row.schedule_version
+    ) return null
+    if (kind === 'after_completion' && syncDueInterval.run({ at, delegation: row.delegation }).changes) return null
+    const runId = onClaim?.(row.delegation, at)
+    if (runId === null) return null // Busy slots stay due. A cap pause belongs to the hook.
+    const advanced = db.prepare(
+      `UPDATE schedules SET nextRun=?,lastRun=?,missed=missed+?
+       WHERE delegation=? AND status='active' AND nextRun=? AND revision=? AND schedule_version=?`,
+    ).run(next.nextRun, at, next.missed, row.delegation, row.nextRun, row.revision, row.schedule_version)
+    if (!advanced.changes) throw Error('领取后计划未推进')
+    return { runId }
+  })
+
   async function tick(at = clock()) {
     syncCompleted(at)
     const due = db
       .prepare(
-        `SELECT s.delegation,s.plan,s.nextRun,s.missed,d.state,d.revision
+        `SELECT s.delegation,s.plan,s.nextRun,d.revision,s.schedule_version
          FROM schedules s JOIN delegations d ON d.id=s.delegation
          WHERE s.status='active' AND d.state='Active' AND s.plan IS NOT NULL
-           AND s.nextRun IS NOT NULL AND s.nextRun<=?
-`,
+           AND s.nextRun IS NOT NULL AND s.nextRun<=?`,
       )
-      .all(at) as {
-      delegation: string
-      plan: string
-      nextRun: number
-      missed: number
-      revision: number
-    }[]
+      .all(at) as DueSlot[]
     const triggered: { delegation: string; kind: Purpose }[] = []
+    const claimErrors: unknown[] = []
     for (const row of due) {
       const plan = SchedulePlan.parse(JSON.parse(row.plan))
-      const handler = handlers.get(plan.purpose)
-      if (!handler || inFlight.has(row.delegation)) continue
-      const next = advance(plan, row.nextRun, at)
-      const claimed = db.transaction(() => {
-        const current = scheduleRow(row.delegation)
-        if (
-          !current ||
-          current.status !== 'active' ||
-          current.nextRun !== row.nextRun
-        )
-          return null
-        db.prepare(
-          'UPDATE schedules SET nextRun=?,lastRun=?,missed=missed+? WHERE delegation=? AND nextRun=?',
-        ).run(next.nextRun, at, next.missed, row.delegation, row.nextRun)
-        return { kind: plan.purpose }
-      }).immediate()
+      const registration = handlers.get(plan.purpose)
+      if (!registration || inFlight.has(row.delegation)) continue
+      const { handler, onClaim } = registration
+      let claimed
+      try {
+        // Calendar catch-up can be expensive. Validate its input slot again under the write lock.
+        const next = advance(plan, row.nextRun, at)
+        claimed = claimSlot.immediate(row, at, plan.kind, next, onClaim)
+      } catch (error) {
+        // Report the failed claim after giving other due reminders a chance to run.
+        claimErrors.push(error)
+        continue
+      }
       if (!claimed) continue
       inFlight.add(row.delegation)
       try {
-        const handled = await handler(row.delegation, at)
-        if (handled) triggered.push({ delegation: row.delegation, kind: claimed.kind })
+        const handled = claimed.runId === undefined
+          ? await handler(row.delegation, at)
+          : await handler(row.delegation, at, claimed.runId)
+        if (handled) triggered.push({ delegation: row.delegation, kind: plan.purpose })
       } catch {
-        // The purpose handler owns failure coverage and backoff. The slot is
-        // still advanced once, so a failed background fetch never hot-loops.
+        // A committed claim is recoverable even if the handler never started its attempt.
       } finally {
         inFlight.delete(row.delegation)
       }
     }
+    if (claimErrors.length) throw claimErrors[0]
     return { at, triggered }
   }
 

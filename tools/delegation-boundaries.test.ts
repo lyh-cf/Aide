@@ -9,6 +9,8 @@ import { SECRET_TRIPWIRE } from '../apps/server/src/inference-guard.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { formatSemanticSnapshot, type BrowserActionResult } from '../apps/server/src/modules/browser/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
+import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
+import { openChannels } from '../apps/server/src/modules/channels/index.js'
 import { openChat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
@@ -32,7 +34,7 @@ const remember = { tool: 'remember', args: { text: '样例商品价格为 80 元
 const report = { tool: 'create_artifact', args: { title: '跟进报告', content: '第一期的内容' } }
 
 // Use the production model adapter and tool loop without opening a port or contacting a provider.
-function patrol(options: { baseline?: boolean; cap?: number } = {}) {
+function patrol(options: { baseline?: boolean; cap?: number; runCap?: number } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'aide-patrol-boundaries-'))
   const db = openDatabase(home)
   const requests: ModelRequest[] = []
@@ -84,13 +86,13 @@ function patrol(options: { baseline?: boolean; cap?: number } = {}) {
     })),
   }
   const chat = openChat(db, openAccount(home, db).model, delegations, openMemory(db, { clock: () => clock.now }), undefined, {
-    home, clock: () => clock.now, dailyBgCallCap: options.cap, fetchPage,
+    home, clock: () => clock.now, dailyBgCallCap: options.cap, dailyBgRunCap: options.runCap, fetchPage,
     search: { ...openSearch(home), search: searchWeb }, browser: gate,
     artifacts: openArtifacts(db, home),
     onMainDelivery: (event) => { deliveries.push(event) },
     notify: (notice) => notifications.enqueue(notice, clock.now),
   })
-  scheduler.register('agent', (id, at) => chat.runDelegation(id, at))
+  scheduler.register('agent', chat.runDelegation, { onClaim: chat.claimScheduledRun })
   const origin = randomUUID()
   db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'跟进更新','done')").run(origin)
   const { id } = delegations.createScheduled(origin, terms('跟进更新', '有变化才提醒'), {
@@ -359,6 +361,346 @@ function holdPage(app: ReturnType<typeof patrol>) {
   return release
 }
 
+test('只接管对应委托和时间的自动排队记录，重入和重复传入同一编号均不增加尝试', async () => {
+  const { db, chat, id, clock, queue, requests } = patrol()
+  const at = clock.now
+  expect(await chat.runDelegation(id, at, { claimedRunId: null })).toBe(false)
+  const claimedRunId = chat.claimScheduledRun(id, at)!
+  expect(claimedRunId).toBeTruthy()
+  expect(chat.claimScheduledRun(id, at + 1)).toBeNull()
+  expect(chat.triggerDelegationNow(id).status).toBe(409)
+  expect(await chat.runDelegation(randomUUID(), at, { claimedRunId })).toBe(false)
+  expect(await chat.runDelegation(id, at + 1, { claimedRunId })).toBe(false)
+  expect(db.prepare('SELECT id,state,attempts FROM task_runs').all())
+    .toEqual([{ id: claimedRunId, state: 'queued', attempts: 0 }])
+  queue('新发现')
+  const run = () => chat.runDelegation(id, at, { claimedRunId })
+  expect(await Promise.all([run(), run()])).toEqual([true, false])
+  expect(await run()).toBe(false)
+  expect(chat.claimScheduledRun(id, at)).toBeNull()
+  expect(requests).toHaveLength(1)
+  expect(db.prepare('SELECT id,state,attempts FROM task_runs').all())
+    .toEqual([{ id: claimedRunId, state: 'succeeded', attempts: 1 }])
+})
+
+test('领取后改约改期，未启动的旧巡检沿用领取快照，也不阻塞新版定时提醒', async () => {
+  const app = patrol()
+  const { db, id, chat, clock, scheduler, delegations } = app
+  const old = chat.claimScheduledRun(id, clock.now)!
+  expect(delegations.reviseTask(id, { goal: '新版提醒', deliverable: '只执行一次', acceptance: '按时' })).toBe(204)
+  expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'at', at: clock.now + 1000 }))).toBe(true)
+  await app.tick('按时提醒')
+  expect(app.prompt()).toContain('新版提醒')
+  expect(db.prepare('SELECT state FROM task_runs WHERE id=?').pluck().get(old)).toBe('queued')
+  app.queue('NO_REPLY')
+  await chat.recoverDelegations(clock.now)
+  expect(app.prompt()).toContain('跟进更新')
+  expect(app.prompt()).not.toContain('新版提醒')
+  expect(db.prepare(`SELECT a.revision,a.schedule_version,a.schedule_plan->>'kind' AS kind,r.outcome
+    FROM delegation_attempts a JOIN task_runs r ON r.id=a.run ORDER BY r.rowid`).all()).toEqual([
+    { revision: 1, schedule_version: 1, kind: 'fixed_interval', outcome: 'no_change' },
+    { revision: 2, schedule_version: 2, kind: 'at', outcome: 'delivered' },
+  ])
+  expect(app.deliveries.map(d => d.answer)).toEqual(['按时提醒'])
+  expect(delegations.listScheduled()[0]).toMatchObject({ state: 'Completed', lastCheckOutcome: 'delivered' })
+})
+
+test.each([0, 1000])('手动执行跨过 after_completion 时隙 %i 毫秒，完成后等满一小时再自动执行', async overlap => {
+  const app = patrol()
+  const { scheduler, id, clock, db } = app
+  const everyMs = 3_600_000
+  expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'after_completion', everyMs }))).toBe(true)
+  await app.tick('首次')
+  const due = clock.now + everyMs
+  await scheduler.tick(clock.now + 1)
+  expect(scheduler.state(id)?.nextRun).toBe(due)
+  clock.now = due - 1000
+  const release = holdPage(app)
+  const manual = app.manual(page, '手动结果')
+  try {
+    await expect.poll(() => app.fetchPage.mock.calls.length).toBe(1)
+    clock.now = due
+    expect((await scheduler.tick()).triggered).toEqual([])
+    expect(scheduler.state(id)?.nextRun).toBe(due)
+  } finally {
+    clock.now = due + overlap
+    release()
+    await manual
+  }
+  const finished = clock.now
+  app.queue('下一期')
+  await scheduler.tick(++clock.now)
+  expect(scheduler.state(id)?.nextRun).toBe(finished + everyMs)
+  expect(db.prepare('SELECT manual,state FROM task_runs ORDER BY rowid').all()).toEqual([
+    { manual: 0, state: 'succeeded' }, { manual: 1, state: 'succeeded' },
+  ])
+  expect((await scheduler.tick(finished + everyMs - 1)).triggered).toEqual([])
+  clock.now = finished + everyMs
+  expect((await scheduler.tick()).triggered).toEqual([{ delegation: id, kind: 'agent' }])
+})
+
+test.each([{ kind: 'once' }, { kind: 'at' }, { kind: 'once', immediate: false }] as const)(
+  '直接自动执行一次性 %j 遇到意外静默也消费时隙并交付一次', async plan => {
+    const { db, clock, delegations, chat, queue, scheduler } = patrol()
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,topic,created) VALUES(?,'一次提醒','done',1,?)").run(origin, clock.now)
+    const task = delegations.createScheduled(origin, terms('提醒', '通知一次'), {
+      ...plan, at: clock.now + 1000, purpose: 'agent', timezone: 'Asia/Shanghai', firstBehavior: 'notify',
+    }, clock.now)!
+    queue('NO_REPLY')
+    expect(await chat.runDelegation(task.id, task.nextRun)).toBe(true)
+    expect(delegations.listScheduled().find(d => d.id === task.id)).toMatchObject({ state: 'Completed', silentChecksCount: 0 })
+    expect(scheduler.state(task.id)).toMatchObject({ nextRun: null, lastRun: task.nextRun })
+    expect(chat.timeline().at(-1)?.answer).toContain('没有收到模型的有效回复')
+    expect(db.prepare("SELECT title FROM notification_queue WHERE kind='task'").all()).toHaveLength(1)
+    expect((await scheduler.tick(task.nextRun + 1)).triggered).toEqual([])
+  },
+)
+
+test('直接自动执行只消费匹配的提醒时隙，推进失败与入队一同回滚', async () => {
+  const { db, clock, chat, queue, scheduler, id } = patrol()
+  const at = clock.now + 1000
+  expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'at', at }))).toBe(true)
+  queue('提前检查')
+  expect(await chat.runDelegation(id, at - 1)).toBe(true)
+  expect(scheduler.state(id)?.nextRun).toBe(at)
+  db.exec(`CREATE TEMP TRIGGER refuse_advance BEFORE UPDATE OF nextRun ON schedules WHEN NEW.nextRun IS NULL
+    BEGIN SELECT RAISE(ABORT,'模拟推进失败'); END`)
+  await expect(chat.runDelegation(id, at)).rejects.toThrow('模拟推进失败')
+  expect(scheduler.state(id)?.nextRun).toBe(at)
+  expect(db.prepare('SELECT scheduledAt FROM task_runs').pluck().all()).toEqual([at - 1])
+})
+
+test.each(['三次失败', '成功'])('未来提醒的手动执行%s，保留自动时隙并准点交付', async result => {
+  const app = patrol()
+  const { scheduler, id, clock, chat, db } = app
+  const at = clock.now + 600_000
+  expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'at', at }))).toBe(true)
+  if (result === '三次失败') {
+    await app.manual({ truncated: '未完成' })
+    for (const delay of [60_000, 120_000]) {
+      clock.now += delay
+      app.queue({ truncated: '未完成' })
+      await chat.recoverDelegations()
+    }
+    expect(db.prepare('SELECT manual,state,attempts FROM task_runs').all())
+      .toEqual([{ manual: 1, state: 'failed', attempts: 3 }])
+  } else await app.manual('提前查看')
+  expect(scheduler.state(id)?.nextRun).toBe(at)
+  expect(app.delegations.listScheduled()[0]?.state).toBe('Active')
+  expect((await scheduler.tick(at - 1)).triggered).toEqual([])
+  expect((await app.tick('准点提醒')).triggered).toEqual([{ delegation: id, kind: 'agent' }])
+  expect(app.deliveries.at(-1)).toMatchObject({ answer: '准点提醒', manual: false, at })
+  expect(app.delegations.listScheduled()[0]?.state).toBe('Completed')
+})
+
+test('改期触发每日运行上限，在途的旧领取暂停后能继续恢复', async () => {
+  const app = patrol({ runCap: 1 })
+  const { chat, id, db, scheduler, clock } = app
+  const runId = chat.claimScheduledRun(id, clock.now)!
+  const state = () => db.prepare('SELECT id,state,attempts FROM task_runs').all()
+  const release = holdPage(app)
+  app.queue(page, '旧巡检结果')
+  const running = chat.recoverDelegations()
+  try {
+    await expect.poll(() => app.fetchPage.mock.calls.length).toBe(1)
+    expect(state()).toEqual([{ id: runId, state: 'running', attempts: 1 }])
+    expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'fixed_interval', everyMs: 900_000 }))).toBe(true)
+    await app.tick()
+    expect(app.delegations.listScheduled()[0]).toMatchObject({ state: 'Paused', lastCheckOutcome: 'cap_paused' })
+  } finally {
+    release()
+    await running
+  }
+  expect(state()).toEqual([{ id: runId, state: 'paused', attempts: 1 }])
+  expect(app.deliveries).toEqual([])
+  expect(chat.controlTask(id, 'resume')).toBe(202)
+  app.queue('旧巡检结果')
+  await chat.recoverDelegations()
+  expect(state()).toEqual([{ id: runId, state: 'succeeded', attempts: 2 }])
+  expect(db.prepare('SELECT state,schedule_version FROM delegation_attempts ORDER BY attempt').all())
+    .toEqual([{ state: 'paused', schedule_version: 1 }, { state: 'succeeded', schedule_version: 1 }])
+  expect(app.deliveries.map(event => event.answer)).toEqual(['旧巡检结果'])
+})
+
+test('改期触发每日运行上限，旧领取暂停期间不消耗尝试，恢复后按原计划交付', async () => {
+  const app = patrol({ runCap: 1 })
+  const { db, chat, scheduler, id, clock } = app
+  scheduler.register('agent', () => false, { onClaim: chat.claimScheduledRun })
+  await app.tick()
+  const run = db.prepare('SELECT id,state,attempts FROM task_runs')
+  const original = run.get() as { id: string }
+  expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'fixed_interval', everyMs: 900_000 }))).toBe(true)
+  const before = scheduler.state(id)
+  await app.tick()
+  expect(scheduler.state(id)).toEqual({ ...before, status: 'paused' })
+  await chat.recoverDelegations(clock.now)
+  expect(run.all()).toEqual([{ id: original.id, state: 'paused', attempts: 0 }])
+  expect(app.requests).toHaveLength(0)
+  expect(chat.controlTask(id, 'resume')).toBe(202)
+  app.queue('旧计划的检查结果')
+  await chat.recoverDelegations(clock.now)
+  expect(run.all()).toEqual([{ id: original.id, state: 'succeeded', attempts: 1 }])
+  expect(db.prepare('SELECT schedule_version FROM delegation_attempts').pluck().all()).toEqual([1])
+  expect(app.deliveries.map(event => event.answer)).toEqual(['旧计划的检查结果'])
+})
+
+test.each(['已交付', '未到期'])('旧领取耗尽重试时，新版一次性提醒%s，健康状态和终态遵守领取顺序', async state => {
+  const app = patrol()
+  const { db, chat, id, clock, scheduler, delegations } = app
+  const old = chat.claimScheduledRun(id, clock.now)!
+  expect(delegations.reviseTask(id, terms('新版提醒', '只执行一次'))).toBe(204)
+  const at = clock.now + 600_000
+  expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'at', at }))).toBe(true)
+  if (state === '已交付') await app.tick('准时交付')
+  for (const delay of [0, 60_000, 120_000]) {
+    clock.now += delay
+    app.queue({ truncated: '旧检查失败' })
+    await chat.recoverDelegations(clock.now)
+  }
+  expect(db.prepare('SELECT state,attempts FROM task_runs WHERE id=?').get(old)).toEqual({ state: 'failed', attempts: 3 })
+  expect(db.prepare('SELECT title FROM notification_queue WHERE dedupeKey=?').pluck().get('task:' + old))
+    .toBe('跟进更新 执行失败')
+  if (state === '未到期') {
+    expect(scheduler.state(id)?.nextRun).toBe(at)
+    expect(delegations.listScheduled()[0]?.state).toBe('Active')
+    await app.tick('准时交付')
+  }
+  expect(db.prepare('SELECT state,lastCheckAt,lastCheckOutcome FROM delegations WHERE id=?').get(id))
+    .toEqual({ state: 'Completed', lastCheckAt: at, lastCheckOutcome: 'delivered' })
+  expect(scheduler.state(id)?.nextRun).toBeNull()
+  expect(app.deliveries.map(d => d.answer)).toEqual(['准时交付'])
+})
+
+test('领取时达到每日上限只暂停，不消耗下一时隙或再次请求模型', async () => {
+  const app = patrol({ cap: 1 })
+  await app.tick('NO_REPLY')
+  const before = app.scheduler.state(app.id)!
+  expect(before.status).toBe('active')
+  expect((await app.tick()).triggered).toEqual([])
+  expect(app.scheduler.state(app.id)).toEqual({ ...before, status: 'paused' })
+  expect(app.delegations.listScheduled()[0]).toMatchObject({ state: 'Paused', lastCheckOutcome: 'cap_paused' })
+  expect(app.requests).toHaveLength(1)
+  expect(app.db.prepare('SELECT count(*) FROM task_runs').pluck().get()).toBe(1)
+  expect(app.db.prepare('SELECT count(*) FROM notification_queue').pluck().get()).toBe(1)
+})
+
+test.each(['pause', 'cancel', 'stop_future'] as const)('领取后尚未启动就 %s，恢复扫描遵守最新控制状态', async action => {
+  const { chat, scheduler, id, db, clock, queue, requests } = patrol()
+  scheduler.register('agent', () => false, { onClaim: chat.claimScheduledRun })
+  clock.now = scheduler.state(id)!.nextRun!
+  await scheduler.tick()
+  const run = db.prepare('SELECT id FROM task_runs').pluck().get()
+  expect(chat.controlTask(id, action)).toBe(202)
+  queue('本次结果')
+  await chat.recoverDelegations()
+  if (action === 'pause') {
+    expect(requests).toEqual([])
+    expect(chat.controlTask(id, 'resume')).toBe(202)
+    await chat.recoverDelegations()
+  }
+  const cancelled = action === 'cancel'
+  expect(requests).toHaveLength(cancelled ? 0 : 1)
+  expect(db.prepare('SELECT id,state,attempts FROM task_runs').all()).toEqual([
+    { id: run, state: cancelled ? 'cancelled' : 'succeeded', attempts: cancelled ? 0 : 1 },
+  ])
+})
+
+test('结算失败同时回滚消息、产物、各收件人发件箱和通知，重试只交付一份', async () => {
+  const app = patrol()
+  const { db, home, chat, clock } = app
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { enabled: true, botToken: 'test', allowedChatIds: ['a', 'b'] },
+  }))
+  const send = vi.fn(async () => Response.json({ ok: true, result: { message_id: 1 } }))
+  const channels = openChannels(db, home, chat, {
+    attachments: openAttachments(db, home), artifacts: openArtifacts(db, home), fetchImpl: send, clock: () => clock.now,
+  })
+  const stages: unknown[] = []
+  const unsubscribe = chat.onMainDeliveryInTx(event => {
+    stages.push([
+      db.inTransaction, db.prepare('SELECT state FROM task_runs').pluck().get(),
+      db.prepare('SELECT count(*) FROM channel_outbox WHERE deliveryId=? AND artifactsJson=?').pluck()
+        .get(event.turnId, JSON.stringify(event.artifacts)),
+      db.prepare('SELECT count(*) FROM artifacts WHERE turnId=?').pluck().get(event.turnId), send.mock.calls.length,
+    ])
+  })
+  chat.onMainDelivery(() => { stages.push([db.inTransaction, db.prepare('SELECT outcome FROM task_runs').pluck().get()]) })
+  try {
+    db.exec(`CREATE TRIGGER interrupt_settlement BEFORE INSERT ON notification_queue
+      BEGIN SELECT RAISE(ABORT,'模拟通知入库失败'); END`)
+    await app.tick(report, '第一版')
+    expect(stages).toEqual([[true, 'running', 2, 1, 0]])
+    expect(app.deliveries).toEqual([])
+    expect(db.prepare("SELECT id FROM turns WHERE kind='task'").all()).toEqual([])
+    for (const table of ['artifacts', 'artifact_versions', 'channel_outbox', 'notification_queue'])
+      expect(db.prepare(`SELECT count(*) FROM ${table}`).pluck().get(), table).toBe(0)
+    expect(db.prepare('SELECT state,turn,outcome FROM task_runs').get()).toEqual({ state: 'retry', turn: null, outcome: null })
+    expect(send).not.toHaveBeenCalled()
+    db.exec('DROP TRIGGER interrupt_settlement')
+    app.queue(report, '重新交付')
+    const retryAt = db.prepare('SELECT retryAt FROM task_runs').pluck().get() as number
+    await chat.recoverDelegations(retryAt - 1)
+    expect(stages).toHaveLength(1)
+    await chat.recoverDelegations(retryAt)
+    await channels.waitForIdle()
+    expect(stages).toEqual([[true, 'running', 2, 1, 0], [true, 'running', 2, 1, 0], [false, 'delivered']])
+    expect(app.deliveries).toMatchObject([{ answer: '重新交付', artifacts: [{ title: '跟进报告' }] }])
+    expect(db.prepare("SELECT count(*) FROM channel_outbox WHERE state='sent'").pluck().get()).toBe(2)
+    expect(send).toHaveBeenCalledTimes(4)
+    unsubscribe()
+    await app.tick('NO_REPLY')
+    await channels.waitForIdle()
+    expect(stages).toHaveLength(3)
+    expect(send).toHaveBeenCalledTimes(4)
+  } finally {
+    await channels.shutdown()
+  }
+})
+
+test('通道停机时在途提醒仍入箱，重开后补发一次并按新配对登记后续交付', async () => {
+  const app = patrol()
+  const { db, home, chat, scheduler, id, clock } = app
+  const attachments = openAttachments(db, home)
+  const send = vi.fn(async () => Response.json({ ok: true, result: { message_id: 1 } }))
+  const connect = (recipient: string) => {
+    writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+      telegram: { enabled: true, botToken: 'test', allowedChatIds: [recipient] },
+    }))
+    // Each connection wraps the same chat producer, including its listener registry.
+    return openChannels(db, home, { ...chat }, { attachments, fetchImpl: send, clock: () => clock.now })
+  }
+  let channels = connect('a')
+  const release = holdPage(app)
+  expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'at', at: clock.now + 1000 }))).toBe(true)
+  const first = app.tick(page, '到点了')
+  try {
+    await expect.poll(() => app.fetchPage.mock.calls.length).toBe(1)
+    await channels.shutdown()
+    release()
+    await first
+    expect(db.prepare('SELECT outcome FROM task_runs').pluck().get()).toBe('delivered')
+    const deliveries = db.prepare('SELECT o.state,o.recipientId FROM channel_outbox o JOIN task_runs r ON r.turn=o.deliveryId ORDER BY r.rowid')
+    expect(deliveries.all()).toEqual([{ state: 'pending', recipientId: 'a' }])
+    expect(await channels.flushDeferred()).toBe(0)
+    expect(send).not.toHaveBeenCalled()
+    channels = connect('a')
+    await Promise.all([channels.flushDeferred(), channels.flushDeferred()])
+    expect(send).toHaveBeenCalledOnce()
+    await channels.shutdown()
+    channels = connect('b')
+    expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'at', at: clock.now + 1000 }))).toBe(true)
+    await app.tick('另一次提醒')
+    await channels.waitForIdle()
+    expect(deliveries.all()).toEqual([{ state: 'sent', recipientId: 'a' }, { state: 'sent', recipientId: 'b' }])
+    expect(send).toHaveBeenCalledTimes(2)
+  } finally {
+    release()
+    await first
+    await channels.shutdown()
+  }
+})
+
 test('委托交付只为指定时刻的一次性提醒标记通道按时发送', async () => {
   const app = patrol()
   const schedule = (immediate: boolean) => app.delegations.createScheduled(randomUUID(), terms('提醒', '通知'), {
@@ -383,7 +725,7 @@ test.each(['tick', 'manual'] as const)('仅改计划时 %s 旧巡检不占用新
     expect(app.scheduler.configure(app.id, SchedulePlan.parse({ kind: 'at', at: app.clock.now + 1000 }))).toBe(true)
     // A second scheduler can still claim a revised slot while the first instance awaits its old handler.
     const peer = openScheduler(app.db)
-    peer.register('agent', (id, at) => app.chat.runDelegation(id, at))
+    peer.register('agent', app.chat.runDelegation, { onClaim: app.chat.claimScheduledRun })
     await app.tickOn(peer, '到时提醒', 'NO_REPLY')
     expect(app.delegations.listScheduled()[0]).toMatchObject({ state: 'Active', runState: 'running' })
   } finally {

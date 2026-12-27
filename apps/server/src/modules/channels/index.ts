@@ -105,6 +105,10 @@ export type ChannelsOptions = {
   retryDelayMs?: number
 }
 
+// The producer outlives network shutdown. Chat facades share the runtime's
+// registration function, so rebinding also retires the old pairing snapshot.
+const deliveryBindings = new WeakMap<Chat['onMainDeliveryInTx'], () => void>()
+
 export function openChannels(db: Database.Database, home: string, chat: Chat, options: ChannelsOptions) {
   const nowFn = options.clock ?? Date.now
   const downloadTempDir = join(home, 'cache', 'channel-downloads')
@@ -454,8 +458,8 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
   })
   const { flushDeferred } = outbox
 
-  async function handleMainDelivery(delivery: MainDeliveryEvent) {
-    if (shuttingDown || !db.open) return
+  function queueMainDelivery(delivery: MainDeliveryEvent) {
+    if (!db.open) return
     if (!delivery.backgroundJobId && (delivery.sourceChannel === 'telegram' || delivery.sourceChannel === 'feishu')) {
       return
     }
@@ -466,10 +470,13 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     const combinedText = `${heading}${bodyText || `已生成产物：${delivery.artifacts.map((a) => a.title).join('、')}`}`
 
     const onTime = !delivery.recurring && (delivery.onTime ?? delivery.recurring === false)
-    await outbox.broadcast(delivery.turnId, combinedText, delivery.artifacts, onTime)
+    if (!outbox.enqueueInTx(delivery.turnId, combinedText, delivery.artifacts, onTime))
+      throw Error('通道消息入队失败')
   }
 
-  const unsubscribeMainDelivery = chat.onMainDelivery((delivery) => handleMainDelivery(delivery))
+  deliveryBindings.get(chat.onMainDeliveryInTx)?.()
+  deliveryBindings.set(chat.onMainDeliveryInTx, chat.onMainDeliveryInTx(queueMainDelivery))
+  const unsubscribeMainDelivery = chat.onMainDelivery(async () => { await flushDeferred() })
 
   const deferredTimer = setInterval(() => {
     void flushDeferred().catch(() => {})

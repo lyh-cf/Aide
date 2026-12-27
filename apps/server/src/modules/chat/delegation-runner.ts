@@ -46,7 +46,7 @@ export function openDelegationRunner(
   workTools: WorkTools,
   backgroundMemoryTool: ActionTools['backgroundMemoryTool'],
 ) {
-  const { db, model, memory, options, chatClock, emitMainDelivery } = runtime
+  const { db, model, memory, options, chatClock, emitMainDeliveryInTx, emitMainDelivery } = runtime
   const { respond } = responder
   const MAX_ATTEMPTS = 3
   const RECOVERY_CONCURRENCY = 3
@@ -78,6 +78,18 @@ export function openDelegationRunner(
           "UPDATE delegations SET state='Paused', lastCheckAt=?, lastCheckOutcome='cap_paused' WHERE id=? AND state='Active'",
         ).run(checkedAt, delegation)
         db.prepare("UPDATE schedules SET status='paused' WHERE delegation=? AND status='active'").run(delegation)
+        // Preserve older automatic claims even if recovery has already started them.
+        const parked = db.prepare(`UPDATE task_runs SET state='paused',retryAt=NULL
+          WHERE delegation=? AND manual=0 AND state IN ('queued','running','retry') RETURNING id`)
+          .pluck().all(delegation) as string[]
+        for (const id of parked) {
+          const attempt = activeAttempts.get(id)
+          // The outer claim/settlement may still roll back. Never abort a replacement attempt.
+          if (attempt) queueMicrotask(() => {
+            if (db.open && activeAttempts.get(id) === attempt &&
+              !db.prepare("SELECT 1 FROM task_runs WHERE id=? AND state='running'").get(id)) attempt.controller.abort()
+          })
+        }
         const notice = `周期委托「${goal}」今日后台调用已达安全上限，已自动暂停以防异常消耗`
         options.notify?.({
           delegation,
@@ -98,21 +110,22 @@ export function openDelegationRunner(
      LEFT JOIN schedules s ON s.delegation=t.delegation
      LEFT JOIN delegation_attempts a ON a.run=t.id AND a.attempt=1
      WHERE t.delegation=? AND t.state IN ('queued','running','retry')
-       AND (?=1 OR a.revision IS NULL OR
-         (a.schedule_version=COALESCE(s.schedule_version,1) AND (t.manual=1 OR a.revision=d.revision))) LIMIT 1`,
+       AND (?=1 OR COALESCE(a.revision,t.claimed_revision) IS NULL OR
+         (COALESCE(a.schedule_version,t.claimed_schedule_version)=COALESCE(s.schedule_version,1)
+          AND (t.manual=1 OR COALESCE(a.revision,t.claimed_revision)=d.revision))) LIMIT 1`,
   )
-  const enqueueScheduled = db.transaction((delegation: string, at: number) => {
+  // better-sqlite3 uses a savepoint inside tick's immediate transaction.
+  const enqueueScheduled = db.transaction((delegation: string, at: number, source: 'scheduler' | 'direct'): string | null => {
     if (busy.get(delegation, 0)) return null
     const meta = db
       .prepare(
-        `SELECT d.state, d.capResetAt, s.plan
-         FROM delegations d
-         LEFT JOIN schedules s ON s.delegation = d.id
-         WHERE d.id = ?`,
+        `SELECT d.capResetAt, d.revision, s.schedule_version, s.plan, s.nextRun
+         FROM delegations d JOIN schedules s ON s.delegation=d.id AND s.revision=d.revision
+         WHERE d.id=? AND d.state='Active' AND s.status='active'`,
       )
-      .get(delegation) as { state: string; capResetAt: number | null; plan: string | null } | undefined
-    if (!meta || meta.state !== 'Active') return null
-    const plan = meta.plan ? SchedulePlan.parse(JSON.parse(meta.plan)) : null
+      .get(delegation) as { capResetAt: number | null; revision: number; schedule_version: number; plan: string; nextRun: number | null } | undefined
+    if (!meta) return null
+    const plan = SchedulePlan.parse(JSON.parse(meta.plan))
     if (isRecurringPlan(plan)) {
       const { callCap, runCap } = resolveDailyCaps(options)
       const usage = readRollingDailyUsage(db, delegation, at, meta.capResetAt)
@@ -123,14 +136,33 @@ export function openDelegationRunner(
     }
     const id = randomUUID()
     const inserted = db
-      .prepare("INSERT OR IGNORE INTO task_runs(id,delegation,scheduledAt,state,created) VALUES(?,?,?,'queued',?)")
-      .run(id, delegation, at, chatClock())
-    return inserted.changes ? id : null
-  })
+      .prepare(`INSERT INTO task_runs(id,delegation,scheduledAt,state,created,
+                claimed_revision,claimed_schedule_version,claimed_schedule_plan)
+                VALUES(?,?,?,'queued',?,?,?,?) ON CONFLICT(delegation,scheduledAt) DO NOTHING`)
+      .run(id, delegation, at, chatClock(), meta.revision, meta.schedule_version, meta.plan)
+    if (!inserted.changes) return null
+    // tick advances its own slot. A direct automatic call owns only the matching one-shot.
+    if (source === 'direct' && meta.nextRun === at && (plan.kind === 'at' || plan.kind === 'once')) {
+      const advanced = db.prepare(`UPDATE schedules SET nextRun=NULL,lastRun=?
+        WHERE delegation=? AND status='active' AND nextRun=? AND revision=? AND schedule_version=?`)
+        .run(at, delegation, at, meta.revision, meta.schedule_version)
+      if (!advanced.changes) throw Error('领取后计划未推进')
+    }
+    return id
+  }).immediate
 
-  async function runDelegation(delegation: string, at: number) {
-    const id = enqueueScheduled.immediate(delegation, at)
-    return id ? execute(id) : false
+  function claimScheduledRun(delegation: string, at: number) {
+    return enqueueScheduled(delegation, at, 'scheduler')
+  }
+
+  async function runDelegation(
+    delegation: string,
+    at: number,
+    claim?: string | null | { claimedRunId?: string | null },
+  ) {
+    const claimedRunId = typeof claim === 'object' && claim !== null ? claim.claimedRunId : claim
+    const id = claimedRunId === undefined ? enqueueScheduled(delegation, at, 'direct') : claimedRunId
+    return id ? execute(id, { scheduled: { delegation, at } }) : false
   }
 
   function triggerDelegationNow(delegation: string, at = chatClock()) {
@@ -174,12 +206,28 @@ export function openDelegationRunner(
     return 200 as const
   }
 
-  async function execute(runId: string, execOptions: { manual?: boolean } = {}) {
+  const firstAttempt = db.prepare<[string], { revision: number; schedule_version: number; schedule_plan: string | null }>(
+    'SELECT revision,schedule_version,schedule_plan FROM delegation_attempts WHERE run=? AND attempt=1',
+  )
+  // Late successes and terminal failures both yield to a newer settled slot.
+  const recordHealth = db.prepare(
+    `UPDATE delegations SET lastCheckAt=?,lastCheckOutcome=? WHERE id=?
+     AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
+       AND t.rowid>(SELECT rowid FROM task_runs WHERE id=?) AND t.state IN ('succeeded','failed'))`,
+  )
+
+  async function execute(runId: string, execOptions: {
+    manual?: boolean
+    scheduled?: { delegation: string; at: number }
+    recoveryAt?: number
+  } = {}) {
     const now = chatClock()
     const claimed = db
       .prepare(
         `UPDATE task_runs SET state='running',attempts=attempts+1,retryAt=NULL,lastError=NULL
-         WHERE id=? AND state IN ('queued','retry') AND (retryAt IS NULL OR retryAt<=?)
+         WHERE id=@id AND state IN ('queued','retry') AND (retryAt IS NULL OR retryAt<=@now)
+           AND (@delegation IS NULL OR
+             (delegation=@delegation AND scheduledAt=@scheduledAt AND state='queued' AND manual=0))
            AND NOT EXISTS (
              SELECT 1 FROM task_runs other
              LEFT JOIN delegation_attempts a ON a.run=other.id AND a.attempt=1
@@ -189,7 +237,10 @@ export function openDelegationRunner(
                  OR (other.manual=1 AND a.schedule_version=COALESCE(s.schedule_version,1)))
            )`,
       )
-      .run(runId, now)
+      .run({
+        id: runId, now: execOptions.recoveryAt ?? now,
+        delegation: execOptions.scheduled?.delegation ?? null, scheduledAt: execOptions.scheduled?.at ?? null,
+      })
     if (!claimed.changes) return false
     const run = db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId) as {
       delegation: string
@@ -219,9 +270,7 @@ export function openDelegationRunner(
         return false
       }
       if (!model.connection()) return settleFailure(runId, run, '模型未配置')
-      const claimedAttempt = db
-        .prepare('SELECT revision, schedule_version, schedule_plan FROM delegation_attempts WHERE run=? AND attempt=1')
-        .get(runId) as { revision: number; schedule_version: number; schedule_plan: string | null } | undefined
+      const claimedAttempt = firstAttempt.get(runId)
       const claimedRevision = claimedAttempt?.revision
       const claimedScheduleVersion = claimedAttempt?.schedule_version ?? 1
       const activeRevision =
@@ -423,20 +472,15 @@ export function openDelegationRunner(
           `UPDATE task_runs SET state='succeeded',outcome=?,turn=?,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL
            WHERE id=?`,
         ).run(outcome, outcome === 'delivered' ? turn : null, observed, Number(Boolean(observed) && taskTaint.taintedByExternal), settledAt, runId)
-        // A late completion still counts, but cannot overwrite a newer slot's health.
         if (outcome === 'no_change') {
           db.prepare('UPDATE delegations SET silentChecksCount=silentChecksCount+1 WHERE id=?').run(run.delegation)
         }
-        db.prepare(
-          `UPDATE delegations SET lastCheckAt=?,lastCheckOutcome=? WHERE id=?
-           AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
-             AND t.rowid>(SELECT rowid FROM task_runs WHERE id=?) AND t.state IN ('succeeded','failed'))`,
-        ).run(settledAt, outcome, run.delegation, runId)
+        recordHealth.run(settledAt, outcome, run.delegation, runId)
         if (execOptions.manual) {
           db.prepare('UPDATE schedules SET lastRun=? WHERE delegation=? AND schedule_version=?')
             .run(settledAt, run.delegation, claimedScheduleVersion)
         }
-        finalizeOneShotIfSettled(run.delegation, runId, claimedRevision, claimedScheduleVersion, plan)
+        finalizeOneShotIfSettled(run.delegation)
         if (!execOptions.manual && isRecurring) {
           const { callCap, runCap } = resolveDailyCaps(options)
           const usage = readRollingDailyUsage(db, run.delegation, capRefAt, row.capResetAt)
@@ -467,7 +511,7 @@ export function openDelegationRunner(
       })
       const { lastPrompt, input, output, cacheRead, cacheWrite, total } = taskUsage.totals
 
-      db.transaction(() => {
+      const delivery = db.transaction(() => {
         if (!ownsAttempt()) throw Error('委托状态已变化')
         db.prepare(
           `INSERT INTO turns(
@@ -490,6 +534,18 @@ export function openDelegationRunner(
         )
         if (drafts) settledArtifacts.push(...drafts.publish())
         db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(settledAt, MAIN_TOPIC_ID)
+        const event = {
+          turnId: turn,
+          question: turnQuestion,
+          answer: finalAnswer,
+          artifacts: settledArtifacts,
+          delegationId: run.delegation,
+          recurring: isRecurring,
+          onTime: !isRecurring && !!plan && !plan.immediate,
+          manual: Boolean(execOptions.manual),
+          at: settledAt,
+        }
+        emitMainDeliveryInTx(event)
         recordOutcome('delivered', snapshot)
         options.notify?.({
           delegation: run.delegation,
@@ -500,20 +556,11 @@ export function openDelegationRunner(
           action: turn,
           onTime: !!plan && !plan.immediate,
         })
+        return event
       }).immediate()
 
+      emitMainDelivery(delivery)
       trace?.end({ output: finalAnswer })
-      emitMainDelivery({
-        turnId: turn,
-        question: turnQuestion,
-        answer: finalAnswer,
-        artifacts: settledArtifacts,
-        delegationId: run.delegation,
-        recurring: isRecurring,
-        onTime: !isRecurring && !!plan && !plan.immediate,
-        manual: Boolean(execOptions.manual),
-        at: settledAt,
-      })
       return true
     } catch (err) {
       if (!db.open) return false
@@ -528,27 +575,14 @@ export function openDelegationRunner(
     }
   }
 
-  function finalizeOneShotIfSettled(
-    delegationId: string,
-    finishedRunId: string,
-    claimedRevision: number | undefined,
-    claimedScheduleVersion: number,
-    fallbackPlan: typeof SchedulePlan._output | null,
-  ) {
-    const latest = db
-      .prepare('SELECT plan, revision, status, nextRun, schedule_version FROM schedules WHERE delegation=?')
-      .get(delegationId) as { plan: string; revision: number; status: string; nextRun: number | null; schedule_version: number } | undefined
-    const latestPlan = latest ? SchedulePlan.parse(JSON.parse(latest.plan)) : fallbackPlan
-    const hasOtherLiveRun = Boolean(
-      db.prepare("SELECT 1 FROM task_runs WHERE delegation=? AND id<>? AND state IN ('queued','running','retry','paused') LIMIT 1").pluck().get(delegationId, finishedRunId),
-    )
-    const hasNewerPending = Boolean(
-      latest && ((claimedRevision !== undefined && latest.revision > claimedRevision) || latest.schedule_version > claimedScheduleVersion) && latest.status === 'active' && latest.nextRun !== null,
-    )
-    const isAutoOneShot =
-      latestPlan?.kind === 'at' || (latestPlan?.kind === 'once' && Boolean(latestPlan.immediate))
-    if (!hasOtherLiveRun && !hasNewerPending && isAutoOneShot)
-      db.prepare("UPDATE delegations SET state='Completed' WHERE id=? AND state='Active'").run(delegationId)
+  function finalizeOneShotIfSettled(delegation: string) {
+    // A manual attempt never consumes a pending automatic slot, even on the same revision.
+    // Bare manual-only `once` plans (no `at` and no `immediate`) stay Active for on-demand runs.
+    db.prepare(`UPDATE delegations SET state='Completed' WHERE id=? AND state='Active'
+      AND EXISTS (SELECT 1 FROM schedules s WHERE s.delegation=delegations.id AND s.nextRun IS NULL
+        AND (s.plan->>'kind'='at' OR (s.plan->>'kind'='once' AND (s.plan->>'immediate'=1 OR s.plan->>'at' IS NOT NULL))))
+      AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
+        AND t.state IN ('queued','running','retry','paused'))`).run(delegation)
   }
 
   function settleFailure(runId: string, run: { delegation: string; attempts: number }, error: string) {
@@ -559,9 +593,10 @@ export function openDelegationRunner(
     }
     db.transaction(() => {
       db.prepare("UPDATE task_runs SET state='failed',outcome='failed',finished=?,lastError=? WHERE id=?").run(now, error.slice(0, 500), runId)
-      db.prepare("UPDATE delegations SET lastCheckAt=?,lastCheckOutcome='failed' WHERE id=?").run(now, run.delegation)
+      recordHealth.run(now, 'failed', run.delegation, runId)
+      finalizeOneShotIfSettled(run.delegation)
+      const claimedRev = firstAttempt.get(runId)?.revision
       const meta = db.prepare('SELECT terms, origin FROM delegations WHERE id=?').get(run.delegation) as { terms: string; origin: string }
-      const claimedRev = db.prepare('SELECT revision FROM delegation_attempts WHERE run=? AND attempt=1').pluck().get(runId) as number | undefined
       const claimedTerms = claimedRev !== undefined
         ? (db.prepare('SELECT terms FROM delegation_revisions WHERE delegation=? AND revision=?').pluck().get(run.delegation, claimedRev) as string | undefined)
         : undefined
@@ -665,8 +700,8 @@ export function openDelegationRunner(
     return status
   }
 
-  /** 找回中断的执行：进程退出时仍在运行的记录转为待重试，到期的重试重新执行。 */
-  const recoverDelegations = singleFlight(async () => {
+  /** 接续已领取但未开始的任务、进程退出时中断的执行以及到期的重试。 */
+  const recoverDelegations = singleFlight(async (at: number = chatClock()) => {
     const orphaned = db.prepare("SELECT id FROM task_runs WHERE state='running'").pluck().all() as string[]
     for (const id of orphaned) {
       if (activeAttempts.has(id)) continue
@@ -677,7 +712,7 @@ export function openDelegationRunner(
       if (run.attempts >= MAX_ATTEMPTS) settleFailure(id, run, '进程多次中断，已停止自动重试')
       else
         db.prepare("UPDATE task_runs SET state='retry',retryAt=?,lastError=? WHERE id=? AND state='running'").run(
-          chatClock(),
+          at,
           '服务重启，未完成的执行将重新开始',
           id,
         )
@@ -685,12 +720,12 @@ export function openDelegationRunner(
     const due = db
       .prepare("SELECT id FROM task_runs WHERE state='queued' OR (state='retry' AND retryAt<=?) ORDER BY rowid")
       .pluck()
-      .all(chatClock()) as string[]
+      .all(at) as string[]
     const pending = due.values()
     async function worker() {
       for (const id of pending) {
         if (!db.open) break
-        await execute(id)
+        await execute(id, { recoveryAt: at })
       }
     }
     const results = await Promise.allSettled(Array.from({ length: Math.min(due.length, RECOVERY_CONCURRENCY) }, worker))
@@ -720,5 +755,5 @@ export function openDelegationRunner(
     })
   }
 
-  return { runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, notifyExpired, controlTask }
+  return { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, notifyExpired, controlTask }
 }

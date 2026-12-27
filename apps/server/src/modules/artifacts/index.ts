@@ -27,7 +27,7 @@ import {
   unwrapOuterCodeFence,
   buildDownloadFilenames,
 } from './format.js'
-export { inferArtifactKind }
+export { buildDownloadFilenames, inferArtifactKind }
 export { canReadArtifactFile, linkedArtifacts, searchArtifactPointers, visibleArtifact } from './pointers.js'
 
 export type ArtifactDownloadPayload = {
@@ -307,17 +307,8 @@ export function openArtifacts(
     }
   }
 
-  function registerAttachment(
-    input: {
-      attachmentId: string
-      title?: string
-      summary?: string
-      turnId?: string | null
-      delegationId?: string | null
-      artifactId?: string | null
-    },
-    reservedId?: string,
-  ) {
+  // Preview and publication must derive the same title and attachment caption.
+  function previewAttachment(input: { attachmentId: string; title?: string; summary?: string }) {
     const located = reader.attachmentSource(input.attachmentId)
     if (!located) return null
     const { file, content } = located
@@ -330,6 +321,23 @@ export function openArtifacts(
           ? `沙盒生成图表（${file.type}，${file.bytes} bytes）`
           : `沙盒生成文件（${file.type}，${file.bytes} bytes）`
     const summary = (input.summary?.trim() || defaultSummary).slice(0, 1000)
+    return { file, content, title, kind, summary, openOriginal: () => attachments.download(file.id) }
+  }
+
+  function registerAttachment(
+    input: {
+      attachmentId: string
+      title?: string
+      summary?: string
+      turnId?: string | null
+      delegationId?: string | null
+      artifactId?: string | null
+    },
+    reservedId?: string,
+  ) {
+    const preview = previewAttachment(input)
+    if (!preview) return null
+    const { file, content, title, kind, summary } = preview
     const turnId = input.turnId ?? null
     const delegationId = input.delegationId ?? null
     const now = Date.now()
@@ -720,6 +728,7 @@ export function openArtifacts(
       return Boolean(db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(id))
     },
     attachmentSource: reader.attachmentSource,
+    previewAttachment,
     readVersion(id: string, version: number) {
       const row = db.prepare('SELECT * FROM artifact_versions WHERE artifactId=? AND version=?')
         .get(id, version) as ArtifactVersionRow | undefined

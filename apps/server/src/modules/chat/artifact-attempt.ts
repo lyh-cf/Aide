@@ -63,7 +63,7 @@ export function beginArtifactAttempt(store: ArtifactService) {
       const source = store.attachmentSource(input.attachmentId)
       if (!source) throw Error('产物原件不可用或校验失败')
       const title = (input.title?.trim() || source.file.name).slice(0, 200)
-      const id = outputTitles.get(title) ?? randomUUID()
+      const id = outputTitles.get(title) ?? input.artifactId ?? randomUUID()
       outputTitles.set(title, id)
       const prev = drafts.get(id)
       if (prev && prev.lastAttachmentId === input.attachmentId) {
@@ -80,7 +80,7 @@ export function beginArtifactAttempt(store: ArtifactService) {
         if (!result.version.attachmentId) textVersions.push(result.version.id)
         latest.set(result.ref.id, result.ref)
       }
-      releasePending()
+      // The surrounding transaction may still roll back. Retain files until its owner finishes.
       return [...latest.values()]
     },
     discard() {

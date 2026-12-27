@@ -1,12 +1,11 @@
 import { beginArtifactAttempt, type ArtifactAttempt } from './artifact-attempt.js'
 import { randomUUID } from 'node:crypto'
-import { rmSync } from 'node:fs'
 import { z } from 'zod'
-import { MAIN_TOPIC_ID, type MediaRef } from '@aide/contracts'
+import type { MediaRef } from '@aide/contracts'
 import { assertSafeModelText, isSecretFailure, trackSecrets } from '../../inference-guard.js'
 import type { SandboxCompletedResult, SandboxService } from '../sandbox/index.js'
 import type { ConverseTool } from '../../adapters/pi/index.js'
-import { estimateTurnTokens } from './compaction.js'
+import { releaseSandboxOutputs, submitSandboxCompletion, type SandboxCompletion } from './sandbox-settlement.js'
 import { recentContext } from './recent-context.js'
 import { turnUsage } from './turn-output.js'
 
@@ -20,7 +19,7 @@ function backgroundFailure(cause: unknown) {
 }
 
 export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
-  const { db, model, options, enqueueTopicTask, chatClock, emitMainDelivery } = runtime
+  const { db, model, options, enqueueTopicTask } = runtime
   const { respond } = responder
   const SandboxExecArgs = z.object({
     language: z.enum(['python', 'sh']),
@@ -80,23 +79,26 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
       const turnId = randomUUID()
       const question = `沙盒后台任务完成（${language}）`
       const drafts = options.artifacts && beginArtifactAttempt(options.artifacts)
-      let delivered = false
+      let submitted = false
       let completed: SandboxCompletedResult | undefined
       let failure: string | null = null
       let log = ''
+      let artifactIds: string[] = []
       try {
         // Register private drafts before waiting in the topic queue so their blobs stay reserved.
         try {
           completed = await completion
-          log = formatSandboxCompletion(language, completed, {
+          const receipt = formatSandboxCompletion(language, completed, {
             turnId, attempt: drafts, delegationId: artifactContext?.delegationId ?? null,
-          }).text
+          })
+          log = receipt.text
+          artifactIds = receipt.artifactIds
           assertSafeModelText(log, secrets.refresh())
         } catch (cause) {
           failure = backgroundFailure(cause)
         }
         const topicExists = () => db.open && db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic)
-        await enqueueTopicTask(topic, null, async () => {
+        const submission = await enqueueTopicTask(topic, null, async () => {
           if (!topicExists()) return
           const usage = turnUsage()
           let answer = ''
@@ -127,38 +129,23 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
             }
           }
           if (!topicExists()) return
-          if (failure) answer = failure
-          const at = chatClock()
-          const currentOriginDisabled = artifactContext?.turnId
-            ? Number(Boolean(db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(artifactContext.turnId)))
-            : 0
-          const artifacts = db.transaction(() => {
-            const { lastPrompt, input, output, cacheRead, cacheWrite, total } = usage.totals
-            db.prepare(
-              `INSERT INTO turns(id,question,topic,created,answer,prompt_tokens,completion_tokens,total_tokens,
-                input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,
-                estimated_tokens,state,kind,tainted,memoryDisabled,failure)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'done','task',1,?,?)`,
-            ).run(
-              turnId, question, topic, at, answer, lastPrompt, output, total, input, output, cacheRead, cacheWrite,
-              estimateTurnTokens({ question, answer }), Math.max(originMemoryDisabled, currentOriginDisabled),
-              failure ? JSON.stringify({ kind: 'other', message: failure }) : null,
-            )
-            db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(at, topic)
-            return !failure && drafts ? drafts.publish() : []
-          }).immediate()
-          delivered = !failure
-          if (topic === MAIN_TOPIC_ID) emitMainDelivery({ turnId, question, answer, artifacts, backgroundJobId: jobId, at })
+          const result: SandboxCompletion = {
+            turnId, topic, jobId, question, answer, failure, totals: usage.totals,
+            memoryDisabled: originMemoryDisabled, originTurnId: artifactContext?.turnId,
+            delegationId: artifactContext?.delegationId,
+            outputs: !completed ? [] : completed.outputs.map((file, i) => ({
+              attachmentId: file.id, title: file.name, artifactId: artifactIds[i], created: file.createdByAttempt,
+            })),
+          }
+          // Keep verification and the first settlement ahead of later questions.
+          return { retry: await submitSandboxCompletion(runtime, result, drafts, secrets) }
         })
+        await submission?.retry?.()
+        submitted = !!submission
       } finally {
         drafts?.discard()
-        if (!drafts && !delivered && db.open && options.attachments && completed) {
-          for (const file of completed.outputs) {
-            if (!file.createdByAttempt) continue
-            const path = options.attachments.releaseArtifactBlob(file.id)
-            if (path) rmSync(path, { force: true })
-          }
-        }
+        if (!submitted && db.open && completed)
+          releaseSandboxOutputs(runtime, new Set(completed.outputs.map(file => file.id)))
       }
     }
 
@@ -218,7 +205,8 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
           const originMemoryDisabled = artifactContext?.turnId
             ? Number(Boolean(db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(artifactContext.turnId)))
             : 0
-          void completeBackground(res.completion, parsed.data.language, jobId, originMemoryDisabled, secrets).catch(() => {})
+          void completeBackground(res.completion, parsed.data.language, jobId, originMemoryDisabled, secrets)
+            .catch(() => console.error('沙盒后台任务未能完成交付'))
           return `沙盒任务已转为后台继续执行（job_id=${jobId}，上限 ${effectiveTimeout} 秒）。当前轮次可先告知用户脚本正在后台运行；执行结束后结果与 /outputs 产物会自动投递回当前话题。`
         }
         return formatSandboxCompletion(parsed.data.language, res, {

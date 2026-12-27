@@ -71,6 +71,7 @@ import { openResponder } from './response.js'
 import { openWorkTools } from './tools.js'
 import { openActionTools } from './action-tools.js'
 import { openDelegationRunner } from './delegation-runner.js'
+import { openSandboxRecovery, releaseSandboxOutputs } from './sandbox-settlement.js'
 import { openTurnRunner } from './turn-runner.js'
 import { protectQuestion, type GuardedAsk } from './history-secrets.js'
 import { acceptChatReply, submitCard } from './clarification.js'
@@ -170,7 +171,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   const responder = openResponder(runtime)
   const workTools = openWorkTools(runtime, responder)
   const { chatTools, backgroundMemoryTool } = openActionTools(runtime, workTools)
-  const { runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, notifyExpired, controlTask } =
+  const { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, notifyExpired, controlTask } =
     openDelegationRunner(runtime, responder, workTools, backgroundMemoryTool)
   const { produce, compactingTopics, triggerTopicCompaction, updateTurnEstimate } =
     openTurnRunner(runtime, responder, chatTools, controlTask)
@@ -257,10 +258,14 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     if (hasDependentDelegation) return 409
     const writingIds = db.prepare("SELECT id FROM turns WHERE topic=? AND state='writing'").pluck().all(id) as string[]
     for (const turnId of writingIds) answering.get(turnId)?.stop.abort()
-    db.transaction(() => {
+    const originals = db.transaction(() => {
+      const pending = db.prepare(`SELECT DISTINCT f.value->>'attachmentId'
+        FROM sandbox_completions c, json_each(c.payload,'$.outputs') f WHERE c.topic=?`).pluck().all(id) as string[]
       db.prepare('DELETE FROM turns WHERE topic=?').run(id)
       db.prepare("DELETE FROM chat_topics WHERE id=? AND kind='thread'").run(id)
+      return new Set(pending)
     }).immediate()
+    releaseSandboxOutputs(runtime, originals)
     responder.evictTopicPrefix(id)
     return 204
   }
@@ -459,9 +464,11 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   }
 
   return {
+    claimScheduledRun,
     runDelegation,
     triggerDelegationNow,
     runDelegationNow,
+    onMainDeliveryInTx: runtime.onMainDeliveryInTx,
     onMainDelivery(listener: (delivery: MainDeliveryEvent) => void | Promise<void>) {
       mainDeliveryListeners.add(listener)
       return () => {
@@ -469,6 +476,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       }
     },
     recoverDelegations,
+    recoverSandboxCompletions: openSandboxRecovery(runtime),
     notifyExpired,
     controlTask,
     stop,

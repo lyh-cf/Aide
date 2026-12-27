@@ -7,6 +7,7 @@ import {
   ChannelUpstreamError,
   ChannelFormatError,
   channelFetch,
+  channelTransportError,
   deliverParts,
   feishuThrottled,
   numericCode,
@@ -63,8 +64,7 @@ export async function validateFeishuApp(input: {
     })
   } catch (error) {
     if (input.signal?.aborted) throw error
-    if (timeout.aborted) throw new ChannelUpstreamError('连接飞书开放平台超时')
-    throw new ChannelUpstreamError('无法连接飞书开放平台，请检查网络或代理配置')
+    throw channelTransportError(error, timeout.aborted ? '连接飞书开放平台超时' : '无法连接飞书开放平台，请检查网络或代理配置')
   }
   const parsed = (await response.json().catch(() => null)) as FeishuTokenResponse | null
   if (response.status === 401 || response.status === 403) {

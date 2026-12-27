@@ -78,13 +78,16 @@ export function openAttachments(db: Database.Database, home: string) {
     UNION ALL SELECT f.value->>'id' FROM turns t, json_each(t.files) f WHERE t.files!='[]'
   ) WHERE ref IS NOT NULL)`
   const artifactReference = 'EXISTS (SELECT 1 FROM artifact_versions WHERE attachmentId=attachments.id)'
+  // Failed settlements reserve their originals across restart without making drafts public.
+  const pendingOutput = `EXISTS (SELECT 1 FROM sandbox_completions c, json_each(c.payload,'$.outputs') f
+    WHERE f.value->>'attachmentId'=attachments.id)`
   const visibleAttachment = `(id NOT IN (SELECT id FROM artifact_blobs) OR (${artifactReference}) OR (${userReference}))`
 
   db.transaction(() => {
     const orphans = db
       .prepare(
         `DELETE FROM attachments WHERE id IN (SELECT id FROM artifact_blobs)
-         AND NOT (${artifactReference}) AND NOT (${userReference}) RETURNING id`,
+         AND NOT (${artifactReference}) AND NOT (${userReference}) AND NOT (${pendingOutput}) RETURNING id`,
       )
       .all() as { id: string }[]
     for (const orphan of orphans) {
@@ -96,7 +99,7 @@ export function openAttachments(db: Database.Database, home: string) {
     const row = db
       .prepare(
         `DELETE FROM attachments WHERE id=? AND id IN (SELECT id FROM artifact_blobs) AND NOT (${artifactReference})
-      AND NOT (${userReference}) RETURNING id`,
+      AND NOT (${userReference}) AND NOT (${pendingOutput}) RETURNING id`,
       )
       .get(id)
     return row ? join(root, Attachment.shape.id.parse(id)) : null
@@ -527,7 +530,8 @@ export function openAttachments(db: Database.Database, home: string) {
     if (!file) return false
     return db
       .transaction(() => {
-        if (db.prepare('SELECT 1 FROM artifact_versions WHERE attachmentId=? LIMIT 1').get(id)) return 'in-use' as const
+        if (db.prepare(`SELECT 1 FROM attachments WHERE id=? AND ${visibleAttachment}
+          AND (${artifactReference} OR ${pendingOutput})`).get(id)) return 'in-use' as const
         db.prepare(
           'INSERT OR IGNORE INTO library_slots(id,name) SELECT id,name FROM attachments WHERE id=? AND in_library=1',
         ).run(id)
