@@ -1276,14 +1276,22 @@ async function driveAccountAndModel(page, meta) {
   await page.screenshot({
     path: join(meta.evidenceDir, 'account-and-model.png'),
   })
+  const persistedBase = await page.getByLabel('服务地址', { exact: true }).inputValue()
+  const persistedAssistantName = await page.getByLabel('助手名称', { exact: true }).inputValue()
+  if (persistedBase !== meta.mockBaseB) {
+    throw new Error(`Expected reloaded model base ${meta.mockBaseB}, got ${persistedBase}`)
+  }
+  if (persistedAssistantName !== '知微') {
+    throw new Error(`Expected reloaded assistant name 知微, got ${persistedAssistantName}`)
+  }
   return {
     feature: 'account-and-model',
     profileSavedFeedbackBox: savedBox,
     initialVerifiedToastBox,
     modelSavedFeedbackBox: modelSavedBox,
     selectedFromCatalog: true,
-    persistedBase: await page.getByLabel('服务地址', { exact: true }).inputValue(),
-    persistedAssistantName: await page.getByLabel('助手名称', { exact: true }).inputValue(),
+    persistedBase,
+    persistedAssistantName,
     secretFileModeOctal: secretMode.toString(8),
     pairingRotated: [pairingBefore, pairingAfter],
     telegramSavedFeedbackBox: telegramSavedBox,
@@ -2946,9 +2954,25 @@ async function driveContinuousAndResponsive(page, meta) {
   await diagnostics.getByText('运行记录').waitFor()
   await diagnostics.getByText('运行概况').waitFor()
   await diagnostics.getByText(/提示缓存命中率/).waitFor()
+  await diagnostics.getByText(/含重试积压/).waitFor()
+  await diagnostics.getByText(/待结算沙盒/).waitFor()
+  await diagnostics.getByText(/巡检连续失败/).waitFor()
   await diagnostics.getByText(/数据库 · WAL/).waitFor()
   if (!(await diagnostics.evaluate((el) => el.open))) {
     throw new Error('Diagnostics did not open from the settings sidebar')
+  }
+  const diagJson = await page.evaluate(async () => {
+    const res = await fetch('/api/private/diagnostics')
+    if (!res.ok) throw new Error(`diagnostics HTTP ${res.status}`)
+    return res.json()
+  })
+  if (
+    diagJson.secretsIncluded !== false ||
+    typeof diagJson.channels?.outboxRetryBacklog !== 'number' ||
+    typeof diagJson.security?.readFailedStreaks !== 'number' ||
+    typeof diagJson.storage?.pendingSandboxSettlements !== 'number'
+  ) {
+    throw new Error(`Unexpected diagnostics payload: ${JSON.stringify(diagJson)}`)
   }
   if (leaksSecret(await page.locator('body').innerText())) {
     throw new Error('Secret rendered on the settings page')
