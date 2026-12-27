@@ -85,6 +85,8 @@
 }
 .diagnostics .metric-tile {
   display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
   gap: 0.25rem;
   padding: 0.65rem;
   background: var(--surface-subtle);

@@ -25,6 +25,9 @@ import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { SPILLOVER_THRESHOLD, inspectMediaAttachment, openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { openChat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
+import { createChatRuntime } from '../apps/server/src/modules/chat/runtime.js'
+import { openResponder } from '../apps/server/src/modules/chat/response.js'
+import { openWorkTools } from '../apps/server/src/modules/chat/tools.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { IN_CONTAINER_GUARD, openSandbox, resolvePublicProxyTarget } from '../apps/server/src/modules/sandbox/index.js'
 
@@ -394,6 +397,39 @@ test('零 Docker 内置解析 DOCX、XLSX、CSV、PDF 与 >100MiB 大文件流�
     rmSync(home, { recursive: true, force: true })
   }
 }, 30000)
+
+test('inspect_media 按秒跳转，使用绝对时间戳，拼图不超过 1.15 MP', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-video-offset-'))
+  const db = openDatabase(home)
+  try {
+    const attachments = openAttachments(db, home)
+    const bytes = readFileSync('experiments/attachments/blue.mp4')
+    const file = await attachments.save({ name: 'blue.mp4', type: 'video/mp4', bytes: bytes.length },
+      bufferChunks(bytes), () => true, { inLibrary: true })
+    if (typeof file === 'string') throw Error(file)
+    const runtime = createChatRuntime(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, { attachments })
+    const tool = openWorkTools(runtime, openResponder(runtime))().find(tool => tool.name === 'inspect_media')!
+    const inspect = (start_sec?: number) => tool.execute({ attachment_id: file.id, start_sec }, new AbortController().signal)
+    const first = await inspect()
+    const part = await inspect(0.5)
+    if (typeof first !== 'object' || typeof part !== 'object' || !part.image) throw Error('未收到拼图')
+    expect(first.text).toContain('#1=0s')
+    expect(part.text).toContain('#1=0.5s')
+    expect(part.image.data).not.toBe(first.image?.data)
+    const sheet = Buffer.from(part.image.data, 'base64')
+    const saved = await attachments.save({ name: 'sheet.jpg', type: 'image/jpeg', bytes: sheet.length }, bufferChunks(sheet), () => true)
+    if (typeof saved === 'string') throw Error(saved)
+    const header = await attachments.imageHeader(saved.id)
+    if (!header || header === 'unknown') throw Error('无效拼图')
+    expect(Math.max(header.width, header.height)).toBeLessThanOrEqual(1568)
+    expect(header.width * header.height).toBeLessThanOrEqual(1_150_000)
+    await expect(inspect(-1)).rejects.toThrow('参数无效')
+    await expect(inspect(2)).rejects.toThrow('时长')
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 test('inspect_media 使用真实 ffmpeg 抽取 <=1568px 关键帧 3x3 拼图并随工具结果直传视觉模型，同时支持 16kHz 音频提取与转写降级', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-inspect-media-'))

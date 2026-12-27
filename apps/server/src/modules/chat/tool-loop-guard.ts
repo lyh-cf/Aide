@@ -2,6 +2,7 @@ import { TOOL_RESULT_BUDGET, type ConverseTool } from '../../adapters/pi/index.j
 import { isSecretFailure } from '../../inference-guard.js'
 import type { SpilloverStore } from '../attachments/index.js'
 import { fenceExternal } from '../../untrusted-content.js'
+import { SandboxReceipt } from './tool-context.js'
 
 export const EXTERNAL_TAINT_TOOL_NAMES = new Set([
   'web_search',
@@ -77,8 +78,12 @@ export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, ch
   let last: { key: string; text: string; count: number } | undefined
   const repeatLimit = 2
   const repeated = '已拦截：相同工具和参数已调用两次。停止重复调用，依据已有结果综合回答或改用其他方案。'
+  const filePrefix = (id: unknown) => 'file_read\n' + String(id).trim().replace(/^artifact:/, '') + '\n'
+  function reset(prefix: string) {
+    for (const key of counts.keys()) if (key.startsWith(prefix)) counts.delete(key)
+  }
   function repetition(name: string, args: Record<string, unknown>) {
-    const key = name + '\n' + canonicalArgsJson(args)
+    const key = (name === 'file_read' ? filePrefix(args.attachment_id) : name + '\n') + canonicalArgsJson(args)
     const action = name === 'browser' ? String(args.action) : ''
     const stateful = ['click', 'scroll', 'press', 'wait'].includes(action)
     const previous = stateful ? (last?.key === key ? last.count : 0) : (counts.get(key) ?? 0)
@@ -107,6 +112,13 @@ export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, ch
         clearBrowserState(action === 'open' || action === 'request_human_takeover')
       }
       const result = await tool.execute(args, signal)
+      if (['create_delegation', 'update_delegation', 'control_delegation'].includes(tool.name)) reset('list_delegations\n')
+      if (['create_artifact', 'update_artifact', 'sandbox_exec'].includes(tool.name)) reset('list_library\n')
+      if (tool.name === 'update_artifact') reset(filePrefix(args.id))
+      if (result instanceof SandboxReceipt) {
+        for (const id of result.artifactIds) reset(filePrefix(id))
+        return result.text
+      }
       if (stateful) {
         const text = typeof result === 'function' ? result(30_000) ?? '' : typeof result === 'string' ? result : result.text
         const count = last?.key === key && last.text === text ? last.count + 1 : 1

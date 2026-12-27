@@ -312,7 +312,7 @@ export function ModelSettingsCard({
           </button>
         </div>
       )}
-      <span className="card-desc">验证会发送 “Reply OK”，可能产生费用。换服务后需重新授权资料。</span>
+      <span className="card-desc">验证会发送 “Reply OK”，可能产生费用。更换服务地址后需重新填写对应密钥。</span>
       {feedback && (
         <div role={feedback.kind === 'error' ? 'alert' : 'status'} className={'inline-feedback ' + feedback.kind}>
           {feedback.text}

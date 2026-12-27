@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, lstatSync, type Stats, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
-import { Attachment, AttachmentInput, LibraryNoteInput, LibraryPatchInput, inferAttachmentType } from '@aide/contracts'
+import { Attachment, AttachmentInput, LibraryNoteInput, LibraryPatchInput, inferAttachmentType, isRasterImage } from '@aide/contracts'
 import { readImageHeader } from './image-header.js'
 import { readVideoHeader } from './video-header.js'
 import { prepareImage, type ImageMime, type Picture } from './image-input.js'
@@ -345,7 +345,7 @@ export function openAttachments(db: Database.Database, home: string) {
     read: (handle: FileHandle, bytes: number) => Promise<T>,
   ) {
     const file = find(id)
-    if (!file?.type.startsWith(`${kind}/`)) return null
+    if (!file || !(kind === 'image' ? isRasterImage(file.type) : file.type.startsWith('video/'))) return null
     const handle = await open(
       join(root, file.id),
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -404,6 +404,7 @@ export function openAttachments(db: Database.Database, home: string) {
     id: string,
     signal: AbortSignal,
     options: {
+      startSec?: number
       ffmpegPath?: string | null
       ffprobePath?: string | null
       transcribeAudio?: TranscribeAudioFn
@@ -449,7 +450,7 @@ export function openAttachments(db: Database.Database, home: string) {
     await previous
     try {
       const located = verifiedPath(id)
-      if (!located?.file.type.startsWith('image/')) return '图片已删除或不可用，请重新选择。'
+      if (!located || !isRasterImage(located.file.type)) return '图片已删除或不可用，请重新选择。'
       if (signal.aborted) return '已停止处理图片。'
       const result = await prepareImage(located.path, located.file, mode, signal, { cacheDir })
       return verifiedPath(id) ? result : '图片已删除或不可用，请重新选择。'

@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Readable } from 'node:stream'
 import {
@@ -18,18 +18,17 @@ import { openAttachments, type AttachmentService } from '../attachments/index.js
 import type { Observer } from '../../adapters/langfuse/index.js'
 
 import type { ArtifactRow, ArtifactVersionRow, ArtifactFollowupRow } from './rows.js'
-import { readVersionBytes, versionFileSize } from './version-file.js'
+import { readVersionBytes, versionFileSize, versionReader } from './version-file.js'
 
 import {
-  MAX_INLINE_TEXT_BYTES,
   sha256Buffer,
   inferArtifactKind,
-  isInlineReadableMime,
   deriveTextSummary,
   unwrapOuterCodeFence,
   buildDownloadFilenames,
 } from './format.js'
 export { inferArtifactKind }
+export { canReadArtifactFile, linkedArtifacts, searchArtifactPointers, visibleArtifact } from './pointers.js'
 
 export type ArtifactDownloadPayload = {
   filename: string
@@ -52,6 +51,13 @@ export function openArtifacts(
   const root = join(home, 'artifacts')
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const attachments = options.attachments ?? openAttachments(db, home)
+  const reader = versionReader(root, attachments)
+  const insertVersion = db.prepare(`INSERT INTO artifact_versions(
+    id,artifactId,version,mimeType,content,attachmentId,size,digest,summary,turnId,delegationId,createdAt,title,
+    turnGeneration,priorTurnRowid
+  ) VALUES(@id,@artifactId,@version,@mimeType,@content,@attachmentId,@size,@digest,@summary,@turnId,@delegationId,
+    @createdAt,@title,COALESCE((SELECT generation FROM turn_output WHERE turn_id=@turnId),0),
+    CASE WHEN @turnId IS NULL THEN COALESCE((SELECT MAX(rowid) FROM turns),0) ELSE 0 END)`)
   const pendingBlobs = new Map<string, number>()
   const deferredCleanup = new Set<string>()
 
@@ -81,22 +87,6 @@ export function openArtifacts(
     if (existingIdx >= 0) current[existingIdx] = ref
     else current.push(ref)
     db.prepare('UPDATE turns SET artifacts=? WHERE id=?').run(JSON.stringify(current), turnId)
-  }
-
-  function readDiskVersionText(row: ArtifactVersionRow): string | null {
-    if (row.attachmentId === null) return readVersionBytes(root, row)?.toString('utf8') ?? null
-    if (row.content !== null) return row.content
-    if (row.size <= MAX_INLINE_TEXT_BYTES && isInlineReadableMime(row.mimeType, inferArtifactKind(row.mimeType))) {
-      const located = attachments.verifiedPath(row.attachmentId)
-      if (located && located.file.digest === row.digest) {
-        try {
-          return readFileSync(located.path, 'utf8')
-        } catch {
-          return null
-        }
-      }
-    }
-    return null
   }
 
   function toRef(artifact: Pick<ArtifactRow, 'id' | 'kind' | 'title'>, ver: ArtifactVersionRow): ArtifactRef {
@@ -166,16 +156,9 @@ export function openArtifacts(
 
     const versions: ArtifactVersion[] = []
     for (const ver of rawVersions) {
-      if (ver.attachmentId === null) {
-        const verifiedText = readDiskVersionText(ver)
-        if (verifiedText === null) return null
-        versions.push(ArtifactVersion.parse({ ...ver, content: verifiedText }))
-      } else {
-        const located = attachments.verifiedPath(ver.attachmentId)
-        if (!located || located.file.digest !== ver.digest) return null
-        const resolvedContent = ver.content ?? readDiskVersionText(ver)
-        versions.push(ArtifactVersion.parse({ ...ver, content: resolvedContent }))
-      }
+      const content = reader.content(ver)
+      if (content === undefined) return null
+      versions.push(ArtifactVersion.parse({ ...ver, content }))
     }
 
     const followups = (
@@ -246,10 +229,7 @@ export function openArtifacts(
           `INSERT INTO artifacts(id, kind, title, currentVersion, turnId, delegationId, createdAt, updatedAt)
            VALUES(?, ?, ?, 1, ?, ?, ?, ?)`,
         ).run(artifactId, kind, title, turnId, delegationId, now, now)
-        db.prepare(
-          `INSERT INTO artifact_versions(id, artifactId, version, mimeType, content, attachmentId, size, digest, summary, turnId, delegationId, createdAt)
-           VALUES(@id, @artifactId, @version, @mimeType, @content, @attachmentId, @size, @digest, @summary, @turnId, @delegationId, @createdAt)`,
-        ).run(versionRow)
+        insertVersion.run({ ...versionRow, title: ref.title })
         linkTurnArtifact(turnId, ref)
       }).immediate()
       const created = get(artifactId)!
@@ -309,10 +289,7 @@ export function openArtifacts(
       }
       const ref = toRef({ id: existing.id, kind: existing.kind, title: nextTitle }, versionRow)
       db.transaction(() => {
-        db.prepare(
-          `INSERT INTO artifact_versions(id, artifactId, version, mimeType, content, attachmentId, size, digest, summary, turnId, delegationId, createdAt)
-           VALUES(@id, @artifactId, @version, @mimeType, @content, @attachmentId, @size, @digest, @summary, @turnId, @delegationId, @createdAt)`,
-        ).run(versionRow)
+        insertVersion.run({ ...versionRow, title: ref.title })
         db.prepare(
           'UPDATE artifacts SET title=?, currentVersion=?, delegationId=COALESCE(delegationId, ?), updatedAt=? WHERE id=?',
         ).run(nextTitle, nextVersion, delegationId, now, existing.id)
@@ -341,13 +318,11 @@ export function openArtifacts(
     },
     reservedId?: string,
   ) {
-    const located = attachments.verifiedPath(input.attachmentId)
+    const located = reader.attachmentSource(input.attachmentId)
     if (!located) return null
-    const { file, path } = located
+    const { file, content } = located
     const title = (input.title?.trim() || file.name).slice(0, 200)
     const kind = inferArtifactKind(file.type, title)
-    const content =
-      file.bytes <= MAX_INLINE_TEXT_BYTES && isInlineReadableMime(file.type, kind) ? readFileSync(path, 'utf8') : null
     const defaultSummary =
       content !== null
         ? deriveTextSummary(content, title)
@@ -363,7 +338,9 @@ export function openArtifacts(
       ? (db.prepare('SELECT * FROM artifacts WHERE id=?').get(input.artifactId) as ArtifactRow | undefined)
       : turnId
         ? (db
-            .prepare('SELECT * FROM artifacts WHERE turnId=? AND title=? ORDER BY rowid DESC LIMIT 1')
+            .prepare(`SELECT a.* FROM artifacts a JOIN artifact_versions v ON v.artifactId=a.id AND v.version=1
+              LEFT JOIN turn_output o ON o.turn_id=a.turnId
+              WHERE a.turnId=? AND a.title=? AND v.turnGeneration=COALESCE(o.generation,0) ORDER BY a.rowid DESC LIMIT 1`)
             .get(turnId, title) as ArtifactRow | undefined)
         : undefined
 
@@ -398,10 +375,7 @@ export function openArtifacts(
       }
       const ref = toRef(existingTarget, versionRow)
       db.transaction(() => {
-        db.prepare(
-          `INSERT INTO artifact_versions(id, artifactId, version, mimeType, content, attachmentId, size, digest, summary, turnId, delegationId, createdAt)
-           VALUES(@id, @artifactId, @version, @mimeType, @content, @attachmentId, @size, @digest, @summary, @turnId, @delegationId, @createdAt)`,
-        ).run(versionRow)
+        insertVersion.run({ ...versionRow, title: ref.title })
         db.prepare(
           'UPDATE artifacts SET currentVersion=?, delegationId=COALESCE(delegationId, ?), updatedAt=? WHERE id=?',
         ).run(nextVersion, delegationId, now, existingTarget.id)
@@ -436,10 +410,7 @@ export function openArtifacts(
         `INSERT INTO artifacts(id, kind, title, currentVersion, turnId, delegationId, createdAt, updatedAt)
          VALUES(?, ?, ?, 1, ?, ?, ?, ?)`,
       ).run(artifactId, kind, title, turnId, delegationId, now, now)
-      db.prepare(
-        `INSERT INTO artifact_versions(id, artifactId, version, mimeType, content, attachmentId, size, digest, summary, turnId, delegationId, createdAt)
-         VALUES(@id, @artifactId, @version, @mimeType, @content, @attachmentId, @size, @digest, @summary, @turnId, @delegationId, @createdAt)`,
-      ).run(versionRow)
+      insertVersion.run({ ...versionRow, title: ref.title })
       linkTurnArtifact(turnId, ref)
     }).immediate()
     const created = get(artifactId)!
@@ -661,7 +632,7 @@ export function openArtifacts(
       }
     }
 
-    const buf = readVersionBytes(root, ver)
+    const buf = readVersionBytes(join(root, ver.id), ver)
     if (!buf) return null
     return {
       ...names,
@@ -682,9 +653,9 @@ export function openArtifacts(
     const payload = await download(id, versionNumber)
     if (!payload) return null
     const baseMime = payload.mimeType.split(';')[0]!.trim().toLowerCase()
-    const safeRaster = baseMime === 'image/png' || baseMime === 'image/jpeg' || baseMime === 'image/webp'
+    const previewable = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'].includes(baseMime)
     return {
-      mimeType: safeRaster ? baseMime : 'text/plain; charset=utf-8',
+      mimeType: previewable ? baseMime : 'text/plain; charset=utf-8',
       size: payload.size,
       ...(payload.bytes ? { bytes: payload.bytes } : {}),
       ...(payload.stream ? { stream: payload.stream } : {}),
@@ -747,6 +718,19 @@ export function openArtifacts(
     list,
     has(id: string) {
       return Boolean(db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(id))
+    },
+    attachmentSource: reader.attachmentSource,
+    readVersion(id: string, version: number) {
+      const row = db.prepare('SELECT * FROM artifact_versions WHERE artifactId=? AND version=?')
+        .get(id, version) as ArtifactVersionRow | undefined
+      return row && reader.content(row)
+    },
+    current(id: string) {
+      const artifact = get(id)
+      if (!artifact) return
+      const { title, currentVersion, versions } = artifact
+      const version = versions.find(v => v.version === currentVersion)
+      if (version) return { title, currentVersion, content: version.content }
     },
     get,
     createText,

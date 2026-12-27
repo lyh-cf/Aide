@@ -1,6 +1,35 @@
 import React from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { DiagnosticsOverview } from '@aide/contracts'
 import { formatTime } from './time.js'
+
+function HealthSummary({ data }: { data: DiagnosticsOverview }) {
+  const { promptCache, channels, compaction, storage, security } = data
+  const inbox = channels.inboundByState
+  return (
+    <>
+      <h4>运行概况</h4>
+      <div className="diagnostic-row">
+        <strong>提示缓存命中率 {(promptCache.hitRate * 100).toFixed(1)}%</strong>
+        <div>输入 {promptCache.inputTokens} · 输出 {promptCache.outputTokens} · 缓存读取 {promptCache.cacheReadTokens} · 写入 {promptCache.cacheWriteTokens}</div>
+      </div>
+      <div className="diagnostic-row">
+        <div>收件箱 · 待处理 {(inbox.queued ?? 0) + (inbox.running ?? 0)} · 失败 {inbox.failed ?? 0}</div>
+        <div>发件箱 · 待送达 {channels.pendingOutbox} · 失败 {channels.failedOutbox}</div>
+      </div>
+      <div className="diagnostic-row">
+        <div>话题 {compaction.topicCount} · 已压缩 {compaction.checkpointCount} 次</div>
+        <div>核心记忆 {compaction.activeCoreMemories} · 情景记忆 {compaction.activeEpisodicMemories}</div>
+      </div>
+      <div className="diagnostic-row">
+        数据库 · {storage.journalMode.toUpperCase()} · 约 {(storage.approxBytes / 1_048_576).toFixed(1)} MiB
+      </div>
+      <div className="diagnostic-row">
+        外部内容标记 {security.taintedTurns} · 历史继承 {security.historyTaintedTurns} · 已中断 {security.interruptedTurns}
+      </div>
+    </>
+  )
+}
 
 export function Diagnostics() {
   const [open, setOpen] = React.useState(false)
@@ -10,7 +39,7 @@ export function Diagnostics() {
     queryFn: async () => {
       const response = await fetch('/api/private/diagnostics')
       if (!response.ok) throw Error('读取诊断失败')
-      return response.json()
+      return DiagnosticsOverview.parse(await response.json())
     },
     refetchInterval: 5000,
   })
@@ -22,7 +51,7 @@ export function Diagnostics() {
     >
       <summary>开发诊断</summary>
       <small className="card-desc">
-        仅显示元数据、用量和恢复记录；不包含密钥、记忆原文或报告正文。
+        仅显示元数据、用量和恢复记录。不包含密钥、记忆原文或报告正文。
       </small>
       {query.isError ? (
         <span role="alert">读取诊断失败，请稍后重试</span>
@@ -44,11 +73,12 @@ export function Diagnostics() {
               <small>近期尝试</small>
             </div>
           </div>
+          <HealthSummary data={data} />
           <h4>执行尝试与用量</h4>
           {data.runs.length === 0 ? (
             <small className="muted-hint">暂无后台执行记录</small>
           ) : (
-            data.runs.map((run: any) => (
+            data.runs.map(run => (
               <div key={run.id} className="diagnostic-row">
                 <strong>{run.delegation.slice(0, 8)}</strong> · {run.state} ·
                 尝试 {run.attempts} 次 · 调用 {run.calls} 次 · 输入 {run.inputTokens} · 输出 {run.outputTokens}
@@ -61,7 +91,7 @@ export function Diagnostics() {
             ))
           )}
           <h4>近期执行尝试</h4>
-          {data.attempts.map((attempt: any) => (
+          {data.attempts.map(attempt => (
             <div key={attempt.run + ':' + attempt.attempt} className="diagnostic-row">
               {formatTime(attempt.started)} · 第 {attempt.attempt} 次 · {attempt.state}
             </div>
@@ -70,7 +100,7 @@ export function Diagnostics() {
           <div className="diagnostic-row">
             {data.eventCounts.length
               ? data.eventCounts
-                  .map((item: any) => `${item.kind}: ${item.count}`)
+                  .map(item => `${item.kind} ${item.count}`)
                   .join(' · ')
               : '无'}
           </div>
@@ -79,8 +109,7 @@ export function Diagnostics() {
             {data.schedules.length
               ? data.schedules
                   .map(
-                    (item: any) =>
-                      `${item.delegation.slice(0, 8)}:${item.status}`,
+                    item => `${item.delegation.slice(0, 8)} · ${item.status}`,
                   )
                   .join(' · ')
               : '暂无计划'}

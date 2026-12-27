@@ -27,6 +27,42 @@ async function configureModel(page: Page) {
   await expect(page.getByText('已验证 · test')).toBeVisible()
 }
 
+test('SVG 产物在卡片和阅读器都能显示，直接打开预览也禁止脚本和外链', async ({ page }) => {
+  const title = '趋势图.svg'
+  const mock = await scriptedServer(results => results.length ? undefined : {
+    name: 'create_artifact', args: { title, mimeType: 'image/svg+xml', content, summary: '趋势图' },
+  })
+  const external = new URL(mock.base + '/forbidden-image.png')
+  const content: string = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160">
+    <rect width="100" height="100" fill="navy"/>
+    <script>document.documentElement.setAttribute('data-executed','yes')</script>
+    <image href="${external.href}" width="1" height="1"/>
+  </svg>`
+  const server = await start('0', { AIDE_MODEL_BASE: mock.base })
+  try {
+    await setup(page, server.address)
+    await configureModel(page)
+    await page.getByRole('button', { name: '主对话', exact: true }).click()
+    await page.getByLabel('输入消息', { exact: true }).fill('生成趋势图')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    const card = page.getByRole('button', { name: '打开产物 ' + title, exact: true })
+    await expect(card.locator('img')).toHaveJSProperty('naturalWidth', 320)
+    await card.click()
+    const preview = page.locator('.artifact-image-preview img')
+    await expect(preview).toHaveJSProperty('naturalWidth', 320)
+    const url = await preview.evaluate((img: HTMLImageElement) => img.src)
+    await page.goto(url)
+    await expect(page.locator('svg')).toHaveAttribute('width', '320')
+    await expect(page.locator('svg image')).toHaveAttribute('href', external.href)
+    expect(await page.evaluate(() => document.documentElement.hasAttribute('data-executed'))).toBe(false)
+    // Chromium emits a request event even for resources that CSP blocks before transport.
+    expect(mock.resourceRequests).not.toContain(external.pathname)
+  } finally {
+    await server.stop()
+    mock.close()
+  }
+})
+
 test('对话生成 Artifact 卡片与右侧分栏阅读器：动态标题目录、图片渲染、免划词多轮追问与 v1/v2 修订切换、产物库预览下载及双宽无横向溢出', async ({
   page,
 }) => {

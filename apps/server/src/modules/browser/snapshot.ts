@@ -27,6 +27,8 @@ export type ExtractedPageSnapshot = {
   title: string
   scrollY: number
   maxScrollY: number
+  viewportHeight: number
+  scrollHeight: number
   headings: string[]
   textBlocks: string[]
   refs: SnapshotRefEntry[]
@@ -40,6 +42,8 @@ type RawDomSnapshot = {
   title: string
   scrollY: number
   maxScrollY: number
+  viewportHeight: number
+  scrollHeight: number
   headings: string[]
   textBlocks: string[]
   mainTextChars: number
@@ -287,9 +291,21 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues, withNodes) => {
       )
     ).some(isVisible);
 
+  const viewportHeight = window.innerHeight || 0;
+  const scrollHeight = Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0);
+  // Preserve DOM order inside the viewport, then near it. Fill remaining slots by distance.
+  const distance = (el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom > 0 && rect.top < viewportHeight && rect.right > 0 && rect.left < window.innerWidth) return 0;
+    if (rect.bottom >= -100 && rect.top <= viewportHeight * 1.6) return 1;
+    return 2 + Math.max(0, -rect.bottom, rect.top - viewportHeight);
+  };
+  const nearest = (nodes) => Array.from(nodes, el => ({ el, distance: distance(el) }))
+    .sort((a, b) => a.distance - b.distance);
+
   const headings = [];
   const headingSeen = new Set();
-  for (const h of document.querySelectorAll('h1, h2, h3, h4, [role="heading"]')) {
+  for (const { el: h } of nearest(document.querySelectorAll('h1, h2, h3, h4, [role="heading"]'))) {
     if (!isVisible(h)) continue;
     const text = clean(h.textContent, 180);
     if (text && !headingSeen.has(text)) {
@@ -305,7 +321,7 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues, withNodes) => {
   const blockCandidates = document.querySelectorAll(
     'main article, main div:not(:has(*)), main output, [role="status"], article, [data-note-card], [data-card], section p, main p, main li, article li, p, li, blockquote, td, dd, [role="article"]'
   );
-  for (const node of blockCandidates) {
+  for (const { el: node } of nearest(blockCandidates)) {
     if (node.closest('header, nav, footer, [role="navigation"]') && !node.closest('main, article, [role="main"]')) continue;
     if (!isVisible(node)) continue;
     if (node.matches('article, main article, [role="article"]') && node.querySelectorAll('p, li').length > 3) {
@@ -405,19 +421,19 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues, withNodes) => {
     if (!isVisible(el)) continue;
     const role = resolveRole(el);
     if (!role) continue;
-    const rect = el.getBoundingClientRect();
-    const inViewport = rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth;
+    const proximity = distance(el);
     const landmark = el.closest('main, article, [role="main"], [role="article"], [role="search"], [role="dialog"], dialog');
     const chrome = !landmark && el.closest('header, nav, footer, [role="navigation"], [role="banner"]');
     const dialog = el.closest('[role="dialog"], dialog[open], [aria-modal="true"]');
     const modal = Boolean(dialog && isVisible(dialog));
-    const priority = (modal ? 8 : 0) + (landmark ? 4 : chrome ? 0 : 2) + (inViewport ? 3 : 0);
-    ranked.push({ el, role, priority, modal, order: ranked.length });
+    const priority = (modal ? 10 : 0) + (landmark ? 4 : chrome ? 0 : 2) + (proximity === 0 ? 5 : proximity === 1 ? 2 : 0);
+    ranked.push({ el, role, priority, modal, proximity, order: ranked.length });
   }
-  const selectedRefs = ranked.sort((a, b) => b.priority - a.priority).slice(0, 100);
+  const selectedRefs = ranked.sort((a, b) => b.priority - a.priority || a.proximity - b.proximity).slice(0, 100);
   const nodes = Object.create(null);
   let counter = 0;
-  for (const { el, role } of selectedRefs.sort((a, b) => Number(b.modal) - Number(a.modal) || a.order - b.order)) {
+  selectedRefs.sort((a, b) => Number(b.modal) - Number(a.modal) || a.proximity - b.proximity || a.order - b.order);
+  for (const { el, role } of selectedRefs) {
     const tag = el.tagName.toLowerCase();
     const inputType = tag === 'input' ? ((el.getAttribute('type') || 'text').toLowerCase()) : null;
     const label = labelForElement(el);
@@ -473,16 +489,15 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues, withNodes) => {
     });
   }
 
-  const maxScrollY = Math.max(
-    0,
-    Math.round((document.documentElement?.scrollHeight || document.body?.scrollHeight || 0) - window.innerHeight)
-  );
+  const maxScrollY = Math.max(0, Math.round(scrollHeight - viewportHeight));
 
   const data = {
     url: location.href,
     title: clean(document.title, 200),
     scrollY: Math.round(window.scrollY || 0),
     maxScrollY,
+    viewportHeight,
+    scrollHeight,
     headings,
     textBlocks,
     mainTextChars,
@@ -502,7 +517,7 @@ export function formatSemanticSnapshot(snapshot: Omit<ExtractedPageSnapshot, 'fo
   const lines: string[] = []
   lines.push(`页面标题：${snapshot.title || '（无标题）'}`)
   lines.push(`当前地址：${snapshot.url}`)
-  lines.push(`滚动位置：y=${snapshot.scrollY} / max=${snapshot.maxScrollY}`)
+  lines.push(`滚动位置：y=${snapshot.scrollY} / max=${snapshot.maxScrollY} (scrollY=${snapshot.scrollY}, viewportHeight=${snapshot.viewportHeight}, scrollHeight=${snapshot.scrollHeight})`)
 
   if (snapshot.headings.length > 0) {
     lines.push('章节标题：')
@@ -615,6 +630,8 @@ export async function extractPageSnapshot(
     title: raw.title,
     scrollY: raw.scrollY,
     maxScrollY: raw.maxScrollY,
+    viewportHeight: raw.viewportHeight,
+    scrollHeight: raw.scrollHeight,
     headings: raw.headings,
     textBlocks: raw.textBlocks,
     refs,

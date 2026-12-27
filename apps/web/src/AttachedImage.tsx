@@ -8,6 +8,7 @@ export type DraftAttachment =
   | ({ kind: 'file' } & MediaRef)
 
 const MIME_LABELS: Partial<Record<AttachmentMime, string>> = {
+  'image/svg+xml': 'SVG',
   'application/octet-stream': '文件',
   'video/mp4': 'MP4',
   'video/webm': 'WebM',

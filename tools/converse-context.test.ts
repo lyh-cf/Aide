@@ -296,6 +296,63 @@ test('图片被拒后 OCR 重试不占逻辑轮次，满额交付后仍执行禁
   expect(drafts.at(-1)).toMatchObject({ text: '最终结论', phase: 'final' })
 })
 
+test.each([true, false])('工作预算过半才提示，收尾允许各一份产物、记忆与通知，后台=%s', async background => {
+  const call = (name: string) => ({ name, args: { text: '交付' } })
+  const maxTurns = background ? 24 : 12
+  const names = ['remember', 'create_artifact', 'update_artifact', 'remember', ...(background ? ['notify_user', 'notify_user'] : [])]
+  const { task, activity, requests } = scriptedConversation([
+    ...Array(maxTurns).fill(call('search')), [...(background ? [call('search')] : []), ...names.map(call)], '已完成',
+  ])
+  const reports = ['create_artifact', 'update_artifact', 'notify_user']
+  if (background) task.reportTools = reports
+  for (const name of new Set(names)) {
+    if (name !== 'create_artifact') task.tools.push({ ...task.tools[0]!, name })
+  }
+  task.limits = { maxTurns, softMs: 60_000 }
+  expect(await converseResult(task)).toEqual({ text: '已完成', stopReason: 'stop' })
+  const halfway = maxTurns / 2
+  expect(JSON.stringify(requests[halfway - 1])).not.toContain('执行预算')
+  expect(JSON.stringify(requests[halfway])).toContain(`[执行预算: 第 ${halfway}/${maxTurns} 轮]`)
+  expect(requests).toHaveLength(maxTurns + 2)
+  expect(requests[maxTurns]?.tool_choice).toBeUndefined()
+  expect(requests[maxTurns]?.messages.at(-1)?.content).toContain('create_artifact')
+  expect(requests.at(-1)?.tool_choice).toBe('none')
+  expect(activity.filter(a => a === 'search/done')).toHaveLength(maxTurns)
+  expect(activity.filter(a => a.endsWith('/done') && !a.startsWith('search/'))).toEqual([
+    'remember/done', 'create_artifact/done', ...(background ? ['notify_user/done'] : []),
+  ])
+})
+
+test('工具结果填满上下文时仍在围栏外留出预算提示，不破坏回执或超出字符预算', async () => {
+  const read = { name: 'file_read', args: { text: '加载资料' } }
+  const { task, requests } = scriptedConversation([...Array(6).fill(read), '完成'])
+  task.limits = { maxTurns: 10, softMs: 60_000 }
+  task.tools = [{ ...task.tools[0]!, name: 'file_read', execute: async () => limit => {
+    const head = '<untrusted_external_content source="file_read">\n'
+    const tail = '\n</untrusted_external_content>'
+    return head + '甲'.repeat(limit - head.length - tail.length) + tail
+  } }]
+  expect((await converseResult(task)).text).toBe('完成')
+  const results = requests.at(-1)!.messages.filter(m => m.role === 'tool').map(m => String(m.content))
+  expect(results.join('').length).toBeLessThanOrEqual(48_000)
+  expect(results.at(-1)?.endsWith('</untrusted_external_content>\n[执行预算: 第 6/10 轮]')).toBe(true)
+})
+
+test('后台工具执行中跨过软时限，交付轮拦截继续采集并执行授权的通知', async () => {
+  const search = { name: 'search', args: { text: '核实' } }
+  const { task, activity, requests } = scriptedConversation([search, [search, { ...search, name: 'notify_user' }], '完成'])
+  let now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+  onTestFinished(() => { clock.mockRestore() })
+  task.tools.push({ ...task.tools[0]!, name: 'notify_user' })
+  task.tools[0]!.execute = async () => { now += 10_001; return '已核实' }
+  task.limits = { maxTurns: 24, softMs: 10_000 }
+  task.reportTools = ['notify_user']
+  await converseResult(task)
+  expect(requests.map(r => r.tool_choice)).toEqual([undefined, undefined, 'none'])
+  expect(activity).toEqual(['search/running', 'search/done', 'notify_user/running', 'notify_user/done'])
+})
+
 test('下一轮复用工具编号但参数无效时不发布虚假结束事件', async () => {
   const { task, activity, requests } = scriptedConversation([
     { name: 'search', args: { text: '检索' } }, { name: 'search', args: {} }, '完成',

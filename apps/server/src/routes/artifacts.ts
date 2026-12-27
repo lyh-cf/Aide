@@ -71,6 +71,8 @@ export function artifactRoutes(artifacts: ArtifactService, valid: (token: string
       item.stream?.destroy()
       return c.body(null, 401)
     }
+    if (item.mimeType === 'image/svg+xml')
+      c.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
     c.header('Content-Type', item.mimeType)
     c.header('X-Content-Type-Options', 'nosniff')
     c.header('Content-Length', String(item.size))

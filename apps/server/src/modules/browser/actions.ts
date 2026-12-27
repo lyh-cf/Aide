@@ -20,6 +20,7 @@ export type BrowserActionInput = {
   value?: string
   waitMs?: number
   direction?: 'down' | 'up'
+  amount?: number
   sessionKey?: string
   batchKey?: string
   unattended?: boolean
@@ -156,7 +157,8 @@ export async function performAction(
     if (page.url() === 'about:blank') return { text: '当前会话尚未打开任何网页，请先调用 browser open。' }
     await assertAllowedBrowserUrl(page.url())
     if (input.action === 'scroll') {
-      await page.mouse.wheel(0, input.direction === 'up' ? -640 : 640)
+      const delta = Math.min(5000, Math.max(100, Math.round(input.amount ?? 640)))
+      await page.mouse.wheel(0, input.direction === 'up' ? -delta : delta)
       await page.waitForTimeout(120)
       summary = '已滚动页面，动作后最新页面快照'
     } else if (input.action === 'wait') {

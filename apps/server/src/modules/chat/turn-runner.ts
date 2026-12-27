@@ -376,6 +376,8 @@ export function openTurnRunner(
         history.messages = history.messages.slice(history.messages.length - messages.length)
         expandedPrompt = promptForHistory()
       }
+      if (history.messages.some(message => message.taintedArtifact))
+        turnTaint.history ??= historyPermission(clarificationOwnerText(db, input.id) ?? input.question)
       let usage = turnUsage()
       const recordTurnUsage = (call: ConverseUsage) => {
         if (stop.signal.aborted || !db.open) return
@@ -387,7 +389,7 @@ export function openTurnRunner(
       let effectivePicture = picture
       if (!db.prepare(`UPDATE turns SET answer='',activity='[]',tainted=?,history_tainted=? WHERE ${WRITING_GENERATION}`).run(
         Number(turnTaint.taintedByExternal),
-        Number(Boolean(taintedHistory || hasAttachmentInput)),
+        Number(Boolean(turnTaint.history)),
         input.id, generation,
       ).changes) return
       if (input.image) {

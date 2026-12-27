@@ -2,6 +2,11 @@ import type { BrowserActivity } from '@aide/contracts'
 import type { ConverseTool } from '../../adapters/pi/index.js'
 import type { ArtifactAttempt } from './artifact-attempt.js'
 
+// Registration receipts are local metadata. Never infer writes by parsing sandbox stdout.
+export class SandboxReceipt {
+  constructor(readonly text: string, readonly artifactIds: string[]) {}
+}
+
 type BrowserProgress = {
   batchKey: string
   onStaleRef: () => void
@@ -19,8 +24,16 @@ export type WorkTool = Omit<ConverseTool, 'execute'> & {
 
 export type ArtifactToolContext = {
   turnId?: string
+  cutoffTurnId?: string
   delegationId?: string
   runId?: string
   unattended?: boolean
   attempt?: ArtifactAttempt
+}
+
+export function artifactScope(topic: number, context?: ArtifactToolContext) {
+  return {
+    privateTopic: context?.delegationId || context?.attempt ? null : topic,
+    cutoffTurnId: context?.cutoffTurnId ?? (context?.delegationId ? undefined : context?.turnId),
+  }
 }

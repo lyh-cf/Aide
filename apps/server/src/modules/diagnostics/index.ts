@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3'
+import { DiagnosticsOverview } from '@aide/contracts'
 
 const keyValue =
   /(["']?)(api[_-]?key|access[_-]?(?:key|token)|refresh[_-]?token|client[_-]?secret|secret[_-]?key|authorization|secret|token|password)\1(\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)/gi
@@ -18,14 +19,18 @@ function redact(value: unknown) {
 }
 
 export function openDiagnostics(db: Database.Database) {
-  function overview() {
-    const runs = db.prepare(`
+  function channelCounts(table: 'channel_inbound_dedup' | 'channel_outbox'): Record<string, number> {
+    const rows = db.prepare<[], { state: string; count: number }>(
+      `SELECT state, COUNT(*) AS count FROM ${table} GROUP BY state`,
+    ).all()
+    return Object.fromEntries(rows.map(row => [row.state, row.count]))
+  }
+
+  function overview(): DiagnosticsOverview {
+    const runs = db.prepare<[], DiagnosticsOverview['runs'][number]>(`
       SELECT id,delegation,state,attempts,calls,inputTokens,outputTokens,cacheTokens,
         lastError,created,finished,outcome FROM task_runs ORDER BY rowid DESC LIMIT 50
-    `).all().map((row) => {
-      const run = row as { lastError: string | null }
-      return { ...run, lastError: run.lastError ? redact(run.lastError) : null }
-    })
+    `).all().map(run => ({ ...run, lastError: run.lastError ? redact(run.lastError) : null }))
     const attempts = db.prepare(`
       SELECT run,attempt,revision,state,started,finished,calls FROM delegation_attempts
       ORDER BY rowid DESC LIMIT 30
@@ -36,13 +41,51 @@ export function openDiagnostics(db: Database.Database) {
     const schedules = db
       .prepare('SELECT delegation,status,nextRun,lastRun,missed FROM schedules ORDER BY delegation')
       .all()
-    return {
+    // A delivery turn mirrors the last attempt. Use the run's cumulative usage,
+    // keeping quiet runs, retries and unrelated sandbox deliveries in the total.
+    const usage = db.prepare<[], Omit<DiagnosticsOverview['promptCache'], 'hitRate'>>(`
+      SELECT TOTAL(i) AS inputTokens, TOTAL(o) AS outputTokens,
+             TOTAL(r) AS cacheReadTokens, TOTAL(w) AS cacheWriteTokens
+      FROM (
+        SELECT input_tokens AS i, output_tokens AS o, cache_read_tokens AS r, cache_write_tokens AS w
+        FROM turns t WHERE NOT EXISTS (SELECT 1 FROM task_runs WHERE turn=t.id)
+        UNION ALL
+        SELECT inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens FROM task_runs
+      )
+    `).get()!
+    const hitRate = usage.cacheReadTokens / Math.max(1, usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens)
+    const inboundByState = channelCounts('channel_inbound_dedup')
+    const outboxByState = channelCounts('channel_outbox')
+    const pendingOutbox = ['pending', 'retry', 'sending'].reduce((sum, state) => sum + (outboxByState[state] ?? 0), 0)
+    const compaction = db.prepare(`
+      SELECT (SELECT COUNT(DISTINCT topic) FROM turns) AS topicCount,
+             (SELECT TOTAL(compaction_count) FROM chat_topics) AS checkpointCount,
+             COUNT(*) FILTER (WHERE tier='core') AS activeCoreMemories,
+             COUNT(*) FILTER (WHERE tier='episodic') AS activeEpisodicMemories
+      FROM memories WHERE status='active' AND validFrom<=@now AND (validUntil IS NULL OR validUntil>@now)
+    `).get({ now: Date.now() })
+    const security = db.prepare(`
+      SELECT COUNT(*) FILTER (WHERE tainted=1) AS taintedTurns,
+             COUNT(*) FILTER (WHERE history_tainted=1) AS historyTaintedTurns,
+             COUNT(*) FILTER (WHERE state='interrupted') AS interruptedTurns FROM turns
+    `).get()
+    const pageCount = Number(db.pragma('page_count', { simple: true }))
+    const pageSizeBytes = Number(db.pragma('page_size', { simple: true }))
+    return DiagnosticsOverview.parse({
       runs,
       attempts,
       eventCounts,
       schedules,
+      promptCache: { ...usage, hitRate },
+      channels: { inboundByState, outboxByState, pendingOutbox, failedOutbox: outboxByState.failed ?? 0 },
+      compaction,
+      storage: {
+        journalMode: db.pragma('journal_mode', { simple: true }), pageCount, pageSizeBytes,
+        approxBytes: pageCount * pageSizeBytes,
+      },
+      security,
       secretsIncluded: false,
-    }
+    })
   }
   return { overview }
 }

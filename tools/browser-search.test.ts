@@ -616,6 +616,39 @@ test(
   },
 )
 
+test('长页连续下滚后快照展示当前位置的正文和可点击引用', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-long-page-'))
+  const db = openDatabase(home)
+  const pool = openBrowserPool(db, home, { allowLoopbackTest: true })
+  const site = await startHttpServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><style>body,p{margin:0}p{height:48px}</style><main>' +
+      Array.from({ length: 120 }, (_, i) =>
+        `<p>段落[${i}]<button onclick="document.title='选中${i}'">定位${i}</button></p>`).join('') + '</main>')
+  })
+  try {
+    const first = await pool.executeAction({ action: 'open', url: site.origin })
+    expect(first.text).toContain('段落[0]')
+    expect(first.text).not.toContain('段落[80]')
+    let latest = first
+    for (let i = 0; i < 3; i++) latest = await pool.executeAction({ action: 'scroll', direction: 'down', amount: 1400 })
+    const position = /scrollY=(\d+), viewportHeight=(\d+), scrollHeight=5760/.exec(latest.text)
+    const row = Math.ceil(Number(position?.[1]) / 48)
+    expect(Number(position?.[1])).toBe(4200)
+    expect(latest.text).toContain(`段落[${row}]`)
+    expect(latest.text).not.toContain('段落[0]')
+    const ref = latest.text.split('\n').find(line => line.endsWith(`[button] 定位${row}`))?.match(/ref=(e\d+)/)?.[1]
+    expect(ref).toBeTruthy()
+    const clicked = await pool.executeAction({ action: 'click', ref })
+    expect(clicked.text).toContain(`页面标题：选中${row}`)
+  } finally {
+    await pool.shutdown()
+    await site.close()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+}, 30_000)
+
 test('优先保留主区域和视口内的控件，按阅读顺序输出，匿名 Cookie 和作者头像不会升级登录态', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-aria-'))
   const db = openDatabase(home)

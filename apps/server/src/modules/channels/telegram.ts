@@ -251,7 +251,7 @@ export async function deliverTelegramContent(input: {
   }, async (ref, payload, bytes) => {
     const baseMime =
       payload.mimeType.split(';')[0]!.trim().toLowerCase() || 'application/octet-stream'
-    const isImage = ref.kind === 'image' || baseMime.startsWith('image/')
+    const isImage = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(baseMime)
     const method = isImage ? 'sendPhoto' : 'sendDocument'
     const fieldName = isImage ? 'photo' : 'document'
     const caption = isImage

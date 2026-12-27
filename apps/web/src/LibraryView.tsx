@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Attachment, AttachmentInput, inferAttachmentType, LibraryNoteInput, LibraryPatchInput } from '@aide/contracts'
+import { Attachment, AttachmentInput, inferAttachmentType, isRasterImage, LibraryNoteInput, LibraryPatchInput } from '@aide/contracts'
 import { Memories } from './Memories.js'
 import { BrowserProfiles } from './BrowserProfiles.js'
 import { formatFileSize, formatMimeLabel } from './AttachedImage.js'
@@ -24,7 +24,7 @@ function send(path: string, method: 'PATCH' | 'POST', data: unknown) {
 
 function Thumbnail({ item }: { item: FileItem }) {
   const [failed, setFailed] = useState(false)
-  if (!failed && item.type.startsWith('image/')) {
+  if (!failed && isRasterImage(item.type)) {
     return (
       <img
         className="library-thumb"

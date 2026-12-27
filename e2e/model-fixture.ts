@@ -5,7 +5,13 @@ export async function scriptedServer(
   plan?: (results: string[], raw: string, question: string) => RequestTool | undefined,
 ) {
   const requests: string[] = []
+  const resourceRequests: string[] = []
   const server = createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      resourceRequests.push(req.url ?? '')
+      res.writeHead(404).end()
+      return
+    }
     req.setEncoding('utf8')
     let raw = ''
     for await (const part of req) raw += part
@@ -90,6 +96,7 @@ export async function scriptedServer(
     retryErrors: 0,
     base: 'http://127.0.0.1:' + address.port + '/v1',
     requests,
+    resourceRequests,
     close() {
       server.closeAllConnections()
       server.close()

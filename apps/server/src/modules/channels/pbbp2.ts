@@ -235,11 +235,37 @@ export function decodePbbp2PayloadText(frame: Pbbp2Frame): string {
 }
 
 export function decodePbbp2PayloadJson<T = unknown>(frame: Pbbp2Frame): T | null {
-  const text = decodePbbp2PayloadText(frame).trim()
-  if (!text) return null
   try {
+    const text = decodePbbp2PayloadText(frame).trim()
+    if (!text) return null
     return JSON.parse(text) as T
   } catch {
     return null
+  }
+}
+
+export function createPbbp2Assembler<T>() {
+  const assemblies = new Map<string, { total: number; parts: Map<number, Uint8Array>; createdAt: number }>()
+  return (frame: Pbbp2Frame): T | null => {
+    const total = Number(getPbbp2Header(frame.headers, 'sum') ?? '1')
+    const seq = Number(getPbbp2Header(frame.headers, 'seq') ?? '0')
+    const key = getPbbp2Header(frame.headers, 'message_id')
+    if (total === 1) return decodePbbp2PayloadJson<T>(frame)
+    if (!key || !frame.payload || !Number.isSafeInteger(total) || total < 2 ||
+        !Number.isSafeInteger(seq) || seq < 0 || seq >= total) return null
+    const now = Date.now()
+    for (const [id, entry] of assemblies) if (now - entry.createdAt > 30_000) assemblies.delete(id)
+    let bucket = assemblies.get(key)
+    if (!bucket || bucket.total !== total) {
+      bucket = { total, parts: new Map(), createdAt: now }
+      assemblies.set(key, bucket)
+    }
+    // Count received positions, never allocate an array from the untrusted sum header.
+    const { parts } = bucket
+    parts.set(seq, frame.payload)
+    if (parts.size !== total) return null
+    assemblies.delete(key)
+    const payload = Buffer.concat(Array.from({ length: total }, (_, i) => parts.get(i)!))
+    return decodePbbp2PayloadJson<T>({ ...frame, payload })
   }
 }

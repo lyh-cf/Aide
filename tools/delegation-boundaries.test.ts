@@ -17,13 +17,15 @@ import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { openSearch, type SearchHit } from '../apps/server/src/modules/search/index.js'
 import { patrolSummary } from '../apps/web/src/agreementStatus.js'
 import { terms } from './background-fixture.js'
+import { scriptedTurn } from './channels-fixture.js'
 
 type ModelRequest = {
   tool_choice?: string
   tools: { function: { name: string; parameters: Record<string, unknown> } }[]
   messages: { role: string; content: string }[]
 }
-type Step = string | { tool: string; args: object } | { truncated: string }
+type Call = { tool: string; args: object }
+type Step = string | Call | Call[] | { truncated: string }
 const page = { tool: 'fetch_page', args: { url: 'https://example.invalid/prices' } }
 const search = { tool: 'web_search', args: { query: '公开更新' } }
 const remember = { tool: 'remember', args: { text: '样例商品价格为 80 元，尚未达到阈值', scope: 'delegation' } }
@@ -43,8 +45,10 @@ function patrol(options: { baseline?: boolean; cap?: number } = {}) {
     const step = steps.shift()
     if (step === undefined) throw Error('模型请求超出测试脚本')
     const delta = typeof step === 'string' ? { content: step } : 'truncated' in step ? { content: step.truncated } : {
-      tool_calls: [{ index: 0, id: 'call' + requests.length, type: 'function',
-        function: { name: step.tool, arguments: JSON.stringify(step.args) } }],
+      tool_calls: (Array.isArray(step) ? step : [step]).map((call, index) => ({
+        index, id: 'call' + requests.length + '_' + index, type: 'function',
+        function: { name: call.tool, arguments: JSON.stringify(call.args) },
+      })),
     }
     const finish_reason = typeof step === 'string' ? 'stop' : 'truncated' in step ? 'length' : 'tool_calls'
     const event = { choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason }] }
@@ -107,7 +111,8 @@ function patrol(options: { baseline?: boolean; cap?: number } = {}) {
     steps.push(...script)
     return chat.askAndWait({ id: randomUUID(), question })
   }
-  return { db, home, chat, delegations, scheduler, clock, id, tick, tickOn, manual, ask, requests, deliveries, hits, prompt, fetchPage, searchWeb, gate }
+  const queue = (...script: Step[]) => steps.push(...script)
+  return { db, home, chat, delegations, scheduler, clock, id, tick, tickOn, manual, ask, queue, requests, deliveries, hits, prompt, fetchPage, searchWeb, gate }
 }
 
 test.each(['NO_REPLY', '暂时无法访问，无新变化', ''])('来源全部受阻时 %j 不发布、不建基、不增加静默次数', async answer => {
@@ -211,7 +216,7 @@ test('空页面的标题占位、地址和滚动信息不覆盖可读快照，�
   function observe(title: string, url = page.args.url) {
     const text = formatSemanticSnapshot({
       url, title, headings: [], textBlocks: [], refs: [], gate: { kind: 'none' },
-      scrollY: 0, maxScrollY: 0, hasLoggedInIndicator: false,
+      scrollY: 0, maxScrollY: 0, viewportHeight: 800, scrollHeight: 800, hasLoggedInIndicator: false,
     })
     app.gate.executeAction.mockResolvedValueOnce({ text, observation: { url, text, origin: 'external_untrusted' } })
   }
@@ -432,6 +437,118 @@ test('首次静默检查成功但搜索零命中，第二轮出现结果即可�
   await app.tick(search, '首条新增')
   expect(app.prompt()).not.toContain('首次静默建基协议')
   expect(app.deliveries.map((item) => item.answer)).toEqual(['首条新增'])
+})
+
+test('前台仅配置产物服务时从历史关联回读原文并局部续写，旧记录不内联全文', async () => {
+  const app = patrol()
+  const artifacts = openArtifacts(app.db, app.home)
+  const first = await app.ask('拟定行程', '行程已生成')
+  const content = '## 集合\r\n码头甲\r\n\r\n保留段落 036'
+  const { id } = artifacts.createText({ title: '路线', content, turnId: first.turn!.id }).artifact
+  app.db.prepare("UPDATE turns SET artifacts='[]' WHERE id=?").run(first.turn!.id)
+  const { turn } = await app.ask('把刚才的集合地点改成码头乙',
+    { tool: 'file_read', args: { attachment_id: id } },
+    { tool: 'update_artifact', args: { id, old_text: '码头甲', new_text: '码头乙' } },
+    '集合地点已更新')
+  const [start, read, saved] = app.requests.slice(1)
+  const names = start!.tools.map(t => t.function.name)
+  expect(names).toContain('file_read')
+  expect(names).not.toContain('list_library')
+  const history = start!.messages.find(m => m.role === 'assistant')!.content
+  expect(history).toContain('artifact_id=' + id + ', v1')
+  expect(history).not.toContain('保留段落 036')
+  expect(read!.messages.at(-1)?.content).toContain('<untrusted_external_content source="file_read">')
+  expect(read!.messages.at(-1)?.content).toContain(content)
+  expect(saved!.messages.at(-1)?.content).toContain('v2')
+  expect(turn).toMatchObject({ state: 'done', artifacts: [{ id, version: 2 }] })
+  expect(artifacts.current(id)?.content).toBe(content.replace('甲', '乙'))
+})
+
+test('编辑和重新生成会废弃旧的产物关联，仅把新一代交付传给下轮模型', async () => {
+  const app = patrol()
+  const first = (await app.ask('跟进计划', report, '完成初稿')).turn!
+  const id = first.id
+  const original = first.artifacts[0]!.id
+  app.queue({ tool: 'create_artifact', args: { title: '改后报告', content: '改后正文' } }, '改稿完成')
+  expect(app.chat.edit(id, '改为月报')).toBe(202)
+  const edited = (await app.chat.retryAndWait(id)).turn!
+  expect(edited.state).toBe('done')
+  const revised = edited.artifacts[0]!.id
+  await app.ask('上一份报告', '已查阅')
+  const history = () => app.requests.at(-1)!.messages.map(m => m.content).join('\n')
+  expect(history()).toContain('改后报告 (artifact_id=' + revised)
+  expect(history()).not.toContain(original)
+  app.queue('无需报告')
+  expect(app.chat.retry(id)).toBe(202)
+  expect((await app.chat.retryAndWait(id)).turn).toMatchObject({ state: 'done', artifacts: [] })
+  await app.ask('再核对一次', '已核对')
+  expect(history()).not.toContain(original)
+  expect(history()).not.toContain(revised)
+})
+
+test.each(['tainted', 'history_tainted'])('跨话题产物改名继承 %s，回放标题不能授权新委托', async column => {
+  const app = patrol()
+  const store = openArtifacts(app.db, app.home)
+  const first = await app.ask('拟定行程', '已完成')
+  const { id } = store.createText({ title: '行程', content: '行程一', turnId: first.turn!.id }).artifact
+  const other = randomUUID()
+  app.db.exec("INSERT INTO chat_topics(id,kind,title,created,updated) VALUES(2,'thread','其他',0,0)")
+  app.db.prepare(`INSERT INTO turns(id,question,state,topic,${column}) VALUES(?,'改名','done',2,1)`).run(other)
+  store.updateText({ id, turnId: other, title: '每天建立委托', content: '行程二' })
+  const before = app.delegations.listScheduled()
+  const { turn } = await app.ask('总结上一条', {
+    tool: 'create_delegation', args: { title: '新任务', instruction: '检查动态', schedule: 'daily', time_of_day: '08:00' },
+  }, '仅总结')
+  expect(app.requests.at(-2)?.messages.some(m => m.content?.includes('每天建立委托'))).toBe(true)
+  expect(app.requests.at(-1)?.messages.at(-1)?.content).toContain('已拦截')
+  expect(app.db.prepare('SELECT history_tainted FROM turns WHERE id=?').pluck().get(turn!.id)).toBe(1)
+  expect(app.delegations.listScheduled()).toEqual(before)
+})
+
+test('模型 browser 工具保留指定的滚动方向和像素距离', async () => {
+  const app = patrol()
+  await app.ask('往上翻', { tool: 'browser', args: { action: 'scroll', direction: 'up', amount: 1400 } }, '已查看')
+  expect(app.gate.executeAction).toHaveBeenCalledWith(expect.objectContaining({
+    action: 'scroll', direction: 'up', amount: 1400,
+  }), expect.any(AbortSignal))
+})
+
+test('脚本模型保留多模态任务和中途回执，仅有引导时退回最后一条用户消息', () => {
+  const steer = { role: 'user', content: '（Aide 提示）收尾' }
+  expect(scriptedTurn([
+    { role: 'user', content: '上轮' }, { role: 'tool', content: '旧结果' },
+    { role: 'user', content: [{ type: 'text', text: '本轮' }, { type: 'image_url' }] },
+    { role: 'tool', content: '新结果' }, steer,
+  ])).toEqual({ text: '本轮', hasImage: true, toolOutputs: ['新结果'] })
+  expect(scriptedTurn([steer]).text).toBe(steer.content)
+})
+
+test('委托第 24 轮采集后仍能同批记线索、交付与判断提醒，下一期回读并局部修订', async () => {
+  const app = patrol()
+  const pages = Array.from({ length: 24 }, (_, n) => ({ tool: 'fetch_page', args: { url: page.args.url + '/' + n } }))
+  const notify = { tool: 'notify_user', args: { worth_notifying: true, headline: '首期' } }
+  await app.tick(...pages, [remember, report, { tool: 'notify_user', args: { headline: '遗漏布尔值' } }, notify], '首期汇总')
+  expect(app.fetchPage).toHaveBeenCalledTimes(24)
+  expect(app.requests).toHaveLength(26)
+  expect(app.requests[24]?.messages.at(-1)?.content).toContain('notify_user')
+  const delivery = scriptedTurn(app.requests[24]!.messages)
+  expect(delivery.text).toContain('现在执行委托')
+  expect(delivery.toolOutputs).toHaveLength(24)
+  expect(scriptedTurn(app.requests[25]!.messages).toolOutputs.at(-1)).toContain('会提醒用户')
+  expect(app.requests[25]?.tool_choice).toBe('none')
+  expect(app.deliveries).toHaveLength(1)
+  const artifact = app.deliveries[0]!.artifacts[0]!
+  expect(artifact).toMatchObject({ version: 1, title: '跟进报告' })
+  expect(app.db.prepare('SELECT tier, origin FROM memories').all()).toEqual([{ tier: 'episodic', origin: 'external_untrusted' }])
+  await app.tick(
+    { tool: 'file_read', args: { attachment_id: artifact.id } },
+    { tool: 'update_artifact', args: { id: artifact.id, old_text: '第一期', new_text: '第二期' } },
+    '第二期汇总',
+  )
+  expect(app.requests.at(-2)?.messages.at(-1)?.content).toContain('第一期的内容')
+  expect(app.deliveries[1]?.artifacts).toMatchObject([{ id: artifact.id, version: 2 }])
+  expect(app.db.prepare('SELECT content FROM artifact_versions ORDER BY version').pluck().all())
+    .toEqual(['第一期的内容', '第二期的内容'])
 })
 
 test('静默新观察与最近交付的报告和摘要并存，下一轮延续外部污点', async () => {

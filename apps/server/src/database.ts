@@ -238,7 +238,8 @@ CREATE TABLE IF NOT EXISTS artifact_versions(
   id TEXT PRIMARY KEY, artifactId TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
   version INTEGER NOT NULL, mimeType TEXT NOT NULL, content TEXT, attachmentId TEXT REFERENCES attachments(id),
   size INTEGER NOT NULL, digest TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
-  turnId TEXT, delegationId TEXT, createdAt INTEGER NOT NULL, UNIQUE(artifactId,version)
+  turnId TEXT, delegationId TEXT, createdAt INTEGER NOT NULL, title TEXT,
+  turnGeneration INTEGER NOT NULL DEFAULT 0, priorTurnRowid INTEGER NOT NULL DEFAULT 0, UNIQUE(artifactId,version)
 );
 CREATE TABLE IF NOT EXISTS artifact_followups(
   id TEXT PRIMARY KEY, artifactId TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
@@ -246,6 +247,7 @@ CREATE TABLE IF NOT EXISTS artifact_followups(
   answer TEXT NOT NULL, createdAt INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS artifact_blob ON artifact_versions(attachmentId);
+CREATE INDEX IF NOT EXISTS artifact_versions_turn ON artifact_versions(turnId);
 CREATE INDEX IF NOT EXISTS artifacts_updated ON artifacts(updatedAt DESC);
 CREATE INDEX IF NOT EXISTS artifacts_turn ON artifacts(turnId);
 CREATE INDEX IF NOT EXISTS artifacts_delegation ON artifacts(delegationId);
@@ -403,6 +405,9 @@ export function openDatabase(home: string): Database.Database {
         },
         task_runs: cacheColumns,
         delegation_attempts: cacheColumns,
+        artifact_versions: {
+          title: 'TEXT', turnGeneration: 'INTEGER NOT NULL DEFAULT 0', priorTurnRowid: 'INTEGER NOT NULL DEFAULT 0',
+        },
         channel_inbound_dedup: {
           attempts: 'INTEGER NOT NULL DEFAULT 0', retryAt: 'INTEGER NOT NULL DEFAULT 0',
           lastError: 'TEXT', replyJson: 'TEXT', receiptsJson: "TEXT NOT NULL DEFAULT '[]'",
@@ -413,6 +418,34 @@ export function openDatabase(home: string): Database.Database {
         for (const [name, type] of Object.entries(columns)) {
           if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`)
         }
+        if (table === 'artifact_versions' && !existing.has('priorTurnRowid')) {
+          // Only legacy workbench revisions lack an exact turn boundary. Keep timestamp ties out of replay.
+          db.exec(`UPDATE artifact_versions AS v SET priorTurnRowid=COALESCE((
+            SELECT MAX(t.rowid) FROM turns t WHERE t.created<=v.createdAt
+          ),0) WHERE v.turnId IS NULL`)
+        }
+        if (table === 'artifact_versions' && !existing.has('title')) {
+          // Historic titles are recoverable only from the card for that exact version.
+          db.exec(`UPDATE artifact_versions AS v SET (title,turnGeneration)=(
+            SELECT ref.value->>'title',COALESCE(o.generation,0)
+              FROM turns t LEFT JOIN turn_output o ON o.turn_id=t.id, json_each(t.artifacts) ref
+             WHERE t.id=v.turnId AND ref.value->>'id'=v.artifactId AND ref.value->>'version'=v.version
+          ) WHERE EXISTS (SELECT 1 FROM turns t,json_each(t.artifacts) ref
+             WHERE t.id=v.turnId AND ref.value->>'id'=v.artifactId AND ref.value->>'version'=v.version);
+          UPDATE artifact_versions AS v SET title=(SELECT a.title FROM artifacts a WHERE a.id=v.artifactId)
+            WHERE version=(SELECT a.currentVersion FROM artifacts a WHERE a.id=v.artifactId);`)
+        }
+      }
+      // Preserve the sole provenance of legacy card-only versions before an edit or deletion
+      // removes it. Otherwise they would become globally readable workbench documents.
+      for (const [name, event] of [['edit', 'UPDATE OF artifacts'], ['delete', 'DELETE']]) {
+        db.exec(`CREATE TRIGGER IF NOT EXISTS preserve_artifact_source_${name} BEFORE ${event} ON turns
+          WHEN OLD.artifacts!='[]' BEGIN
+            UPDATE artifact_versions SET turnId=OLD.id
+              WHERE turnId IS NULL AND (artifactId,version) IN (
+                SELECT value->>'id',value->>'version' FROM json_each(OLD.artifacts)
+              ) AND (version>1 OR (SELECT turnId FROM artifacts WHERE id=artifactId) IS NULL);
+          END;`)
       }
       db.exec(`DROP TRIGGER IF EXISTS attempt_usage;
         CREATE TRIGGER attempt_usage AFTER UPDATE OF calls ON task_runs WHEN NEW.state='running' BEGIN

@@ -37,6 +37,16 @@ const BANNED_LEGACY_PATHS = [
   'apps/web/src/materialText.ts',
 ]
 
+function explicitAnyLine(file, content) {
+  const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest)
+  function visit(node) {
+    if (node.kind === ts.SyntaxKind.AnyKeyword)
+      return source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1
+    return ts.forEachChild(node, visit)
+  }
+  return visit(source)
+}
+
 function assignsOwnerOrigin(file, content) {
   if (!/\.tsx?$/u.test(file)) return false
   const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest)
@@ -217,6 +227,14 @@ export function runArchitectureCheck(options = {}) {
       })
     }
 
+    if (!isCss && (rel.startsWith('apps/web/src/') || rel.startsWith('apps/server/src/routes/'))) {
+      const line = explicitAnyLine(rel, content)
+      if (line) violations.push({
+        rule: 'explicit-any',
+        file: rel,
+        detail: `Line ${line} uses explicit any. Use a contract or validate unknown input.`,
+      })
+    }
     if (rel.startsWith('apps/server/src/')) {
       for (const pat of BANNED_SERVER_PATTERNS) {
         if (pat.files && !pat.files.includes(rel)) continue

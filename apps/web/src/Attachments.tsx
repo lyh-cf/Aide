@@ -5,6 +5,7 @@ import {
   AttachmentInput,
   MAX_ATTACHMENT_BYTES,
   inferAttachmentType,
+  isRasterImage,
 } from '@aide/contracts'
 import type { DraftAttachment } from './AttachedImage.js'
 
@@ -36,6 +37,7 @@ export const UPLOAD_ACCEPT = [
   '.md',
   '.markdown',
   '.xml',
+  '.svg',
   '.yaml',
   '.yml',
   '.zip',
@@ -110,7 +112,7 @@ export function useUpload(
       } else {
         const saved = Attachment.parse(await response.json())
         if (!abort.signal.aborted) {
-          if (saved.type.startsWith('image/')) {
+          if (isRasterImage(saved.type)) {
             onAttach({ kind: 'image', id: saved.id, name: saved.name, mode: 'vision' })
           } else {
             onAttach({

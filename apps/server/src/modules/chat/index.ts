@@ -376,6 +376,14 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     turnOptions?: AskTurnOptions,
   ): { status: 204 | 404 | 409 | 422 } |
      { status: 202; input: GuardedAsk; targetTopic: number; sourceChannel: TurnSourceChannel } {
+    // Older clients may have classified SVG uploads as vision inputs.
+    const upload = input.image && options.attachments?.find(input.image.id)
+    if (upload?.type === 'image/svg+xml') {
+      const files = (input.files ?? []).filter(file => file.id !== upload.id)
+      files.push({ id: upload.id, name: upload.name, mime: upload.type, size: upload.bytes, sha256: upload.digest })
+      if (!Ask.shape.files.safeParse(files).success) return { status: 422 }
+      input = { ...input, image: undefined, files }
+    }
     input = protectQuestion(input, runtime.forbiddenSecrets())
     const targetTopic = input.topic ?? MAIN_TOPIC_ID
     const sourceChannel = resolveTurnSourceChannel(turnOptions)

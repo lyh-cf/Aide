@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { ArtifactRef, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
+import { ArtifactRef, isRasterImage, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
 import { singleFlight } from '../../single-flight.js'
 import { assertSafeModelText, containsSecret, isSecretFailure, SECRET_TRIPWIRE, sensitiveFileName, trackSecrets } from '../../inference-guard.js'
 import { collectForbiddenSecrets } from '../account/index.js'
@@ -214,7 +214,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       )
       if (saved) {
         checkName(saved.name)
-        if (item.asVisionImage && saved.type.startsWith('image/') && !imageId) imageId = saved.id
+        if (item.asVisionImage && isRasterImage(saved.type) && !imageId) imageId = saved.id
         else files.push(MediaRef.parse({
           id: saved.id, name: saved.name, mime: saved.type, size: saved.bytes, sha256: saved.digest,
         }))

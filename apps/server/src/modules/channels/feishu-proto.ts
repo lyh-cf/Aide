@@ -1,10 +1,10 @@
-import { gunzipSync } from 'node:zlib'
 import type { ChannelRuntimeState } from '@aide/contracts'
 import { validateFeishuApp, extractFeishuMessagePayload, fetchFeishuWsEndpoint } from './feishu.js'
 import { ChannelUpstreamError, type ChannelInboxPayload } from './shared.js'
 import {
   PBBP2_METHOD_CONTROL,
   PBBP2_METHOD_DATA,
+  createPbbp2Assembler,
   decodePbbp2Frame,
   decodePbbp2PayloadJson,
   encodePbbp2Frame,
@@ -39,7 +39,6 @@ type FeishuMessageEventEnvelope = {
 }
 
 const textEncoder = new TextEncoder()
-const textDecoder = new TextDecoder()
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted || ms <= 0) return Promise.resolve()
@@ -69,12 +68,6 @@ async function toUint8Array(data: unknown): Promise<Uint8Array | null> {
   return null
 }
 
-type FrameAssemblyBuffer = {
-  total: number
-  parts: (Uint8Array | undefined)[]
-  createdAt: number
-}
-
 export function startFeishuLongConnection(options: {
   apiBase: string
   appId: string
@@ -95,47 +88,7 @@ export function startFeishuLongConnection(options: {
   const defaultRetryMs = options.retryDelayMs ?? 1_500
   let activeSocket: WebSocket | null = null
   let nextSeqId = 1n
-  const assemblies = new Map<string, FrameAssemblyBuffer>()
-
-  function assemblePayloadJson(frame: Pbbp2Frame): FeishuMessageEventEnvelope | null {
-    const sumRaw = Number(getPbbp2Header(frame.headers, 'sum') ?? '1')
-    const seqRaw = Number(getPbbp2Header(frame.headers, 'seq') ?? '0')
-    const msgKey = getPbbp2Header(frame.headers, 'message_id') ?? ''
-    if (!Number.isInteger(sumRaw) || sumRaw <= 1 || !msgKey) {
-      return decodePbbp2PayloadJson<FeishuMessageEventEnvelope>(frame)
-    }
-    if (!frame.payload || seqRaw < 0 || seqRaw >= sumRaw) return null
-    const now = Date.now()
-    for (const [k, entry] of assemblies) {
-      if (now - entry.createdAt > 30_000) assemblies.delete(k)
-    }
-    let bucket = assemblies.get(msgKey)
-    if (!bucket || bucket.total !== sumRaw) {
-      bucket = { total: sumRaw, parts: new Array<Uint8Array | undefined>(sumRaw), createdAt: now }
-      assemblies.set(msgKey, bucket)
-    }
-    bucket.parts[seqRaw] = frame.payload
-    if (bucket.parts.some((p) => p === undefined)) return null
-    assemblies.delete(msgKey)
-    const totalBytes = bucket.parts.reduce((acc, p) => acc + (p?.byteLength ?? 0), 0)
-    const merged = new Uint8Array(totalBytes)
-    let offset = 0
-    for (const part of bucket.parts) {
-      if (!part) continue
-      merged.set(part, offset)
-      offset += part.byteLength
-    }
-    const isGzip =
-      frame.payloadEncoding?.toLowerCase() === 'gzip' ||
-      getPbbp2Header(frame.headers, 'content-encoding')?.toLowerCase() === 'gzip' ||
-      (merged.byteLength >= 2 && merged[0] === 0x1f && merged[1] === 0x8b)
-    const raw = isGzip ? gunzipSync(merged) : merged
-    try {
-      return JSON.parse(textDecoder.decode(raw)) as FeishuMessageEventEnvelope
-    } catch {
-      return null
-    }
-  }
+  const assemblePayloadJson = createPbbp2Assembler<FeishuMessageEventEnvelope>()
 
   const loopPromise = (async () => {
     options.onState('connecting', null)

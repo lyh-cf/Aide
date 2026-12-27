@@ -12,7 +12,7 @@ import { turnUsage } from './turn-output.js'
 
 import { type ChatRuntime } from './runtime.js'
 import type { Responder } from './response.js'
-import type { ArtifactToolContext } from './tool-context.js'
+import { SandboxReceipt, type ArtifactToolContext } from './tool-context.js'
 import { fenceExternal } from '../../untrusted-content.js'
 
 function backgroundFailure(cause: unknown) {
@@ -44,6 +44,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
         attempt?: ArtifactAttempt
       },
     ) {
+      const artifactIds: string[] = []
       const sections: string[] = [
         `沙盒执行结果（language=${language}，退出码=${completed.exitCode ?? '未知'}${completed.timedOut ? '，执行超时已终止' : ''}）：`,
       ]
@@ -63,12 +64,13 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
           const registered = registerCtx?.attempt
             ? registerCtx.attempt.registerAttachment(input, f.createdByAttempt)
             : options.artifacts?.registerAttachment(input)
+          if (registered) artifactIds.push(registered.artifact.id)
           const artifactInfo = registered ? ` | artifact_id=${registered.artifact.id} (v${registered.version.version})` : ''
           return `- ${f.name} (${f.size} bytes, ${f.mime}) | attachment_id=${f.id}${artifactInfo} | 下载链接: ${f.url}`
         })
         sections.push('已从 /outputs 生成并自动注册为产物的文件：\n' + outputLines.join('\n'))
       }
-      return sections.join('\n\n')
+      return new SandboxReceipt(sections.join('\n\n'), artifactIds)
     }
 
     async function completeBackground(
@@ -88,7 +90,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
           completed = await completion
           log = formatSandboxCompletion(language, completed, {
             turnId, attempt: drafts, delegationId: artifactContext?.delegationId ?? null,
-          })
+          }).text
           assertSafeModelText(log, secrets.refresh())
         } catch (cause) {
           failure = backgroundFailure(cause)

@@ -84,9 +84,10 @@ export function createClarifier(
     if (!row || row.newer || resolveClarificationReply(db, turnId)?.continuation)
       return '澄清调用已拦截：请按已有信息直接继续。'
     // Only this turn's actual calls and attached media count. Recalled historical episodic notes do not block round-0 preference clarification.
-    if (row.image || row.files !== '[]' ||
-      JSON.parse(row.activity).some((a: { tool: string; status: string }) => a.tool !== 'ask_user' || a.status !== 'running'))
-      return unsafeTurn
+    if (row.image || row.files !== '[]')
+      return '澄清调用已拦截：本轮包含用户上传的图片或附件，请结合附件直接回答或说明缺口。'
+    if (JSON.parse(row.activity).some((a: { tool: string; status: string }) => a.tool !== 'ask_user' || a.status !== 'running'))
+      return '澄清调用已拦截：本轮已调用工具，请按已有信息继续。'
     return undefined
   }
 

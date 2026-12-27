@@ -1,7 +1,8 @@
 import type Database from 'better-sqlite3'
 import { MediaRef, safeSandboxFileName } from '@aide/contracts'
+import { canReadArtifactFile } from '../artifacts/index.js'
 import type { AttachmentService } from '../attachments/index.js'
-import type { ArtifactToolContext } from './tool-context.js'
+import { artifactScope, type ArtifactToolContext } from './tool-context.js'
 
 export function mediaAccess(
   db: Database.Database,
@@ -15,10 +16,10 @@ export function mediaAccess(
         | number
         | undefined)
     : current
-  const maxRowid =
-    !delegation && context?.turnId
-      ? (db.prepare('SELECT rowid FROM turns WHERE id=?').pluck().get(context.turnId) as number | undefined)
-      : undefined
+  const { privateTopic, cutoffTurnId } = artifactScope(current, context)
+  const maxRowid = cutoffTurnId
+    ? Number(db.prepare('SELECT rowid FROM turns WHERE id=?').pluck().get(cutoffTurnId) ?? 0)
+    : undefined
   // Use the same reservation order as sandbox staging, including names of deleted inputs.
   function inputs() {
     const rows = db
@@ -66,20 +67,12 @@ export function mediaAccess(
         .prepare(
           `SELECT 1 FROM turns WHERE topic=@topic AND (@maxRowid IS NULL OR rowid<=@maxRowid) AND (
       json_extract(image,'$.id')=@id OR EXISTS (SELECT 1 FROM json_each(files) f WHERE f.value->>'id'=@id)
-      OR (@delegation IS NULL AND EXISTS (SELECT 1 FROM json_each(artifacts) a WHERE a.value->>'attachmentId'=@id))
     ) LIMIT 1`,
         )
-        .get({ topic, id, delegation: delegation ?? null, maxRowid: maxRowid ?? null })
+        .get({ topic, id, maxRowid: maxRowid ?? null })
     )
       return true
-    return Boolean(
-      db
-        .prepare(
-          `SELECT 1 FROM artifact_versions v LEFT JOIN turns t ON t.id=v.turnId
-      WHERE v.attachmentId=@id AND (v.delegationId=@delegation OR (@delegation IS NULL AND t.topic=@topic AND (@maxRowid IS NULL OR t.rowid<=@maxRowid))) LIMIT 1`,
-        )
-        .get({ id, topic: topic ?? null, delegation: delegation ?? null, maxRowid: maxRowid ?? null }),
-    )
+    return canReadArtifactFile(db, id, privateTopic, cutoffTurnId, delegation)
   }
   function correctPath(id: string, text: string) {
     const file = store.find(id)

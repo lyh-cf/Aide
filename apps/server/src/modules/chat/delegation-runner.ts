@@ -275,6 +275,7 @@ export function openDelegationRunner(
       let decision: z.infer<typeof NotifyArgs> | null = null
       const notifyTool: ConverseTool = {
         name: 'notify_user',
+        acceptsDelivery: args => NotifyArgs.safeParse(args).success,
         label: '判断是否提醒',
         description: isInitialSilentBaseline
           ? '本次是首次静默建基检查，请将 worth_notifying 设为 false，并用 headline 简述已记录的当前基准范围。'

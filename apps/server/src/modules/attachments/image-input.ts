@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { MAX_ATTACHMENT_BYTES, type Attachment } from '@aide/contracts'
+import { isRasterImage, MAX_ATTACHMENT_BYTES, type Attachment } from '@aide/contracts'
 
 const executable = fileURLToPath(new URL('../../../dist/image-input', import.meta.url))
 const unavailable = '本机没有可用的图片识字程序。'
@@ -90,7 +90,7 @@ export async function prepareImage(
   if (text && (platform !== 'darwin' || !existsSync(executable))) return unavailable
   const stat = await lstat(path).catch(() => null)
   if (
-    !file.type.startsWith('image/') ||
+    !isRasterImage(file.type) ||
     !stat?.isFile() ||
     stat.size <= 0 ||
     stat.size !== file.bytes ||

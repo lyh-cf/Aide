@@ -18,6 +18,7 @@ type ZipEntry = {
 }
 
 const TEXT_MIMES = new Set([
+  'image/svg+xml',
   'text/plain',
   'text/markdown',
   'text/csv',

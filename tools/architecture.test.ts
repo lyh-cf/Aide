@@ -88,6 +88,27 @@ test('仅可信入口可标记主人记忆，类型声明、注释和字符串�
   }
 })
 
+test('Web 与路由按语法节点拒绝显式 any，忽略文案、注释和属性名', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aide-any-'))
+  try {
+    const web = 'apps/web/src/page.tsx'
+    const route = 'apps/server/src/routes/nested/api.ts'
+    writeFixtureFiles(root, {
+      [web]: 'const node = <span>text: any</span> // as any',
+      [route]: 'const value: { any: string } = { any: "as any" }',
+      'apps/server/src/adapters/example.ts': 'type Internal = any',
+    })
+    const check = () => runArchitectureCheck({ root, skipDepcruise: true }).violations
+    expect(check()).toEqual([])
+    writeFileSync(join(root, web), 'function render(data: /* unsafe */ any) { return <span>{data}</span> }')
+    writeFileSync(join(root, route), 'const payload = request.body as\n any')
+    expect(check()).toHaveLength(2)
+    for (const file of [web, route]) expect(check()).toContainEqual(expect.objectContaining({ file, rule: 'explicit-any' }))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('调度模型指纹变化、文件缺失、路径越界及符号链接越界均须报告', () => {
   const work = mkdtempSync(join(tmpdir(), 'aide-formal-'))
   const root = join(work, 'root')
@@ -175,6 +196,13 @@ test('模型提示逐通道说明在线、配对、投递状态，并解释本�
   try {
     const attachments = openAttachments(db, home)
     const artifacts = openArtifacts(db, home, { attachments })
+    const libraryOnly = await collectRuntimeCapabilities({ attachments })
+    expect(buildSystemPrompt(libraryOnly, { background: true })).not.toContain('update_artifact')
+    const artifactsOnly = await collectRuntimeCapabilities({ artifacts })
+    const artifactPrompt = buildSystemPrompt(artifactsOnly)
+    expect(artifactPrompt).toMatch(/file_read.*attachment_id.*artifact_id/)
+    expect(artifactPrompt).toContain('old_text')
+    expect(artifactPrompt).not.toContain('list_library')
     const common = {
       enabled: true, configured: true, autoPairPending: false, state: 'online' as const,
       apiBase: 'https://example.invalid', lastConnectedAt: null, lastMessageAt: null, lastError: null,

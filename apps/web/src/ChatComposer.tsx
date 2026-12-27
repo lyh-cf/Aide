@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { MAIN_TOPIC_ID } from '@aide/contracts'
+import { isRasterImage, MAIN_TOPIC_ID } from '@aide/contracts'
 import { api, notifyExpiredSession } from './chatApi.js'
 import { UPLOAD_ACCEPT, useUpload } from './Attachments.js'
 import { AttachedImage, formatFileSize, type DraftAttachment } from './AttachedImage.js'
@@ -65,7 +65,7 @@ export function useComposerUpload(
       setDragging(false)
       if (sending || transfer.busy) return
       const file =
-        [...(e.dataTransfer?.files ?? [])].find((item) => item.type.startsWith('image/')) ?? e.dataTransfer?.files[0]
+        [...(e.dataTransfer?.files ?? [])].find((item) => isRasterImage(item.type)) ?? e.dataTransfer?.files[0]
       if (file) void transfer.upload(file)
     },
   }
@@ -219,7 +219,7 @@ export function ChatComposer({
           onPaste={(event) => {
             const files = [...event.clipboardData.files]
             if (!files.length) return
-            const file = files.find((item) => item.type.startsWith('image/')) ?? files[0]
+            const file = files.find((item) => isRasterImage(item.type)) ?? files[0]
             if (!file) return
             event.preventDefault()
             if (sending || transfer.busy) return

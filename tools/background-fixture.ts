@@ -46,7 +46,7 @@ export async function scriptedModel(script: (prompt: string) => Step[]) {
     const prompt = String([...input.messages].find((m: { role: string }) => m.role === 'user')?.content ?? '')
     const step: Step =
       input.tool_choice === 'none'
-        ? { answer: (r) => `收尾：基于 ${r.length} 条结果` }
+        ? { answer: (r) => `收尾：基于 ${r.filter(result => !result.startsWith('采集阶段工具配额已满')).length} 条结果` }
         : script(prompt)[results.length]!
     const delta =
       'tool' in step

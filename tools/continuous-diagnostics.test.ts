@@ -6,6 +6,56 @@ import { expect, test } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openDiagnostics } from '../apps/server/src/modules/diagnostics/index.js'
+import { diagnosticsRoutes } from '../apps/server/src/routes/diagnostics.js'
+
+test('诊断跨七个子系统汇总，交付轮次不重复计费，静默任务和沙盒交付不漏计', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-overview-'))
+  const db = openDatabase(home)
+  try {
+    const diagnostics = openDiagnostics(db)
+    expect(diagnostics.overview()).toMatchObject({
+      promptCache: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, hitRate: 0 },
+      channels: { inboundByState: {}, outboxByState: {}, pendingOutbox: 0, failedOutbox: 0 },
+    })
+    db.exec(`
+      INSERT INTO turns(id,kind,question,state,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,tainted,history_tainted)
+      VALUES ('owner','chat','private-content','interrupted',15,2,20,5,1,1),
+             ('delivery','task','private-content','done',20,7,5,1,1,0),
+             ('sandbox','task','private-content','done',5,3,10,2,0,0);
+      UPDATE chat_topics SET compaction_count=2 WHERE id=1;
+      INSERT INTO delegations(id,origin,state,terms) VALUES ('d','owner','Active','{}');
+      INSERT INTO task_runs(id,delegation,turn,state,outcome,scheduledAt,created,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens)
+      VALUES ('run','d','delivery','succeeded','delivered',1,1,21,8,6,2),
+             ('quiet','d',NULL,'succeeded','no_change',2,2,9,2,4,1);
+      INSERT INTO memories(id,scope,text,quote,source,status,validFrom,validUntil,created,tier,origin)
+      VALUES ('a','global','private-content','','user','active',0,NULL,1,'core','owner'),
+             ('b','global','private-content','','user','active',0,NULL,1,'episodic','owner'),
+             ('c','global','private-content','','user','active',0,1,1,'episodic','owner'),
+             ('d','global','private-content','','user','forgotten',0,NULL,1,'core','owner');
+      INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,state,createdAt)
+      VALUES ('in','telegram','msg','owner','room','private-content','queued',1);
+    `)
+    for (const state of ['pending', 'retry', 'sending', 'failed', 'sent']) {
+      db.prepare(`INSERT INTO channel_outbox(id,channel,recipientId,text,state,deliverAt,createdAt,updatedAt)
+        VALUES (?,'feishu','recipient','private-content',?,1,1,1)`).run(state, state)
+    }
+    const response = await diagnosticsRoutes(diagnostics).request('/')
+    const result = await response.json()
+    expect(result).toMatchObject({
+      promptCache: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 40, cacheWriteTokens: 10, hitRate: 0.4 },
+      channels: { inboundByState: { queued: 1 }, outboxByState: { sent: 1, retry: 1 }, pendingOutbox: 3, failedOutbox: 1 },
+      compaction: { topicCount: 1, checkpointCount: 2, activeCoreMemories: 1, activeEpisodicMemories: 1 },
+      security: { taintedTurns: 2, historyTaintedTurns: 1, interruptedTurns: 1 },
+      storage: { journalMode: 'wal' }, secretsIncluded: false,
+    })
+    expect(result.storage.approxBytes).toBe(result.storage.pageCount * result.storage.pageSizeBytes)
+    expect(result.storage.approxBytes).toBeGreaterThan(0)
+    expect(JSON.stringify(result)).not.toContain('private-content')
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 test('诊断脱敏 JSON 密钥、Bearer/Token 并排除原始工具记录', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-continuous-diagnostics-'))

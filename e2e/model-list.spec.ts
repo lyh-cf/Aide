@@ -119,6 +119,11 @@ test('首次配置在手机首屏可找到，诊断按需加载，设置目录�
     await page.getByRole('button', { name: '诊断', exact: true }).click()
     await expect(page.getByText('执行尝试与用量')).toBeVisible()
     expect(calls).toHaveLength(1)
+    const diagnostics = page.locator('#settings-diagnostics')
+    for (const label of ['提示缓存命中率', '收件箱', '发件箱', '核心记忆', '情景记忆', 'WAL', '历史继承']) {
+      await expect(diagnostics).toContainText(label)
+    }
+    expect(await diagnostics.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
     await page.getByRole('button', { name: '连接模型', exact: true }).click()
     await expect(page.getByLabel('服务地址', { exact: true })).toBeInViewport({ ratio: 1 })
   } finally {

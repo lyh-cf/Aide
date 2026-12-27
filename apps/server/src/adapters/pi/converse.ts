@@ -201,16 +201,18 @@ export function clearOldToolResults(
   messages: AgentMessage[],
   budget = TOOL_RESULT_BUDGET,
   formats?: WeakMap<object, FitResult>,
+  footers?: WeakMap<object, string>,
 ): AgentMessage[] {
   const results = messages.flatMap((message, index) => {
     if (message.role !== 'toolResult') return []
     const body = message.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('\n')
     const text = body.trim() ? body : '（工具没有返回正文）'
     const omitted = `[${message.toolName} 结果已移出上下文（原 ${text.length} 字）。缺少依据时请说明，不要重复执行写入操作。]`
-    return [{ message, index, text, omitted, reserved: Math.min(text.length, omitted.length) }]
+    const footer = footers?.get(message.content) ?? ''
+    return [{ message, index, text, omitted, footer, reserved: Math.min(text.length, omitted.length) }]
   })
   const out = [...messages]
-  let free = budget - results.reduce((sum, row) => sum + row.reserved, 0)
+  let free = budget - results.reduce((sum, row) => sum + row.reserved + row.footer.length, 0)
   if (free < 0) throw Error('工具结果过多，无法保留完整调用记录，请缩小本次任务范围。')
   let hasLongResult = false
   for (const row of results.reverse()) {
@@ -226,7 +228,10 @@ export function clearOldToolResults(
     }
     if (text.length > row.reserved) hasLongResult = true
     free = limit - text.length
-    if (text !== textOf(row.message.content)) out[row.index] = { ...row.message, content: [{ type: 'text', text }] }
+    if (row.footer || text !== textOf(row.message.content)) {
+      const images = text === row.text ? row.message.content.filter(part => part.type === 'image') : []
+      out[row.index] = { ...row.message, content: [{ type: 'text', text: text + row.footer }, ...images] }
+    }
   }
   return out
 }
@@ -309,12 +314,8 @@ export type ConverseResult = {
   stopReason: 'stop' | 'length' | 'toolUse' | 'aborted'
 }
 
-const DELIVERY_TOOLS = new Set(['create_artifact', 'update_artifact', 'remember'])
-const budgetDenied = '采集阶段工具配额已满，收尾保留槽仅允许一次正式产物或记忆落盘，未执行该调用。'
-const steering = {
-  delivery: '（Aide 提示）信息采集与工具轮数已达上限。禁止再调用搜索、网页、浏览器、文件或沙盒等采集工具；如本轮任务需要沉淀正式文档或记录明确记忆且尚未落盘，现在最多可调用一次 create_artifact / update_artifact（或 remember），否则请直接基于已有证据给出最终回答并列明未核实缺口。',
-  final: '（Aide 提示）工具调用次数已用完，工具预算已全部结束。请勿再调用任何工具，直接向用户输出干净的最终结论并列明未核实缺口。未成功的写入不能声称已交付。',
-}
+const DELIVERY_TOOLS = new Set(['create_artifact', 'update_artifact', 'remember', 'notify_user'])
+const budgetDenied = '采集阶段工具配额已满，收尾仅允许一份产物、一次记忆和一次提醒判断，未执行该调用。'
 
 export async function converse(task: ConverseTask) {
   return (await converseResult(task)).text
@@ -348,6 +349,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
     }
   }
   const formats = new WeakMap<object, FitResult>()
+  const footers = new WeakMap<object, string>()
   const tools: AgentTool<any>[] = task.tools.map((tool) => ({
     name: tool.name,
     label: tool.label,
@@ -411,6 +413,11 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         } as AgentMessage),
   )
   const limits = task.limits ?? { maxTurns: 8, softMs: 90000 }
+  const deliveryNames = tools.map(t => t.name).filter(name => DELIVERY_TOOLS.has(name))
+  const steering = {
+    delivery: `（Aide 提示）采集预算已用完。仅剩一轮交付，可用工具为 ${deliveryNames.join('、') || '无'}。产物、记忆和提醒判断各限一次，按需同批提交。禁止再采集资料。无需写入时直接给出结论并说明未核实缺口。`,
+    final: '（Aide 提示）工具调用次数已用完，工具预算已全部结束。请勿再调用任何工具，直接向用户输出干净的最终结论并列明未核实缺口。未成功的写入不能声称已交付。',
+  }
   const started = Date.now()
   let phase: ToolAuthorization['phase'] = 'work'
   let pendingSteer: keyof typeof steering | null = null
@@ -460,37 +467,42 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
     if (phase === 'delivery') {
       pendingSteer = 'final'
     } else if (phase === 'work' && (++workRounds >= limits.maxTurns || Date.now() - started >= limits.softMs)) {
-      // Scheduled reports keep their existing terminal-only wrap-up and daily call cap.
-      pendingSteer = task.reportTools?.length ? 'final' : 'delivery'
+      pendingSteer = 'delivery'
     }
     return [...permits.keys()]
   }
 
-  // Reserve one write across the entire batch, even if Pi visits a memory call first.
+  // Only mixed foreground batches retain the single-write fallback from ADR 171.
+  // A background report can always submit its independent notification and memory.
   async function selectDelivery() {
     const candidates = [...permits.values()]
     permits.clear()
-    candidates.sort((a, b) => Number(a.toolName === 'remember') - Number(b.toolName === 'remember'))
-    let fallback: ToolAuthorization | undefined
+    const mixed = !task.reportTools?.length && candidates[0]?.batchToolNames.some(name => !DELIVERY_TOOLS.has(name))
+    if (mixed) candidates.sort((a, b) => Number(b.toolName.endsWith('_artifact')) - Number(a.toolName.endsWith('_artifact')))
+    const slots = new Set<string>()
+    const fallback = new Map<string, ToolAuthorization>()
     for (const info of candidates) {
+      const slot = mixed ? 'single' : info.toolName.endsWith('_artifact') ? 'artifact' : info.toolName
+      if (slots.has(slot)) continue
       task.signal.throwIfAborted()
       const tool = task.tools.find(t => t.name === info.toolName)!
       try {
         const decision = await (tool.acceptsDelivery?.(info.args, task.signal) ?? true)
         if (decision === 'fallback') {
-          fallback ??= info
+          if (!fallback.has(slot)) fallback.set(slot, info)
           continue
         }
         if (decision) {
           permits.set(info.toolCallId, info)
-          return
+          slots.add(slot)
+          continue
         }
       } catch {
         task.signal.throwIfAborted()
       }
       blocked.set(info.toolCallId, '交付参数无效，未执行该调用。')
     }
-    if (fallback) permits.set(fallback.toolCallId, fallback)
+    for (const [slot, info] of fallback) if (!slots.has(slot)) permits.set(info.toolCallId, info)
   }
   let terminal: ConverseResult = { text: '', stopReason: 'aborted' }
   let adjacentReport = ''
@@ -520,7 +532,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       {
         model,
         convertToLlm: (messages) => messages,
-        transformContext: async (messages) => clearOldToolResults(messages, TOOL_RESULT_BUDGET, formats),
+        transformContext: async (messages) => clearOldToolResults(messages, TOOL_RESULT_BUDGET, formats, footers),
         toolExecution: 'sequential',
         beforeToolCall: async ({ toolCall, args }) => {
           if (phase === 'delivery') await (deliverySelection ??= selectDelivery())
@@ -544,7 +556,11 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           if (deniedRounds >= 3) pendingSteer = 'final'
           // The last work tool itself may have exhausted the soft deadline.
           if (phase === 'work' && !pendingSteer && terminal.stopReason === 'toolUse' && Date.now() - started >= limits.softMs)
-            pendingSteer = task.reportTools?.length ? 'final' : 'delivery'
+            pendingSteer = 'delivery'
+          const last = toolResults.at(-1)
+          if (last && phase === 'work' && workRounds >= Math.max(6, Math.ceil(limits.maxTurns / 2))) {
+            footers.set(last.content, `\n[执行预算: 第 ${workRounds}/${limits.maxTurns} 轮]`)
+          }
           return undefined
         },
       },

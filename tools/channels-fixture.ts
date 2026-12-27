@@ -195,6 +195,15 @@ export function attachRfc6455Server(
   }
 }
 
+export function scriptedTurn(messages: { role: string; content: unknown }[]) {
+  const owner = messages.findLastIndex(m =>
+    m.role === 'user' && !extractMessageContent(m.content).text.startsWith('（Aide 提示）'))
+  const start = owner >= 0 ? owner : messages.findLastIndex(m => m.role === 'user')
+  const toolOutputs = messages.slice(start + 1).filter(m => m.role === 'tool')
+    .map(m => extractMessageContent(m.content).text)
+  return { ...extractMessageContent(messages[start]?.content), toolOutputs }
+}
+
 export async function startScriptedSseModel(
   decide: (ctx: {
     prompt: string
@@ -227,13 +236,8 @@ export async function startScriptedSseModel(
         (item: { function: { name: string } }) => item.function.name,
       )
       const system = extractMessageContent(messages.find((m) => m.role === 'system')?.content).text
-      const lastUserIdx = messages.map((m) => m.role).lastIndexOf('user')
-      const extracted = extractMessageContent(
-        lastUserIdx >= 0 ? messages[lastUserIdx]?.content : '',
-      )
-      const toolOutputs = (lastUserIdx >= 0 ? messages.slice(lastUserIdx + 1) : messages)
-        .filter((m) => m.role === 'tool')
-        .map((m) => extractMessageContent(m.content).text)
+      const extracted = scriptedTurn(messages)
+      const { toolOutputs } = extracted
 
       requests.push({
         prompt: extracted.text,

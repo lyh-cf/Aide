@@ -1,10 +1,11 @@
 import type Database from 'better-sqlite3'
-import { Turn, type MediaRef } from '@aide/contracts'
+import { isRasterImage, Turn, type MediaRef } from '@aide/contracts'
 import { replayAssistantText, replayTurns } from '../history/index.js'
 import { redactSecrets, SECRET_TRIPWIRE } from '../../inference-guard.js'
 import { redactReplay, redactTopic, type StoredReplay } from './history-secrets.js'
 import type { ConverseHistoryMessage } from '../../adapters/pi/index.js'
 import type { Picture } from '../attachments/index.js'
+import { linkedArtifacts } from '../artifacts/index.js'
 import { fenceExternal } from '../../untrusted-content.js'
 import { estimateTextTokens, resolveTopicContextBudget } from './compaction.js'
 export const ACTIVE_MEDIA_TURNS = 3
@@ -35,6 +36,7 @@ export type RecentMessage = {
   content: string
   image?: { id: string; mode: 'text' | 'vision' }
   files?: MediaRef[]
+  taintedArtifact?: boolean
 }
 
 const clock = (ms: number) =>
@@ -158,7 +160,7 @@ function retireMedia(db: Database.Database, topic: number, cutoff: number, raw: 
   let mediaTurns = 0
   for (const row of rows) {
     const ids = (JSON.parse(row.files) as MediaRef[])
-      .filter((file) => file.mime.startsWith('image/'))
+      .filter((file) => isRasterImage(file.mime))
       .map((file) => file.id)
     if (row.image) ids.push(JSON.parse(row.image).id)
     if (ids.length && ++mediaTurns > ACTIVE_MEDIA_TURNS) ids.forEach((id) => retired.add(row.id + ':' + id))
@@ -205,6 +207,7 @@ export function recentContext(db: Database.Database, topic: number, id?: string,
     )
     .all(topic, floor, cutoff, floor) as (StoredReplay & { image: string | null })[]
   const metadata = db.prepare('SELECT name,type FROM attachments WHERE id=?')
+  const pointers = linkedArtifacts(db, rows.map(row => row.id), topic, cutoff)
   for (const row of rows) {
     redactReplay(db, row, secrets)
     const t = Turn.parse({ ...row, image: row.image ? JSON.parse(row.image) : undefined })
@@ -214,7 +217,7 @@ export function recentContext(db: Database.Database, topic: number, id?: string,
     if (t.failure?.message === SECRET_TRIPWIRE) {
       t.image = undefined
       t.files = []
-      t.artifacts = []
+      pointers.delete(t.id)
     }
     if (t.image && retired.has(quarantinePrefix + t.image.id)) t.image = undefined
     if (t.image && retired.has(t.id + ':' + t.image.id)) {
@@ -224,25 +227,21 @@ export function recentContext(db: Database.Database, topic: number, id?: string,
     } else if (t.image) user.image = t.image
     for (const file of t.files) {
       if (retired.has(quarantinePrefix + file.id)) continue
-      if (file.mime.startsWith('image/') && retired.has(t.id + ':' + file.id)) {
+      if (isRasterImage(file.mime) && retired.has(t.id + ':' + file.id)) {
         if (!archived.has(file.id)) user.content += '\n' + archivedImageMarker(file.id, file.name, file.mime)
       } else (user.files ??= []).push(file)
     }
     let answer = replayAssistantText(row)
-    for (const a of t.artifacts) {
-      answer +=
-        '\n[本轮已生成产物: ' +
-        a.title +
-        ' | artifact_id=' +
-        a.id +
-        ' | version=v' +
-        a.version +
-        ' | kind=' +
-        a.kind +
-        (a.attachmentId ? ' | attachment_id=' + a.attachmentId : '') +
-        ']'
+    const linked = pointers.get(t.id) ?? []
+    for (const a of linked) {
+      const title = a.title.replace(/\s+/gu, ' ')
+      const attachment = a.attachmentId ? ', attachment_id=' + a.attachmentId : ''
+      const pointer = fenceExternal('artifact',
+        `[关联产物: ${title} (artifact_id=${a.id}, v${a.currentVersion}${attachment} — 修改前请先用 file_read 传入该 artifact_id 读取最新全文，再用 update_artifact 更新)]`)
+      if (!answer.includes(pointer)) answer += '\n' + pointer
     }
     const assistant: RecentMessage = { role: 'assistant', content: redactSecrets(answer, secrets) }
+    if (linked.some(a => a.tainted)) assistant.taintedArtifact = true
     if (replay) {
       remaining -= Buffer.byteLength(user.content) + Buffer.byteLength(answer) + Buffer.byteLength(JSON.stringify(t.files))
       if (remaining < 0) break

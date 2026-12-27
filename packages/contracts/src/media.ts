@@ -7,6 +7,7 @@ export const AttachmentType = z.enum([
   'image/jpeg',
   'image/png',
   'image/webp',
+  'image/svg+xml',
   'image/bmp',
   'image/tiff',
   'image/gif',
@@ -44,11 +45,17 @@ export const AttachmentType = z.enum([
 ])
 export type AttachmentMime = z.infer<typeof AttachmentType>
 
+// SVG is a document on input. Only the isolated artifact preview renders it as an image.
+export function isRasterImage(mime: string | undefined): boolean {
+  return Boolean(mime && /^image\/(?:jpeg|png|webp|bmp|tiff|gif|heic)$/i.test(mime))
+}
+
 const EXTENSION_MIMES: Record<string, AttachmentMime> = {
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   webp: 'image/webp',
+  svg: 'image/svg+xml',
   bmp: 'image/bmp',
   tif: 'image/tiff',
   tiff: 'image/tiff',
@@ -114,6 +121,7 @@ export function inferAttachmentType(name: string, rawMime?: string | null): Atta
   const extMatch = /\.([a-zA-Z0-9]{1,12})$/.exec(name.trim())
   const ext = extMatch ? extMatch[1]!.toLowerCase() : ''
   const byExt = ext ? EXTENSION_MIMES[ext] ?? null : null
+  if (byExt === 'image/svg+xml') return byExt
   const baseMime = (rawMime ?? '').split(';')[0]!.trim().toLowerCase()
   if (!baseMime || baseMime === 'application/octet-stream') return byExt
   if (baseMime === 'text/plain' && byExt && byExt !== 'text/plain') return byExt

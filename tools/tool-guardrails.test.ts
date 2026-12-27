@@ -929,6 +929,48 @@ test('写入回答增量不刷新进度，活动、产物、停止、编辑和�
   }
 })
 
+test('首轮附图或附件时澄清提示准确区分本地上传与外部读取', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-clarification-'))
+  const db = openDatabase(home)
+  try {
+    db.exec("INSERT INTO turns(id,question,state,image) VALUES('t','规划路线','writing','img'); INSERT INTO turn_output(turn_id) VALUES('t')")
+    const runtime = createChatRuntime(db, openAccount(home, db).model, openDelegations(db))
+    const reason = (taintedByExternal = false) => createClarifier(runtime, 't', 1, 0, { taintedByExternal }).authorizeToolCall({
+      toolName: 'ask_user', toolCallId: 'ask', batchToolNames: ['ask_user'], args: {}, round: 0, phase: 'work',
+    })?.reason
+    expect(reason()).toContain('附件')
+    expect(reason()).not.toMatch(/外部|网页/)
+    db.exec(`UPDATE turns SET image=NULL, files='[{"name":"路线.pdf"}]'`)
+    expect(reason()).not.toMatch(/外部|网页/)
+    expect(reason(true)).toContain('外部')
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test.each(['create_delegation', 'update_delegation', 'control_delegation', 'create_artifact', 'update_artifact'])(
+  '变更 %s 后仅重置对应列表的重复保护', async mutation => {
+    const delegation = mutation.endsWith('_delegation')
+    const [changed, other] = delegation ? ['list_delegations', 'list_library'] : ['list_library', 'list_delegations']
+    const tools = guardTools([changed!, other!, mutation].map(name => ({
+      name, label: name, description: name, parameters: {}, execute: async () => '成功',
+    })))
+    const run = (i: number, args = {}) => tools[i]!.execute(args, signal)
+    for (const i of [0, 1]) {
+      for (const args of [{}, { page: 2 }]) {
+        await run(i, args)
+        await run(i, args)
+        await expect(run(i, args)).rejects.toThrow('停止重复调用')
+      }
+    }
+    await run(2)
+    await expect(run(0)).resolves.toContain('成功')
+    await expect(run(0, { page: 2 })).resolves.toContain('成功')
+    await expect(run(1)).rejects.toThrow('停止重复调用')
+  },
+)
+
 test.each(['PIN', 'CVC'])('授权后改为索取 %s 的澄清卡在执行时仍被拦截', async credential => {
   const home = mkdtempSync(join(tmpdir(), 'aide-clarification-'))
   const db = openDatabase(home)
