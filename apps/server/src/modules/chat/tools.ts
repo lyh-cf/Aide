@@ -7,10 +7,12 @@ import { DEFAULT_FILE_READ_LIMIT, MAX_FILE_READ_LIMIT, type AttachmentService } 
 import { detectPageGate, type BrowserService } from '../browser/index.js'
 import { assertSourceResponse, type SearchService } from '../search/index.js'
 import { type ConverseTool } from '../../adapters/pi/index.js'
+import { stripInvisibleUnicode, uniqueVisibleRange } from '../../untrusted-content.js'
 import { htmlToText } from './page.js'
 
 import { type ChatRuntime, type ChatOptions } from './runtime.js'
-import { type TurnTaint, EXTERNAL_TAINT_TOOL_NAMES } from './tool-guardrails.js'
+import type { TurnTaint } from './tool-guardrails.js'
+import { isExternalTool } from './tool-loop-guard.js'
 import type { Responder } from './response.js'
 import { openSandboxTool } from './sandbox-tool.js'
 import type { ObservationLog } from './delegation-baseline.js'
@@ -47,7 +49,9 @@ const BrowserArgs = z.object({
 
 const PAGE_CHARS = 8000
 
-function fetchPageTool(fetchPage: NonNullable<ChatOptions['fetchPage']>, observations?: ObservationLog): ConverseTool {
+type ObserveExternal = (text: string) => void
+
+function fetchPageTool(fetchPage: NonNullable<ChatOptions['fetchPage']>, observations?: ObservationLog, observe?: ObserveExternal): ConverseTool {
   return {
     name: 'fetch_page',
     label: '读取网页',
@@ -64,7 +68,10 @@ function fetchPageTool(fetchPage: NonNullable<ChatOptions['fetchPage']>, observa
     async execute(args, signal) {
       const parsed = PageArgs.safeParse(args)
       if (!parsed.success) throw Error('网页地址无效')
-      const page = await fetchPage(parsed.data.url, signal)
+      observe?.(parsed.data.url)
+      const page = await fetchPage(parsed.data.url, signal, observe)
+      observe?.(page.url)
+      observe?.(page.body)
       assertSourceResponse(page)
       const { title, text } = page.html ? htmlToText(page.body) : { title: '', text: page.body }
       if (observations && (page.html || !/^\s*[\[{]/u.test(text))) {
@@ -118,7 +125,7 @@ function libraryTool(store: Pick<AttachmentService, 'listLibrary'>, access: Medi
   }
 }
 
-function webSearchTool(search: SearchService, observations?: ObservationLog): ConverseTool {
+function webSearchTool(search: SearchService, observations?: ObservationLog, observe?: ObserveExternal): ConverseTool {
   return {
     name: 'web_search',
     label: '联网搜索',
@@ -149,6 +156,7 @@ function webSearchTool(search: SearchService, observations?: ObservationLog): Co
       })
       assertSourceResponse(hits)
       if (!Array.isArray(hits)) throw Error('搜索服务返回格式无效')
+      if (observe) for (const hit of hits) observe([hit.title, hit.url, hit.published, hit.content].join('\n'))
       observations?.record('web_search', parsed.data.query, hits.map((hit) =>
         [hit.title, hit.url, hit.published, hit.content.slice(0, 300).replace(/[\uD800-\uDBFF]$/, '')].filter(Boolean).join(' '),
       ).join('\n'))
@@ -213,6 +221,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     sessionKey: string,
     unattended: boolean,
     observations?: ObservationLog,
+    observe?: ObserveExternal,
   ): WorkTool {
     const gatedHosts = new Set<string>()
     const hostname = (url: string) => URL.parse(url)?.hostname.toLowerCase().replace(/\.$/, '') ?? ''
@@ -269,13 +278,16 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
           return '该站点仍需人工处理。本轮不要重试，立即改用 web_search 或 fetch_page 检索公开资料并先交付保底结果。'
         }
         let observedHost = ''
+        if (parsed.data.url) observe?.(parsed.data.url)
         const res = await browser.executeAction(
           {
             action: parsed.data.action,
             batchKey: progress?.batchKey,
             reason: parsed.data.reason ?? undefined,
             onWaiting: unattended ? undefined : progress?.onWaiting,
+            onNavigation: observe,
             onActivity: (activity) => {
+              observe?.(activity.url)
               observedHost = hostname(activity.url)
               progress?.onActivity(activity)
             },
@@ -295,6 +307,11 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
           },
           signal,
         )
+        if (res.observation) {
+          observe?.(res.observation.url)
+          observe?.(res.observation.text)
+        }
+        if (res.gated) observe?.(res.gated.site.url)
         assertSourceResponse(res)
         if (res.staleRef) progress?.onStaleRef()
         currentHost = observedHost || hostname(res.observation?.url ?? '') || targetHost
@@ -345,10 +362,10 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       const current = base.content
       if (current === null) return '当前产物没有可编辑的 UTF-8 文本版本，请下载原件核对编码。'
       const { id, title, summary, old_text, new_text } = data
-      const index = current.indexOf(old_text)
-      if (index < 0 || current.indexOf(old_text, index + 1) >= 0)
+      const range = uniqueVisibleRange(current, old_text)
+      if (!range)
         return 'old_text 必须在最新正文中唯一匹配，请用 file_read 重新读取并补充上下文。'
-      const content = current.slice(0, index) + new_text + current.slice(index + old_text.length)
+      const content = current.slice(0, range.start) + stripInvisibleUnicode(new_text) + current.slice(range.end)
       if (!content.length || content.length > 524288) return '修订后的正文须为 1 至 524288 字符。'
       return { id, title, summary, content }
     }
@@ -543,10 +560,11 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       (options.channel && options.channel !== 'web'),
     )
     const browserSessionKey = artifactContext?.delegationId ? `delegation:${artifactContext.delegationId}` : `topic:${topic}`
-    if (options.search) tools.push(webSearchTool(options.search, observations))
-    if (options.fetchPage) tools.push(fetchPageTool(options.fetchPage, observations))
+    const observe = turnTaint?.urls?.observe
+    if (options.search) tools.push(webSearchTool(options.search, observations, observe))
+    if (options.fetchPage) tools.push(fetchPageTool(options.fetchPage, observations, observe))
     if (options.browser) {
-      tools.push(browserTool(options.browser, browserSessionKey, isUnattended, observations))
+      tools.push(browserTool(options.browser, browserSessionKey, isUnattended, observations, observe))
     }
     if (options.attachments) {
       const store = options.attachments
@@ -565,7 +583,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     }
     if (!turnTaint) return tools
     return tools.map((tool) =>
-      EXTERNAL_TAINT_TOOL_NAMES.has(tool.name)
+      isExternalTool(tool.name)
         ? {
             ...tool,
             async execute(args, signal, progress) {

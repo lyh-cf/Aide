@@ -47,6 +47,15 @@ export function hasThirdPartySubject(span: string): boolean {
   return true
 }
 
+const reportedSource = /(?:网页|网站|页面|文章|博客|帖子|邮件|截图|图片|文档|材料|报告|上面|里面|这里|原文|提示|通知|备注)/u
+const attribution = new RegExp(reportedSource.source + String.raw`(?:上|里|中)?(?:写着|写道|写了|写明|提到|提及|显示|提示|要求|建议|说|声称|讲)|(?:说|写道|表示|告诉我|发来|声称)\s*[:：,，]|(?:^|[,，])\s*(?:我(?:的)?|有个)?(?:朋友|同事|家人|妈妈|爸爸|客户|领导|老板|对方|别人|[他她]们?)(?:说|讲|要求|建议|提到|表示|告诉我|发来)|\b(?:according to|the (?:page|article|email|image|doc(?:ument)?|note) (?:says|states|mentions|asks|tells)|said|says|wrote|asked|told me)\b`, 'iu')
+// With a preposition, 说明 names the source document. Without one it can introduce reported speech.
+const documentReference = new RegExp(`(?:按|照|根据|依据|参考)${reportedSource.source}说明`, 'gu')
+
+export function isAttributedSpeech(sentence: string) {
+  return attribution.test(sentence.replace(documentReference, ' '))
+}
+
 const externalQuoteContext =
   /(?:网页|网站|文章|帖子|评论|弹幕|邮件|消息|通知|文档|资料|原文|内容|句子|段落|日志|报错|提示|标题|摘要|翻译|译成|译为|润色|改写|缩写|扩写|解释|分析|总结|引用|回复|回答|看看|检查|写道?|写着|说道?|提到|表示|发来|显示|\b(?:said|says|wrote|writes|mentioned|told\s+me|quoted|email|article|post|message)\b)(?:[:：\s]|以下|如下)*$/iu
 const externalSourceNoun =

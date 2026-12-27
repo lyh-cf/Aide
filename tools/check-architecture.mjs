@@ -47,16 +47,73 @@ function explicitAnyLine(file, content) {
   return visit(source)
 }
 
+function literalText(node) {
+  while (
+    ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) ||
+    ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)
+  ) node = node.expression
+  return ts.isStringLiteralLike(node) ? node.text : undefined
+}
+
+// A raw tool array bypasses fencing, spillover checks and URL provenance together.
+function bypassesToolGuard(file, content) {
+  if (!file.startsWith('apps/server/src/modules/chat/') || !content.includes('converse')) return false
+  const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest)
+  const modelCalls = new Set()
+  const namespaces = new Set()
+  const methods = new Set(['converse', 'converseResult'])
+  const guards = new Set()
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement)) continue
+    const bindings = statement.importClause?.namedBindings
+    if (!bindings) continue
+    const path = statement.moduleSpecifier.text
+    const pi = path.includes('/adapters/pi/')
+    if (ts.isNamespaceImport(bindings)) {
+      if (pi) namespaces.add(bindings.name.text)
+      continue
+    }
+    for (const { propertyName, name } of bindings.elements) {
+      const imported = (propertyName ?? name).text
+      if (pi && methods.has(imported)) modelCalls.add(name.text)
+      if (['./tool-guardrails.js', './tool-loop-guard.js'].includes(path) && imported === 'guardTools') guards.add(name.text)
+    }
+  }
+  function modelCall(expression) {
+    if (ts.isIdentifier(expression)) return modelCalls.has(expression.text)
+    if (!ts.isPropertyAccessExpression(expression) && !ts.isElementAccessExpression(expression)) return false
+    if (!ts.isIdentifier(expression.expression) || !namespaces.has(expression.expression.text)) return false
+    return methods.has((expression.name ?? expression.argumentExpression).text)
+  }
+  function visit(node) {
+    if (ts.isCallExpression(node) && modelCall(node.expression)) {
+      const input = node.arguments[0]
+      if (!input || !ts.isObjectLiteralExpression(input)) return true
+      let tools
+      for (const property of input.properties) {
+        if (ts.isSpreadAssignment(property)) {
+          tools = undefined
+          continue
+        }
+        const { name } = property
+        const key = ts.isComputedPropertyName(name) ? literalText(name.expression) : name.text
+        if (key === undefined) return true
+        if (key === 'tools') tools = property
+      }
+      if (!tools || !ts.isPropertyAssignment(tools)) return true
+      const value = tools.initializer
+      if (ts.isArrayLiteralExpression(value) && !value.elements.length) return ts.forEachChild(node, visit)
+      if (!ts.isCallExpression(value) || !ts.isIdentifier(value.expression) || !guards.has(value.expression.text) ||
+          value.arguments.length < 3 || ['null', 'undefined'].includes(value.arguments[2].getText(source))) return true
+    }
+    return ts.forEachChild(node, visit)
+  }
+  return ts.forEachChild(source, visit) === true
+}
+
 function assignsOwnerOrigin(file, content) {
   if (!/\.tsx?$/u.test(file)) return false
   const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest)
-  function literalText(node) {
-    while (
-      ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) ||
-      ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)
-    ) node = node.expression
-    return ts.isStringLiteralLike(node) ? node.text : undefined
-  }
   function visit(node) {
     if (ts.isTypeNode(node)) return
     if (ts.isPropertyAssignment(node) && literalText(node.initializer) === 'owner') {
@@ -70,6 +127,11 @@ function assignsOwnerOrigin(file, content) {
 }
 
 const BANNED_SERVER_PATTERNS = [
+  {
+    id: 'unguarded-model-tools',
+    matches: bypassesToolGuard,
+    message: 'Pass chat tools through guardTools with the raw-result check before calling the model adapter',
+  },
   {
     id: 'unapproved-owner-memory-origin',
     matches: assignsOwnerOrigin,

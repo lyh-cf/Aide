@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
-import { maskSourceBlocks } from '../../external-source.js'
+import { isAttributedSpeech, maskSourceBlocks } from '../../external-source.js'
 import { resolveClarificationReply } from '../clarification/index.js'
+import { maskDelegationUrls } from './delegation-urls.js'
 import { directUserClauses, maskTitlesAndValueQuotes, type TurnTaint } from './tool-guardrails.js'
 
 type Mutation = 'create' | 'update' | 'pause' | 'resume' | 'cancel' | 'stop_future'
@@ -38,7 +39,6 @@ function englishTimedWork(clause: string) {
   return englishWork.test(clause) && (/^every\b/iu.test(time[0]) || !tail || /^(?:at|on|from|until|and|for)\b/iu.test(tail))
 }
 
-const attribution = /(?:网页|网站|页面|文章|博客|帖子|邮件|截图|图片|文档|材料|报告|上面|里面|这里|原文|提示|通知|备注)(?:上|里|中)?(?:写着|写道|写了|写明|提到|提及|显示|提示|要求|建议|说|声称|讲)|(?:说|写道|表示|告诉我|发来|声称)\s*[:：,，]|(?:^|[,，])\s*(?:我(?:的)?|有个)?(?:朋友|同事|家人|妈妈|爸爸|客户|领导|老板|对方|别人|[他她]们?)(?:说|讲|要求|建议|提到|表示|告诉我|发来)|\b(?:according to|the (?:page|article|email|image|doc(?:ument)?|note) (?:says|states|mentions|asks|tells)|said|says|wrote|asked|told me)\b/iu
 const taskNoun = /^(?:委托|任务|计划|定时|提醒|巡检|关注|监控|订阅|推送)$/u
 const normalize = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[\s"'“”‘’《》「」『』〈〉]/gu, '')
 const quoteToken = /\uE000(\d+)\uE001/gu
@@ -46,7 +46,7 @@ const actionLead = /(?:再|请|帮我|不要|别|勿|(?:please|do not|don['’]t
 const actionBreak = new RegExp('(?<!提醒我|通知我|叫我|remind me)[,，]|[;；]|(?:并且?|同时|以及|\\band\\b)\\s*(?=' + actionLead.source + ')', 'iu')
 const withdrawal = /(?:还是)?算了|改主意了|不用了|罢了|作罢|^取消刚才|\b(?:never\s*mind|forget it|on second thought|(?:i )?changed my mind)\b/iu
 const contrast = /而不是|而非|排除|除了|保留|不包括|不含|不动|不改|\b(?:rather than|instead of|except|excluding|exclude|keep|leave)\b/iu
-const targetEnd = /(?:改名为|更名为|改成|改为|改到|调整为|换成|\bto\b)/iu
+const targetEnd = /(?:改名为|更名为|改成|改为|改到|调整为|换成|(?:请用|改用|换用)(?=\s*\uE000)|\bto\b)/iu
 const clean = (text: string) => text.trim().replace(/[。.!！?？;；\s]+$/u, '')
 
 type Targets = { names: ReadonlySet<string>; generic: boolean }
@@ -58,6 +58,8 @@ const genericTargets: Targets = { names: new Set(), generic: true }
 function targetsOf(span: string, { titles, quotes }: Vocabulary): Targets {
   const text = normalize(span.replace(quoteToken, '\u0000'))
   const quoted = [...span.matchAll(quoteToken)].map(m => quotes[Number(m[1])]!)
+  const urls = quoted.filter(value => /^\uE002\d+\uE003$/u.test(value))
+  if (urls.length) return { names: new Set(titles.filter(name => urls.some(url => name.includes(url)))), generic: false }
   const names = new Set(titles.filter(name => quoted.includes(name) || (!taskNoun.test(name) && text.includes(name))))
   if (names.size || quoted.length) return { names, generic: false }
 
@@ -203,25 +205,35 @@ function cleanProposal(db: Database.Database, origin: string) {
   if (typeof answer !== 'string') return false
   const proposal = /^(?:我可以|需要我|要不要我|是否需要我|would you like me to |shall i |i can )(?:帮你|替你|为你)?(.+)/iu.exec(answer.trim())
   const clause = proposal && maskTitlesAndValueQuotes(proposal[1]!)
-  return Boolean(clause && !attribution.test(clause) && createsTask(clause))
+  return Boolean(clause && !isAttributedSpeech(clause) && createsTask(clause))
 }
 
 export function delegationPermission(
   db: Database.Database, origin: string, taint: TurnTaint, action: Mutation,
   targetGoal = '', tasks: readonly { terms: { goal: string } }[] = [],
 ) {
-  const row = db.prepare('SELECT question, tainted FROM turns WHERE id=?').get(origin) as
-    { question: string; tainted: number } | undefined
-  const tainted = taint.taintedByExternal || Boolean(taint.history) || Boolean(row?.tainted)
+  const row = db.prepare('SELECT question, tainted, history_tainted FROM turns WHERE id=?').get(origin) as
+    { question: string; tainted: number; history_tainted: number } | undefined
+  const tainted = taint.taintedByExternal || Boolean(taint.history || row?.tainted || row?.history_tainted)
   if (!tainted) return { tainted }
   const question = (resolveClarificationReply(db, origin)?.ownerText ?? row?.question ?? '').trim()
   const request = requestPrefix.test(question) ? question.replace(/吗?[?？]$/u, '') : question
+  // Give identical addresses the same opaque identity in titles and commands.
+  // Natural-language normalization must not lowercase a URL path or query.
+  const addresses = new Map<string, string>()
+  const addressKey = (key: string) => {
+    if (!addresses.has(key)) addresses.set(key, '\uE002' + addresses.size + '\uE003')
+    return addresses.get(key)!
+  }
+  const cleanText = (text: string) => text.replace(/[\uE000-\uE003]/gu, ' ')
+  const titleKey = (text: string) => normalize(maskDelegationUrls(cleanText(text), addressKey))
   const quotes: string[] = []
-  const masked = maskTitlesAndValueQuotes(maskSourceBlocks(request).replace(/[\uE000\uE001]/gu, ' '),
-    value => '\uE000' + (quotes.push(normalize(value)) - 1) + '\uE001')
-  const clauses = directUserClauses(masked, sentence => !attribution.test(sentence))
-  const goal = normalize(targetGoal)
-  const titles = [...new Set([...tasks.map(t => normalize(t.terms.goal)), goal])].filter(Boolean)
+  const capture = (key: string) => '\uE000' + (quotes.push(key) - 1) + '\uE001'
+  const masked = maskTitlesAndValueQuotes(cleanText(maskSourceBlocks(request)), value => capture(titleKey(value)))
+  const values = maskDelegationUrls(masked, key => capture(addressKey(key)))
+  const clauses = directUserClauses(values, sentence => !isAttributedSpeech(sentence))
+  const goal = titleKey(targetGoal)
+  const titles = [...new Set([...tasks.map(t => titleKey(t.terms.goal)), goal])].filter(Boolean)
   if (authorized(clauses, action, goal, { titles, quotes })) return { tainted }
   if (action === 'create' && !taint.taintedByExternal && !taint.history &&
       clauses.length === 1 && agreement.test(clauses[0]!) && cleanProposal(db, origin))

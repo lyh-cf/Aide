@@ -4,6 +4,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync } fro
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 import { SandboxStatus } from '@aide/contracts'
+import { trackSecrets } from '../../inference-guard.js'
+import { collectForbiddenSecrets } from '../account/index.js'
 import type { AttachmentService } from '../attachments/index.js'
 import { assertSafeExtraReadPaths, assertSafeSandboxMounts, assertSafeStagingRoot, type SandboxMountSpec } from './mounts.js'
 import {
@@ -35,6 +37,7 @@ import {
   stageInputFiles,
   ingestOutputs,
   snapshotOutputs,
+  SandboxOutputLimit,
   type InputScope,
   type SandboxOutputFile,
 } from './staging.js'
@@ -434,7 +437,10 @@ export function openSandbox(
     return session
   }
 
-  async function exec(input: Execution, signal?: AbortSignal): Promise<SandboxExecResult> {
+  // Keep the attempt's tracker on the host, separate from script input and mounts.
+  async function exec(
+    input: Execution, signal?: AbortSignal, secrets = trackSecrets(() => collectForbiddenSecrets(home)),
+  ): Promise<SandboxExecResult> {
     if (shuttingDown) throw Error('沙盒已关闭')
     if (input.extraReadPaths?.length) inputPlan(db, home, attachments, input)
     await startup
@@ -489,7 +495,14 @@ export function openSandbox(
       const session = await ensureSession(scope, runtime.image, runtime.imageReady, signal)
       await stageInputFiles(session, inputPlan(db, home, attachments, input))
       if (shuttingDown) throw Error('沙盒已关闭')
-      const beforeOutputs = snapshotOutputs(session.outputsDir)
+      secrets.refresh()
+      let beforeOutputs
+      try {
+        beforeOutputs = snapshotOutputs(session.outputsDir, signal)
+      } catch (cause) {
+        if (cause instanceof SandboxOutputLimit) await destroySession(scope)
+        throw cause
+      }
 
       const execArgs = [
         'exec',
@@ -530,8 +543,14 @@ export function openSandbox(
           if (result.timedOut || execController.signal.aborted) {
             await destroySession(scope)
           }
-          const outputs = await ingestOutputs(attachments, session.outputsDir, beforeOutputs)
-          for (const output of outputs) artifacts?.registerAttachment({ attachmentId: output.id, title: output.name })
+          const outputs = await ingestOutputs(
+            attachments, session.outputsDir, beforeOutputs, secrets, [result.stdout, result.stderr], execController.signal,
+          )
+          // Chat and delegation calls own their own receipt and approval transaction.
+          if (artifacts && !('turnId' in input) && !('delegationRun' in input))
+            db.transaction(() => {
+              for (const output of outputs) artifacts.registerAttachment({ attachmentId: output.id, title: output.name })
+            }).immediate()
           return {
             ok: result.code === 0 && !timedOut,
             timedOut,
@@ -540,6 +559,11 @@ export function openSandbox(
             stderr: result.stderr,
             outputs,
           }
+        } catch (cause) {
+          // The directory may be too large even to enumerate. Retire the private
+          // mount so a rejected batch cannot block every later call on this topic.
+          if (cause instanceof SandboxOutputLimit || execController.signal.aborted) await destroySession(scope)
+          throw cause
         } finally {
           signal?.removeEventListener('abort', onCallerAbort)
           activeControllers.delete(execController)

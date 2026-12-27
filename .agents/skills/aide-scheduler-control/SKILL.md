@@ -74,6 +74,7 @@ npm run formal:scheduler-control:repro
 
 ## 覆盖同步记录
 
+- `2026-12-28` 核对 Phase 2 / Wave 7（ADR 178）工作区。`delegation-runner.ts` 仅增加尝试级凭据追踪与 `drafts.publish()` 前复查，未触及 `tick()` 认领事务或 `controlTask` 状态转移，TLA+ 模型（691 个生成状态、273 个不同状态、深度 7）与六场景回放保持 `in sync`。
 - `2026-12-28` 核对 Phase 2 / Wave 6（ADR 177）工作区。`openScheduler.tick` 在单个立即事务内复查 `status`、`nextRun`、`revision`、`schedule_version` 与 `after_completion` 手动完成时间，先同步调用 `onClaim` 登记 `task_runs(state='queued')`，确认返回 `runId` 后才执行单次 `UPDATE schedules` 推进时隙；忙碌拒领零次写库。模型新增 `AdvanceMatchesDispatch` 与 `NoDispatchAfterManualCompletion` 不变量及 `ManualFinishes` / `FinishFirstSkipsSecond` 分支（691 个生成状态、273 个不同状态、深度 7），`repro.ts` 覆盖 `pause`、`cancel`、`stop_future`、`reconfigure_future`、`busy` 与 `manual_finished` 六场景（全通过，退出码 `1`）。在 `/tmp` 副本分别破坏 `status`、`slot`、拒领推进与手动完成复查四条守卫，TLC 依次以退出码 `12` 检出对应不变量反例。
 - `2026-12-27` 核对 `42996de` 及 Wave 2（ADR 174）工作区。`openScheduler.tick` 采用按委托 ID 粒度的 `inFlight` 互斥集合避免慢巡检阻塞其他到期提醒，认领事务条件（`current.status === 'active' && current.nextRun === row.nextRun`）与 `controlTask` 状态转移保持逐字等价，模型判定 `in sync`。
 - `2026-12-22` 在 `35fa647` 和 ADR 169 工作区核对了自 `0fab9a5` 以来的变更。
@@ -85,7 +86,7 @@ npm run formal:scheduler-control:repro
 
 ```text
 169116ef5f98fa076cc362b0e367ce8cc3ddc057cb542f844dc4d9848b883431  apps/server/src/modules/scheduler/index.ts
-07a6880500e6679beaa2b4e708ad3ec01ab58020b465e6a1a2aef9747f8cd19a  apps/server/src/modules/chat/delegation-runner.ts
+8a8f8ac3381565de0b1f14dca11883ae502a690b4249b79651974beabf016dd5  apps/server/src/modules/chat/delegation-runner.ts
 1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf  formal/scheduler-control/SchedulerControl.tla
 e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f  formal/scheduler-control/SchedulerControl.cfg
 f16d2defe37c0ef9d3a2b97add4d5abd4ec673e5cdc17c7e741a27f976b3ebf4  formal/scheduler-control/SchedulerControl.view.mjs

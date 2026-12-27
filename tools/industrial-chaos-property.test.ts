@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import { SchedulePlan } from '@aide/contracts'
+import { MAX_ATTACHMENT_BYTES, SchedulePlan } from '@aide/contracts'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
-import { SECRET_TRIPWIRE } from '../apps/server/src/inference-guard.js'
+import { SECRET_TRIPWIRE, trackSecrets } from '../apps/server/src/inference-guard.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
@@ -16,8 +16,11 @@ import { openOutbox } from '../apps/server/src/modules/channels/outbox.js'
 import { openPairing } from '../apps/server/src/modules/channels/pairing.js'
 import { createPbbp2Assembler } from '../apps/server/src/modules/channels/pbbp2.js'
 import { openChat } from '../apps/server/src/modules/chat/index.js'
+import { beginArtifactAttempt } from '../apps/server/src/modules/chat/artifact-attempt.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
+import { ingestOutputs, snapshotOutputs } from '../apps/server/src/modules/sandbox/staging.js'
+import type { SandboxOutputFile } from '../apps/server/src/modules/sandbox/index.js'
 import { nextRunFor, openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { terms } from './background-fixture.js'
 
@@ -485,4 +488,197 @@ test('同批网页读取后委托写入仍复核权限，金丝雀不外发且�
   expect(transport).toHaveBeenCalledTimes(3)
   expect(transport.mock.calls.some(([, init]) => String(init?.body).includes(token))).toBe(false)
   expect(db.prepare('SELECT COUNT(*) FROM turns WHERE instr(question,?) OR instr(answer,?)').pluck().get(token, token)).toBe(0)
+})
+
+test.each(['report.txt', 'summary.svg', 'raw.bin', 'large.log', 'test model key.md', 'summary.md'])(
+  '前台沙盒整批拒绝含凭据的 %s，禁发回执且清理独占文件', async name => {
+    const home = tempHome()
+    const db = openDatabase(home)
+    const key = 'test-model-key'
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: 'https://model.invalid/v1', model: 'mock', key }))
+    const { model } = openAccount(home, db)
+    const canary = readFileSync(join(home, '.canary.secret'), 'utf8').trim()
+    const attachments = openAttachments(db, home)
+    const artifacts = openArtifacts(db, home, { attachments })
+    const register = vi.spyOn(artifacts, 'registerAttachment')
+    const body = name === 'report.txt' ? canary : name === 'summary.svg' ? '<svg>' + key + '</svg>'
+      : name === 'raw.bin' ? Buffer.concat([Buffer.from([255, 0]), Buffer.from(key)])
+      : name === 'large.log' ? 'a'.repeat(5 * 1024 * 1024 - 4) + canary.slice(0, 4) + '\u200B'.repeat(400) + canary.slice(4)
+      : name === 'summary.md' ? 'test-**model**-key' : '正常文件'
+    const outputs: SandboxOutputFile[] = []
+    for (const [title, content] of [['first.txt', '第一份结果'], [name, body]] as const) {
+      const path = join(home, title)
+      writeFileSync(path, content)
+      const file = (await attachments.saveFromPath(path, title))!
+      outputs.push({ id: file.id, name: title, size: file.bytes, mime: file.type, url: '/file', createdByAttempt: true })
+    }
+    const chat = openChat(db, model, openDelegations(db), undefined, undefined, {
+      home, attachments, artifacts,
+      sandbox: {
+        exec: async () => ({ ok: true, degraded: false, timedOut: false, exitCode: 0, stdout: 'done', stderr: '', outputs }),
+        status: async () => ({ available: true, runtime: 'docker', version: null, image: 'test', imageReady: true,
+          activeContainers: 0, proxyRunning: false, message: '' }),
+        reapIdle: vi.fn(), reconcileOrphans: vi.fn(), waitForBackgroundJobs: vi.fn(), shutdown: vi.fn(), stagingRoot: '',
+      },
+    })
+    const tool_calls = [{ id: 't1', index: 0, type: 'function', function: {
+      name: 'sandbox_exec', arguments: JSON.stringify({ language: 'python', code: 'print(1)' }),
+    } }]
+    const transport = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('模型调用超出脚本'))
+      .mockResolvedValueOnce(new Response(event({ tool_calls }, 'tool_calls') + 'data: [DONE]\n\n', { headers: streamHeaders }))
+      .mockResolvedValueOnce(answer('已生成'))
+    onTestFinished(() => { transport.mockRestore(); db.close() })
+    const { turn } = await chat.askAndWait({ id: randomUUID(), question: '生成报告' })
+    expect.soft(turn?.failure?.message).toBe(SECRET_TRIPWIRE)
+    expect.soft(transport).toHaveBeenCalledTimes(1)
+    expect.soft(register.mock.calls.length).toBe(0)
+    expect.soft(artifacts.list().length).toBe(0)
+    expect.soft(db.prepare('SELECT count(*) FROM attachments').pluck().get()).toBe(0)
+    expect.soft(readdirSync(join(home, 'attachments'))).toEqual([])
+  },
+)
+
+test.each(['原件', '第十七份', '文件名', '下载名', '摘要', '换钥', '日志', '替换', '恢复时间戳', '旧输出命中新钥', '正常'])(
+  '沙盒挂载目录预检%s，拒绝整批且不删除既有文件和符号链接目标', async scenario => {
+    const home = tempHome()
+    const db = openDatabase(home)
+    onTestFinished(() => { db.close() })
+    const attachments = openAttachments(db, home)
+    const dir = join(home, 'outputs')
+    mkdirSync(dir)
+    const previous = join(dir, 'previous.txt')
+    writeFileSync(previous, '上次输出')
+    const secret = 'synthetic-batch-secret'
+    const replaced = join(dir, 'rolled-back.txt')
+    if (scenario === '旧输出命中新钥') writeFileSync(replaced, secret)
+    if (scenario === '恢复时间戳') {
+      writeFileSync(replaced, 'x'.repeat(secret.length))
+      utimesSync(replaced, 1000, 1000)
+    }
+    const before = snapshotOutputs(dir)
+    if (scenario === '恢复时间戳') {
+      const incoming = join(home, 'same-size.txt')
+      writeFileSync(incoming, secret)
+      utimesSync(incoming, 1000, 1000)
+      renameSync(incoming, replaced)
+    }
+    symlinkSync(previous, join(dir, 'link'))
+    const name = scenario === '文件名' ? secret + '.svg' : scenario === '下载名' ? 'synthetic batch secret.txt' : 'z.md'
+    const content = scenario === '摘要' ? 'synthetic-**batch**-secret'
+      : ['原件', '第十七份', '换钥'].includes(scenario) ? '结果\n' + secret : '合成报告'
+    writeFileSync(join(dir, name), content)
+    const count = scenario === '第十七份' ? 16 : 1
+    for (let i = 0; i < count; i++) writeFileSync(join(dir, 'a' + i + '.csv'), '1,2,3')
+    let reads = 0
+    const tracker = trackSecrets(() => scenario === '换钥' && !reads++ ? [] : [secret])
+    const save = attachments.saveFromPath
+    const registrations = vi.spyOn(attachments, 'saveFromPath')
+    if (scenario === '替换') registrations.mockImplementationOnce(async (...args) => {
+      writeFileSync(args[0], secret)
+      return save(...args)
+    })
+    const pending = ingestOutputs(attachments, dir, before, tracker, scenario === '日志' ? [secret] : [])
+    if (scenario === '正常') {
+      const files = await pending
+      expect(files.map(file => file.name).sort()).toEqual(['a0.csv', 'z.md'])
+      expect(attachments.verifiedPath(files[0]!.id)).toBeTruthy()
+    } else {
+      await expect(pending).rejects.toThrow(scenario === '替换' ? '已变化' : SECRET_TRIPWIRE)
+      if (scenario !== '替换') expect(registrations).not.toHaveBeenCalled()
+      expect(db.prepare('SELECT COUNT(*) FROM attachments').pluck().get()).toBe(0)
+      expect(db.prepare('SELECT COUNT(*) FROM media_uploads').pluck().get()).toBe(0)
+      expect(readdirSync(join(home, 'attachments'))).toEqual([])
+      expect(readdirSync(dir).sort()).toEqual(['link', 'previous.txt'])
+    }
+    expect(readFileSync(previous, 'utf8')).toBe('上次输出')
+  },
+)
+
+test.each(['发布', '放弃'])('沙盒部分写入后回滚保护并发去重的两份草稿，最后一份%s', async action => {
+  const home = tempHome()
+  const db = openDatabase(home)
+  onTestFinished(() => { db.close() })
+  const attachments = openAttachments(db, home)
+  const artifacts = openArtifacts(db, home, { attachments })
+  const a = beginArtifactAttempt(artifacts)
+  const b = beginArtifactAttempt(openArtifacts(db, home))
+  onTestFinished(() => { a.discard(); b.discard() })
+  const dir = join(home, 'outputs')
+  mkdirSync(dir)
+  for (const name of ['a.txt', 'b.txt']) writeFileSync(join(dir, name), '共享草稿')
+  const save = attachments.saveFromPath
+  let shared = ''
+  vi.spyOn(attachments, 'saveFromPath').mockImplementationOnce(async (...args) => {
+    const original = (await save(...args))!
+    const reused = (await save(...args))!
+    expect(reused.createdByAttempt).toBe(false)
+    expect(reused.id).toBe(original.id)
+    shared = reused.id
+    for (const draft of [a, b]) draft.registerAttachment({ attachmentId: shared, title: reused.name })
+    expect(openAttachments(db, home).verifiedPath(shared)).toBeTruthy()
+    return original
+  }).mockRejectedValueOnce(Error('第二个文件写入失败'))
+  await expect(ingestOutputs(attachments, dir, new Map(), trackSecrets(() => []))).rejects.toThrow('第二个文件写入失败')
+  expect(attachments.verifiedPath(shared)).toBeTruthy()
+  a.discard()
+  expect(attachments.verifiedPath(shared)).toBeTruthy()
+  if (action === '发布') expect(b.publish()).toHaveLength(1)
+  b.discard()
+  expect(Boolean(attachments.verifiedPath(shared))).toBe(action === '发布')
+  expect(readdirSync(join(home, 'attachments'))).toEqual(action === '发布' ? [shared] : [])
+})
+
+test.each(['单文件', '总字节', '文件数', '换钥复查', '开始前取消', '读取中取消'])('沙盒输出扫描预算与中止 %s', async mode => {
+  const home = tempHome()
+  const db = openDatabase(home)
+  onTestFinished(() => { db.close() })
+  const dir = join(home, 'outputs')
+  mkdirSync(dir)
+  const attachments = openAttachments(db, home)
+  const save = vi.spyOn(attachments, 'saveFromPath')
+  const controller = new AbortController()
+  const secret = 'synthetic-budget-secret'
+  const count = mode === '总字节' ? 3 : mode === '文件数' ? 201 : mode === '换钥复查' ? 101 : 1
+  for (let i = 0; i < count; i++) {
+    const path = join(dir, i + '.bin')
+    // Sparse files with a tripwire at byte zero prove that size checks precede content reads.
+    writeFileSync(path, mode.includes('取消') || mode === '换钥复查' ? '安全' : secret)
+    if (mode === '单文件') truncateSync(path, MAX_ATTACHMENT_BYTES + 1)
+    if (mode === '总字节') truncateSync(path, MAX_ATTACHMENT_BYTES)
+    if (mode === '读取中取消') truncateSync(path, 2 * 1024 * 1024)
+  }
+  if (mode === '开始前取消') controller.abort()
+  let reads = 0
+  const tracker = trackSecrets(() => mode === '换钥复查' && !reads++ ? [] : [secret])
+  const scan = ingestOutputs(attachments, dir, new Map(), tracker, [], controller.signal)
+  if (mode === '读取中取消') setImmediate(() => controller.abort())
+  if (mode.includes('取消')) await expect(scan).rejects.toMatchObject({ name: 'AbortError' })
+  else await expect(scan).rejects.toThrow(/超出.*上限/)
+  expect(save).not.toHaveBeenCalled()
+  expect(db.prepare('SELECT COUNT(*) FROM attachments').pluck().get()).toBe(0)
+  expect(readdirSync(join(home, 'attachments'))).toEqual([])
+})
+
+test('沙盒写入第一份附件时取消会撤回已登记原件并停止后续写入', async () => {
+  const home = tempHome()
+  const db = openDatabase(home)
+  onTestFinished(() => { db.close() })
+  const dir = join(home, 'outputs')
+  mkdirSync(dir)
+  const attachments = openAttachments(db, home)
+  const controller = new AbortController()
+  const save = attachments.saveFromPath
+  const registered = vi.spyOn(attachments, 'saveFromPath').mockImplementationOnce(async (...args) => {
+    const file = await save(...args)
+    expect(file?.createdByAttempt).toBe(true)
+    controller.abort()
+    return file
+  })
+  for (const name of ['a.txt', 'b.txt']) writeFileSync(join(dir, name), '合成报告')
+  const scan = ingestOutputs(attachments, dir, new Map(), trackSecrets(() => []), [], controller.signal)
+  await expect(scan).rejects.toMatchObject({ name: 'AbortError' })
+  expect(registered).toHaveBeenCalledOnce()
+  expect(db.prepare('SELECT count(*) FROM attachments').pluck().get()).toBe(0)
+  expect(readdirSync(join(home, 'attachments'))).toEqual([])
+  expect(readdirSync(dir)).toEqual([])
 })

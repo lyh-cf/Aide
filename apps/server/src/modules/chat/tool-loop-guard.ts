@@ -15,13 +15,16 @@ export const EXTERNAL_TAINT_TOOL_NAMES = new Set([
   'view_media',
 ])
 
+export const isExternalTool = (name: string) => EXTERNAL_TAINT_TOOL_NAMES.has(name) || name.startsWith('browser_')
+
 class RepeatedCall extends Error {}
 
 type Result = Awaited<ReturnType<ConverseTool['execute']>>
+type CheckResult = (text: string, source?: string) => void
 
-function renderResult(result: Result, spillover?: SpilloverStore, source?: string, check?: (text: string) => void): Result {
+function renderResult(result: Result, spillover?: SpilloverStore, source?: string, check?: CheckResult): Result {
   const render = (raw: string) => {
-    check?.(raw)
+    check?.(raw, source)
     const text = spillover?.spill(raw).text ?? raw
     return source ? fenceExternal(source, text, raw) : text
   }
@@ -29,13 +32,14 @@ function renderResult(result: Result, spillover?: SpilloverStore, source?: strin
   if (typeof result === 'object') return { ...result, text: render(result.text) }
   if (!source) return result
   const full = result(TOOL_RESULT_BUDGET * 2)
-  if (full) check?.(full)
+  if (full) check?.(full, source)
   const overhead = fenceExternal(source, '', full ?? '').length
   return limit => {
     let available = limit - overhead
     for (let pass = 0; pass < 2 && available > 0; pass++) {
       const body = result(available)
       if (body === null || body.length > available) return null
+      if (body !== full) check?.(body, source)
       const text = fenceExternal(source, body, full ?? body)
       if (text.length <= limit) return text
       available -= text.length - limit
@@ -44,9 +48,9 @@ function renderResult(result: Result, spillover?: SpilloverStore, source?: strin
   }
 }
 
-export function wrapToolsWithSpillover(tools: ConverseTool[], spillover?: SpilloverStore, check?: (text: string) => void): ConverseTool[] {
+export function wrapToolsWithSpillover(tools: ConverseTool[], spillover?: SpilloverStore, check?: CheckResult): ConverseTool[] {
   return tools.map(tool => {
-    const external = EXTERNAL_TAINT_TOOL_NAMES.has(tool.name) || tool.name === 'session_search' || tool.name === 'list_delegations'
+    const external = isExternalTool(tool.name) || tool.name === 'session_search' || tool.name === 'list_delegations'
     if (!external && !spillover) return tool
     return {
       ...tool,
@@ -55,7 +59,9 @@ export function wrapToolsWithSpillover(tools: ConverseTool[], spillover?: Spillo
           return renderResult(await tool.execute(args, signal), spillover, external ? tool.name : undefined, check)
         } catch (error) {
           if (!external || signal.aborted || error instanceof RepeatedCall || isSecretFailure(error)) throw error
-          throw Error(fenceExternal(tool.name, error instanceof Error ? error.message : '无法读取外部资料'))
+          const message = error instanceof Error ? error.message : '无法读取外部资料'
+          check?.(message, tool.name)
+          throw Error(fenceExternal(tool.name, message))
         }
       },
     }
@@ -73,7 +79,7 @@ function canonicalArgsJson(args: unknown): string {
   })
 }
 
-export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, check?: (text: string) => void): ConverseTool[] {
+export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, check?: CheckResult): ConverseTool[] {
   const counts = new Map<string, number>()
   let last: { key: string; text: string; count: number } | undefined
   const repeatLimit = 2

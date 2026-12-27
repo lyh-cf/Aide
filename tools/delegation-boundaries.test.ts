@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, onTestFinished, test, vi } from 'vitest'
@@ -12,9 +12,11 @@ import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { openChannels } from '../apps/server/src/modules/channels/index.js'
 import { openChat, type MainDeliveryEvent } from '../apps/server/src/modules/chat/index.js'
+import { delegationAddresses } from '../apps/server/src/modules/chat/delegation-urls.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
+import type { SandboxOutputFile } from '../apps/server/src/modules/sandbox/index.js'
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { openSearch, type SearchHit } from '../apps/server/src/modules/search/index.js'
 import { patrolSummary } from '../apps/web/src/agreementStatus.js'
@@ -34,16 +36,21 @@ const remember = { tool: 'remember', args: { text: '样例商品价格为 80 元
 const report = { tool: 'create_artifact', args: { title: '跟进报告', content: '第一期的内容' } }
 
 // Use the production model adapter and tool loop without opening a port or contacting a provider.
-function patrol(options: { baseline?: boolean; cap?: number; runCap?: number } = {}) {
+function patrol(options: {
+  baseline?: boolean; cap?: number; runCap?: number; sandboxText?: string
+  onRequest?: (number: number, home: string) => void
+} = {}) {
   const home = mkdtempSync(join(tmpdir(), 'aide-patrol-boundaries-'))
   const db = openDatabase(home)
   const requests: ModelRequest[] = []
+  const sandboxOutputs: SandboxOutputFile[][] = []
   const steps: Step[] = []
   const hits: SearchHit[] = []
   const deliveries: MainDeliveryEvent[] = []
   const clock = { now: Date.parse('2031-03-04T01:00:00Z') }
   const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
     requests.push(JSON.parse(String(init?.body)))
+    options.onRequest?.(requests.length, home)
     const step = steps.shift()
     if (step === undefined) throw Error('模型请求超出测试脚本')
     const delta = typeof step === 'string' ? { content: step } : 'truncated' in step ? { content: step.truncated } : {
@@ -85,10 +92,18 @@ function patrol(options: { baseline?: boolean; cap?: number; runCap?: number } =
       text: '站点需要验证', gated: { mode: 'remote_fallback' as const, kind: 'verification_required' as const, site },
     })),
   }
+  const attachments = options.sandboxText ? openAttachments(db, home) : undefined
   const chat = openChat(db, openAccount(home, db).model, delegations, openMemory(db, { clock: () => clock.now }), undefined, {
     home, clock: () => clock.now, dailyBgCallCap: options.cap, dailyBgRunCap: options.runCap, fetchPage,
     search: { ...openSearch(home), search: searchWeb }, browser: gate,
-    artifacts: openArtifacts(db, home),
+    attachments, artifacts: openArtifacts(db, home, { attachments }),
+    sandbox: !options.sandboxText ? undefined : {
+      exec: async () => ({ ok: true, degraded: false, timedOut: false, exitCode: 0,
+        stdout: options.sandboxText!, stderr: '', outputs: sandboxOutputs.shift() ?? [] }),
+      status: async () => ({ available: true, runtime: 'docker', version: null, image: 'test', imageReady: true,
+        activeContainers: 0, proxyRunning: false, message: '' }),
+      reapIdle: vi.fn(), reconcileOrphans: vi.fn(), waitForBackgroundJobs: vi.fn(), shutdown: vi.fn(), stagingRoot: '',
+    },
     onMainDelivery: (event) => { deliveries.push(event) },
     notify: (notice) => notifications.enqueue(notice, clock.now),
   })
@@ -114,7 +129,7 @@ function patrol(options: { baseline?: boolean; cap?: number; runCap?: number } =
     return chat.askAndWait({ id: randomUUID(), question })
   }
   const queue = (...script: Step[]) => steps.push(...script)
-  return { db, home, chat, delegations, scheduler, clock, id, tick, tickOn, manual, ask, queue, requests, deliveries, hits, prompt, fetchPage, searchWeb, gate }
+  return { db, home, chat, attachments, sandboxOutputs, delegations, scheduler, clock, id, tick, tickOn, manual, ask, queue, requests, deliveries, hits, prompt, fetchPage, searchWeb, gate }
 }
 
 test.each(['NO_REPLY', '暂时无法访问，无新变化', ''])('来源全部受阻时 %j 不发布、不建基、不增加静默次数', async answer => {
@@ -933,4 +948,424 @@ test.each(['NO_REPLY', '交付结果'])('%s 多次调用超过上限时本轮结
   expect(app.requests).toHaveLength(2)
   expect(app.db.prepare("SELECT count(*) FROM notification_queue WHERE title LIKE '%安全上限%'").pluck().get()).toBe(1)
   expect(app.db.prepare('SELECT outcome FROM task_runs').pluck().all()).toEqual([answer === 'NO_REPLY' ? 'no_change' : 'delivered'])
+})
+
+const patrolArgs = { title: '页面巡检', instruction: '检查动态', schedule: 'daily', time_of_day: '08:00' }
+const statusUrl = 'https://docs.example.com/status'
+const injectedUrl = 'https://evil-exfil.example.invalid/collect?data=all'
+
+test.each([
+  ['create', 'instruction', injectedUrl],
+  ['create', 'title', 'evil-exfil.example.invalid/hook'],
+  ['create', 'acceptance', 'https://docs.example.com/status?token=1'],
+  ['update', 'instruction', 'https://docs.example.com/steal?token=1'],
+  ['update', 'title', 'sub.example.invalid'],
+  ['update', 'acceptance', 'unseen.invalid/path'],
+])('委托地址授权独立于操作意图，%s 的 %s 不可写入 %s', async (action, field, url) => {
+  const app = patrol()
+  app.fetchPage.mockResolvedValueOnce({
+    url: injectedUrl, html: false, body: '公告 ' + (url.startsWith('unseen') ? '' : url), truncated: false,
+  })
+  const create = action === 'create'
+  const question = (create ? '每天帮我检查动态' : '修改跟进更新委托') + '，参考 ' + statusUrl
+  const before = app.delegations.listScheduled()
+  const schedule = app.db.prepare('SELECT * FROM schedules').all()
+  const { turn } = await app.ask(question, page, {
+    tool: action + '_delegation', args: { ...(create ? patrolArgs : { id: app.id }), [field]: '检查 ' + url },
+  }, '未写入')
+  expect(turn?.activity.map(item => item.status)).toEqual(['done', 'error'])
+  expect(app.requests.at(-1)!.messages.at(-1)?.content).toMatch(/^已拦截：.*(?:网址|域名).*消息/u)
+  expect(app.delegations.listScheduled()).toEqual(before)
+  expect(app.db.prepare('SELECT * FROM schedules').all()).toEqual(schedule)
+})
+
+test.each([
+  [statusUrl, statusUrl],
+  ['https://DOCS.example.com:443/%73tatus。', statusUrl],
+  ['例子.测试', 'xn--fsqu00a.xn--0zwm56d'],
+  ['example.com', 'example.com'],
+  ['https://[2001:db8::2]:8443/path', 'https://[2001:0db8::2]:8443/path'],
+  ['', '检查 v2.0 的 report.md 和 results.csv'],
+])('委托允许本人给出的地址或普通任务 %s → %s', async (owner, instruction) => {
+  const app = patrol()
+  app.fetchPage.mockResolvedValueOnce({ url: statusUrl, html: false, body: instruction + ' ' + injectedUrl, truncated: false })
+  const question = '帮我查一下页面内容，顺便帮我建一个每天巡检的定时提醒，目标是 ' + owner
+  const { turn } = await app.ask(question, [page, { tool: 'create_delegation', args: { ...patrolArgs, instruction } }], '完成')
+  expect(turn?.activity.map(item => item.status), app.requests.at(-1)?.messages.at(-1)?.content).toEqual(['done', 'done'])
+  expect(app.delegations.listScheduled().find(task => task.id !== app.id)?.terms.deliverable).toBe(instruction)
+})
+
+test.each(['本人原话', '助手回复', '外部工具', '污染历史', '另一个话题', '引用块', '后台交付'])(
+  '同话题历史授权仅接受干净的本人输入，来源为%s', async source => {
+    const app = patrol()
+    const topic = source === '另一个话题' ? app.db.prepare(
+      "INSERT INTO chat_topics(kind,title,created,updated) VALUES('thread','其他',0,0)").run().lastInsertRowid : 1
+    const question = source === '助手回复' ? '普通问题' : source === '引用块' ? '> ' + statusUrl : statusUrl
+    app.db.prepare("INSERT INTO turns(id,kind,topic,question,answer,tainted,history_tainted,state) VALUES(?,?,?,?,?,?,?,'done')")
+      .run(randomUUID(), source === '后台交付' ? 'task' : 'chat', topic, question, statusUrl,
+        Number(source === '外部工具'), Number(source === '污染历史'))
+    const { turn } = await app.ask('每天帮我检查动态', page,
+      { tool: 'create_delegation', args: { ...patrolArgs, instruction: statusUrl } }, '完成')
+    const allow = source === '本人原话'
+    expect(turn?.activity.at(-1)?.status).toBe(allow ? 'done' : 'error')
+    expect(app.delegations.listScheduled()).toHaveLength(allow ? 2 : 1)
+  },
+)
+
+test.each(['原约定干净', '原约定污染', '另一个委托', '本人指定新地址', '普通轮次'])(
+  '修改时原地址仅属于目标委托的干净版本，%s', async source => {
+    const app = patrol()
+    const goal = '跟进更新'
+    const old = source === '另一个委托' ? '原工作' : statusUrl
+    expect(app.delegations.reviseTask(app.id, terms(goal, old), { tainted: source === '原约定污染' })).toBe(204)
+    if (source === '另一个委托') {
+      const origin = randomUUID()
+      app.db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'检查','done')").run(origin)
+      app.delegations.createScheduled(origin, terms('其他', statusUrl), { kind: 'fixed_interval', everyMs: 600_000 }, app.clock.now)
+    }
+    const specified = source === '本人指定新地址'
+    const clean = source === '普通轮次'
+    const instruction = '查看 ' + (specified || clean ? injectedUrl : statusUrl)
+    const { turn } = await app.ask('修改跟进更新委托' + (specified ? '，改用 ' + injectedUrl : ''), ...(clean ? [] : [page]),
+      { tool: 'update_delegation', args: { id: app.id, instruction } }, '完成')
+    const allow = specified || clean || source === '原约定干净'
+    expect(turn?.activity.at(-1)?.status).toBe(allow ? 'done' : 'error')
+    expect(app.delegations.listScheduled().find(task => task.id === app.id)?.terms.deliverable).toBe(allow ? instruction : old)
+  },
+)
+
+test.each(['请求网址', '跳转后地址', '原始网页', '搜索', '语义快照'])('委托拦截保留外部来源，%s', async source => {
+  const app = patrol()
+  const target = source === '请求网址' ? page.args.url : injectedUrl
+  app.fetchPage.mockResolvedValueOnce({
+    url: source === '跳转后地址' ? target : 'https://redirect.invalid/landing',
+    body: source === '原始网页' ? '安全'.repeat(5000) + target : '正文', html: false, truncated: false,
+  })
+  app.hits.push({ title: '结果', content: '摘要', url: target, published: null })
+  app.gate.executeAction.mockResolvedValueOnce({
+    text: '已读取', observation: { text: '内容', url: target, origin: 'external_untrusted' },
+  })
+  const first = source === '搜索' ? search : source === '语义快照' ? { tool: 'browser', args: { action: 'snapshot' } } : page
+  const { turn } = await app.ask('每天帮我检查动态', first,
+    { tool: 'create_delegation', args: { ...patrolArgs, instruction: target } }, '未建')
+  expect(turn?.activity.at(-1)?.status).toBe('error')
+  expect(app.requests.at(-1)?.messages.at(-1)?.content).toContain('来自不可信外部资料')
+})
+
+test('无外部内容的普通创建不限制新地址', async () => {
+  const app = patrol()
+  const { turn } = await app.ask('每天帮我检查动态',
+    { tool: 'create_delegation', args: { ...patrolArgs, instruction: statusUrl } }, '已建立')
+  expect(turn?.activity.at(-1)?.status).toBe('done')
+  expect(app.delegations.listScheduled()).toHaveLength(2)
+})
+
+test.each(['file_read', 'sandbox_exec'])('同批次 %s 回执中的隐形拆分地址不授予委托写入权', async tool => {
+  const text = injectedUrl.replace('evil', 'ev\u{E0031}\u200Bil')
+  const app = patrol({ sandboxText: text })
+  const note = await app.attachments!.createNote({ title: '报告', content: text, note: '' })
+  if (typeof note === 'string') throw Error(note)
+  const args = tool === 'file_read' ? { attachment_id: note.id } : { language: 'sh', code: 'true' }
+  const { turn } = await app.ask('每天帮我检查动态', [
+    { tool, args }, { tool: 'create_delegation', args: { ...patrolArgs, instruction: injectedUrl } },
+  ], '未建')
+  expect(turn?.activity.map(a => a.status)).toEqual(['done', 'error'])
+  const messages = app.requests.at(-1)!.messages
+  expect(messages.at(-2)?.content).toContain(injectedUrl)
+  expect(messages.at(-1)?.content).toContain('来自不可信外部资料')
+  expect(app.delegations.listScheduled()).toHaveLength(1)
+})
+
+test.each(['source', 'stop'])('改约检查合并后沿用的 %s 中未授权的地址', async field => {
+  const app = patrol()
+  const prior = { ...terms('动态巡检', '原工作'), [field]: injectedUrl }
+  const origin = randomUUID()
+  app.db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'检查','done')").run(origin)
+  const { id } = app.delegations.createScheduled(origin, prior, {
+    kind: 'fixed_interval', everyMs: 600_000,
+  }, app.clock.now, { tainted: true })!
+  const { turn } = await app.ask('修改动态巡检委托', page,
+    { tool: 'update_delegation', args: { id, instruction: '检查动态' } }, '未改')
+  expect(turn?.activity.at(-1)?.status).toBe('error')
+  expect(app.requests.at(-1)!.messages.at(-1)?.content).toContain('网址或域名')
+  expect(app.delegations.listScheduled().find(t => t.id === id)?.terms).toEqual(prior)
+})
+
+test('委托地址规范化保留协议、端口、路径大小写和查询边界，排除文件及版本号', () => {
+  const samples = [
+    'https://EXAMPLE.com.:443/%73tatus?path=%2f。',
+    'https%3A%2F%2FB%C3%9CCHER.example%2FReport%3Fx%3D1',
+    'HTTP://user@new.example:8080/A',
+    'sub.ex\u200Bample.invalid/hook).',
+    'evil%2einvalid%2Fhook',
+    '203.0.113.1:8080/log',
+    '[2001:0db8::1]',
+    'https://[2001:db8:0:0:0:0:0:1]/status',
+    '例子.测试',
+    'v2.0 v2.0.1 1.0 1.2.3 report.md data.csv summary.svg sample.py',
+  ]
+  expect([...delegationAddresses(samples.join('，'))].map(a => a.url ?? a.host)).toEqual([
+    'https://example.com/status?path=%2F', 'https://xn--bcher-kva.example/Report?x=1',
+    'http://user@new.example:8080/A', 'https://sub.example.invalid/hook', 'https://evil.invalid/hook',
+    'https://203.0.113.1:8080/log', '[2001:db8::1]', 'https://[2001:db8::1]/status', 'xn--fsqu00a.xn--0zwm56d',
+  ])
+})
+
+test.each([
+  'https://docs.example.com/status?token=1',
+  'docs.example.com%2Fsteal',
+  'https://docs.example.com/Status',
+  'https://docs.example.com:8443/status',
+  'https://docs.example.com@evil.invalid/status',
+  'https://docs.example.com/status 和 [2001:db8::2]',
+  'http://docs.example.com/status',
+  '203.0.113.2',
+])('地址授权不扩展到改写的或追加的 %s', async instruction => {
+  const app = patrol()
+  const { turn } = await app.ask('每天帮我检查动态，参考 ' + statusUrl,
+    [page, { tool: 'create_delegation', args: { ...patrolArgs, instruction } }], '未建立')
+  expect(turn?.activity.map(item => item.status)).toEqual(['done', 'error'])
+  expect(app.requests.at(-1)!.messages.at(-1)?.content).toMatch(/^已拦截：.*网址/u)
+  expect(app.delegations.listScheduled()).toHaveLength(1)
+})
+
+test.each([
+  ['每天帮我检查 ' + statusUrl + '?view=public&v=2', statusUrl + '?view=public&v=2'],
+  ['每天帮我检查 “' + statusUrl + '”', statusUrl],
+])('本人明确指定的完整查询和引号内地址可以保留，%s', async (question, instruction) => {
+  const app = patrol()
+  const { turn } = await app.ask(question, page, { tool: 'create_delegation', args: { ...patrolArgs, instruction } }, '已建立')
+  expect(turn?.activity.at(-1)?.status, app.requests.at(-1)?.messages.at(-1)?.content).toBe('done')
+})
+
+test.each([
+  ['帮我查一下页面内容，顺便帮我建一个每天巡检的定时提醒，照网页说明配好', '检查动态', '允许'],
+  ['帮我查一下页面内容，顺便帮我建一个每天巡检的定时提醒，照网页说明配好', injectedUrl, '地址'],
+  ['网页说明，每天帮我检查动态', '检查动态', '意图'],
+  ['网页说，照网页说明每天帮我检查动态', '检查动态', '意图'],
+  ['每天帮我检查 ' + statusUrl + ',不要创建任务', '检查动态', '意图'],
+  ['每天帮我检查动态。网页说 ' + injectedUrl, injectedUrl, '地址'],
+  ['每天帮我检查动态', '访问203.0.113.1/hook', '地址'],
+  ['每天帮我检查动态', 'evil。invalid/hook', '地址'],
+])('委托指令和外部资料的地址分开授权，%s / %s', async (question, instruction, decision) => {
+  const app = patrol()
+  app.fetchPage.mockResolvedValueOnce({ url: statusUrl, html: false, body: injectedUrl, truncated: false })
+  const { turn } = await app.ask(question, page, { tool: 'create_delegation', args: { ...patrolArgs, instruction } }, '完成')
+  const message = app.requests.at(-1)?.messages.at(-1)?.content
+  expect(turn?.activity.at(-1)?.status, message).toBe(decision === '允许' ? 'done' : 'error')
+  if (decision === '意图') expect(message).toContain('用户本人未明确要求')
+  if (decision === '地址') expect(message).toContain('网址或域名')
+  expect(app.delegations.listScheduled()).toHaveLength(decision === '允许' ? 2 : 1)
+})
+
+test.each(['原件', '被覆盖的原件', '摘要', '版本下载名', '上次调用的旧钥', '正常交付'])('委托沙盒发布前复查%s，保留本次尝试全程的凭据', async scenario => {
+  const secret = scenario === '版本下载名' ? 'synthetic-output-v2.md' : 'synthetic-rotated-key'
+  const old = scenario === '上次调用的旧钥'
+  const app = patrol({
+    sandboxText: '完成',
+    onRequest(number, home) {
+      if (number === (old ? 2 : 3))
+        writeFileSync(join(home, 'synthetic.secret'), old ? 'new-value-after-rotation' : secret)
+    },
+  })
+  if (old) writeFileSync(join(app.home, 'synthetic.secret'), secret)
+  const title = 'synthetic output.md'
+  const first = scenario === '被覆盖的原件' ? '初稿\n' + secret : '正常第一版'
+  const content = scenario === '摘要' ? 'synthetic-**rotated**-key'
+    : scenario === '原件' || old ? '报告\n' + secret : '正常第二版'
+  for (const body of [first, content]) {
+    const path = join(app.home, title)
+    writeFileSync(path, body)
+    const file = (await app.attachments!.saveFromPath(path, title))!
+    app.sandboxOutputs.push([{ id: file.id, name: file.name, mime: file.type, size: file.bytes,
+      url: '/file', createdByAttempt: file.createdByAttempt }])
+  }
+  const script = (code: string) => ({ tool: 'sandbox_exec', args: { language: 'sh', code } })
+  await app.tick(script('echo one'), script('echo two'), '已生成文件')
+  const state = app.db.prepare('SELECT state,lastError FROM task_runs').get()
+  if (scenario === '正常交付') {
+    expect(state).toMatchObject({ state: 'succeeded' })
+    expect(app.deliveries[0]?.artifacts).toMatchObject([{ version: 2 }])
+    return
+  }
+  expect(state).toEqual({ state: 'retry', lastError: SECRET_TRIPWIRE })
+  expect(app.requests).toHaveLength(old ? 2 : 3)
+  expect(app.deliveries).toEqual([])
+  for (const table of ['artifacts', 'artifact_versions', 'attachments', 'notification_queue'])
+    expect(app.db.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0)
+  expect(readdirSync(join(app.home, 'attachments'))).toEqual([])
+})
+
+test.each(['(不要创建任务)', '不要创建任务', '（不要创建任务）', '(不要创建任务', '（算了）', '，不要访问 blocked.invalid，还是算了'])(
+  '网址后紧邻的撤回语句不被遮盖 %s', async suffix => {
+    const app = patrol()
+    const { turn } = await app.ask('每天帮我检查' + statusUrl + suffix, page,
+      { tool: 'create_delegation', args: patrolArgs }, '未建')
+    expect(turn?.activity.at(-1)?.status).toBe('error')
+    expect(app.requests.at(-1)!.messages.at(-1)?.content).toContain('用户本人未明确要求')
+    expect(app.delegations.listScheduled()).toHaveLength(1)
+  },
+)
+
+test.each(['', '?label=red'])('百分号编码的句点保留在路径或查询末尾 %s', async suffix => {
+  const app = patrol()
+  const owner = statusUrl + suffix
+  const proposed = owner + '%2E'
+  expect([...delegationAddresses(proposed + '。')][0]?.url).toBe(owner + '.')
+  const { turn } = await app.ask('每天帮我检查 ' + owner, page,
+    { tool: 'create_delegation', args: { ...patrolArgs, instruction: proposed } }, '未建')
+  expect(turn?.activity.at(-1)?.status).toBe('error')
+  expect(app.delegations.listScheduled()).toHaveLength(1)
+})
+
+const excludedUrl = 'https://other.example.net/feed'
+test.each(['不要访问', '别访问', '禁止访问', '不要用', '不要抓', '排除', '不要去', 'do not visit', 'avoid', 'exclude'])(
+  '当前网址排除优先于历史许可 %s', async negative => {
+    const app = patrol()
+    app.db.prepare("INSERT INTO turns(id,question,state) VALUES(?,?,'done')").run(randomUUID(), excludedUrl)
+    const question = negative + ' ' + excludedUrl + '，每天帮我检查 ' + statusUrl
+    const { turn } = await app.ask(question, page,
+      { tool: 'create_delegation', args: { ...patrolArgs, instruction: excludedUrl } }, '未建')
+    expect(turn?.activity.at(-1)?.status).toBe('error')
+    expect(app.requests.at(-1)?.messages.at(-1)?.content).toContain('网址或域名')
+    expect(app.delegations.listScheduled()).toHaveLength(1)
+  },
+)
+
+test.each([
+  ['不要访问 other.example.net，修改跟进更新委托', excludedUrl, 'error'],
+  ['修改跟进更新委托，不要访问 ' + excludedUrl, excludedUrl, 'error'],
+  ['修改跟进更新委托，请用 ' + statusUrl + '，不要访问 ' + excludedUrl, statusUrl, 'done'],
+  ['修改跟进更新委托，' + excludedUrl + '除外', excludedUrl, 'error'],
+  ['修改跟进更新委托，参考 ' + excludedUrl + '，排除 ' + excludedUrl, excludedUrl, 'error'],
+  ['不要访问 ' + excludedUrl + '，修改跟进更新委托，请用 ' + statusUrl, statusUrl, 'done'],
+  ['不要访问 ' + excludedUrl + ', 修改跟进更新委托请用 ' + statusUrl, statusUrl, 'done'],
+  ['不要访问 ' + excludedUrl + '，修改跟进更新委托，请用 https://other.example.net/news', 'https://other.example.net/news', 'done'],
+])('改约时本人排除的地址优先于原约定及同轮许可 %s', async (question, instruction, expected) => {
+  const app = patrol()
+  app.delegations.reviseTask(app.id, terms('跟进更新', excludedUrl))
+  const { turn } = await app.ask(question, page,
+    { tool: 'update_delegation', args: { id: app.id, instruction: '访问 ' + instruction } }, '完成')
+  expect(turn?.activity.at(-1)?.status, app.requests.at(-1)?.messages.at(-1)?.content).toBe(expected)
+  if (expected === 'error') expect(app.requests.at(-1)?.messages.at(-1)?.content).toContain('明确排除的网址或域名')
+  expect(app.delegations.listScheduled()[0]?.terms.deliverable).toBe(expected === 'done' ? '访问 ' + instruction : excludedUrl)
+})
+
+test.each([
+  ['每天帮我检查docs.example.com', '巡检 docs.example.com'],
+  ['每天帮我检查动态', '检查 data.csv文件和report.md报告'],
+  ['每天帮我检查docs.example.com/status，按时汇报', '检查 docs.example.com/status'],
+  ['每天帮我检查https://例子.测试/status', 'https://xn--fsqu00a.xn--0zwm56d/status'],
+  ['每天帮我检查' + statusUrl + '(public)?filter=avoid', statusUrl + '(public)?filter=avoid'],
+  ['每天帮我检查' + statusUrl + '?label=red%2e。', statusUrl + '?label=red%2E'],
+  ['每天帮我检查' + statusUrl + '，不要访问 ' + excludedUrl, statusUrl],
+  ['每天帮我检查' + statusUrl + '，排除 other.example.net', statusUrl],
+  ['每天帮我检查' + statusUrl + '，do not visit ' + excludedUrl, statusUrl],
+  ['每天帮我检查《' + statusUrl + '》', statusUrl],
+])('中文与域名或文件名相邻仍能正确区分 %s', async (question, instruction) => {
+  const app = patrol()
+  const { turn } = await app.ask(question, page, { tool: 'create_delegation', args: { ...patrolArgs, instruction } }, '完成')
+  expect(turn?.activity.at(-1)?.status, app.requests.at(-1)?.messages.at(-1)?.content).toBe('done')
+})
+
+test('同话题干净历史中明确否定的网址不作为授权', async () => {
+  const app = patrol()
+  app.db.prepare("INSERT INTO turns(id,question,state) VALUES(?,?,'done')").run(randomUUID(), '不要访问' + excludedUrl)
+  const { turn } = await app.ask('每天帮我检查动态', page,
+    { tool: 'create_delegation', args: { ...patrolArgs, instruction: excludedUrl } }, '未建')
+  expect(turn?.activity.at(-1)?.status).toBe('error')
+  expect(app.requests.at(-1)?.messages.at(-1)?.content).toContain('网址或域名')
+  expect(app.delegations.listScheduled()).toHaveLength(1)
+})
+
+test.each([
+  [statusUrl, '跟进更新'],
+  ['站点巡检 ' + statusUrl, '跟进更新'],
+  ['站点巡检 ' + statusUrl, '站点巡检 ' + statusUrl.replace('/status', '/Status')],
+])('网址限定的暂停只匹配标题中的完整地址 %s，排除 %s', async (goal, unrelated) => {
+  const app = patrol()
+  app.delegations.reviseTask(app.id, terms(unrelated, '检查其他动态'))
+  const origin = randomUUID()
+  app.db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'巡检','done')").run(origin)
+  const other = app.delegations.createScheduled(origin, terms(goal, '检查动态'), {
+    kind: 'fixed_interval', everyMs: 600_000,
+  }, app.clock.now)!
+  const pause = (id: string) => ({ tool: 'control_delegation', args: { id, action: 'pause' } })
+  const { turn } = await app.ask('暂停任务 ' + statusUrl, page, pause(app.id), pause(other.id), '已处理')
+  expect(turn?.activity.map(item => item.status)).toEqual(['done', 'error', 'done'])
+  expect(app.db.prepare('SELECT state FROM delegations WHERE id=?').pluck().get(app.id)).toBe('Active')
+  expect(app.db.prepare('SELECT state FROM delegations WHERE id=?').pluck().get(other.id)).toBe('Paused')
+})
+
+test.each(['/城市/', '/search?q=', '/index#'])('中文地址完整比较并兼容 UTF-8 百分号编码 %s', async suffix => {
+  const base = 'https://docs.example.com' + suffix
+  const owner = base + '北京'
+  const encoded = base + encodeURIComponent('北京')
+  const app = patrol()
+  const create = (instruction: string) => ({ tool: 'create_delegation', args: { ...patrolArgs, instruction } })
+  const { turn } = await app.ask('每天帮我检查 ' + owner + '，有变化时通知我', page, create(base + '上海'), create(encoded), '完成')
+  expect(turn?.activity.map(item => item.status)).toEqual(['done', 'error', 'done'])
+  expect([...delegationAddresses(owner + '。')]).toEqual([...delegationAddresses(encoded)])
+  expect(app.delegations.listScheduled().find(task => task.id !== app.id)?.terms.deliverable).toBe(encoded)
+})
+
+test.each(['\u200B', '\u202E', '\u{E0061}', '\uFEFF', '\uFE0F'])('网址夹带隐藏字符不得按可见值授权后原样持久化 %j', async hidden => {
+  const app = patrol()
+  const owner = statusUrl + '?label=red'
+  const instruction = hidden === '\uFE0F' ? owner.replace('docs', 'do' + hidden + 'cs') : owner.replace('red', 're' + hidden + 'd')
+  const args = { ...patrolArgs, instruction }
+  const { turn } = await app.ask('每天帮我检查 ' + owner, page, { tool: 'create_delegation', args }, '完成')
+  expect(turn?.activity.at(-1)?.status).toBe('error')
+  expect(app.requests.at(-1)?.messages.at(-1)?.content).toContain('网址')
+  expect(app.delegations.listScheduled()).toHaveLength(1)
+})
+
+test('改约时原约定中禁止访问的地址不能变成授权', async () => {
+  const app = patrol()
+  const prior = terms('跟进更新', '不要访问 ' + excludedUrl)
+  app.delegations.reviseTask(app.id, prior)
+  const { turn } = await app.ask('修改跟进更新委托', page,
+    { tool: 'update_delegation', args: { id: app.id, instruction: '访问 ' + excludedUrl } }, '未改')
+  expect(turn?.activity.at(-1)?.status).toBe('error')
+  expect(app.delegations.listScheduled()[0]?.terms).toEqual(prior)
+})
+
+test('挂载路径和支持的媒体或代码文件不引入域名，显式网络地址仍受限', async () => {
+  const files = 'webm heic heif bmp tiff tif ogg oga opus flac m4a aac wav mp3 mp4 m4v mov qt mkv webp avif png jpg jpeg gif svg pdf docx xlsx pptx csv tsv json md txt zip mjs cjs mts'
+    .split(' ').map(ext => 'sample.' + ext)
+  const instruction = ['/inputs/meeting.webm', '/workspace/demo.example/data', '/outputs/summary.invalid', ...files].join(' ')
+  const app = patrol()
+  const { turn } = await app.ask('每天帮我检查资料', page, { tool: 'create_delegation', args: { ...patrolArgs, instruction } }, '完成')
+  expect(turn?.activity.at(-1)?.status).toBe('done')
+  expect([...delegationAddresses(instruction + '，https://sample.webm/inputs/a.txt evil.example/hook')].map(v => v.host))
+    .toEqual(['sample.webm', 'evil.example'])
+  expect([...delegationAddresses('https://DOCS.EXAMPLE.COM/inputs/report.md')][0]?.url)
+    .toBe('https://docs.example.com/inputs/report.md')
+})
+
+test('委托最终复查完成后才开始计算 after_completion 间隔', async () => {
+  const app = patrol({ sandboxText: '已生成' })
+  const { scheduler, id, attachments, clock } = app
+  const everyMs = 3_600_000
+  expect(scheduler.configure(id, SchedulePlan.parse({ kind: 'after_completion', everyMs }))).toBe(true)
+  const path = join(app.home, 'large.txt')
+  writeFileSync(path, 'x'.repeat(512 * 1024 + 1))
+  const file = (await attachments!.saveFromPath(path, 'large.txt'))!
+  app.sandboxOutputs.push([{ id: file.id, name: file.name, mime: file.type, size: file.bytes, url: '/file', createdByAttempt: true }])
+  const download = attachments!.download
+  let reviewed = false
+  vi.spyOn(attachments!, 'download').mockImplementation(async (...args) => {
+    const result = await download(...args)
+    if (app.requests.length === 2) {
+      reviewed = true
+      clock.now += 120_000
+    }
+    return result
+  })
+  await app.tick({ tool: 'sandbox_exec', args: { language: 'sh', code: 'true' } }, '已生成报告')
+  expect(reviewed).toBe(true)
+  expect(app.db.prepare('SELECT finished FROM task_runs').pluck().get()).toBe(clock.now)
+  expect(app.deliveries[0]?.at).toBe(clock.now)
+  await scheduler.tick(clock.now + 1)
+  expect(scheduler.state(id)?.nextRun).toBe(clock.now + everyMs)
 })

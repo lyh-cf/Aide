@@ -26,6 +26,7 @@ export class BrowserSession {
   pageGeneration = 1
   readonly popupStack: Page[] = []
   requestedUrl?: string
+  onNavigation?: (url: string) => void
   humanInputTouched = false
   private readonly handles = new Set<ElementHandle<Element>>()
   private refs = new Map<string, SnapshotRefEntry>()
@@ -70,6 +71,7 @@ export class BrowserSession {
     })
     page.on?.('response', (response) => {
       if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) return
+      if (this.onNavigation && response.url) this.onNavigation(response.url())
       const status = response.status()
       if (status >= 400 || (status >= 200 && status < 300 && status !== 204 && status !== 205)) {
         this.hooks.documentStatus.set(page, status)

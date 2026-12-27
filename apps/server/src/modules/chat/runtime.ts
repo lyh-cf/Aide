@@ -55,7 +55,8 @@ export type ChatOptions = {
   spillover?: SpilloverStore
   extraTools?: ConverseTool[]
   search?: SearchService
-  fetchPage?: (url: string, signal: AbortSignal) => Promise<{ url: string; html: boolean; body: string; truncated: boolean }>
+  fetchPage?: (url: string, signal: AbortSignal, onNavigation?: (url: string) => void) =>
+    Promise<{ url: string; html: boolean; body: string; truncated: boolean }>
   configureSchedule?: (delegation: string, plan: typeof SchedulePlan._output) => boolean
   notify?: (input: {
     delegation: string

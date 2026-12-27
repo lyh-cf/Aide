@@ -382,7 +382,9 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
         // Preserve what the model saw, even if a scroll or snapshot precedes the first click.
         // After an explicit open, the next action starts from the newly opened document.
         tab.beginBatch(input.action === 'open' ? undefined : input.batchKey)
+        tab.onNavigation = input.onNavigation
         const action = await performAction(tab, input, assertAllowedBrowserUrl, operationTimeoutMs)
+          .finally(() => { tab.onNavigation = undefined })
         if ('text' in action) {
           input.onActivity?.(tab.activity(action.blockedIrreversible ? '已拦截敏感操作' : '操作未完成'))
           return action

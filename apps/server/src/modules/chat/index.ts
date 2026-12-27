@@ -151,7 +151,7 @@ export function openChat(...args: [ChatServices] | Parameters<typeof createChatR
       notify: options.notify ?? notifications?.enqueue,
       fetchPage:
         options.fetchPage ??
-        ((url, signal) => fetchPublicPage(url, { signal, fixtureOrigin: process.env.AIDE_TEST_PAGE_ORIGIN })),
+        ((url, signal, onNavigation) => fetchPublicPage(url, { signal, onNavigation, fixtureOrigin: process.env.AIDE_TEST_PAGE_ORIGIN })),
     }),
   )
   function ask(input: typeof Ask._output, opts?: AskTurnOptions): ReturnType<Chat['ask']>

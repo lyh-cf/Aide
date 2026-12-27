@@ -1,4 +1,6 @@
 import { beginArtifactAttempt } from './artifact-attempt.js'
+import { checkSandboxFiles } from './sandbox-settlement.js'
+import { trackSecrets } from '../../inference-guard.js'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { ArtifactRef, MAIN_TOPIC_ID, SchedulePlan, Terms, shortDateTime } from '@aide/contracts'
@@ -269,7 +271,10 @@ export function openDelegationRunner(
         db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE id=?").run(now, runId)
         return false
       }
-      if (!model.connection()) return settleFailure(runId, run, '模型未配置')
+      const connection = model.connection()
+      if (!connection) return settleFailure(runId, run, '模型未配置')
+      const secrets = trackSecrets(runtime.forbiddenSecrets, connection.key)
+      secrets.refresh()
       const claimedAttempt = firstAttempt.get(runId)
       const claimedRevision = claimedAttempt?.revision
       const claimedScheduleVersion = claimedAttempt?.schedule_version ?? 1
@@ -374,7 +379,7 @@ export function openDelegationRunner(
       const tools = workTools(
         MAIN_TOPIC_ID,
         undefined,
-        { turnId: turn, runId, delegationId: run.delegation, unattended: true, attempt: drafts },
+        { turnId: turn, runId, delegationId: run.delegation, unattended: true, attempt: drafts, secrets },
         taskTaint,
         isRecurring ? observations : undefined,
       )
@@ -409,6 +414,7 @@ export function openDelegationRunner(
           undefined,
           MAIN_TOPIC_ID,
           {
+            secrets,
             onActivity: (items) => {
               bufferedActivity = items.map((item) => ({ ...item }))
               db.prepare("UPDATE delegation_attempts SET tool_trace=? WHERE run=? AND attempt=? AND state='running'").run(
@@ -463,11 +469,8 @@ export function openDelegationRunner(
         return settleFailure(runId, run, error!)
       }
 
-      const settledAt = chatClock()
-      const capRefAt = Math.max(settledAt, run.scheduledAt)
-
       const snapshot = observations.snapshot(previous?.observation?.snapshot)
-      const recordOutcome = (outcome: 'no_change' | 'delivered' | 'read_failed', observed: string | null) => {
+      const recordOutcome = (outcome: 'no_change' | 'delivered' | 'read_failed', observed: string | null, settledAt: number) => {
         db.prepare(
           `UPDATE task_runs SET state='succeeded',outcome=?,turn=?,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL
            WHERE id=?`,
@@ -482,6 +485,7 @@ export function openDelegationRunner(
         }
         finalizeOneShotIfSettled(run.delegation)
         if (!execOptions.manual && isRecurring) {
+          const capRefAt = Math.max(settledAt, run.scheduledAt)
           const { callCap, runCap } = resolveDailyCaps(options)
           const usage = readRollingDailyUsage(db, run.delegation, capRefAt, row.capResetAt)
           if ((usage.calls > callCap || usage.runs > runCap) &&
@@ -496,7 +500,7 @@ export function openDelegationRunner(
           if (!ownsAttempt()) throw Error('委托状态已变化')
           if (readFailed) discardAttemptMemories(db, memory, turn)
           else memory?.settleSilentMemories(turn)
-          recordOutcome(readFailed ? 'read_failed' : 'no_change', baselineSnapshot)
+          recordOutcome(readFailed ? 'read_failed' : 'no_change', baselineSnapshot, chatClock())
         }).immediate()
         trace?.end({ output: readFailed ? 'READ_FAILED' : baselineSnapshot ? 'SILENT_BASELINE' : 'NO_REPLY' })
         return true
@@ -511,6 +515,15 @@ export function openDelegationRunner(
       })
       const { lastPrompt, input, output, cacheRead, cacheWrite, total } = taskUsage.totals
 
+      // File I/O stays outside the write lock. A rotation during the scan requires a fresh pass.
+      let reviewed: readonly string[]
+      do {
+        reviewed = secrets.refresh()
+        if (!drafts?.files.length) break
+        const failure = await checkSandboxFiles(runtime, drafts.files, reviewed, attempt.controller.signal)
+        if (failure) throw Error(failure)
+      } while (secrets.refresh() !== reviewed)
+      const settledAt = chatClock()
       const delivery = db.transaction(() => {
         if (!ownsAttempt()) throw Error('委托状态已变化')
         db.prepare(
@@ -532,7 +545,7 @@ export function openDelegationRunner(
           lastPrompt, output, total, taskEst,
           input, output, cacheRead, cacheWrite,
         )
-        if (drafts) settledArtifacts.push(...drafts.publish())
+        if (drafts) settledArtifacts.push(...drafts.publish(reviewed))
         db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(settledAt, MAIN_TOPIC_ID)
         const event = {
           turnId: turn,
@@ -546,7 +559,7 @@ export function openDelegationRunner(
           at: settledAt,
         }
         emitMainDeliveryInTx(event)
-        recordOutcome('delivered', snapshot)
+        recordOutcome('delivered', snapshot, settledAt)
         options.notify?.({
           delegation: run.delegation,
           kind: 'task',

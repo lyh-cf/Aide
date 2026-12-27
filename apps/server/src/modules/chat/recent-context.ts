@@ -6,7 +6,7 @@ import { redactReplay, redactTopic, type StoredReplay } from './history-secrets.
 import type { ConverseHistoryMessage } from '../../adapters/pi/index.js'
 import type { Picture } from '../attachments/index.js'
 import { linkedArtifacts } from '../artifacts/index.js'
-import { fenceExternal } from '../../untrusted-content.js'
+import { fenceExternal, stripInvisibleUnicode } from '../../untrusted-content.js'
 import { estimateTextTokens, resolveTopicContextBudget } from './compaction.js'
 export const ACTIVE_MEDIA_TURNS = 3
 export const ARCHIVED_REPLAY_MAX_BYTES = 64 * 1024
@@ -53,7 +53,7 @@ const clock = (ms: number) =>
 export function archivedImageMarker(id: string, name = id, mime = 'image/jpeg') {
   return (
     '[历史媒体已归档: ' +
-    name +
+    stripInvisibleUnicode(name) +
     ' (attachment_id=' +
     id +
     ', mime=' +

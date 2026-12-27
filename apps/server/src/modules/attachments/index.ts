@@ -41,6 +41,8 @@ export {
 
 const capacity = 512 * 1024 * 1024
 const localUploads = new Set<string>()
+// Staging and artifact services can open separate handles to the same home.
+const pendingBlobs = new Map<string, { count: number; cleanup: boolean }>()
 
 export function openAttachments(db: Database.Database, home: string) {
   const root = join(home, 'attachments')
@@ -83,19 +85,27 @@ export function openAttachments(db: Database.Database, home: string) {
     WHERE f.value->>'attachmentId'=attachments.id)`
   const visibleAttachment = `(id NOT IN (SELECT id FROM artifact_blobs) OR (${artifactReference}) OR (${userReference}))`
 
-  db.transaction(() => {
-    const orphans = db
-      .prepare(
-        `DELETE FROM attachments WHERE id IN (SELECT id FROM artifact_blobs)
-         AND NOT (${artifactReference}) AND NOT (${userReference}) AND NOT (${pendingOutput}) RETURNING id`,
-      )
-      .all() as { id: string }[]
-    for (const orphan of orphans) {
-      rmSync(join(root, Attachment.shape.id.parse(orphan.id)), { force: true })
-    }
-  }).immediate()
+  function retainPendingBlob(id: string) {
+    const key = join(root, id)
+    const pending = pendingBlobs.get(key)
+    if (pending) pending.count++
+    else pendingBlobs.set(key, { count: 1, cleanup: false })
+  }
+
+  function releasePendingBlob(id: string) {
+    const key = join(root, id)
+    const pending = pendingBlobs.get(key)
+    if (!pending || --pending.count > 0) return false
+    pendingBlobs.delete(key)
+    return pending.cleanup
+  }
 
   function releaseArtifactBlob(id: string) {
+    const pending = pendingBlobs.get(join(root, id))
+    if (pending) {
+      pending.cleanup = true
+      return null
+    }
     const row = db
       .prepare(
         `DELETE FROM attachments WHERE id=? AND id IN (SELECT id FROM artifact_blobs) AND NOT (${artifactReference})
@@ -104,6 +114,17 @@ export function openAttachments(db: Database.Database, home: string) {
       .get(id)
     return row ? join(root, Attachment.shape.id.parse(id)) : null
   }
+
+  db.transaction(() => {
+    const orphans = db.prepare<[], { id: string }>(
+      `SELECT id FROM attachments WHERE id IN (SELECT id FROM artifact_blobs)
+       AND NOT (${artifactReference}) AND NOT (${userReference}) AND NOT (${pendingOutput})`,
+    ).all()
+    for (const { id } of orphans) {
+      const path = releaseArtifactBlob(id)
+      if (path) rmSync(path, { force: true })
+    }
+  }).immediate()
 
   const reserve = db.transaction((id: string, bytes: number) => {
     recover()
@@ -226,6 +247,8 @@ export function openAttachments(db: Database.Database, home: string) {
     valid: () => boolean,
     meta: typeof LibraryPatchInput._input,
     generatedId?: string,
+    expectedDigest?: string,
+    signal?: AbortSignal,
   ): Promise<typeof Attachment._output | 'full' | 'size' | 'expired'> {
     if (!AttachmentInput.safeParse(input).success) return 'size'
     const patch = LibraryPatchInput.parse(meta)
@@ -249,7 +272,7 @@ export function openAttachments(db: Database.Database, home: string) {
       ).map((row) => Attachment.parse(row))
       const verifiedCandidates: (typeof Attachment._output)[] = []
       for (const candidate of candidates) {
-        if (await matchesDigest(candidate)) verifiedCandidates.push(candidate)
+        if (await matchesDigest(candidate, signal)) verifiedCandidates.push(candidate)
       }
       if (!verifiedCandidates.length) return 'full'
       const hashOnly = createHash('sha256')
@@ -268,6 +291,7 @@ export function openAttachments(db: Database.Database, home: string) {
       if (readBytes !== input.bytes) return 'size'
       if (!valid()) return 'expired'
       const digest = hashOnly.digest('hex')
+      if (expectedDigest && expectedDigest !== digest) throw Error('沙盒输出文件已变化')
       const matched = verifiedCandidates.find((c) => c.digest === digest)
       if (!matched) return 'full'
       const current = patch.inLibrary ? updateLibraryMeta(matched.id, patch) : find(matched.id)
@@ -301,12 +325,13 @@ export function openAttachments(db: Database.Database, home: string) {
       }
       if (!valid()) return 'expired'
       const file = Attachment.parse({ ...input, ...patch, id, digest: hash.digest('hex'), created: Date.now() })
+      if (expectedDigest && expectedDigest !== file.digest) throw Error('沙盒输出文件已变化')
       const existing = db
         .prepare(`SELECT ${columns} FROM attachments WHERE name=? AND type=? AND digest=? ORDER BY rowid DESC LIMIT 1`)
         .get(file.name, file.type, file.digest)
       if (existing) {
         const prior = Attachment.parse(existing)
-        if (await matchesDigest(prior)) {
+        if (await matchesDigest(prior, signal)) {
           if (!valid()) return 'expired'
           const current = patch.inLibrary ? updateLibraryMeta(prior.id, patch, id) : find(prior.id)
           if (current === 'full') return 'full'
@@ -422,14 +447,18 @@ export function openAttachments(db: Database.Database, home: string) {
     })
   }
 
-  async function saveFromPath(sourcePath: string, name: string, rawType?: string | null) {
+  async function saveFromPath(
+    sourcePath: string, name: string, rawType?: string | null, expectedDigest?: string, signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted()
     const info = lstatSync(sourcePath)
     if (!info.isFile() || info.isSymbolicLink() || info.size <= 0) return null
     const mime = inferAttachmentType(name, rawType) ?? 'text/plain'
     async function* streamFile() {
-      const handle = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW)
+      const handle = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
       try {
-        for await (const chunk of handle.createReadStream({ autoClose: false })) {
+        if (!(await handle.stat()).isFile()) throw Error('输出原件不是普通文件')
+        for await (const chunk of handle.createReadStream({ autoClose: false, signal })) {
           yield chunk as Uint8Array
         }
       } finally {
@@ -437,7 +466,8 @@ export function openAttachments(db: Database.Database, home: string) {
       }
     }
     const id = randomUUID()
-    const saved = await persist({ name: name.slice(0, 255), type: mime, bytes: info.size }, streamFile(), () => true, {}, id)
+    const saved = await persist({ name: name.slice(0, 255), type: mime, bytes: info.size }, streamFile(),
+      () => !signal?.aborted, {}, id, expectedDigest, signal)
     return typeof saved === 'string' ? null : { ...saved, createdByAttempt: saved.id === id }
   }
   const queues = new Map<string, Promise<void>>()
@@ -472,13 +502,14 @@ export function openAttachments(db: Database.Database, home: string) {
   // Share the in-progress digest across concurrent ranges. Hash and serve the same descriptor.
   const digests = new Map<string, Promise<string>>()
   const identity = (st: Stats) => [st.dev, st.ino, st.mtimeMs, st.ctimeMs, st.size].join(':')
-  async function hashFile(handle: FileHandle) {
+  async function hashFile(handle: FileHandle, signal?: AbortSignal) {
     const hash = createHash('sha256')
-    for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) hash.update(chunk)
+    for await (const chunk of handle.createReadStream({ start: 0, autoClose: false, signal })) hash.update(chunk)
     return hash.digest('hex')
   }
 
-  async function verifiedHandle(file: typeof Attachment._output) {
+  async function verifiedHandle(file: typeof Attachment._output, signal?: AbortSignal) {
+    signal?.throwIfAborted()
     const handle = await open(join(root, file.id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
       .catch(() => null)
     if (!handle) return null
@@ -486,36 +517,41 @@ export function openAttachments(db: Database.Database, home: string) {
       const stat = await handle.stat()
       if (stat.isFile() && stat.size === file.bytes) {
         const key = identity(stat)
-        let pending = digests.get(key)
+        // A cancellable verifier owns its stream. Its abort must not cancel other range reads.
+        let pending = signal ? hashFile(handle, signal) : digests.get(key)
         if (!pending) {
           if (digests.size >= 256) digests.delete(digests.keys().next().value!)
           pending = hashFile(handle)
           digests.set(key, pending)
           void pending.catch(() => digests.delete(key))
         }
-        if ((await pending) === file.digest && identity(await handle.stat()) === key && find(file.id)) return handle
+        if ((await pending) === file.digest && identity(await handle.stat()) === key && find(file.id) && !signal?.aborted)
+          return handle
       }
     } catch {
       // A disappearing or unreadable file cannot be published.
     }
     await handle.close()
+    signal?.throwIfAborted()
     return null
   }
 
-  async function matchesDigest(file: typeof Attachment._output) {
-    const handle = await verifiedHandle(file)
+  async function matchesDigest(file: typeof Attachment._output, signal?: AbortSignal) {
+    const handle = await verifiedHandle(file, signal)
     await handle?.close()
     return Boolean(handle)
   }
 
-  async function download(id: string, range?: { start: number; end: number }) {
+  async function download(id: string, range?: { start: number; end: number; signal?: AbortSignal } | { signal?: AbortSignal }) {
+    const signal = range?.signal
+    signal?.throwIfAborted()
     const file = find(id)
     if (!file) return null
-    const { start, end } = range ?? { start: 0, end: file.bytes - 1 }
+    const { start, end } = range && 'start' in range ? range : { start: 0, end: file.bytes - 1 }
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end >= file.bytes)
       return null
-    const handle = await verifiedHandle(file)
-    return handle ? { file, stream: handle.createReadStream({ start, end }) } : null
+    const handle = await verifiedHandle(file, signal)
+    return handle ? { file, stream: handle.createReadStream({ start, end, signal }) } : null
   }
 
   async function upload({ body, ...input }: typeof AttachmentInput._output & { body: AsyncIterable<Uint8Array> }) {
@@ -553,6 +589,8 @@ export function openAttachments(db: Database.Database, home: string) {
     save,
     upload,
     saveFromPath,
+    retainPendingBlob,
+    releasePendingBlob,
     releaseArtifactBlob,
     download,
     remove,

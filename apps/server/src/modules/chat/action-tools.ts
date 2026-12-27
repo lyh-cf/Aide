@@ -20,6 +20,7 @@ import {
 } from './tool-guardrails.js'
 import { isRecurringPlan, type ObservationLog } from './delegation-baseline.js'
 import { delegationPermission } from './delegation-intent.js'
+import { delegationUrlProvenance } from './delegation-urls.js'
 import { canSupersedeForDirective, extractOwnerMemoryDirectives, factIdentity } from './owner-directive.js'
 import type { WorkTools } from './tools.js'
 
@@ -202,7 +203,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     return tools
   }
 
-  function updateTool(origin: string, turnTaint: TurnTaint): ConverseTool {
+  function updateTool(origin: string, turnTaint: TurnTaint, urls: NonNullable<TurnTaint['urls']>): ConverseTool {
     return {
       name: 'update_delegation',
       label: '修改委托',
@@ -261,6 +262,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           deliverable: input.instruction ?? target.terms.deliverable,
           acceptance: input.acceptance ?? target.terms.acceptance,
         })
+        if (tainted) urls.assertAllowed(args, next, target)
         const termsChanged = JSON.stringify(next) !== JSON.stringify(target.terms)
         if (!termsChanged && !plan) return '没有需要修改的内容。'
         const result = db
@@ -580,10 +582,12 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     unattended = false,
     observations?: ObservationLog,
   ): ConverseTool[] {
+    turnTaint.urls ??= delegationUrlProvenance(db, origin)
+    const urls = turnTaint.urls
     const tools: ConverseTool[] = [
       ...workTools(topic, inputFiles, { turnId: origin, unattended }, turnTaint, observations),
       ...delegationTools(controlTask, origin, turnTaint),
-      updateTool(origin, turnTaint),
+      updateTool(origin, turnTaint, urls),
     ]
     if (!memoryDisabled) tools.push(sessionSearchTool(runtime, origin, topic, turnTaint))
     if (memory && !memoryDisabled) tools.push(...memoryTools(origin, turnTaint))
@@ -628,20 +632,16 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         if (!plan.success) return '计划无效：' + plan.error.issues.map((i) => i.message).join('；')
         const recurring = isRecurringPlan(plan.data)
         const initialObservation = recurring ? observations?.snapshot() : null
-        const created = delegations.createScheduled(
-          origin,
-          Terms.parse({
-            goal: parsed.data.title,
-            source: '联网搜索与已授权资料',
-            budget: 0,
-            deliverable: parsed.data.instruction,
-            acceptance: parsed.data.acceptance ?? '引用外部信息附原始链接，找不到可靠依据时如实说明缺口。',
-            stop: '用户取消或停止后续执行时停止。',
-          }),
-          plan.data,
-          now,
-          { tainted, initialObservation },
-        )
+        const terms = Terms.parse({
+          goal: parsed.data.title,
+          source: '联网搜索与已授权资料',
+          budget: 0,
+          deliverable: parsed.data.instruction,
+          acceptance: parsed.data.acceptance ?? '引用外部信息附原始链接，找不到可靠依据时如实说明缺口。',
+          stop: '用户取消或停止后续执行时停止。',
+        })
+        if (tainted) urls.assertAllowed(args, terms)
+        const created = delegations.createScheduled(origin, terms, plan.data, now, { tainted, initialObservation })
         if (!created) return '创建失败：本轮已建立过委托，或计划时间无效。'
         const when = new Date(created.nextRun).toLocaleString('zh-CN', { timeZone: plan.data.timezone })
         const receipt = !recurring ? '' : initialObservation

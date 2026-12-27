@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { ArtifactKind } from '@aide/contracts'
+import { assertSafeModelText } from '../../inference-guard.js'
 
 export const MAX_INLINE_TEXT_BYTES = 512 * 1024
 
@@ -83,6 +84,28 @@ export function deriveTextSummary(content: string, fallbackTitle: string): strin
     return cleaned.length > 140 ? cleaned.slice(0, 139) + '…' : cleaned
   }
   return fallbackTitle.trim().slice(0, 140)
+}
+
+export function describeAttachment(
+  file: { name: string; type: string; bytes: number }, content: string | null,
+  input: { title?: string; summary?: string } = {},
+) {
+  const title = (input.title?.trim() || file.name).slice(0, 200)
+  const kind = inferArtifactKind(file.type, title)
+  const defaultSummary = content !== null
+    ? deriveTextSummary(content, title)
+    : `沙盒生成${kind === 'image' ? '图表' : '文件'}（${file.type}，${file.bytes} bytes）`
+  const summary = (input.summary?.trim() || defaultSummary).slice(0, 1000)
+  return { title, kind, summary }
+}
+
+export function assertSafeAttachmentMetadata(
+  preview: { title: string; summary: string; file: { name: string; type: string } },
+  secrets: readonly string[], version: number, id: string,
+) {
+  const { file, title, summary } = preview
+  const names = buildDownloadFilenames(title, file.type, version, id)
+  for (const text of [file.name, title, summary, names.filename, names.asciiFilename]) assertSafeModelText(text, secrets)
 }
 
 export function unwrapOuterCodeFence(raw: string, baseContent: string): string {

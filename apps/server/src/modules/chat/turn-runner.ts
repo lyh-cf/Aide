@@ -25,6 +25,8 @@ import {
 
 import { type ChatRuntime, LIMITS } from './runtime.js'
 import { historyPermission, type TurnTaint } from './tool-guardrails.js'
+import { delegationUrlProvenance } from './delegation-urls.js'
+import { stripInvisibleUnicode } from '../../untrusted-content.js'
 import type { Responder } from './response.js'
 import { createObservationLog } from './delegation-baseline.js'
 import type { ActionTools } from './action-tools.js'
@@ -207,7 +209,7 @@ export function openTurnRunner(
           }
         }
       }
-      lines.push(formatMediaPointer(ref, safeName, videoMeta))
+      lines.push(stripInvisibleUnicode(formatMediaPointer(ref, safeName, videoMeta)))
     }
     return lines
   }
@@ -283,7 +285,11 @@ export function openTurnRunner(
         )
         .get(current.topic, input.id)
       const hasAttachmentInput = Boolean(input.image || picture || turnFiles.length > 0)
+      const urls = delegationUrlProvenance(db, input.id)
+      currentPointers.forEach(urls.observe)
+      if (picture?.mode === 'text') urls.observe(picture.text)
       const turnTaint: TurnTaint = {
+        urls,
         taintedByExternal: false,
         history: taintedHistory || hasAttachmentInput
           ? historyPermission(clarificationOwnerText(db, input.id) ?? input.question) : undefined,
@@ -354,6 +360,7 @@ export function openTurnRunner(
             history.messages.map(async (msg) => {
               if (msg.role !== 'user' || !msg.files?.length) return msg
               const pointers = await resolvePointersForFiles(msg.files, safeNames)
+              pointers.forEach(urls.observe)
               return {
                 ...msg,
                 content: `${pointers.join('\n')}\n${msg.content}`,
@@ -428,6 +435,7 @@ export function openTurnRunner(
           input.image && picture?.mode === 'vision' ? await extractImageText(input.image.id, stop.signal) : picture
         if (stop.signal.aborted) return
         effectivePicture = fallbackPicture
+        if (fallbackPicture?.mode === 'text') urls.observe(fallbackPicture.text)
         activeMode = fallbackPicture?.mode
         const fallbackMessages = await resolveRecentImages(
           recentWithPointers,

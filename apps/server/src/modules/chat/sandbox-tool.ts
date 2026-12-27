@@ -3,16 +3,17 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { MediaRef } from '@aide/contracts'
 import { assertSafeModelText, isSecretFailure, trackSecrets } from '../../inference-guard.js'
+import { buildDownloadFilenames } from '../artifacts/index.js'
 import type { SandboxCompletedResult, SandboxService } from '../sandbox/index.js'
 import type { ConverseTool } from '../../adapters/pi/index.js'
-import { releaseSandboxOutputs, submitSandboxCompletion, type SandboxCompletion } from './sandbox-settlement.js'
+import { checkSandboxFiles, releaseSandboxOutputs, submitSandboxCompletion, type SandboxCompletion } from './sandbox-settlement.js'
 import { recentContext } from './recent-context.js'
 import { turnUsage } from './turn-output.js'
 
 import { type ChatRuntime } from './runtime.js'
 import type { Responder } from './response.js'
 import { SandboxReceipt, type ArtifactToolContext } from './tool-context.js'
-import { fenceExternal } from '../../untrusted-content.js'
+import { fenceExternal, stripInvisibleUnicode } from '../../untrusted-content.js'
 
 function backgroundFailure(cause: unknown) {
   return isSecretFailure(cause) ? cause.message : '沙盒后台任务执行失败。'
@@ -34,14 +35,49 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
     inputFiles?: readonly MediaRef[],
     artifactContext?: ArtifactToolContext,
   ): ConverseTool {
-    function formatSandboxCompletion(
+    async function formatSandboxCompletion(
       language: 'python' | 'sh',
       completed: SandboxCompletedResult,
-      registerCtx?: {
-        turnId: string | null
-        delegationId: string | null
-        attempt?: ArtifactAttempt
-      },
+      tracker: ReturnType<typeof trackSecrets>,
+      turnId: string | null,
+      attempt?: ArtifactAttempt,
+      signal?: AbortSignal,
+    ) {
+      const outputs = completed.outputs.map(file => ({ attachmentId: file.id, title: file.name }))
+      const ids = new Set(outputs.map(file => file.attachmentId))
+      const store = options.artifacts ?? options.attachments
+      // Keep deduplicated originals alive until registration or the draft takes ownership.
+      for (const id of ids) store?.retainPendingBlob(id)
+      try {
+        // Also validate injected sandbox services and credentials rotated since ingestion.
+        let secrets: readonly string[]
+        do {
+          secrets = tracker.refresh()
+          for (const text of [completed.stdout, completed.stderr]) assertSafeModelText(text, secrets)
+          for (const file of completed.outputs)
+            for (const text of [file.id, file.mime, file.url]) assertSafeModelText(text, secrets)
+          const failure = await checkSandboxFiles(runtime, outputs, secrets, signal)
+          if (failure) throw Error(failure)
+        } while (tracker.refresh() !== secrets)
+        signal?.throwIfAborted()
+        // A repeated title can select an existing artifact and a new versioned download name.
+        return db.transaction(() => {
+          const receipt = registerOutputs(language, completed, turnId, secrets, attempt)
+          assertSafeModelText(receipt.text, secrets)
+          return receipt
+        }).immediate()
+      } catch (cause) {
+        releaseSandboxOutputs(runtime, ids)
+        throw cause
+      } finally {
+        const deferred = new Set([...ids].filter(id => store?.releasePendingBlob(id)))
+        if (deferred.size) releaseSandboxOutputs(runtime, deferred)
+      }
+    }
+
+    function registerOutputs(
+      language: 'python' | 'sh', completed: SandboxCompletedResult, turnId: string | null,
+      secrets: readonly string[], attempt?: ArtifactAttempt,
     ) {
       const artifactIds: string[] = []
       const sections: string[] = [
@@ -57,14 +93,19 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
           const input = {
             attachmentId: f.id,
             title: f.name,
-            turnId: registerCtx?.turnId ?? null,
-            delegationId: registerCtx?.delegationId ?? null,
+            turnId,
+            delegationId: artifactContext?.delegationId ?? null,
           }
-          const registered = registerCtx?.attempt
-            ? registerCtx.attempt.registerAttachment(input, f.createdByAttempt)
+          const registered = attempt
+            ? attempt.registerAttachment(input, f.createdByAttempt)
             : options.artifacts?.registerAttachment(input)
-          if (registered) artifactIds.push(registered.artifact.id)
-          const artifactInfo = registered ? ` | artifact_id=${registered.artifact.id} (v${registered.version.version})` : ''
+          if (!registered) throw Error('沙盒产物登记失败，本次未能交付。')
+          const { artifact, version } = registered
+          const names = buildDownloadFilenames(artifact.title, f.mime, version.version, artifact.id)
+          assertSafeModelText(names.filename, secrets)
+          assertSafeModelText(names.asciiFilename, secrets)
+          artifactIds.push(artifact.id)
+          const artifactInfo = ` | artifact_id=${artifact.id} (v${version.version})`
           return `- ${f.name} (${f.size} bytes, ${f.mime}) | attachment_id=${f.id}${artifactInfo} | 下载链接: ${f.url}`
         })
         sections.push('已从 /outputs 生成并自动注册为产物的文件：\n' + outputLines.join('\n'))
@@ -85,15 +126,11 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
       let log = ''
       let artifactIds: string[] = []
       try {
-        // Register private drafts before waiting in the topic queue so their blobs stay reserved.
+        // Retain shared blobs while queued, but only register drafts after the in-queue review.
         try {
           completed = await completion
-          const receipt = formatSandboxCompletion(language, completed, {
-            turnId, attempt: drafts, delegationId: artifactContext?.delegationId ?? null,
-          })
-          log = receipt.text
-          artifactIds = receipt.artifactIds
-          assertSafeModelText(log, secrets.refresh())
+          for (const file of completed.outputs) drafts?.reserveAttachment(file.id, file.createdByAttempt)
+          secrets.refresh()
         } catch (cause) {
           failure = backgroundFailure(cause)
         }
@@ -102,8 +139,11 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
           if (!topicExists()) return
           const usage = turnUsage()
           let answer = ''
-          if (!failure) {
+          if (!failure && completed) {
             try {
+              const receipt = await formatSandboxCompletion(language, completed, secrets, turnId, drafts)
+              log = receipt.text
+              artifactIds = receipt.artifactIds
               const initial = secrets.refresh()
               assertSafeModelText(log, initial)
               if (model.info().model) {
@@ -113,7 +153,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
                   turnId, prompt, history, null, [],
                   { maxTurns: 1, softMs: 25_000, hardMs: 30_000 }, AbortSignal.timeout(30_000),
                   usage.record,
-                  undefined, undefined, true, false, undefined, topic, {},
+                  undefined, undefined, true, false, undefined, topic, { secrets },
                 ).catch(cause => {
                   if (isSecretFailure(cause)) throw cause
                   return null
@@ -123,7 +163,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
               const final = secrets.refresh()
               assertSafeModelText(log, final)
               assertSafeModelText(answer, final)
-              answer ||= log
+              answer ||= stripInvisibleUnicode(log)
             } catch (cause) {
               failure = backgroundFailure(cause)
             }
@@ -175,7 +215,8 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
       async execute(args, signal) {
         const parsed = SandboxExecArgs.safeParse(args)
         if (!parsed.success) throw Error('sandbox_exec 参数无效')
-        const secrets = trackSecrets(runtime.forbiddenSecrets)
+        const secrets = artifactContext?.secrets ?? runtime.answering.get(artifactContext?.turnId ?? '')?.secrets
+          ?? trackSecrets(runtime.forbiddenSecrets)
         secrets.refresh()
         const effectiveTimeout = Math.max(1, Math.min(300, Math.floor(parsed.data.timeoutSeconds ?? 120)))
         const res = await sandbox.exec(
@@ -190,15 +231,12 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
               : { topic, turnId: artifactContext?.turnId ?? null, background: Boolean(parsed.data.background) }),
           },
           signal,
+          secrets,
         )
         if (res.degraded) return res.message ?? '容器沙盒当前不可用。'
         if (res.backgrounded && res.completion && artifactContext?.runId) {
           const completed = await res.completion
-          return formatSandboxCompletion(parsed.data.language, completed, {
-            turnId: artifactContext.turnId ?? null,
-            delegationId: artifactContext.delegationId ?? null,
-            attempt: artifactContext.attempt,
-          })
+          return formatSandboxCompletion(parsed.data.language, completed, secrets, artifactContext.turnId ?? null, artifactContext.attempt, signal)
         }
         if (res.backgrounded && res.completion) {
           const jobId = res.jobId ?? randomUUID()
@@ -209,11 +247,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
             .catch(() => console.error('沙盒后台任务未能完成交付'))
           return `沙盒任务已转为后台继续执行（job_id=${jobId}，上限 ${effectiveTimeout} 秒）。当前轮次可先告知用户脚本正在后台运行；执行结束后结果与 /outputs 产物会自动投递回当前话题。`
         }
-        return formatSandboxCompletion(parsed.data.language, res, {
-          turnId: artifactContext?.turnId ?? null,
-          delegationId: artifactContext?.delegationId ?? null,
-          attempt: artifactContext?.attempt,
-        })
+        return formatSandboxCompletion(parsed.data.language, res, secrets, artifactContext?.turnId ?? null, artifactContext?.attempt, signal)
       },
     }
   }

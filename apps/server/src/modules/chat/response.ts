@@ -227,6 +227,7 @@ export function openResponder(runtime: ChatRuntime) {
     onVisionToolResult?: () => void,
     topic = MAIN_TOPIC_ID,
     streamSink?: {
+      secrets?: ReturnType<typeof trackSecrets>
       onText?: (delta: string) => void
       onActivity?: (activity: ActivityItem[]) => void
     },
@@ -235,7 +236,7 @@ export function openResponder(runtime: ChatRuntime) {
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
-    const secrets = runtime.answering.get(id)?.secrets ?? trackSecrets(runtime.forbiddenSecrets, config.key)
+    const secrets = streamSink?.secrets ?? runtime.answering.get(id)?.secrets ?? trackSecrets(runtime.forbiddenSecrets, config.key)
     const background = streamSink !== undefined
     const queryForMemory = memoryScope && 'query' in memoryScope ? memoryScope.query : prompt
     if (memory && memoryScope) {
@@ -284,6 +285,8 @@ export function openResponder(runtime: ChatRuntime) {
     )
     signal.throwIfAborted()
     if (turnTaint && hasRecalledExternal) {
+      for (const entry of [...('externalEntries' in recalled ? recalled.externalEntries ?? [] : []), ...episodic?.externalEntries ?? []])
+        turnTaint.urls?.observe(entry.line)
       if (background) {
         turnTaint.taintedByExternal = true
       } else if (foreground) {
@@ -370,7 +373,10 @@ export function openResponder(runtime: ChatRuntime) {
         nonVisionModels.add(config.base + '|' + config.model)
       },
       onVisionToolResult,
-      tools: guardTools(activeTools, spilloverStore, text => assertSafeModelText(text, secrets.refresh())),
+      tools: guardTools(activeTools, spilloverStore, (text, source) => {
+        assertSafeModelText(text, secrets.refresh())
+        if (source) turnTaint?.urls?.observe(text)
+      }),
       config,
       signal: budget.signal,
       limits: budget.limits,

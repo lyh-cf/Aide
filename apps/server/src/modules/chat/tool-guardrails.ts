@@ -6,6 +6,7 @@ import {
   metalinguisticSuffix,
   thirdPartyPrefix,
 } from '../../external-source.js'
+import type { delegationUrlProvenance } from './delegation-urls.js'
 import {
   embedLocalTextSync,
   extractResidenceEvidenceClause,
@@ -38,6 +39,7 @@ export { areMemoryTargetsCompatible }
 export type TurnTaint = {
   taintedByExternal: boolean
   history?: ReturnType<typeof historyPermission>
+  urls?: ReturnType<typeof delegationUrlProvenance>
 }
 
 const trailingPoliteTag =

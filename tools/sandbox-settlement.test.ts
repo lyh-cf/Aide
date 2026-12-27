@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { open, type FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, onTestFinished, test, vi } from 'vitest'
@@ -13,7 +14,7 @@ import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { beginArtifactAttempt } from '../apps/server/src/modules/chat/artifact-attempt.js'
 import { openResponder } from '../apps/server/src/modules/chat/response.js'
 import { createChatRuntime } from '../apps/server/src/modules/chat/runtime.js'
-import { submitSandboxCompletion, type SandboxCompletion } from '../apps/server/src/modules/chat/sandbox-settlement.js'
+import { checkSandboxFiles, submitSandboxCompletion, type SandboxCompletion } from '../apps/server/src/modules/chat/sandbox-settlement.js'
 import { openSandboxTool } from '../apps/server/src/modules/chat/sandbox-tool.js'
 import { turnUsage } from '../apps/server/src/modules/chat/turn-output.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
@@ -70,6 +71,71 @@ function fixture() {
   }
   return { db, artifacts, attachments, options, chat, model, delegations, sent, path, rotate, output, result, stage, pending, recover }
 }
+
+test.each(['前台', '委托', '取消', '登记失败'])('沙盒异步复查前保留共享原件并在结束后释放 %s', async mode => {
+  const f = fixture()
+  const runtime = createChatRuntime(f.db, f.model, f.delegations, undefined, undefined, f.options)
+  const size = 512 * 1024 + 1
+  const file = await f.output('x'.repeat(size))
+  const other = beginArtifactAttempt(f.artifacts)
+  other.reserveAttachment(file.attachmentId, true)
+  const attempt = mode === '委托' ? beginArtifactAttempt(f.artifacts) : undefined
+  const controller = new AbortController()
+  const download = f.attachments.download
+  vi.spyOn(f.attachments, 'download').mockImplementationOnce(async (...args) => {
+    await Promise.resolve()
+    if (mode !== '登记失败') other.discard()
+    if (mode === '取消') controller.abort()
+    return download(...args)
+  })
+  if (mode === '登记失败') vi.spyOn(f.artifacts, 'registerAttachment').mockReturnValueOnce(null)
+  const tool = openSandboxTool(runtime, openResponder(runtime))({
+    exec: async () => ({ ok: true, degraded: false, timedOut: false, exitCode: 0, stdout: '', stderr: '',
+      outputs: [{ id: file.attachmentId, name: file.title, size, mime: 'text/markdown', url: '/file', createdByAttempt: false }] }),
+    status: vi.fn(), reapIdle: vi.fn(), reconcileOrphans: vi.fn(), waitForBackgroundJobs: vi.fn(), shutdown: vi.fn(), stagingRoot: '',
+  }, 1, undefined, { attempt })
+  try {
+    const pending = tool.execute({ language: 'sh', code: 'true' }, controller.signal)
+    if (mode === '取消') await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    else if (mode === '登记失败') await expect(pending).rejects.toThrow(/产物/)
+    else {
+      await expect(pending).resolves.toMatchObject({ text: expect.stringContaining('artifact_id=') })
+      attempt?.publish()
+    }
+  } finally {
+    other.discard()
+    attempt?.discard()
+  }
+  const published = mode === '前台' || mode === '委托'
+  expect(f.artifacts.list()).toHaveLength(published ? 1 : 0)
+  expect(existsSync(f.path(file))).toBe(published)
+})
+
+test('沙盒复查中止时附件摘要只读首块，后续普通下载仍可验证', async () => {
+  const f = fixture()
+  const runtime = createChatRuntime(f.db, f.model, f.delegations, undefined, undefined, f.options)
+  const size = 2 * 1024 * 1024
+  const file = await f.output('x'.repeat(size))
+  const probe = await open(f.path(file), 'r')
+  const prototype = Object.getPrototypeOf(probe) as FileHandle
+  await probe.close()
+  const controller = new AbortController()
+  const create = prototype.createReadStream
+  let chunks = 0
+  const read = vi.spyOn(prototype, 'createReadStream').mockImplementation(function (this: FileHandle, options) {
+    const stream = create.call(this, options)
+    if (options?.autoClose === false) stream.on('data', () => { chunks++; controller.abort() })
+    return stream
+  })
+  try {
+    await expect(checkSandboxFiles(runtime, [file], [], controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(chunks).toBe(1)
+  } finally {
+    read.mockRestore()
+  }
+  const next = await f.attachments.download(file.attachmentId, { start: 0, end: 1 })
+  expect((await next!.stream.toArray()).join('')).toBe('xx')
+})
 
 test.each(['正文', '文件名', '文件第二行', '大文件跨块', '派生摘要'])('沙盒恢复在发布前拦截%s中的新凭据', async source => {
   const f = fixture()

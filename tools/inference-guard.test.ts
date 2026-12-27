@@ -6,7 +6,8 @@ import { InMemorySpanExporter } from '@opentelemetry/sdk-trace-base'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { openObserver } from '../apps/server/src/adapters/langfuse/index.js'
 import { openDatabase } from '../apps/server/src/database.js'
-import { SECRET_TRIPWIRE, SECRET_UNAVAILABLE, trackSecrets } from '../apps/server/src/inference-guard.js'
+import { fenceExternal } from '../apps/server/src/untrusted-content.js'
+import { assertSafeModelText, assertSafeOutputStream, SECRET_TRIPWIRE, SECRET_UNAVAILABLE, trackSecrets } from '../apps/server/src/inference-guard.js'
 import { collectForbiddenSecrets, openAccount } from '../apps/server/src/modules/account/index.js'
 import * as attachments from '../apps/server/src/modules/attachments/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
@@ -622,5 +623,142 @@ test('启用正文追踪时，用户输入与工具结果中的实例密钥都�
     expect([token, config.key, rotated, 'quoted-value'].some(value => recorded.includes(value))).toBe(false)
   } finally {
     await observer.shutdown()
+  }
+})
+
+test('零宽和标签区拆散的凭据同样熔断，历史只保存遮盖值', async () => {
+  const { db, home, canary, transport } = instance()
+  const { model } = openAccount(home, db)
+  const chat = openChat(db, model, openDelegations(db), undefined, undefined, { home })
+  const secrets = trackSecrets(model.forbiddenSecrets)
+  secrets.refresh()
+  for (const secret of [config.key, readFileSync(canary, 'utf8').trim()]) {
+    const disguised = secret.slice(0, 4) + '\u{E0041}\u200B\u200D\u2060\u202E' + secret.slice(4)
+    expect(() => assertSafeModelText(disguised, secrets.refresh())).toThrow(SECRET_TRIPWIRE)
+    const { turn } = await chat.askAndWait({ id: randomUUID(), question: '例子 ' + disguised })
+    expect(turn?.failure?.message).toBe(SECRET_TRIPWIRE)
+    expect(secrets.redact('例子 ' + disguised)).toBe('例子 [REDACTED_SECRET]')
+    expect(db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(turn!.id)).toBe('例子 [REDACTED_SECRET]')
+  }
+  expect(transport).not.toHaveBeenCalled()
+})
+
+test('原件按字节解码，跨 UTF-8、标签块、长零宽填充和 Latin-1 边界保持熔断', async () => {
+  const key = 'synthetic-é-secret'
+  for (const bytes of [
+    Buffer.from(key, 'latin1'),
+    Buffer.from(key),
+    Buffer.from('synthetic-\u{E0001}é\u200B\u200D-secret'),
+    Buffer.from('synthetic-' + '\u2060'.repeat(80_000) + 'é-secret'),
+  ]) {
+    async function* split() {
+      const stride = bytes.length < 100 ? 1 : 65536
+      for (let i = 0; i < bytes.length; i += stride) yield bytes.subarray(i, i + stride)
+    }
+    await expect(assertSafeOutputStream(split(), bytes.length, [key])).rejects.toThrow(SECRET_TRIPWIRE)
+  }
+})
+
+test('变体选择符无法隔开凭据，外部正文保留表情及汉字的字形', async () => {
+  const clean = '🏳️‍🌈 葛\u{E0100}'
+  expect(fenceExternal('file_read', clean)).toContain(clean)
+  const tracker = trackSecrets(() => [config.key])
+  const secrets = tracker.refresh()
+  expect(tracker.redact(clean)).toBe(clean)
+  for (const separator of ['\uFE00', '\uFE0F', '\u{E0100}', '\u{E01EF}']) {
+    const hidden = config.key.slice(0, 5) + separator + config.key.slice(5)
+    expect(() => assertSafeModelText(hidden, secrets)).toThrow(SECRET_TRIPWIRE)
+    expect(tracker.redact(hidden)).toBe('[REDACTED_SECRET]')
+    const bytes = Buffer.from(hidden)
+    async function* chunks() { yield bytes.subarray(0, 6); yield bytes.subarray(6) }
+    await expect(assertSafeOutputStream(chunks(), bytes.length, secrets)).rejects.toThrow(SECRET_TRIPWIRE)
+  }
+})
+
+test('小型二进制原件按 Latin-1 扫描时也去掉跨块软连字符', async () => {
+  const secret = 'synthetic-é-key'
+  const bytes = Buffer.from('synthetic-' + '\u00AD'.repeat(128) + 'é-key', 'latin1')
+  async function* split() {
+    for (let i = 0; i < bytes.length; i += 8) yield bytes.subarray(i, i + 8)
+  }
+  await expect(assertSafeOutputStream(split(), bytes.length, [secret])).rejects.toThrow(SECRET_TRIPWIRE)
+})
+
+test('原件流式审查在首块后取消时不再请求下一块', async () => {
+  const controller = new AbortController()
+  let reads = 0
+  async function* source() {
+    for (let i = 0; i < 2; i++) {
+      reads++
+      yield Buffer.from('sample')
+    }
+  }
+  const pending = assertSafeOutputStream(source(), 12, ['synthetic-key'], () => controller.abort(), controller.signal)
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  expect(reads).toBe(1)
+})
+
+test('沙盒后台原件含隐藏蜜罐时不请求汇报模型，保留重复命中的用户原件', async () => {
+  const { db, home, canary, transport } = instance()
+  const { model } = openAccount(home, db)
+  const store = attachments.openAttachments(db, home)
+  const artifacts = openArtifacts(db, home, { attachments: store })
+  const token = readFileSync(canary, 'utf8').trim()
+  const content = token.slice(0, 8) + '\u{E0062}\uFEFF' + token.slice(8)
+  const note = await store.createNote({ title: '复用', content, note: '' })
+  if (typeof note === 'string') throw Error(note)
+  const path = join(home, 'copy.md')
+  writeFileSync(path, content)
+  const file = (await store.saveFromPath(path, note.name))!
+  expect(file.id).toBe(note.id)
+  const completed = { ok: true, timedOut: false, exitCode: 0, stdout: '完成', stderr: '',
+    outputs: [{ id: file.id, name: file.name, size: file.bytes, mime: file.type, url: '/file', createdByAttempt: false }] }
+  const deliveries: MainDeliveryEvent[] = []
+  const runtime = createChatRuntime(db, model, openDelegations(db), undefined, undefined, {
+    home, attachments: store, artifacts, onMainDelivery(event) { deliveries.push(event) },
+    sandbox: {
+      exec: async () => ({ ...completed, degraded: false, backgrounded: true, completion: Promise.resolve(completed) }),
+      status: vi.fn(), reapIdle: vi.fn(), reconcileOrphans: vi.fn(), waitForBackgroundJobs: vi.fn(), shutdown: vi.fn(), stagingRoot: '',
+    },
+  })
+  const tool = openWorkTools(runtime, openResponder(runtime))().find(t => t.name === 'sandbox_exec')!
+  await tool.execute({ language: 'sh', code: 'true', background: true }, new AbortController().signal)
+  await expect.poll(() => deliveries.length).toBe(1)
+  expect(deliveries[0]).toMatchObject({ answer: SECRET_TRIPWIRE, artifacts: [] })
+  expect(transport).not.toHaveBeenCalled()
+  expect(artifacts.list()).toEqual([])
+  expect(store.find(note.id)).toEqual(note)
+  expect(existsSync(join(home, 'attachments', note.id))).toBe(true)
+})
+
+test('产物追问和修订清理标题、正文与历史选区中的隐形字符，原件保持不变', async () => {
+  const { home, db } = instance()
+  const { model } = openAccount(home, db)
+  const store = attachments.openAttachments(db, home)
+  const artifacts = openArtifacts(db, home, { model, attachments: store })
+  const reply = vi.spyOn(model, 'reply').mockImplementation(async function* () { yield '报告完成' })
+  const selection = '文\u200B字\u{E0041} 👩🏽‍💻'
+  const note = await store.createNote({ title: '资料', content: selection, note: '' })
+  if (typeof note === 'string') throw Error(note)
+  const id = artifacts.registerAttachment({ attachmentId: note.id, title: '摘\u202E要' })!.artifact.id
+  expect((await artifacts.ask(id, { question: '概括', selection })).status).toBe(200)
+  expect((await artifacts.ask(id, { question: '继续' })).status).toBe(200)
+  expect((await artifacts.revise(id, { instruction: '修订', selection })).status).toBe(200)
+  for (const [messages] of reply.mock.calls) {
+    const text = messages.map(m => m.content).join('\n')
+    expect(text).toContain('文字 👩🏽‍💻')
+    expect(text).toContain('摘要')
+    expect(text).not.toMatch(/[\u200B\u202E\u{E0041}]/u)
+  }
+  expect(readFileSync(join(home, 'attachments', note.id), 'utf8')).toBe(selection)
+})
+
+test('软连字符、组合用字形连接符与其他隐形分隔符逐个拆分凭据仍熔断', () => {
+  const secret = 'synthetic-visible-key'
+  const spans = [[0xad, 0xad], [0x34f, 0x34f], [0x180e, 0x180e], [0x200b, 0x200f],
+    [0x202a, 0x202e], [0x2060, 0x206f], [0xfeff, 0xfeff], [0xe0000, 0xe007f]] as const
+  for (const [start, end] of spans) for (let i = start; i <= end; i++) {
+    const text = secret.slice(0, 5) + String.fromCodePoint(i) + secret.slice(5)
+    expect(() => assertSafeModelText(text, [secret]), 'U+' + i.toString(16)).toThrow(SECRET_TRIPWIRE)
   }
 })

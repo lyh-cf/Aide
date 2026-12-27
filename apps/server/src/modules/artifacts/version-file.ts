@@ -24,7 +24,7 @@ export function readVersionBytes(path: string, version: Pick<ArtifactVersionRow,
 }
 
 // Preserve a leading BOM when round-tripping a patch. Invalid UTF-8 is download-only.
-function decodeText(bytes: Buffer): string | null {
+export function decodeText(bytes: Buffer): string | null {
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
   } catch {

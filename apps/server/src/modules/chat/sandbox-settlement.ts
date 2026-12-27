@@ -1,10 +1,10 @@
 import { rmSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
-import { assertSafeModelText, isSecretFailure, SECRET_TRIPWIRE, trackSecrets } from '../../inference-guard.js'
+import { assertSafeModelText, assertSafeOutputStream, isSecretFailure, SECRET_TRIPWIRE, trackSecrets } from '../../inference-guard.js'
 import { plainMarkdown, telegramMessages } from '../../outbound-markdown.js'
 import { singleFlight } from '../../single-flight.js'
-import { buildDownloadFilenames } from '../artifacts/index.js'
+import { assertSafeAttachmentMetadata } from '../artifacts/index.js'
 import { beginArtifactAttempt, type ArtifactAttempt } from './artifact-attempt.js'
 import { estimateTurnTokens } from './compaction.js'
 import type { ChatRuntime } from './runtime.js'
@@ -38,7 +38,7 @@ export function releaseSandboxOutputs({ options }: ChatRuntime, ids: Set<string>
   }
 }
 
-async function checkOutputs({ options }: ChatRuntime, result: SandboxCompletion, secrets: readonly string[]) {
+async function checkOutputs(runtime: ChatRuntime, result: SandboxCompletion, secrets: readonly string[]) {
   assertSafeModelText(result.answer, secrets)
   // Formatting and download-name normalization can join fragments absent from the raw output.
   assertSafeModelText(plainMarkdown(result.answer), secrets)
@@ -46,40 +46,39 @@ async function checkOutputs({ options }: ChatRuntime, result: SandboxCompletion,
     assertSafeModelText(part.text, secrets)
     assertSafeModelText(part.fallback, secrets)
   }
+  return checkSandboxFiles(runtime, result.outputs, secrets)
+}
+
+export async function checkSandboxFiles(
+  { options }: ChatRuntime,
+  outputs: readonly (SandboxCompletion['outputs'][number] & { version?: number; summary?: string })[],
+  secrets: readonly string[], signal?: AbortSignal,
+) {
   const versions = new Map<string, { version: number; attachmentId: string }>()
-  for (const output of result.outputs) {
+  for (const output of outputs) {
+    signal?.throwIfAborted()
     assertSafeModelText(output.title, secrets)
     const preview = options.artifacts?.previewAttachment(output)
     if (options.artifacts && !preview) return outputUnavailable
     if (preview) {
-      assertSafeModelText(preview.file.name, secrets)
-      assertSafeModelText(preview.title, secrets)
-      assertSafeModelText(preview.summary, secrets)
       const id = output.artifactId ?? output.attachmentId
       const prior = versions.get(id)
-      const version = prior?.attachmentId === output.attachmentId ? prior.version : (prior?.version ?? 0) + 1
+      const version = output.version ?? (prior?.attachmentId === output.attachmentId ? prior.version : (prior?.version ?? 0) + 1)
       versions.set(id, { version, attachmentId: output.attachmentId })
-      const names = buildDownloadFilenames(preview.title, preview.file.type, version, id)
-      assertSafeModelText(names.filename, secrets)
-      assertSafeModelText(names.asciiFilename, secrets)
+      assertSafeAttachmentMetadata(preview, secrets, version, id)
       if (preview.content !== null) {
         assertSafeModelText(preview.content, secrets)
+        assertSafeModelText(Buffer.from(preview.content).toString('latin1'), secrets)
         continue
       }
     }
     // Non-inline originals may still contain UTF-8. Check the verified stream
     // with enough overlap to catch credentials split across chunk boundaries.
-    const original = await (preview ? preview.openOriginal() : options.attachments?.download(output.attachmentId))
+    const original = await (preview ? preview.openOriginal(signal) : options.attachments?.download(output.attachmentId, { signal }))
     if (!original) return outputUnavailable
-    const overlap = secrets.reduce((size, value) => Math.max(size, value.length - 1), 0)
-    let tail = ''
     try {
       assertSafeModelText(original.file.name, secrets)
-      for await (const chunk of original.stream.setEncoding('utf8')) {
-        const text = tail + chunk
-        assertSafeModelText(text, secrets)
-        tail = overlap ? text.slice(-overlap) : ''
-      }
+      await assertSafeOutputStream(original.stream, original.file.bytes, secrets, undefined, signal)
     } finally {
       original.stream.destroy()
     }

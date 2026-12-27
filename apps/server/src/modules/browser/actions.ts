@@ -26,6 +26,7 @@ export type BrowserActionInput = {
   unattended?: boolean
   reason?: string
   onActivity?: (activity: BrowserActivity) => void
+  onNavigation?: (url: string) => void
   onWaiting?: (waiting: boolean) => void
 }
 

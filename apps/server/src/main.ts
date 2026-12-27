@@ -108,7 +108,7 @@ const chat = openChat(
     sandbox,
     browser,
     artifacts,
-    fetchPage: (url, signal) => fetchPublicPage(url, { signal, fixtureOrigin: process.env.AIDE_TEST_PAGE_ORIGIN }),
+    fetchPage: (url, signal, onNavigation) => fetchPublicPage(url, { signal, onNavigation, fixtureOrigin: process.env.AIDE_TEST_PAGE_ORIGIN }),
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
     notify: (input) => notifications.enqueue(input),
     observer,

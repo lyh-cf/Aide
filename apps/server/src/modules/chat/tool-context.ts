@@ -1,5 +1,6 @@
 import type { BrowserActivity } from '@aide/contracts'
 import type { ConverseTool } from '../../adapters/pi/index.js'
+import type { trackSecrets } from '../../inference-guard.js'
 import type { ArtifactAttempt } from './artifact-attempt.js'
 
 // Registration receipts are local metadata. Never infer writes by parsing sandbox stdout.
@@ -29,6 +30,7 @@ export type ArtifactToolContext = {
   runId?: string
   unattended?: boolean
   attempt?: ArtifactAttempt
+  secrets?: ReturnType<typeof trackSecrets>
 }
 
 export function artifactScope(topic: number, context?: ArtifactToolContext) {

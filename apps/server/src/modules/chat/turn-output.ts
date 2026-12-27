@@ -3,7 +3,7 @@ import type { TrajectoryStep } from '@aide/contracts'
 import type { ConverseDraft, ConverseRoundStep, ConverseUsage } from '../../adapters/pi/index.js'
 import { containsSecret, redactSecrets, type trackSecrets } from '../../inference-guard.js'
 import type { ActivityItem } from './runtime.js'
-import { EXTERNAL_TAINT_TOOL_NAMES } from './tool-loop-guard.js'
+import { isExternalTool } from './tool-loop-guard.js'
 
 export const WRITING_GENERATION = `id=? AND state='writing' AND EXISTS (
   SELECT 1 FROM turn_output WHERE turn_id=turns.id AND generation=?)`
@@ -94,7 +94,7 @@ export function turnOutput(
       .run(
         outputJson(activity.map(({ id, ...item }) => item), redact),
         outputJson(activity.map(({ browser, ...item }) => item), redact),
-        Number(activity.some((item) => EXTERNAL_TAINT_TOOL_NAMES.has(item.tool))),
+        Number(activity.some((item) => isExternalTool(item.tool))),
         id, generation,
       ).changes
     if (!changed) return

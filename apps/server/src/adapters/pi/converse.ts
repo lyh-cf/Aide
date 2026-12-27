@@ -38,7 +38,7 @@ function checkToolCall(id: string, name: string, secrets: readonly string[], arg
   assertSafeModelText(name, secrets)
   if (args === undefined) return
   const serialized = JSON.stringify(args)
-  if (secrets.some(s => s.length >= 8 && serialized.includes(JSON.stringify(s).slice(1, -1)))) throw Error(SECRET_TRIPWIRE)
+  assertSafeModelText(serialized, secrets.filter(s => s.length >= 8).map(s => JSON.stringify(s).slice(1, -1)))
 }
 
 /** 把发给模型的上下文转成 OpenAI 格式的聊天消息，工具调用与结果用同一个 id 对应。 */

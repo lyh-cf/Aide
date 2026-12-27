@@ -95,10 +95,13 @@ async function assertPublicHost(
     throw new Error('来源主机解析到本机、内网或保留地址')
 }
 
-async function guardedFetch(raw: string, accept: string, lookup: HostLookup, signal?: AbortSignal, fixtureOrigin?: string) {
+type PageDependencies = { lookup?: HostLookup; signal?: AbortSignal; fixtureOrigin?: string; onNavigation?: (url: string) => void }
+
+async function guardedFetch(raw: string, accept: string, { lookup = defaultLookup, signal, fixtureOrigin, onNavigation }: PageDependencies) {
   let current = publicSourceUrl(raw, fixtureOrigin)
   for (let redirects = 0; ; redirects++) {
     if (signal?.aborted) throw signal.reason
+    onNavigation?.(current.href)
     await assertPublicHost(current, lookup, fixtureOrigin)
     if (signal?.aborted) throw signal.reason
     const response = await fetch(current, {
@@ -127,14 +130,12 @@ const defaultLookup: HostLookup = (hostname) =>
 
 export async function fetchPublicPage(
   raw: string,
-  dependencies: { lookup?: HostLookup; signal?: AbortSignal; fixtureOrigin?: string } = {},
+  dependencies: PageDependencies = {},
 ) {
   const { response, url } = await guardedFetch(
     raw,
     'text/html, text/plain, application/json;q=0.9, */*;q=0.5',
-    dependencies.lookup ?? defaultLookup,
-    dependencies.signal,
-    dependencies.fixtureOrigin,
+    dependencies,
   )
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
