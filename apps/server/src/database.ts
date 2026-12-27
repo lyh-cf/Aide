@@ -15,6 +15,8 @@ const turnsTable = `CREATE TABLE IF NOT EXISTS turns(
   memories TEXT, image TEXT, files TEXT NOT NULL DEFAULT '[]', artifacts TEXT NOT NULL DEFAULT '[]',
   compacted INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
   completion_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
   estimated_tokens INTEGER NOT NULL DEFAULT 0, tainted INTEGER NOT NULL DEFAULT 0,
   history_tainted INTEGER NOT NULL DEFAULT 0, tool_trace TEXT NOT NULL DEFAULT '[]',
   sourceChannel TEXT NOT NULL DEFAULT 'web' CHECK(sourceChannel IN ('web','feishu','telegram')),
@@ -38,6 +40,7 @@ const taskRunsTable = `CREATE TABLE IF NOT EXISTS task_runs(
   retryAt INTEGER, lastError TEXT, created INTEGER NOT NULL, finished INTEGER,
   calls INTEGER NOT NULL DEFAULT 0, inputTokens INTEGER NOT NULL DEFAULT 0,
   outputTokens INTEGER NOT NULL DEFAULT 0, cacheTokens INTEGER NOT NULL DEFAULT 0,
+  cacheReadTokens INTEGER NOT NULL DEFAULT 0, cacheWriteTokens INTEGER NOT NULL DEFAULT 0,
   rating TEXT CHECK(rating IN ('useful','not_useful')), note TEXT NOT NULL DEFAULT '',
   outcome TEXT CHECK(outcome IN ('delivered','no_change','read_failed','failed','cap_paused')),
   manual INTEGER NOT NULL DEFAULT 0,
@@ -181,6 +184,7 @@ CREATE TABLE IF NOT EXISTS delegation_attempts(
   revision INTEGER NOT NULL, state TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER,
   error TEXT, calls INTEGER NOT NULL DEFAULT 0, inputTokens INTEGER NOT NULL DEFAULT 0,
   outputTokens INTEGER NOT NULL DEFAULT 0, cacheTokens INTEGER NOT NULL DEFAULT 0,
+  cacheReadTokens INTEGER NOT NULL DEFAULT 0, cacheWriteTokens INTEGER NOT NULL DEFAULT 0,
   tool_trace TEXT NOT NULL DEFAULT '[]', schedule_version INTEGER NOT NULL DEFAULT 1,
   schedule_plan TEXT, PRIMARY KEY(run,attempt)
 );
@@ -200,11 +204,6 @@ WHEN NEW.state='running' AND OLD.state!='running' BEGIN
       (SELECT plan FROM schedules WHERE delegation=NEW.delegation)
     )
   FROM delegations WHERE id=NEW.delegation;
-END;
-CREATE TRIGGER IF NOT EXISTS attempt_usage AFTER UPDATE OF calls ON task_runs WHEN NEW.state='running' BEGIN
-  UPDATE delegation_attempts SET calls=calls+NEW.calls-OLD.calls,
-    inputTokens=inputTokens+NEW.inputTokens-OLD.inputTokens, outputTokens=outputTokens+NEW.outputTokens-OLD.outputTokens,
-    cacheTokens=cacheTokens+NEW.cacheTokens-OLD.cacheTokens WHERE run=NEW.id AND attempt=NEW.attempts;
 END;
 CREATE TRIGGER IF NOT EXISTS attempt_finished AFTER UPDATE OF state ON task_runs
 WHEN OLD.state='running' AND NEW.state!='running' BEGIN
@@ -396,7 +395,14 @@ export function openDatabase(home: string): Database.Database {
       }
       db.exec(schema)
       db.prepare('INSERT OR IGNORE INTO schema_meta(id,schema_version) VALUES(1,?)').run(V2_SCHEMA_VERSION)
+      const cacheColumns = { cacheReadTokens: 'INTEGER NOT NULL DEFAULT 0', cacheWriteTokens: 'INTEGER NOT NULL DEFAULT 0' }
       for (const [table, columns] of Object.entries({
+        turns: {
+          input_tokens: 'INTEGER NOT NULL DEFAULT 0', output_tokens: 'INTEGER NOT NULL DEFAULT 0',
+          cache_read_tokens: 'INTEGER NOT NULL DEFAULT 0', cache_write_tokens: 'INTEGER NOT NULL DEFAULT 0',
+        },
+        task_runs: cacheColumns,
+        delegation_attempts: cacheColumns,
         channel_inbound_dedup: {
           attempts: 'INTEGER NOT NULL DEFAULT 0', retryAt: 'INTEGER NOT NULL DEFAULT 0',
           lastError: 'TEXT', replyJson: 'TEXT', receiptsJson: "TEXT NOT NULL DEFAULT '[]'",
@@ -408,6 +414,15 @@ export function openDatabase(home: string): Database.Database {
           if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`)
         }
       }
+      db.exec(`DROP TRIGGER IF EXISTS attempt_usage;
+        CREATE TRIGGER attempt_usage AFTER UPDATE OF calls ON task_runs WHEN NEW.state='running' BEGIN
+          UPDATE delegation_attempts SET calls=calls+NEW.calls-OLD.calls,
+            inputTokens=inputTokens+NEW.inputTokens-OLD.inputTokens, outputTokens=outputTokens+NEW.outputTokens-OLD.outputTokens,
+            cacheTokens=cacheTokens+NEW.cacheTokens-OLD.cacheTokens,
+            cacheReadTokens=cacheReadTokens+NEW.cacheReadTokens-OLD.cacheReadTokens,
+            cacheWriteTokens=cacheWriteTokens+NEW.cacheWriteTokens-OLD.cacheWriteTokens
+          WHERE run=NEW.id AND attempt=NEW.attempts;
+        END;`)
       const taskRunCols = new Set(
         db.prepare("SELECT name FROM pragma_table_info('task_runs')").pluck().all() as string[],
       )

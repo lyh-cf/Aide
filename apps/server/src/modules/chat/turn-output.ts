@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3'
 import type { TrajectoryStep } from '@aide/contracts'
-import type { ConverseDraft, ConverseRoundStep } from '../../adapters/pi/index.js'
+import type { ConverseDraft, ConverseRoundStep, ConverseUsage } from '../../adapters/pi/index.js'
 import { containsSecret, redactSecrets, type trackSecrets } from '../../inference-guard.js'
 import type { ActivityItem } from './runtime.js'
 import { EXTERNAL_TAINT_TOOL_NAMES } from './tool-loop-guard.js'
@@ -9,6 +9,23 @@ export const WRITING_GENERATION = `id=? AND state='writing' AND EXISTS (
   SELECT 1 FROM turn_output WHERE turn_id=turns.id AND generation=?)`
 const ACTIVE_OUTPUT = `turn_id=? AND generation=? AND EXISTS (
   SELECT 1 FROM turns WHERE id=turn_id AND state='writing')`
+
+export function turnUsage() {
+  const totals = { firstPrompt: 0, lastPrompt: 0, lastCompletion: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+  function record(usage: ConverseUsage) {
+    if (usage.promptTokens) {
+      totals.firstPrompt ||= usage.promptTokens
+      totals.lastPrompt = usage.promptTokens
+    }
+    if (usage.output) totals.lastCompletion = usage.output
+    totals.input += usage.input
+    totals.output += usage.output
+    totals.cacheRead += usage.cacheRead
+    totals.cacheWrite += usage.cacheWrite
+    totals.total += usage.totalTokens
+  }
+  return { totals, record }
+}
 
 const CITATION = /\s*⟦记忆[:：][^⟦⟧]*(⟧|$)/g
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi

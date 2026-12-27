@@ -24,13 +24,91 @@ import {
 } from '../apps/server/src/modules/memory/index.js'
 import {
   MIN_EPISODIC_RELEVANCE,
+  buildCoreProfileSnapshot,
   recallEpisodicContext,
 } from '../apps/server/src/modules/chat/index.js'
+import { memoryContext } from '../apps/server/src/modules/chat/memory-context.js'
 import {
   development,
   diagnostic,
   holdout,
 } from '../experiments/retrieval/paraphrases.mjs'
+
+test('聊天召回在零向量下用 BM25 区分精确编号与相近记录，标点和运算符只是输入', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-bm25-'))
+  const db = openDatabase(home)
+  try {
+    const memory = openMemory(db)
+    const empty = () => ({ kind: 'cloud_dense' as const, dense: new Float32Array(1), dim: 1, tokens: [], modelKey: 'empty' })
+    const offline = { ...memory, resolveQueryEmbeddingSync: empty, resolveDocumentEmbedding: empty }
+    const store = async (text: string) => (await memory.considerAsync({ text, quote: text, source: 'user', tier: 'episodic' })).memory!
+    const query = '请检查 ("XG-7419" OR * NOT) -status: [进度]，汇报当前未解决的事项与跟进措施？'
+    const candidates = () => memory.modelCandidates()
+    const find = (term: string) => recallEpisodicContext(candidates, term, Date.now(), offline).allEntries
+    const target = await store('现场工单 XG-7419 Silveroak')
+    await store('现场工单 XG-7418 Silverlake')
+    expect(find(query).map(item => item.id)).toEqual([target.id])
+    expect(find('请帮我确认 SilverOak 这个项目的详细信息和目前最新的进度').map(item => item.id)).toEqual([target.id])
+    for (let i = 0; i < 68; i++) await store('现场工单 XG-' + (2000 + i))
+    expect(find('请帮我确认 Silveroak 这个项目的详细信息和目前最新的进度').map(item => item.id)).toEqual([target.id])
+    expect(find(query).map(item => item.id)).toEqual([target.id])
+    expect(find('"" (){} *+-: / % _')).toEqual([])
+    expect(find('NEAR("XG-7419", 5)')).toContainEqual(expect.objectContaining({ id: target.id }))
+    memory.forget(target.id)
+    expect(find(query)).toEqual([])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('零向量时识别全文中紧邻汉字的编号，普通首字母大写单词不获编号加权', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-identifier-'))
+  const db = openDatabase(home)
+  try {
+    const memory = openMemory(db)
+    const empty = () => ({ kind: 'cloud_dense' as const, dense: new Float32Array(1), dim: 1, tokens: [], modelKey: 'empty' })
+    const offline = { ...memory, resolveQueryEmbeddingSync: empty, resolveDocumentEmbedding: empty }
+    const add = (text: string) => memory.consider({ text, quote: text, source: 'user', tier: 'episodic' }).memory!
+    const target = add('工单XG-7419已核实，代码openChat与SilverOak，API，team/branch，build.tag，case_key，K73')
+    add('另一个工单XG-74190待办，代码openChatRoom与SilverOakland，APIs，team/main，build.log，case_id，K739')
+    add('Please check the Server on Monday')
+    const find = (query: string) => recallEpisodicContext(() => memory.modelCandidates(), query, Date.now(), offline)
+      .allEntries.map(entry => entry.id)
+    const filler = Array.from({ length: 70 }, (_, i) => 'context' + String.fromCharCode(97 + Math.floor(i / 26), 97 + i % 26)).join(' ')
+    for (const code of ['XG-7419', 'openChat', 'SilverOak', 'API', 'team/branch', 'build.tag', 'case_key', 'K73'])
+      expect.soft(find(filler + '请查' + code + '的记录'), code).toEqual([target.id])
+    for (const word of ['Please', 'Server', 'Monday'])
+      expect.soft(find(word + ' summarize all recent changes and pending actions in detail without external help'), word).toEqual([])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('冻结画像溢出时优先放入过敏、禁忌与高重要度条目，保留完整行和分隔符预算', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-profile-budget-'))
+  const db = openDatabase(home)
+  try {
+    const memory = openMemory(db)
+    const add = (text: string, importance = 5, topicKey?: string) =>
+      memory.consider({ text, quote: text, source: 'user', importance, topicKey }).memory!
+    const critical = [add('我对花生过敏', 2), add('饮食禁忌是生冷食物', 3), add('长期偏好无障碍座位', 8),
+      add('避开坚果', 2, 'slot:allergy'), add('不使用青霉素', 2, 'slot:medical'), add('不吃海鲜', 2, 'slot:dietary_taboo')]
+    const ordinary = Array.from({ length: 12 }, (_, i) => add('网络安全 ' + i + ' ' + '普通景区资料'.repeat(65)))
+    const empty = () => ({ kind: 'cloud_dense' as const, dense: new Float32Array(1), dim: 1, tokens: [], modelKey: 'empty' })
+    const offline = { ...memory, resolveQueryEmbeddingSync: empty, resolveDocumentEmbedding: empty }
+    for (const [build, budget] of [[buildCoreProfileSnapshot, 3000], [memoryContext, 4096]] as const) {
+      const profile = build(() => [...ordinary, ...critical], '出行规划', Date.now(), offline)
+      expect(profile.omitted).toBe(true)
+      expect(profile.entries.slice(0, critical.length).map(e => e.id).sort()).toEqual(critical.map(m => m.id).sort())
+      expect(profile.entries.map(e => e.line).join('\n').length).toBeLessThanOrEqual(budget)
+    }
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 function scoreBigramBaseline(corpus: readonly [string, string][], query: string): string[] {
   const qFeats = keywordFeatures(query)

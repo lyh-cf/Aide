@@ -33,7 +33,7 @@ import { supersedeParentCard } from '../clarification/index.js'
 import { clarificationOwnerText } from '../memory/index.js'
 import { replayAssistantText, replayTurns } from '../history/index.js'
 import { redactReplay, redactTopic, type GuardedAsk, type StoredReplay } from './history-secrets.js'
-import { redactTurnOutput, WRITING_GENERATION } from './turn-output.js'
+import { redactTurnOutput, turnUsage, WRITING_GENERATION } from './turn-output.js'
 
 export function formatMediaPointer(
   file: MediaRef,
@@ -60,12 +60,20 @@ export function openTurnRunner(
 ) {
   const { db, options, model, memory, answering, chatClock } = runtime
   const { respond, nonVisionModels, failureFor, resolveStableSystemPrefix } = responder
-  const recent = db.transaction((topic: number, id: string, secrets: readonly string[]) => recentContext(db, topic, id, secrets))
+  const checkpoint = db.prepare('SELECT compaction_count,compacted_through_rowid FROM chat_topics WHERE id=?')
+  const readCheckpoint = (topic: number) => checkpoint.get(topic) as { compaction_count: number; compacted_through_rowid: number }
+  const recent = db.transaction((topic: number, id: string, secrets: readonly string[]) => ({
+    messages: recentContext(db, topic, id, secrets),
+    epoch: readCheckpoint(topic).compaction_count,
+  }))
   const compactingTopics = new Map<number, Promise<CompactionRunResult | null>>()
   const settledText = db.prepare(`SELECT id,question,answer,replayQuestion,replayAnswer,partial,state,stopped,
     json_array_length(files) AS fileCount, json_extract(image,'$.mode') AS imageMode
     FROM ${replayTurns} WHERE id=? AND state!='writing'`)
   const setEstimate = db.prepare('UPDATE turns SET estimated_tokens=? WHERE id=?')
+  const setUsage = db.prepare(`UPDATE turns SET prompt_tokens=@lastPrompt, completion_tokens=@output, total_tokens=@total,
+    input_tokens=@input, output_tokens=@output, cache_read_tokens=@cacheRead, cache_write_tokens=@cacheWrite
+    WHERE ${WRITING_GENERATION}`)
 
   function repairBlockedHistory(topic: number, cause: unknown, tracked = trackSecrets(runtime.forbiddenSecrets)) {
     if (!db.open || !(cause instanceof Error) || cause.message !== SECRET_TRIPWIRE) return
@@ -228,10 +236,6 @@ export function openTurnRunner(
     let activeMode: Picture['mode'] | undefined = input.image?.mode
     try {
       if (input.secretBlocked) throw Error(SECRET_TRIPWIRE)
-      const pendingCompaction = compactingTopics.get(current.topic)
-      if (pendingCompaction) {
-        await pendingCompaction.catch(() => null)
-      }
       if (stop.signal.aborted || !db.open) return
       assertSafeModelText(input.question, secrets.refresh())
 
@@ -260,12 +264,12 @@ export function openTurnRunner(
         activeMode = picture.mode
       }
 
-      let rawRecent = recent(current.topic, input.id, secrets.refresh())
+      let history = recent(current.topic, input.id, secrets.refresh())
       const safeNames = topicSafeFileNames(current.topic, turnFiles, input.id)
       const currentPointers = turnFiles.length ? await resolvePointersForFiles(turnFiles, safeNames) : []
       if (stop.signal.aborted || !db.open) return
       const promptForHistory = () => [...currentPointers,
-        expandClarification(db, input.id, input.question, rawRecent)].join('\n')
+        expandClarification(db, input.id, input.question, history.messages)].join('\n')
       let expandedPrompt = promptForHistory()
 
       const memoryScope = temporary ? null : { exchange: input.id }
@@ -305,15 +309,20 @@ export function openTurnRunner(
         turnId: input.id,
         now: chatClock(),
       })
+      if (stop.signal.aborted || !db.open) return
       const systemTokens = estimateTextTokens(stableSystem)
       const toolsTokens = estimateToolsTokens(activeTools)
       const budgetTokens = resolveTopicContextBudget(options.compactionBudget)
       const tailBudgetTokens = resolveTailTokenBudget(budgetTokens, options.compactionTailTokens)
+      if (history.epoch !== readCheckpoint(current.topic).compaction_count) {
+        history = recent(current.topic, input.id, secrets.refresh())
+        expandedPrompt = promptForHistory()
+      }
       const preEstimate = computeTopicContextEstimate(db, {
         topic: current.topic,
         systemTokens,
         toolsTokens,
-        renderedMessages: rawRecent,
+        renderedMessages: history.messages,
         outgoingPrompt: expandedPrompt,
         outgoingVisionImage: picture?.mode === 'vision',
         outgoingFileCount: turnFiles.length,
@@ -333,16 +342,16 @@ export function openTurnRunner(
           excludeTurnId: input.id,
         })
         if (stop.signal.aborted || !db.open) return
-        rawRecent = recent(current.topic, input.id, secrets.refresh())
+        history = recent(current.topic, input.id, secrets.refresh())
         expandedPrompt = promptForHistory()
       }
 
       const replayBudgetBytes = isArchivedReplayTurn(db, current.topic, input.id)
         ? ARCHIVED_REPLAY_MAX_BYTES
         : undefined
-      const recentWithPointers = rawRecent.some((msg) => msg.role === 'user' && msg.files?.length)
+      const recentWithPointers = history.messages.some((msg) => msg.role === 'user' && msg.files?.length)
         ? await Promise.all(
-            rawRecent.map(async (msg) => {
+            history.messages.map(async (msg) => {
               if (msg.role !== 'user' || !msg.files?.length) return msg
               const pointers = await resolvePointersForFiles(msg.files, safeNames)
               return {
@@ -351,7 +360,7 @@ export function openTurnRunner(
               }
             }),
           )
-        : rawRecent
+        : history.messages
       if (stop.signal.aborted || !db.open) return
 
       const messages = await resolveRecentImages(
@@ -363,34 +372,15 @@ export function openTurnRunner(
       )
       if (stop.signal.aborted || !db.open) return
 
-      if (messages.length < rawRecent.length) {
-        rawRecent = rawRecent.slice(rawRecent.length - messages.length)
+      if (messages.length < history.messages.length) {
+        history.messages = history.messages.slice(history.messages.length - messages.length)
         expandedPrompt = promptForHistory()
       }
-      let firstPromptTokens = 0
-      let lastPromptTokens = 0
-      let lastCompletionTokens = 0
-      let sumCompletionTokens = 0
-      let sumTotalTokens = 0
-      const resetTurnUsage = () => {
-        firstPromptTokens = 0
-        lastPromptTokens = 0
-        lastCompletionTokens = 0
-        sumCompletionTokens = 0
-        sumTotalTokens = 0
-      }
-      const recordTurnUsage = (u: ConverseUsage) => {
-        if (u.promptTokens > 0) {
-          if (firstPromptTokens === 0) firstPromptTokens = u.promptTokens
-          lastPromptTokens = u.promptTokens
-        }
-        if (u.completionTokens > 0) {
-          lastCompletionTokens = u.completionTokens
-          sumCompletionTokens += u.completionTokens
-        }
-        if (u.totalTokens > 0) {
-          sumTotalTokens += u.totalTokens
-        }
+      let usage = turnUsage()
+      const recordTurnUsage = (call: ConverseUsage) => {
+        if (stop.signal.aborted || !db.open) return
+        usage.record(call)
+        setUsage.run(usage.totals, input.id, generation)
       }
 
       let toolUsedVision = false
@@ -445,7 +435,7 @@ export function openTurnRunner(
           replayBudgetBytes,
         )
         if (stop.signal.aborted) return
-        resetTurnUsage()
+        usage = turnUsage()
         if (!db.prepare(`UPDATE turns SET answer='',activity='[]',artifacts='[]' WHERE ${WRITING_GENERATION}`)
           .run(input.id, generation).changes) return
         result = await respond(
@@ -482,29 +472,20 @@ export function openTurnRunner(
           const answerText = result.stopReason === 'stop' ? result.text : ''
           const nextState = card || (result.stopReason === 'stop' && (answerText.trim() || settled.artifacts !== '[]'))
             ? 'done' : 'interrupted'
-          const topicCompactedThrough = (
-            db.prepare('SELECT compacted_through_rowid FROM chat_topics WHERE id = ?').pluck().get(current.topic) as
-              | number
-              | undefined
-          ) ?? 0
+          const { compacted_through_rowid: topicCompactedThrough, compaction_count } = readCheckpoint(current.topic)
           const invalidatedArchive =
             settled.compacted === 1 || (topicCompactedThrough > 0 && settled.rowid <= topicCompactedThrough)
+          const { firstPrompt, lastCompletion } = usage.totals
           db.prepare(
             `UPDATE turns
            SET state = ?, answer = ?, memories = ?,
-               compacted = CASE WHEN ? THEN 0 ELSE compacted END,
-               prompt_tokens = ?,
-               completion_tokens = ?,
-               total_tokens = ?
+               compacted = CASE WHEN ? THEN 0 ELSE compacted END
            WHERE ${WRITING_GENERATION}`,
           ).run(
             nextState,
             answerText,
             JSON.stringify(answerText ? result.memories : []),
             Number(invalidatedArchive),
-            lastPromptTokens,
-            sumCompletionTokens,
-            sumTotalTokens || lastPromptTokens + sumCompletionTokens,
             input.id, generation,
           )
           const replayAnswer = updateTurnEstimate(input.id, effectivePicture?.mode === 'vision')
@@ -523,9 +504,9 @@ export function openTurnRunner(
 
           const settledNow = chatClock()
           if (nextState === 'done') {
-            if (!invalidatedArchive && firstPromptTokens > 0) {
-              const completionDelta = lastCompletionTokens > 0 && !card ? lastCompletionTokens
-                : Math.max(lastCompletionTokens, estimateTextTokens(replayAnswer) + 6)
+            if (!invalidatedArchive && history.epoch === compaction_count && firstPrompt > 0) {
+              const completionDelta = lastCompletion > 0 && !card ? lastCompletion
+                : Math.max(lastCompletion, estimateTextTokens(replayAnswer) + 6)
               db.prepare(
                 `UPDATE chat_topics
                SET anchor_turn_id = ?,
@@ -533,7 +514,7 @@ export function openTurnRunner(
                    estimated_tokens = ?,
                    updated = ?
                WHERE id = ?`,
-              ).run(input.id, firstPromptTokens, firstPromptTokens + completionDelta, settledNow, current.topic)
+              ).run(input.id, firstPrompt, firstPrompt + completionDelta, settledNow, current.topic)
             } else {
               const post = computeTopicContextEstimate(db, {
                 topic: current.topic,

@@ -6,9 +6,12 @@ import { assertSafeModelText, containsSecret, SECRET_TRIPWIRE, SECRET_UNAVAILABL
 import { fenceExternal, truncateToolText } from '../../untrusted-content.js'
 import { recognizeImagePart } from '../../modules/attachments/index.js'
 import { isVisionUnsupportedError } from './failure.js'
+import { markHistoryBoundary, requestUsage, type ConverseUsage } from './prompt-cache.js'
 import type { AssistantMessage, Context, ImageContent, Model } from '@earendil-works/pi-ai'
 
-/** 一次模型请求的结果：output 是角色分明的回复，usage 中 input 不含缓存命中部分。 */
+export type { ConverseUsage }
+
+/** 一次模型请求的结果，usage 中 input 不含缓存读取和写入。 */
 export type ModelResult = {
   output: ReturnType<typeof replyOf>
   usage?: { input: number; output: number; cacheRead: number; cacheWrite: number }
@@ -80,14 +83,14 @@ export function traceEvents(trace: ConverseTrace | undefined) {
       call = trace.call({ model, messages: () => chatMessages(context) })
       firstTokenAt = undefined
     },
-    on(event: AgentEvent) {
+    on(event: AgentEvent, usage?: ConverseUsage) {
       if (!trace) return
       if (event.type === 'message_update' && event.message.role === 'assistant') firstTokenAt ??= Date.now()
       if (event.type === 'message_end' && event.message.role === 'assistant' && call) {
         const message = event.message
         call({
           output: replyOf(message),
-          ...(message.stopReason === 'error' ? {} : { usage: message.usage }),
+          ...(message.stopReason === 'error' ? {} : { usage: usage ?? message.usage }),
           stopReason: message.stopReason,
           ...(message.errorMessage ? { error: message.errorMessage } : {}),
           ...(firstTokenAt ? { firstTokenAt } : {}),
@@ -157,15 +160,6 @@ export type ConverseHistoryMessage = {
   content: string
   image?: ConverseImage
   media?: { id: string; ocr?: string }
-}
-
-export type ConverseUsage = {
-  input: number
-  output: number
-  cache: number
-  promptTokens: number
-  completionTokens: number
-  totalTokens: number
 }
 
 export type ConverseTask = {
@@ -250,6 +244,8 @@ function piModel(config: ConverseTask['config'], allowImages: boolean): Model<'o
   return {
     api: 'openai-completions',
     provider: 'aide',
+    compat: /openrouter|anthropic/i.test(config.base) || /claude|^anthropic\//i.test(config.model)
+      ? { cacheControlFormat: 'anthropic' } : undefined,
     baseUrl: config.base,
     id: config.model,
     name: config.model,
@@ -294,7 +290,7 @@ export async function completeTextViaPi(input: {
   try {
     const result = await streamSimple(piModel(input.config, false), context, {
       apiKey: input.config.key,
-      maxTokens: input.maxTokens ?? 1200,
+      maxTokens: input.maxTokens ?? MAX_OUTPUT_TOKENS,
       maxRetries: 0,
       signal: input.signal ?? AbortSignal.timeout(15_000),
       fetch: (url, init) => fetch(url, { ...init, redirect: 'error' }),
@@ -502,6 +498,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   let wroteText = false
   let separate = false
   const traced = traceEvents(task.trace)
+  let meter = requestUsage()
   try {
     await runAgentLoop(
       [
@@ -569,7 +566,10 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           if (failed || /^(?:(?:创建|更新|写入|交付)?失败|未成功|未能|未记录|无法|没有|找不到|参数无效|错误|已拦截|error|failed)/i.test(text.trim()))
             adjacentReport = ''
         }
-        traced.on(event)
+        const usage = event.type === 'message_end' && event.message.role === 'assistant' && event.message.stopReason !== 'error'
+          ? meter.finish(event.message.usage) : undefined
+        traced.on(event, usage)
+        if (usage) task.onUsage?.(usage)
         if (event.type === 'turn_end') task.onRoundEnd?.()
         if (event.type === 'message_start' && event.message.role === 'assistant') {
           separate = wroteText
@@ -600,22 +600,6 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         }
         if (event.type === 'message_end' && event.message.role === 'assistant') {
           const message = event.message
-          if (message.stopReason !== 'error') {
-            const input = message.usage.input ?? 0
-            const output = message.usage.output ?? 0
-            const cache = (message.usage.cacheRead ?? 0) + (message.usage.cacheWrite ?? 0)
-            const promptTokens = input + cache
-            const completionTokens = output
-            const totalTokens = message.usage.totalTokens || promptTokens + completionTokens
-            task.onUsage?.({
-              input,
-              output,
-              cache,
-              promptTokens,
-              completionTokens,
-              totalTokens,
-            })
-          }
           if (message.stopReason === 'error' || message.stopReason === 'aborted')
             failure = message.errorMessage || message.stopReason
           const rawText = textOf(message.content)
@@ -663,8 +647,11 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           if (blockedMedia) throw Error(SECRET_TRIPWIRE)
           checkContext(context, secrets)
           traced.begin(model.id, context)
+          meter = requestUsage()
           return streamSimple(model, context, {
             ...options,
+            onProviderStreamEvent: meter.observe,
+            ...(model.compat?.cacheControlFormat === 'anthropic' && history.length ? { onPayload: markHistoryBoundary } : {}),
             ...(task.sessionId ? { sessionId: task.sessionId } : {}),
             apiKey: task.config.key,
             maxRetries: 0,

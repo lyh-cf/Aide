@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
@@ -13,11 +13,60 @@ import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { sessionSearch } from '../apps/server/src/modules/history/index.js'
 import {
   estimateTextTokens,
+  extractDurableMemories,
   extractExactAnchors,
   openChat,
   parseCheckpointSections,
   PROMPT_CACHE_TTL_MS,
 } from '../apps/server/src/modules/chat/index.js'
+import { buildRollingCheckpoint } from '../apps/server/src/modules/chat/compaction.js'
+
+const auxiliaryModel = { base: 'https://model.invalid/v1', model: 'reasoning', key: 'test' }
+
+function auxiliaryReply(text: string) {
+  const chunks = [{ reasoning_content: '检查输入' }, { content: text }].map((delta, index) =>
+    'data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: index ? 'stop' : null }] }) + '\n\n')
+  const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+    new Response(chunks.join('') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } }))
+  onTestFinished(() => { transport.mockRestore() })
+  return () => JSON.parse(String(transport.mock.calls[0]?.[1]?.body))
+}
+
+test('长摘要的推理输出有独立余量，输入保留最靠近活跃窗口的完整归档轮次', async () => {
+  const request = auxiliaryReply('## 1. 当前目标与待办\n- 合并整理\n## 2. 已确认结论与约束\n- 保留原件')
+  const turns = Array.from({ length: 65 }, (_, i) => ({
+    id: randomUUID(), kind: 'chat' as const, question: '编号 ' + i, answer: '记录🌊'.repeat(110) + '结尾 ' + i,
+  }))
+  turns.at(-1)!.question += '🌊'.repeat(510) + '末尾约束要保留'
+  const summary = await buildRollingCheckpoint({
+    budgetTokens: 4000, anchors: [], priorSummary: '上一代摘要', turnsToCompact: turns, modelConfig: auxiliaryModel,
+  })
+  const payload = request()
+  expect(payload.max_tokens ?? payload.max_completion_tokens).toBe(16_384)
+  const prompt = payload.messages[1].content
+  expect(prompt).toContain('上一代摘要')
+  expect(prompt).toMatch(/待合并归档的新一轮历史对话：\n\[轮次 /)
+  expect(prompt).toContain(turns.at(-1)!.id)
+  expect(prompt).toContain('末尾约束要保留')
+  expect(prompt).not.toMatch(/[\uD800-\uDFFF]/u)
+  expect(prompt).toContain('结尾 64')
+  expect(prompt).not.toContain(turns[0]!.id)
+  expect(summary).toContain('合并整理')
+})
+
+test('静默刷记忆忽略未知主题键，保留核验通过的原话，仍拒绝伪造事实和受污来源', async () => {
+  const quote = '我对花生过敏'
+  const turn = { id: randomUUID(), question: quote, kind: 'chat', memoryDisabled: 0, tainted: 0 }
+  const other = { ...turn, id: randomUUID(), tainted: 1 }
+  const request = auxiliaryReply(JSON.stringify({ memories: [
+    { turnId: turn.id, quote, text: quote, topicKey: 'food:peanut' },
+    { turnId: turn.id, quote: '我喜欢花生', text: '我喜欢花生', topicKey: 'food' },
+    { turnId: other.id, quote, text: quote },
+  ] }))
+  const items = await extractDurableMemories(auxiliaryModel, [turn, other])
+  expect(request().max_tokens ?? request().max_completion_tokens).toBe(4096)
+  expect(items).toEqual([{ quote, text: quote, sourceTurn: turn.id, tier: 'core', scope: 'global', source: 'user', origin: 'owner' }])
+})
 
 type Step =
   | { tool: string; args: Record<string, unknown> }

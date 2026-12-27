@@ -127,10 +127,10 @@ export function openResponder(runtime: ChatRuntime) {
       recalled: ReturnType<typeof memoryContext>
     }
   >()
-  let lastCachedRevocation = memory?.revocationVersion() ?? 0
-  memory?.onRevoke?.(() => {
-    topicPrefixCache.clear()
-    lastCachedRevocation = memory?.revocationVersion() ?? 0
+  memory?.onRevoke((sourceTurn) => {
+    // In-chat corrections travel in the dynamic message until this topic's next checkpoint.
+    const frozen = sourceTurn && db.prepare('SELECT topic FROM turns WHERE id=?').pluck().get(sourceTurn)
+    for (const key of topicPrefixCache.keys()) if (key !== `${frozen}:memory`) topicPrefixCache.delete(key)
   })
 
   function evictTopicPrefix(topicId?: number) {
@@ -151,11 +151,6 @@ export function openResponder(runtime: ChatRuntime) {
     turnId?: string
     now: number
   }) {
-    const currentRevocation = memory?.revocationVersion() ?? 0
-    if (currentRevocation !== lastCachedRevocation) {
-      topicPrefixCache.clear()
-      lastCachedRevocation = currentRevocation
-    }
     const sourceChannel =
       input.turnId && !input.background
         ? db.prepare('SELECT sourceChannel FROM turns WHERE id=?').pluck().get(input.turnId)
@@ -179,7 +174,7 @@ export function openResponder(runtime: ChatRuntime) {
     const key = input.topic + (input.memoryScope ? ':memory' : ':private')
     const epoch = db.prepare('SELECT compaction_count FROM chat_topics WHERE id=?').pluck().get(input.topic)
     // Never include the turn source, live queue length, timestamps, or the episodic query in the prefix.
-    const signature = JSON.stringify(['tools-v171', epoch, currentRevocation, context, names, capabilityConfiguration(snapshot)])
+    const signature = JSON.stringify(['tools-v171', epoch, context, names, capabilityConfiguration(snapshot)])
     // Exchange-scoped overrides belong only to that question and must never enter the next turn.
     const exchange = input.memoryScope && 'exchange' in input.memoryScope ? input.memoryScope.exchange : undefined
     const privateExchange =

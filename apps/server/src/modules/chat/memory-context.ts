@@ -45,6 +45,7 @@ function selectRankedEntries(
   if (!items.length) return { selected: [], omitted: false }
   const queryEmb = options.memoryService ? options.memoryService.resolveQueryEmbeddingSync(query) : embedLocalTextSync(query)
   const preferKey = queryEmb.kind === 'cloud_dense' ? queryEmb.modelKey : LOCAL_MODEL_KEY
+  const ftsScores = options.memoryService?.ftsBoostMap(query, items)
   const renderedMap = new Map<string, Entry>()
   const prepared = items.map((item) => {
     const entry = renderMemoryLine(item, now)
@@ -61,6 +62,7 @@ function selectRankedEntries(
       validFrom: item.validFrom,
       importance: item.importance,
       embedding: docEmb,
+      ftsBoost: ftsScores?.get(item.id),
       pinnedBoost: item.scope === 'exchange' ? 0.55 : item.scope === 'delegation' ? 0.45 : 0,
     }
   })
@@ -84,6 +86,11 @@ function selectRankedEntries(
   }
 }
 
+function safetyConstraint(item: Memory) {
+  return /^slot:(?:allerg(?:y|ies|en|ens)|medical|dietary_(?:taboo|restriction)s?|food_allergy|taboo)(?:[:_-]|$)/iu.test(item.topicKey ?? '') ||
+    /过敏|忌口|禁忌|禁食|不能吃|不耐受|\b(?:allerg(?:y|ies|ic|ens?)|taboos?|contraindicat(?:ed|ions?))\b/iu.test(item.text)
+}
+
 export function buildCoreProfileSnapshot(
   candidates: () => Iterable<Memory>,
   initialQuery: string,
@@ -99,44 +106,36 @@ export function buildCoreProfileSnapshot(
       coreItems.push(item)
     }
   }
-  if (!exchangeItems.length && !coreItems.length) return { entries: [], omitted: false }
-
   const budget = exchangeItems.length > 0 ? BACKGROUND_MEMORY_BUDGET : CORE_PROFILE_BUDGET
-  const orderedAll = [...exchangeItems, ...coreItems]
-  const allEntries: Entry[] = []
-  let totalChars = 0
-  for (const item of orderedAll) {
-    const entry = renderMemoryLine(item, now)
-    totalChars += entry.line.length + (allEntries.length ? 1 : 0)
-    allEntries.push(entry)
-  }
-  if (totalChars <= budget) {
-    return { entries: allEntries, omitted: false }
-  }
+  return fitTrustedEntries([...exchangeItems, ...coreItems], budget, initialQuery, now, memoryService)
+}
+
+function entryChars(entries: Entry[]) {
+  return entries.reduce((sum, entry, index) => sum + entry.line.length + Number(index > 0), 0)
+}
+
+function fitTrustedEntries(items: Memory[], budget: number, query: string, now: number, memoryService?: MemoryService) {
+  const entries = items.map(item => renderMemoryLine(item, now))
+  if (entryChars(entries) <= budget) return { entries, omitted: false }
 
   const pinnedEntries: Entry[] = []
   let usedChars = 0
-  let omittedExchange = false
-  for (const item of exchangeItems) {
+  const priority = items.filter(item => item.tier === 'core' && item.scope === 'global' &&
+    (item.importance >= 8 || safetyConstraint(item)))
+    .sort((a, b) => Number(safetyConstraint(b)) - Number(safetyConstraint(a)) || b.importance - a.importance)
+  for (const item of [...items.filter(item => item.scope === 'exchange'), ...priority]) {
     const entry = renderMemoryLine(item, now)
     const needed = entry.line.length + (pinnedEntries.length > 0 ? 1 : 0)
-    if (usedChars + needed > budget) {
-      omittedExchange = true
-      continue
-    }
+    if (usedChars + needed > budget) continue
     usedChars += needed
     pinnedEntries.push(entry)
   }
 
   const remainingBudget = Math.max(0, budget - usedChars - (pinnedEntries.length > 0 ? 1 : 0))
-  if (remainingBudget === 0 || !coreItems.length) {
-    return {
-      entries: pinnedEntries,
-      omitted: omittedExchange || coreItems.length > 0,
-    }
-  }
+  if (!remainingBudget) return { entries: pinnedEntries, omitted: true }
 
-  const ranked = selectRankedEntries(coreItems, initialQuery, now, {
+  const pinnedIds = new Set(pinnedEntries.map(entry => entry.id))
+  const ranked = selectRankedEntries(items.filter(item => !pinnedIds.has(item.id)), query, now, {
     budgetChars: remainingBudget,
     minRelevance: 0,
     mmrLambda: 0.75,
@@ -249,35 +248,9 @@ export function memoryContext(
     else trusted.push(item)
   }
 
-  let trustedChars = 0
-  const directTrusted: Entry[] = []
-  for (const item of trusted) {
-    const entry = renderMemoryLine(item, now)
-    trustedChars += entry.line.length + (directTrusted.length ? 1 : 0)
-    directTrusted.push(entry)
-  }
-
-  let entries: Entry[]
-  let omitted = false
-  let usedChars = 0
-  if (trustedChars <= BACKGROUND_MEMORY_BUDGET) {
-    entries = directTrusted
-    usedChars = trustedChars
-  } else {
-    const rankedTrusted = selectRankedEntries(trusted, query, now, {
-      budgetChars: BACKGROUND_MEMORY_BUDGET,
-      minRelevance: 0,
-      mmrLambda: 0.75,
-      memoryService,
-    })
-    entries = rankedTrusted.selected.map((x) => x.entry)
-    omitted = true
-    for (const entry of entries) {
-      usedChars += entry.line.length + (usedChars > 0 ? 1 : 0)
-    }
-  }
-
-  const remainingBudget = Math.max(0, BACKGROUND_MEMORY_BUDGET - usedChars - (entries.length > 0 ? 1 : 0))
+  const { entries, omitted: trustedOmitted } = fitTrustedEntries(trusted, BACKGROUND_MEMORY_BUDGET, query, now, memoryService)
+  let omitted = trustedOmitted
+  const remainingBudget = Math.max(0, BACKGROUND_MEMORY_BUDGET - entryChars(entries) - Number(entries.length > 0))
   let externalEntries: Entry[] = []
   if (external.length > 0 && remainingBudget > 0) {
     const rankedExternal = selectRankedEntries(external, query, now, {

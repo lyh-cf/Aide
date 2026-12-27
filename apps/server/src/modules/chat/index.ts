@@ -21,7 +21,7 @@ import {
 } from '@aide/contracts'
 import type { Account } from '../account/index.js'
 import { displayedSelection, recoverUnsettledTurns, redactClarificationCredentials, supersedeParentCard } from '../clarification/index.js'
-import { replayTurns, syncTurnSearchIndex } from '../history/index.js'
+import { syncTurnSearchIndex, timelineCandidates } from '../history/index.js'
 import { type MemoryService } from '../memory/index.js'
 import { MIN_EPISODIC_RELEVANCE, buildCoreProfileSnapshot, recallEpisodicContext } from './memory-context.js'
 import {
@@ -179,6 +179,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   }).immediate()
 
   function restartOutput(id: string, preservePartial = false) {
+    db.prepare(`UPDATE turns SET prompt_tokens=0,completion_tokens=0,total_tokens=0,
+      input_tokens=0,output_tokens=0,cache_read_tokens=0,cache_write_tokens=0 WHERE id=?`).run(id)
     const reply = db.prepare(`SELECT t.id, t.state FROM turn_clarifications c JOIN turns t ON t.id=c.reply_turn_id
       LEFT JOIN turn_output o ON o.turn_id=c.parent_turn_id
       WHERE c.parent_turn_id=? AND c.parent_generation=COALESCE(o.generation,0)`).get(id) as
@@ -324,8 +326,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       return (start ? '…' : '') + text.slice(start, at + term.length + 40)
     }
     let total = 0
-    const rows = db.prepare(`SELECT id,topic,created,replayQuestion AS question,replayAnswer AS answer
-      FROM ${replayTurns} ORDER BY rowid DESC`).iterate()
+    const rows = timelineCandidates(db, needle)
     for (const row of rows as Iterable<(typeof items)[number]>) {
       if (!(row.question + ' ' + row.answer).toLowerCase().includes(needle)) continue
       if (total++ < skip || items.length >= timelinePageSize) continue

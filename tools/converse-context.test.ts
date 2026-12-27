@@ -5,18 +5,22 @@ import { SECRET_UNAVAILABLE, trackSecrets } from '../apps/server/src/inference-g
 
 type ToolStep = { id?: string; name: string; args: object }
 
-function scriptedConversation(steps: Array<400 | ToolStep | ToolStep[] | string>) {
-  const requests: { messages: { role: string; content: unknown }[]; tool_choice?: string }[] = []
+function scriptedConversation(steps: Array<400 | ToolStep | ToolStep[] | string>, usage: object[] = []) {
+  const requests: { messages: { role: string; content: unknown }[]; tools?: object[]; tool_choice?: string }[] = []
+  const urls: string[] = []
   const activity: string[] = []
-  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const step = steps[requests.length]!
+    urls.push(String(url))
     requests.push(JSON.parse(String(init.body)))
     if (step === 400) return Response.json({ error: { message: 'Model does not support image input' } }, { status: 400 })
     const delta = typeof step === 'string' ? { content: step } : { tool_calls: (Array.isArray(step) ? step : [step]).map((call, index) => ({
       id: call.id ?? (index ? 'secondary_' + index : 'same_id'), index, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) },
     })) }
     const choices = [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: 'content' in delta ? 'stop' : 'tool_calls' }]
-    return new Response('data: ' + JSON.stringify({ choices }) + '\n\ndata: [DONE]\n\n', {
+    const stats = usage[requests.length - 1]
+    const chunks = [{ choices }, ...(stats ? [{ choices: [], usage: stats }] : [])]
+    return new Response(chunks.map(chunk => 'data: ' + JSON.stringify(chunk) + '\n\n').join('') + 'data: [DONE]\n\n', {
       headers: { 'content-type': 'text/event-stream' },
     })
   })
@@ -31,8 +35,84 @@ function scriptedConversation(steps: Array<400 | ToolStep | ToolStep[] | string>
     })),
     onTool: event => activity.push(event.tool + '/' + event.status),
   }
-  return { task, requests, activity }
+  return { task, requests, urls, activity }
 }
+
+test.each([
+  ['https://openrouter.invalid/v1', 'sample', true, 'short'],
+  ['https://ANTHROPIC.invalid/v1', 'sample', true, 'short'],
+  ['https://model.invalid/v1', 'proxy/Claude', true, 'short'],
+  ['https://model.invalid/v1', 'anthropic/sample', true, 'short'],
+  ['https://model.invalid/v1', 'sample', false, 'short'],
+  ['https://openrouter.invalid/v1', 'claude', true, 'long'],
+] as const)('请求正文按网关与模型标记缓存断点 %s %s', async (base, model, enabled, retention) => {
+  vi.stubEnv('PI_CACHE_RETENTION', retention)
+  onTestFinished(() => { vi.unstubAllEnvs() })
+  const { task, requests, urls } = scriptedConversation([{ name: 'search', args: { text: '查询' } }, '完成', '摘要'])
+  task.config = { ...task.config, base, model }
+  task.history = [{ role: 'user', content: '历史问题' }, { role: 'assistant', content: '历史回答' }]
+  await converseResult(task)
+  await completeTextViaPi(task)
+  const [main, followup, aux] = requests
+  expect(urls.map(url => new URL(url).pathname)).toEqual(Array(3).fill('/v1/chat/completions'))
+  expect(followup?.messages.slice(0, 3)).toEqual(main?.messages.slice(0, 3))
+  if (!enabled) {
+    expect(JSON.stringify(requests)).not.toContain('cache_control')
+    expect(main?.messages[0]?.content).toBe(task.system)
+    return
+  }
+  const cache_control = { type: 'ephemeral', ...(retention === 'long' ? { ttl: '1h' } : {}) }
+  const marked = (text: string) => [{ type: 'text', text, cache_control }]
+  expect(main?.messages[0]?.content).toEqual(marked(task.system))
+  expect(main?.messages[2]?.content).toEqual(marked('历史回答'))
+  expect(main?.messages.at(-1)?.content).toEqual(marked(task.prompt))
+  expect(main?.tools?.at(-1)).toMatchObject({ cache_control })
+  expect(aux?.messages[0]?.content).toEqual(marked(task.system))
+  for (const payload of requests) expect(JSON.stringify(payload).match(/"cache_control"/gu)?.length).toBeLessThanOrEqual(4)
+})
+
+test('缓存统计按 SSE 别名优先级分账，追踪一致，下一轮无用量不继承', async () => {
+  const step = { name: 'search', args: { text: '查询' } }
+  const { task } = scriptedConversation([step, step, step, '完成'], [
+    { prompt_tokens: 2000, completion_tokens: 40, cache_read_input_tokens: 1400, cache_creation_input_tokens: 200,
+      prompt_tokens_details: { cached_tokens: 1400, cache_creation_tokens: 200 }, prompt_cache_hit_tokens: 800 },
+    { prompt_tokens: 3000, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 2200, cache_creation_tokens: 500 } },
+    { input_tokens: 70, output_tokens: 15, cache_read_input_tokens: 0, cache_creation_input_tokens: 60,
+      prompt_tokens_details: { cached_tokens: 300, cache_creation_tokens: 0 } },
+  ])
+  const report = vi.fn()
+  const end = vi.fn()
+  await converseResult({ ...task, onUsage: report, trace: { call: () => end, tool: () => () => {} } })
+  const usages = report.mock.calls.map(([usage]) => usage)
+  expect(usages).toEqual([
+    { input: 400, output: 40, cache: 1400, cacheRead: 1400, cacheWrite: 200, promptTokens: 2000, completionTokens: 40, totalTokens: 2040 },
+    { input: 300, output: 20, cache: 2200, cacheRead: 2200, cacheWrite: 500, promptTokens: 3000, completionTokens: 20, totalTokens: 3020 },
+    { input: 70, output: 15, cache: 0, cacheRead: 0, cacheWrite: 60, promptTokens: 130, completionTokens: 15, totalTokens: 145 },
+    { input: 0, output: 0, cache: 0, cacheRead: 0, cacheWrite: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+  ])
+  for (const [i, { input, output, cacheRead, cacheWrite }] of usages.entries())
+    expect(end.mock.calls[i]?.[0].usage).toMatchObject({ input, output, cacheRead, cacheWrite })
+})
+
+test('同一分片的 choice 与顶层互补，后续兼容别名报零不覆盖主字段', async () => {
+  const { task } = scriptedConversation([])
+  const usage = { prompt_tokens: 800, cache_read_input_tokens: 320 }
+  const chunks = [
+    { choices: [{ index: 0, delta: { role: 'assistant', content: '收到' }, usage, finish_reason: 'stop' }],
+      usage: { cache_creation_input_tokens: 100, completion_tokens: 2 } },
+    { choices: [], usage: { cache_creation_input_tokens: 140, completion_tokens: 8 } },
+    { choices: [], usage: { prompt_tokens_details: { cached_tokens: 0, cache_creation_tokens: 0 }, output_tokens: 0 } },
+  ]
+  vi.stubGlobal('fetch', async () => new Response(
+    chunks.map(chunk => 'data: ' + JSON.stringify(chunk) + '\n\n').join('') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } },
+  ))
+  const report = vi.fn()
+  await converseResult({ ...task, onUsage: report })
+  expect(report).toHaveBeenCalledExactlyOnceWith({
+    input: 340, output: 8, cache: 320, cacheRead: 320, cacheWrite: 140, promptTokens: 800, completionTokens: 8, totalTokens: 808,
+  })
+})
 
 test('模型上下文熔断先于追踪与请求，覆盖系统、历史、主密钥及辅助推理', async () => {
   const { task, requests } = scriptedConversation(['正常'])

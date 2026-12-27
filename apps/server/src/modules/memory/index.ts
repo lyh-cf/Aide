@@ -109,6 +109,10 @@ function currentRecord(row: unknown, now: number) {
   return item
 }
 
+function isCore(item?: { tier: string } | null) {
+  return item?.tier === 'core'
+}
+
 const fingerprint = (text: string) => createHash('sha256').update(text.trim().toLowerCase()).digest('hex')
 
 /** A resolved option is task context. Only free text can serve as a verbatim owner statement. */
@@ -138,6 +142,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     localFallbackCache,
     scheduleCloudBackfill,
     resolveImmediateEmbedding,
+    ftsBoostMap,
     modelCandidates,
     contextForModel,
     recall,
@@ -157,11 +162,11 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     bumpRevocation,
   )
 
-  const revocationListeners = new Set<() => void>()
+  const revocationListeners = new Set<(sourceTurn?: string) => void>()
 
-  function bumpRevocation() {
+  function bumpRevocation(sourceTurn?: string) {
     revocationCounter++
-    for (const listener of revocationListeners) listener()
+    for (const listener of revocationListeners) listener(sourceTurn)
   }
 
   function syncMemoryFts(id: string) {
@@ -521,7 +526,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           immediateEmb.modelKey,
         )
         syncMemoryFts(id)
-        return id
+        return { replacedCore: toSupersede.some(isCore) }
       })
       .immediate()
 
@@ -537,7 +542,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       localFallbackCache.set(id, immediateEmb.emb)
     }
     scheduleCloudBackfill(id, composedText)
-    if (callOptions.fresh) bumpRevocation()
+    if (stored.replacedCore) bumpRevocation(callOptions.fresh || callOptions.fromCheckpoint ? undefined : input.sourceTurn)
 
     return MemoryConsiderResult.parse({
       status: 'stored',
@@ -547,20 +552,20 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
   }
 
   function forget(id: string, turn?: string) {
-    const ok = db
+    const forgotten = db
       .transaction(() => {
         const item = from(id)
-        if (!item || item.status === 'forgotten') return false
+        if (!item || item.status === 'forgotten') return null
         const now = clock()
         db.prepare(
           "UPDATE memories SET status='forgotten',validUntil=?,forgottenTurn=COALESCE(?,forgottenTurn) WHERE id=? AND status!='forgotten'",
         ).run(Math.min(item.validUntil ?? now, now), turn ?? null, id)
         suppress(item.text, 'forgotten', now)
-        return true
+        return item
       })
       .immediate()
-    if (ok) bumpRevocation()
-    return ok
+    if (isCore(forgotten)) bumpRevocation()
+    return Boolean(forgotten)
   }
 
   function restore(id: string) {
@@ -604,11 +609,12 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           fingerprint(item.text),
           fingerprint(item.quote || item.text),
         )
-        return from(id)
+        const changedCore = isCore(item) || [next, previous].some(row => row?.status === 'active' && isCore(row))
+        return { item: from(id), changedCore }
       })
       .immediate()
-    if (restored) bumpRevocation()
-    return restored
+    if (restored?.changedCore) bumpRevocation()
+    return restored?.item ?? null
   }
 
   function remove(
@@ -619,10 +625,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     confirm: boolean,
   ) {
     if (!confirm) return 400
-    const status = db
+    const removed = db
       .transaction(() => {
         const rows = scopeRows(input)
-        if (!rows.length) return 404
+        if (!rows.length) return null
         const now = clock()
         for (const row of rows) {
           suppressEntry(row, 'deleted', now)
@@ -632,36 +638,31 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         }
         if (input.scope === 'global') db.prepare("DELETE FROM memories WHERE scope='global' AND scopeRef IS NULL").run()
         else db.prepare('DELETE FROM memories WHERE scope=? AND scopeRef=?').run(input.scope, input.scopeRef)
-        return 204
+        return rows
       })
       .immediate()
-    if (status === 204) {
-      clearQueryEmbeddingCache()
-      bumpRevocation()
-    }
-    return status
+    if (!removed) return 404
+    clearQueryEmbeddingCache()
+    if (removed.some(isCore)) bumpRevocation()
+    return 204
   }
 
   function removeOne(id: string) {
     const removed = db
       .transaction(() => {
-        const row = db.prepare('SELECT id,text,quote FROM memories WHERE id=?').get(id) as
-          | { id: string; text: string; quote: string }
-          | undefined
-        if (!row) return false
+        const row = from(id)
+        if (!row) return null
         suppressEntry(row, 'deleted', clock())
         db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(id)
         db.prepare('DELETE FROM memories WHERE id=?').run(id)
         docEmbeddingCache.delete(id)
         localFallbackCache.delete(id)
-        return true
+        return row
       })
       .immediate()
-    if (removed) {
-      clearQueryEmbeddingCache()
-      bumpRevocation()
-    }
-    return removed
+    if (removed) clearQueryEmbeddingCache()
+    if (isCore(removed)) bumpRevocation()
+    return Boolean(removed)
   }
 
   function resolve(
@@ -710,6 +711,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     remove,
     removeOne,
     resolve,
+    ftsBoostMap,
     modelCandidates,
     contextForModel,
     recall,
@@ -720,7 +722,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     prepareQueryEmbedding,
     syncEmbeddings,
     revocationVersion: () => revocationCounter,
-    onRevoke(listener: () => void) {
+    onRevoke(listener: (sourceTurn?: string) => void) {
       revocationListeners.add(listener)
       return () => {
         revocationListeners.delete(listener)
@@ -731,20 +733,21 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       db.prepare("UPDATE memories SET sourceTurn=NULL WHERE sourceTurn=? AND tier='episodic'").run(turnId)
     },
     rollbackTurnMemories(turnId: string) {
-      const ids = db.prepare('SELECT id FROM memories WHERE sourceTurn=?').pluck().all(turnId) as string[]
-      if (!ids.length) return 0
-      db.transaction(() => {
+      const rows = db.transaction(() => {
+        const rolledBack = db.prepare('SELECT id,tier FROM memories WHERE sourceTurn=?').all(turnId) as
+          { id: string; tier: string }[]
         const delFts = db.prepare('DELETE FROM memories_fts WHERE memory_id=?')
         const delMem = db.prepare('DELETE FROM memories WHERE id=?')
-        for (const id of ids) {
+        for (const { id } of rolledBack) {
           delFts.run(id)
           delMem.run(id)
           embeddings.docEmbeddingCache.delete(id)
           embeddings.localFallbackCache.delete(id)
         }
+        return rolledBack
       }).immediate()
-      bumpRevocation()
-      return ids.length
+      if (rows.some(isCore)) bumpRevocation()
+      return rows.length
     },
   }
 }

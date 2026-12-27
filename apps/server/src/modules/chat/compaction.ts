@@ -426,6 +426,14 @@ function collectDeterministicSummaryData(turns: readonly SummaryTurn[]) {
   return { goals, constraints, quotes }
 }
 
+function digestExcerpt(text: string, limit: number) {
+  if (text.length <= limit) return text
+  const gap = ' … '
+  const head = Math.floor(limit * 0.6)
+  const tail = limit - head - gap.length
+  return text.slice(0, head).replace(/[\uD800-\uDBFF]$/u, '') + gap + text.slice(-tail).replace(/^[\uDC00-\uDFFF]/u, '')
+}
+
 async function requestModelCheckpointSummary(
   config: { base: string; model: string; key: string } | null,
   priorSummary: string,
@@ -433,19 +441,24 @@ async function requestModelCheckpointSummary(
   forbiddenSecrets?: readonly string[],
 ): Promise<string | null> {
   if (!config) return null
-  const turnDigest = turns
-    .map((t, idx) => {
-      const q = t.clarification === undefined ? t.question.slice(0, 600)
-        : `${t.ownerText || '（无自填文字）'}\n澄清选择（仅本次任务约束，不作用户原话）：${t.question}`
-      const a = !t.hasCard && t.answer.length > 800 ? `${t.answer.slice(0, 500)} … ${t.answer.slice(-240)}` : t.answer
-      return `[轮次 ${idx + 1} | turn_id=${t.id} | kind=${t.kind}]\n用户：${q}\n助手：${a}`
-    })
-    .join('\n\n')
-    .slice(0, 18_000)
+  const digest: string[] = []
+  let remaining = 18_000
+  for (let idx = turns.length - 1; idx >= 0 && remaining > 0; idx--) {
+    const t = turns[idx]!
+    const q = t.clarification === undefined ? digestExcerpt(t.question, 600)
+      : `${t.ownerText || '（无自填文字）'}\n澄清选择（仅本次任务约束，不作用户原话）：${t.question}`
+    const a = t.hasCard ? t.answer : digestExcerpt(t.answer, 800)
+    const header = `[轮次 ${idx + 1} | turn_id=${t.id} | kind=${t.kind}]\n`
+    const body = `用户：${q}\n助手：${a}`
+    const available = remaining - header.length
+    if (digest.length && body.length > available) break
+    digest.push(header + (body.length <= available ? body : body.slice(-available).replace(/^[\uDC00-\uDFFF]/u, '')))
+    remaining -= header.length + body.length + 2
+  }
 
   const prompt = [
     priorSummary ? `已有历史检查点：\n${priorSummary}\n` : '',
-    `待合并归档的新一轮历史对话：\n${turnDigest}`,
+    `待合并归档的新一轮历史对话：\n${digest.reverse().join('\n\n')}`,
     '请将以上内容增量压缩为包含以下 4 个固定二级标题的中文 Markdown 检查点摘要（只输出这 4 节，每节使用无序列表，绝不遗漏任何否定约束、金额预算、版本号、URL 或关键原话）：',
     '## 1. 当前目标与待办',
     '## 2. 已确认结论与约束',

@@ -451,6 +451,10 @@ export function scoreHybridCandidates<T>(
   const qFeatures = keywordFeatures(query)
   const qNorm = normalizeSemanticText(query)
   const queryNumbers = query.match(/\b\d{2,}\b/g) ?? []
+  const word = /[a-z0-9]+(?:[._/-][a-z0-9]+)*/gi
+  const identifiers = new Set((query.match(word) ?? [])
+    .filter(token => /[._/-]|[a-z][A-Z]|^[A-Z]{3,}$|[a-zA-Z]\d|\d[a-zA-Z]|^\d{3,}$/.test(token))
+    .map(token => token.toLowerCase()))
   const queryLatinTokens = queryEmb.tokens.filter((t) => t.lang === 1).map((t) => t.token)
   const docFeatures = candidates.map((c) =>
     keywordFeatures(c.triggers.length ? `${c.text} ${c.triggers.join(' ')}` : c.text),
@@ -497,12 +501,12 @@ export function scoreHybridCandidates<T>(
         lexicalScore = Math.min(1, lexicalScore + 0.35)
       }
     }
-    if (c.ftsBoost && c.ftsBoost > 0) {
-      lexicalScore = Math.min(1, Math.max(lexicalScore, Math.min(0.85, c.ftsBoost / 12)))
-    }
+    const docCombinedLower = (c.triggers.length ? `${c.text} ${c.triggers.join(' ')}` : c.text).toLowerCase()
+    // Exact identifiers can be outside the FTS token budget or joined to adjacent CJK text.
+    const exact = identifiers.size && docCombinedLower.match(word)?.some(token => identifiers.has(token))
+    lexicalScore = Math.max(lexicalScore, exact ? 0.85 : Math.min(0.85, (c.ftsBoost ?? 0) / 12))
 
     let vectorScore = c.embedding ? scoreVectorSimilarity(queryEmb, c.embedding, tokenDf, nDocs) : 0
-    const docCombinedLower = (c.triggers.length ? `${c.text} ${c.triggers.join(' ')}` : c.text).toLowerCase()
     const missedNumbers = queryNumbers.length > 0 && queryNumbers.every((num) => !docCombinedLower.includes(num))
     const missedLatinLex = queryLatinTokens.length > 0 && queryLatinTokens.every((tok) => !docCombinedLower.includes(tok))
     if (missedNumbers) {

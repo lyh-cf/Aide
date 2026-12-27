@@ -376,7 +376,7 @@ export function openSupersession(
         return from(next)
       })
       .immediate()
-    if (result) bumpRevocation()
+    if (result?.tier === 'core') bumpRevocation()
     return result
   }
 
@@ -444,11 +444,11 @@ export function openSupersession(
           localFallbackCache.delete(id)
         }
         scheduleCloudBackfill(id, composedInline)
-        return from(id)
+        return { item: from(id), wasCore: current.tier === 'core' }
       })
       .immediate()
-    if (updated) bumpRevocation()
-    return updated
+    if (updated?.wasCore) bumpRevocation()
+    return updated?.item ?? null
   }
 
   function promote(id: string, input: { topicKey?: string; text?: string } = {}) {

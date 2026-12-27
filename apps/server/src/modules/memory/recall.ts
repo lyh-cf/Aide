@@ -269,20 +269,20 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
     }
   }
 
-  function ftsBoostMap(query: string): Map<string, number> {
+  function ftsBoostMap(query: string, candidates: readonly { id: string }[]): Map<string, number> {
     const map = new Map<string, number>()
-    const tokens = ftsQueryTokens(query)
-    if (!tokens.length) return map
+    const tokens = ftsQueryTokens(query).slice(0, 64)
+    if (!tokens.length || !candidates.length) return map
     const matchExpr = tokens.map((tok) => `"${tok.replace(/"/g, '""')}"`).join(' OR ')
     try {
       const rows = db
         .prepare(
           `SELECT memory_id AS id, -bm25(memories_fts, 0.0, 2.5, 2.0, 1.4) AS score
            FROM memories_fts
-           WHERE memories_fts MATCH ?
-           LIMIT 64`,
+           WHERE memories_fts MATCH ? AND memory_id IN (SELECT value FROM json_each(?))
+           ORDER BY score DESC, rowid DESC LIMIT 64`,
         )
-        .all(matchExpr) as { id: string; score: number }[]
+        .all(matchExpr, JSON.stringify(candidates.map(item => item.id))) as { id: string; score: number }[]
       for (const row of rows) {
         if (Number.isFinite(row.score) && row.score > 0) {
           map.set(row.id, row.score)
@@ -320,7 +320,7 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
 
     const queryEmb = resolveQueryEmbeddingSync(input.query)
     const preferKey = queryEmb.kind === 'cloud_dense' ? queryEmb.modelKey : LOCAL_MODEL_KEY
-    const ftsScores = ftsBoostMap(input.query)
+    const ftsScores = ftsBoostMap(input.query, rawCandidates)
 
     const prepared = rawCandidates.map((item) => ({
       item,
@@ -366,6 +366,7 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
     localFallbackCache,
     scheduleCloudBackfill,
     resolveImmediateEmbedding,
+    ftsBoostMap,
     modelCandidates,
     contextForModel,
     recall,

@@ -8,6 +8,7 @@ import type { SandboxCompletedResult, SandboxService } from '../sandbox/index.js
 import type { ConverseTool } from '../../adapters/pi/index.js'
 import { estimateTurnTokens } from './compaction.js'
 import { recentContext } from './recent-context.js'
+import { turnUsage } from './turn-output.js'
 
 import { type ChatRuntime } from './runtime.js'
 import type { Responder } from './response.js'
@@ -95,9 +96,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
         const topicExists = () => db.open && db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic)
         await enqueueTopicTask(topic, null, async () => {
           if (!topicExists()) return
-          let promptTokens = 0
-          let completionTokens = 0
-          let totalTokens = 0
+          const usage = turnUsage()
           let answer = ''
           if (!failure) {
             try {
@@ -109,11 +108,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
                 const summary = await respond(
                   turnId, prompt, history, null, [],
                   { maxTurns: 1, softMs: 25_000, hardMs: 30_000 }, AbortSignal.timeout(30_000),
-                  usage => {
-                    if (usage.promptTokens > 0) promptTokens = usage.promptTokens
-                    completionTokens += usage.completionTokens
-                    totalTokens += usage.totalTokens
-                  },
+                  usage.record,
                   undefined, undefined, true, false, undefined, topic, {},
                 ).catch(cause => {
                   if (isSecretFailure(cause)) throw cause
@@ -136,12 +131,14 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
             ? Number(Boolean(db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(artifactContext.turnId)))
             : 0
           const artifacts = db.transaction(() => {
+            const { lastPrompt, input, output, cacheRead, cacheWrite, total } = usage.totals
             db.prepare(
               `INSERT INTO turns(id,question,topic,created,answer,prompt_tokens,completion_tokens,total_tokens,
+                input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,
                 estimated_tokens,state,kind,tainted,memoryDisabled,failure)
-               VALUES(?,?,?,?,?,?,?,?,?,'done','task',1,?,?)`,
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'done','task',1,?,?)`,
             ).run(
-              turnId, question, topic, at, answer, promptTokens, completionTokens, totalTokens || promptTokens + completionTokens,
+              turnId, question, topic, at, answer, lastPrompt, output, total, input, output, cacheRead, cacheWrite,
               estimateTurnTokens({ question, answer }), Math.max(originMemoryDisabled, currentOriginDisabled),
               failure ? JSON.stringify({ kind: 'other', message: failure }) : null,
             )

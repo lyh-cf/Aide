@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import { ftsQueryTokens, keywordFeatures } from '../../keywords.js'
+import { cjkBigrams, ftsQueryTokens, keywordFeatures } from '../../keywords.js'
 import { replayClarificationCard, replayClarificationReply } from '../clarification/index.js'
 
 export type SessionSearchInput = {
@@ -91,6 +91,7 @@ export function replayAssistantText(row: ReplayText) {
 }
 
 const searchable = `memoryDisabled=0 AND kind IN ('chat','task') AND state!='writing'`
+const outsideFullIndex = `memoryDisabled!=0 OR kind='proposal' OR state!='done'`
 const indexRows = `INSERT INTO turns_fts(rowid,turn_id,question,answer,bigrams)
   SELECT rowid,id,replayQuestion,CASE WHEN state='done' THEN replayAnswer ELSE '' END,
     cjk_bigrams(replayQuestion || CASE WHEN state='done' AND replayAnswer!='' THEN char(10)||replayAnswer ELSE '' END)
@@ -99,6 +100,8 @@ const indexRows = `INSERT INTO turns_fts(rowid,turn_id,question,answer,bigrams)
 export function installTurnSearchIndex(db: Database.Database) {
   db.function('clarification_reply', { deterministic: true }, replayClarificationReply)
   db.function('clarification_card', { deterministic: true }, replayClarificationCard)
+  db.function('timeline_lower', { deterministic: true }, (text: string) => text.toLowerCase())
+  db.exec(`CREATE INDEX IF NOT EXISTS turns_timeline_extra ON turns(id) WHERE ${outsideFullIndex}`)
   const old = db.prepare("SELECT sql FROM sqlite_schema WHERE name='turns_fts_update'").pluck().get() as string | undefined
   db.exec(`DROP TRIGGER IF EXISTS turns_fts_insert;
     DROP TRIGGER IF EXISTS turns_fts_update;`)
@@ -118,6 +121,21 @@ export function installTurnSearchIndex(db: Database.Database) {
       ${indexRows} AND rowid=NEW.rowid;
     END;`)
   }
+}
+
+// Timeline includes private and unfinished turns. Only use tokens guaranteed by an exact substring.
+export function timelineCandidates(db: Database.Database, needle: string) {
+  const pairs = cjkBigrams(needle).split(' ').filter(token => token.length === 2).slice(0, 8)
+  const prefix = /[ \t\n\r._\-/]([a-z0-9]{2,})/u.exec(needle)?.[1]
+  const match = pairs.length ? pairs.map(pair => `bigrams:"${pair}"`).join(' AND ') : prefix && `"${prefix}"*`
+  const folded = `CASE WHEN octet_length(question)>length(question) OR octet_length(answer)>length(answer)
+    THEN timeline_lower(question || ' ' || answer) ELSE lower(question || ' ' || answer) END`
+  const probe = match ? 'turns_fts MATCH ?' : `instr(${folded}, ?) > 0`
+  return db.prepare(`SELECT id,topic,created,replayQuestion AS question,replayAnswer AS answer
+    FROM ${replayTurns} WHERE rowid IN (
+      SELECT rowid FROM turns_fts WHERE ${probe}
+      UNION ALL SELECT rowid FROM turns WHERE ${outsideFullIndex}
+    ) ORDER BY rowid DESC`).iterate(match ?? needle)
 }
 
 export function syncTurnSearchIndex(db: Database.Database, turnId: string) {

@@ -347,7 +347,7 @@ test('历史搜索对任务与普通发言独立取候选，超过 200 次交付
     expect(hits.filter((hit) => hit.kind === 'task')).toHaveLength(2)
   }))
 
-test('删除委托披露专属记忆数，清理全文索引、抑制恢复并撤销上下文', () =>
+test('删除委托披露专属记忆数，清理全文索引、抑制恢复且不撤销核心画像', () =>
   isolated(async (_store, _home, db) => {
     const memory = openMemory(db)
     const tasks = openDelegations(db, memory)
@@ -363,7 +363,7 @@ test('删除委托披露专属记忆数，清理全文索引、抑制恢复并�
     const before = memory.revocationVersion()
     expect(db.prepare('SELECT count(*) FROM memories_fts').pluck().get()).toBe(2)
     expect(tasks.remove(id, true)).toBe(204)
-    expect(memory.revocationVersion()).toBeGreaterThan(before)
+    expect(memory.revocationVersion()).toBe(before)
     expect(memory.list()).toHaveLength(0)
     expect(db.prepare('SELECT count(*) FROM memories_fts').pluck().get()).toBe(0)
     for (const text of texts) expect(memory.suppressed(text)).toBe(true)

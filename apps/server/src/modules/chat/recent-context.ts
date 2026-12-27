@@ -158,7 +158,7 @@ function retireMedia(db: Database.Database, topic: number, cutoff: number, raw: 
   let mediaTurns = 0
   for (const row of rows) {
     const ids = (JSON.parse(row.files) as MediaRef[])
-      .filter((file) => /^(image|video|audio)\//.test(file.mime))
+      .filter((file) => file.mime.startsWith('image/'))
       .map((file) => file.id)
     if (row.image) ids.push(JSON.parse(row.image).id)
     if (ids.length && ++mediaTurns > ACTIVE_MEDIA_TURNS) ids.forEach((id) => retired.add(row.id + ':' + id))
@@ -224,7 +224,7 @@ export function recentContext(db: Database.Database, topic: number, id?: string,
     } else if (t.image) user.image = t.image
     for (const file of t.files) {
       if (retired.has(quarantinePrefix + file.id)) continue
-      if (retired.has(t.id + ':' + file.id)) {
+      if (file.mime.startsWith('image/') && retired.has(t.id + ':' + file.id)) {
         if (!archived.has(file.id)) user.content += '\n' + archivedImageMarker(file.id, file.name, file.mime)
       } else (user.files ??= []).push(file)
     }

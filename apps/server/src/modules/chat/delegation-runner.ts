@@ -5,6 +5,7 @@ import { ArtifactRef, MAIN_TOPIC_ID, SchedulePlan, Terms, shortDateTime } from '
 import { singleFlight } from '../../single-flight.js'
 import { describeModelFailure, type ConverseTool } from '../../adapters/pi/index.js'
 import { estimateTurnTokens } from './compaction.js'
+import { turnUsage } from './turn-output.js'
 import { nextRunFor } from '../scheduler/index.js'
 
 import { type ChatRuntime, type ActivityItem, LIMITS } from './runtime.js'
@@ -309,9 +310,7 @@ export function openDelegationRunner(
         metadata: { feature: 'background', delegation: run.delegation, run: runId, attempt: run.attempts },
         input: prompt,
       })
-      let taskPromptTokens = 0
-      let taskCompletionTokens = 0
-      let taskTotalTokens = 0
+      const taskUsage = turnUsage()
       const originMeta = db
         .prepare('SELECT tainted, memoryDisabled FROM turns WHERE id=(SELECT origin FROM delegations WHERE id=?)')
         .get(run.delegation) as { tainted: number; memoryDisabled: number } | undefined
@@ -346,12 +345,12 @@ export function openDelegationRunner(
           LIMITS.task,
           attempt.controller.signal,
           (usage) => {
-            if (usage.promptTokens > 0) taskPromptTokens = usage.promptTokens
-            taskCompletionTokens += usage.completionTokens
-            taskTotalTokens += usage.totalTokens
+            taskUsage.record(usage)
             db.prepare(
-              "UPDATE task_runs SET calls=calls+1,inputTokens=inputTokens+?,outputTokens=outputTokens+?,cacheTokens=cacheTokens+? WHERE id=? AND state='running' AND attempts=?",
-            ).run(usage.input, usage.output, usage.cache, runId, run.attempts)
+              `UPDATE task_runs SET calls=calls+1,inputTokens=inputTokens+?,outputTokens=outputTokens+?,
+               cacheTokens=cacheTokens+?,cacheReadTokens=cacheReadTokens+?,cacheWriteTokens=cacheWriteTokens+?
+               WHERE id=? AND state='running' AND attempts=?`,
+            ).run(usage.input, usage.output, usage.cache, usage.cacheRead, usage.cacheWrite, runId, run.attempts)
           },
           trace,
           undefined,
@@ -465,15 +464,16 @@ export function openDelegationRunner(
         question: turnQuestion,
         answer: finalAnswer,
       })
-      const totalTok = taskTotalTokens || taskPromptTokens + taskCompletionTokens
+      const { lastPrompt, input, output, cacheRead, cacheWrite, total } = taskUsage.totals
 
       db.transaction(() => {
         if (!ownsAttempt()) throw Error('委托状态已变化')
         db.prepare(
           `INSERT INTO turns(
              id,question,answer,state,kind,topic,created,activity,artifacts,tainted,memoryDisabled,
-             prompt_tokens,completion_tokens,total_tokens,estimated_tokens
-           ) VALUES(?,?,?,'done','task',?,?,?,?,?,?,?,?,?,?)`,
+             prompt_tokens,completion_tokens,total_tokens,estimated_tokens,
+             input_tokens,output_tokens,cache_read_tokens,cache_write_tokens
+           ) VALUES(?,?,?,'done','task',?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         ).run(
           turn,
           turnQuestion,
@@ -484,10 +484,8 @@ export function openDelegationRunner(
           JSON.stringify(settledArtifacts),
           Number(taskTaint.taintedByExternal),
           Number(originMemoryDisabled),
-          taskPromptTokens,
-          taskCompletionTokens,
-          totalTok,
-          taskEst,
+          lastPrompt, output, total, taskEst,
+          input, output, cacheRead, cacheWrite,
         )
         if (drafts) settledArtifacts.push(...drafts.publish())
         db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(settledAt, MAIN_TOPIC_ID)

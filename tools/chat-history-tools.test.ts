@@ -619,6 +619,60 @@ test.each(['query', 'window', 'recent'])('历史凭据在 %s 回读时修复原�
   }
 })
 
+test('时间线用双字索引缩小候选，按原文匹配子串、标点、无痕与澄清，倒序分页不漏项', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-timeline-search-'))
+  const db = openDatabase(home)
+  try {
+    const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
+    const insert = db.prepare('INSERT INTO turns(id,topic,question,answer,state,memoryDisabled) VALUES(?,?,?,?,?,?)')
+    const side = chat.createTopic('历史')
+    const ids: string[] = []
+    for (let i = 0; i < 67; i++) {
+      const id = randomUUID()
+      insert.run(id, i % 2 ? 1 : side.id, '合成对话第' + i + '轮', '早期松鼠旧问题 ' + i, 'done', Number(i % 3 === 0))
+      ids.unshift(id)
+    }
+    const find = (term: string, skip = 0) => chat.searchTimeline({ term, skip })
+    expect(find('旧问题')).toMatchObject({ total: 67, items: ids.slice(0, 60).map(id => ({ id })) })
+    expect(find('早期松鼠', 60).items.map(row => row.id)).toEqual(ids.slice(60))
+    expect(find('松鼠', 67)).toEqual({ total: 67, items: [] })
+    expect(find('合成对话第1轮').total).toBe(1)
+    const sample = randomUUID()
+    insert.run(sample, 1, 'alphaFoObar APP-7419_X 松', '鼠 100%_ "NEAR" * 😃 ÉTÉ', 'done', 0)
+    for (const term of ['foo', 'APP-7419_X', '松 鼠', '100%_', '"NEAR" *', '😃', 'été'])
+      expect(find(term).items.map(row => row.id), term).toEqual([sample])
+    expect(find('松').total).toBe(68)
+    expect(find('松鼠').total).toBe(67)
+    expect(find('问题早期').total).toBe(0)
+    expect(find('x" OR * (NOT -) %_').total).toBe(0)
+    const unicode = randomUUID()
+    const question = '温度 300K，城市 İSTANBUL'
+    const answer = 'STRAẞE'
+    insert.run(unicode, 1, question, answer, 'done', 0)
+    for (const term of ['300k', '300K', '300K', '温度 300K', 'i', 'i\u0307st', 'straße', 'strasse', 'ss']) {
+      const expected = (question + ' ' + answer).toLowerCase().includes(term.toLowerCase())
+      expect(find(term).items.some(row => row.id === unicode), term).toBe(expected)
+    }
+    const parent = randomUUID()
+    const reply = randomUUID()
+    insert.run(parent, 1, '选择路线', '', 'done', 0)
+    insert.run(reply, 1, '1A', '确定', 'done', 1)
+    db.prepare(`INSERT INTO turn_clarifications(id,topic,parent_turn_id,status,questions_json,reply_turn_id,created,updated)
+      VALUES(?,1,?,'answered',?,?,0,0)`).run(randomUUID(), parent, JSON.stringify([{
+      id: 'q1', question: '路线？', options: [{ id: 'a', label: '乘地铁' }, { id: 'b', label: '步行' }],
+    }]), reply)
+    rebuildTurnSearchIndex(db)
+    expect(find('乘地铁').items.map(row => row.id)).toEqual([reply, parent])
+    expect(sessionSearch(db, { query: '乘地铁' }).hits.map(hit => hit.turnId)).toEqual([parent])
+    db.function('clarification_card', (_answer, _questions, _intro) => { throw Error('索引未命中的卡片无需回放') })
+    expect(find('早期松鼠').total).toBe(67)
+    expect(find('foo').total).toBe(1)
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('中断轮旧 answer 与 partial 不进入全文索引、命中或窗口，重开和重建后仍能搜到问题', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-interrupted-index-'))
   let db = openDatabase(home)
