@@ -3,6 +3,8 @@ import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { assertSafeModelText } from '../../inference-guard.js'
+import { collectForbiddenSecrets } from './secrets.js'
 import {
   ModelConfig,
   ModelListRequest,
@@ -127,9 +129,12 @@ export function modelAccess(home: string, customFetch: FetchLike = fetch) {
   return {
     list,
     callMaxUsd,
+    forbiddenSecrets: () => collectForbiddenSecrets(home),
     async *reply(messages: { role: 'user' | 'assistant'; content: string }[]) {
       const config = current()
       if (!config) throw Error('模型未配置')
+      const secrets = collectForbiddenSecrets(home, config.key)
+      for (const message of messages) assertSafeModelText(message.content, secrets)
       const client = new OpenAI({
         apiKey: config.key,
         baseURL: config.base,

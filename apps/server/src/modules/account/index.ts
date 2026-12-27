@@ -1,8 +1,11 @@
 import { embeddingAccess } from './embedding.js'
 import { modelAccess, type FetchLike } from './model.js'
+import { ensureCanarySecret } from './secrets.js'
 import Database from 'better-sqlite3'
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { Profile } from '@aide/contracts'
+
+export { collectForbiddenSecrets, ensureCanarySecret } from './secrets.js'
 
 function derive(password: string, salt: string) {
   return new Promise<Buffer>((resolve, reject) =>
@@ -21,6 +24,7 @@ export function openAccount(
   db: Database.Database,
   customFetch?: FetchLike,
 ) {
+  ensureCanarySecret(home)
   const initialized = () => !!db.prepare('SELECT 1 FROM account').get()
   const revocations = new Set<(tokenDigest: string) => void>()
   const digest = (token: string) => createHash('sha256').update(token).digest('hex')

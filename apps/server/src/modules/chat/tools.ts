@@ -421,7 +421,12 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
         const parsed = FileReadArgs.safeParse(args)
         if (!parsed.success) throw Error('file_read 参数无效：请提供有效的 attachment_id')
         const target = parsed.data.attachment_id
-        if (!target.startsWith('spillover:') && !access.canReadMedia(target))
+        if (target.startsWith('spillover:')) {
+          const page = responder.spilloverStore?.read(target, parsed.data.offset ?? 0, parsed.data.limit)
+          if (!page) throw Error(`溢出文件 ${target} 不存在或已清理`)
+          return page
+        }
+        if (!access.canReadMedia(target))
           return '未找到该文件，请从资料库选择或在当前对话中附上文件。'
         if (store.find(target)?.type.startsWith('image/')) return readVisual(store, access, target, signal)
         const text = await store.readDocument(target, {

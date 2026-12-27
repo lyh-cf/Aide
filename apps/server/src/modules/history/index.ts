@@ -140,7 +140,9 @@ const fields = `t.rowid,t.id AS turnId,t.topic AS topicId,c.title AS topicTitle,
   CASE WHEN t.state='done' THEN turns_fts.answer ELSE '（该轮回答未完成）' END AS answer`
 const indexed = `FROM turns_fts JOIN turns t ON t.rowid=turns_fts.rowid JOIN chat_topics c ON c.id=t.topic`
 
-export function sessionSearch(db: Database.Database, input: SessionSearchInput): SessionSearchResult {
+export function sessionSearch(
+  db: Database.Database, input: SessionSearchInput, redact: (text: string) => string = text => text,
+): SessionSearchResult {
   const topic = input.scope === 'topic' ? (input.currentTopic ?? null) : null
   const exclude = input.excludeTurnId ?? ''
   const originBoundary = exclude
@@ -179,6 +181,9 @@ export function sessionSearch(db: Database.Database, input: SessionSearchInput):
       hits: [],
       windowTurns: rows.map(({ rowid, compacted, ...row }) => ({
         ...row,
+        topicTitle: redact(row.topicTitle),
+        question: redact(row.question),
+        answer: redact(row.answer),
         compacted: Boolean(compacted),
         isTarget: rowid === target.rowid,
       })),
@@ -289,13 +294,13 @@ export function sessionSearch(db: Database.Database, input: SessionSearchInput):
     hits.push({
       turnId: row.turnId,
       topicId: row.topicId,
-      topicTitle: row.topicTitle,
+      topicTitle: redact(row.topicTitle),
       kind: row.kind,
       compacted: Boolean(row.compacted),
       created: row.created,
       score: Math.round(score * 1000) / 1000,
-      questionSnippet: truncate(row.question, rawQuery, 260),
-      answerSnippet: truncate(row.answer, rawQuery, 420),
+      questionSnippet: truncate(redact(row.question), rawQuery, 260),
+      answerSnippet: truncate(redact(row.answer), rawQuery, 420),
     })
   }
 

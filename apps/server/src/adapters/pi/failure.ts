@@ -1,4 +1,5 @@
 import type { ModelFailure } from '@aide/contracts'
+import { SECRET_TRIPWIRE, SECRET_UNAVAILABLE } from '../../inference-guard.js'
 
 const SETTINGS = '「设置 → 模型服务」'
 
@@ -15,6 +16,7 @@ export function isVisionUnsupportedError(cause: unknown): boolean {
 /** 把模型请求的异常（Pi 的格式是“状态码: 响应体”）翻译成用户能看懂、知道下一步怎么做的说明。 */
 export function describeModelFailure(cause: unknown, model: string): ModelFailure {
   const text = cause instanceof Error ? cause.message : String(cause)
+  if (text === SECRET_TRIPWIRE || text === SECRET_UNAVAILABLE) return { kind: 'other', message: text }
   const status = Number(/^(\d{3})\b/.exec(text)?.[1] ?? 0)
   if (text === '模型未配置')
     return { kind: 'config', message: `还没有配置模型服务，请到${SETTINGS}填写。` }

@@ -34,7 +34,7 @@ test('多列截图多轮追问无需重复附图，上一轮图片在后续轮�
     const actualQuestion = lastQuestion.split('[图片本地识字回退]')[0]!
     const label = actualQuestion.match(/[A-Z]{4}/)?.[0]
     const ocrParts: string[] = allUserText.split('[图片本地识字回退]\n').slice(1)
-    for (const hit of allUserText.matchAll(/图片识别文字[^：]*：\n("[\s\S]*?")\n\n/g)) ocrParts.push(JSON.parse(hit[1]!))
+    for (const hit of allUserText.matchAll(/图片识别文字[^：]*：\n("[\s\S]*?")(?:\n\n|\n<\/untrusted_external_content>)/g)) ocrParts.push(JSON.parse(hit[1]!))
     const ocrText = ocrParts.join('\n')
     const row = ocrText.split('\n').find((line) => label && line.includes(label))
     const matches = row?.match(/\d{6}/g)

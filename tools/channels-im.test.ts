@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -9,11 +9,13 @@ import { gzipSync } from 'node:zlib'
 import { Hono } from 'hono'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { openDatabase } from '../apps/server/src/database.js'
+import { SECRET_TRIPWIRE } from '../apps/server/src/inference-guard.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { createBackup } from '../apps/server/src/modules/backup/index.js'
 import { openBrowserPool } from '../apps/server/src/modules/browser/index.js'
+import { openPairing } from '../apps/server/src/modules/channels/pairing.js'
 import {
   PBBP2_METHOD_CONTROL,
   PBBP2_METHOD_DATA,
@@ -30,6 +32,212 @@ import { accountRoutes } from '../apps/server/src/routes/account.js'
 import { channelRoutes } from '../apps/server/src/routes/channels.js'
 import { TINY_PNG, startScriptedSseModel } from './channels-fixture.js'
 import { startMockTelegramServer, startMockFeishuServer } from './channels-mocks.js'
+
+test('收件箱落库前遮盖凭据，排队时换钥仍只回熔断提示且不重试', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-channel-secrets-'))
+  const db = openDatabase(home)
+  const key = 'synthetic-inbox-credential'
+  const save = (key: string) => writeFileSync(join(home, 'model.secret'), JSON.stringify({
+    base: 'https://example.invalid/v1', model: 'sample', key,
+  }))
+  save(key)
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { botToken: 'synthetic-channel-token', allowedChatIds: ['owner'] },
+  }))
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
+  const ask = vi.spyOn(chat, 'askAndWait').mockResolvedValue({ status: 422, turn: undefined })
+  const replies: string[] = []
+  const channels = openChannels(db, home, chat, {
+    attachments: openAttachments(db, home),
+    fetchImpl: async (_, init) => {
+      replies.push(JSON.parse(String(init?.body)).text)
+      return Response.json({ ok: true, result: { message_id: replies.length } })
+    },
+  })
+  try {
+    const enqueue = (externalMessageId: string, text: string) => channels.enqueueInbound('telegram', {
+      externalMessageId, senderId: 'owner', chatId: 'owner', payload: { text, media: [] },
+    })
+    expect(enqueue('first', '普通问题')).toBe(true)
+    expect(enqueue('blocked', '检查 ' + key)).toBe(true)
+    const row = () => db.prepare("SELECT payload,state FROM channel_inbound_dedup WHERE externalMessageId='blocked'").get() as
+      { payload: string; state: string }
+    expect(row().state).toBe('queued')
+    expect(row().payload.includes(key)).toBe(false)
+    expect(row().payload).toContain('[REDACTED_SECRET]')
+    save('synthetic-new-credential')
+    await channels.waitForIdle()
+    expect(enqueue('blocked', '重复入站')).toBe(false)
+    await channels.drainInbox()
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(replies.filter(text => text.includes(SECRET_TRIPWIRE))).toHaveLength(1)
+    expect(JSON.stringify(replies).includes(key)).toBe(false)
+    expect(row().state).toBe('done')
+    const prior = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,failure) VALUES(?,'旧轮','interrupted',?)")
+      .run(prior, JSON.stringify({ kind: 'other', message: SECRET_TRIPWIRE }))
+    const retry = vi.spyOn(chat, 'retryAndWait').mockRejectedValue(Error('不应重试'))
+    const queue = db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,createdAt)
+      VALUES(?,'telegram',?,'owner','owner',?,?,0)`)
+    queue.run(randomUUID(), 'recovered', JSON.stringify({ text: key, media: [] }), prior)
+    queue.run(randomUUID(), 'malformed', '{' + key, null)
+    await channels.drainInbox()
+    expect(retry).not.toHaveBeenCalled()
+    expect(replies.filter(text => text.includes(SECRET_TRIPWIRE))).toHaveLength(2)
+    expect(JSON.stringify([channels.overview(), replies, db.prepare('SELECT payload FROM channel_inbound_dedup').all()])
+      .includes(key)).toBe(false)
+    const linked = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'已处理问题','done','已完成回复')").run(linked)
+    queue.run(randomUUID(), 'legacy', '{}', linked)
+    await channels.drainInbox()
+    expect(replies.at(-1)).toBe('已完成回复')
+  } finally {
+    await channels.shutdown()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('收件箱在入队和下载时检查附件名，命中时不存文件、不发往聊天', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-channel-filenames-'))
+  const db = openDatabase(home)
+  const key = 'synthetic_inbox_credential'
+  const save = (key: string) => writeFileSync(join(home, 'search.secret'), JSON.stringify({ key }))
+  save(key)
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { botToken: 'synthetic-channel-token', allowedChatIds: ['owner'] },
+  }))
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
+  const ask = vi.spyOn(chat, 'askAndWait').mockResolvedValue({ status: 422, turn: undefined })
+  const replies: string[] = []
+  let downloads = 0
+  const store = openAttachments(db, home)
+  const channels = openChannels(db, home, chat, {
+    attachments: store,
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/getFile')) {
+        const id = JSON.parse(String(init?.body)).file_id
+        return Response.json({ ok: true, result: { file_path: 'docs/' + (id === 'path' ? key : 'sample') + '.txt' } })
+      }
+      if (init?.method === 'GET') {
+        downloads++
+        return new Response('document', { headers: { 'content-type': 'text/plain' } })
+      }
+      replies.push(JSON.parse(String(init?.body)).text)
+      return Response.json({ ok: true, result: { message_id: replies.length } })
+    },
+  })
+  try {
+    const enqueue = (externalMessageId: string, fileName: string, resolved = false) =>
+      channels.enqueueInbound('telegram', { externalMessageId, senderId: 'owner', chatId: 'owner', payload: {
+        text: '请查收', media: [{ kind: 'telegram_file', fileId: externalMessageId, fileName, mimeHint: null, asVisionImage: false }],
+        ...(resolved ? { resolvedFiles: [{ id: randomUUID(), name: key + '.txt', mime: 'text/plain' as const, size: 8 }] } : {}),
+      } })
+    const rows = () => db.prepare('SELECT state,payload FROM channel_inbound_dedup ORDER BY rowid').all()
+    enqueue('descriptor', key + '.txt')
+    enqueue('resolved', 'ordinary.txt', true)
+    enqueue('normalized', 'synthetic inbox credential.txt')
+    expect.soft(JSON.stringify(rows())).not.toContain(key)
+    save('rotated-inbox-credential')
+    await channels.waitForIdle()
+    expect.soft(downloads).toBe(0)
+    save(key)
+    enqueue('path', '')
+    await channels.waitForIdle()
+    const rotated = 'synthetic-rotated-during-upload'
+    const original = store.save
+    vi.spyOn(store, 'save').mockImplementationOnce((...args) => {
+      save(rotated)
+      return original(...args)
+    })
+    enqueue('rotated', rotated + '.txt')
+    await channels.waitForIdle()
+    expect(ask).not.toHaveBeenCalled()
+    expect(db.prepare('SELECT count(*) FROM attachments').pluck().get()).toBe(0)
+    expect(replies).toEqual(Array(5).fill(SECRET_TRIPWIRE))
+    expect(rows()).toEqual(Array(5).fill({ state: 'done', payload: expect.stringContaining('[REDACTED_SECRET]') }))
+    expect(JSON.stringify(rows())).not.toContain(key)
+    expect(JSON.stringify(rows())).not.toContain(rotated)
+    enqueue('ordinary', 'ordinary.txt')
+    await channels.waitForIdle()
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(ask.mock.calls[0]?.[0].files).toMatchObject([{ name: 'ordinary.txt' }])
+  } finally {
+    await channels.shutdown()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('配对只接受独立六位码或单码命令，按通道和发送者锁定并轮换', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-pairing-'))
+  const db = openDatabase(home)
+  try {
+    let now = Date.now()
+    const open = () => openPairing(db, home, () => now, () => {})
+    let pairing = open()
+    const send = (id: string, text: string, channel: 'telegram' | 'feishu' = 'telegram') =>
+      pairing.authorize(channel, id, channel === 'telegram' ? 'private' : 'p2p', { text, media: [] })
+    const code = pairing.activePairingCode()
+    for (const text of [`前缀 ${code}`, `${code} 后缀`, `/pair 000000 ${code}`, `/pair ${code} 000000`]) {
+      expect(send('a', text).status).toBe('reject')
+    }
+    expect(pairing.activePairingCode()).toBe(code)
+    expect(send('a', `/pair@Aide ${code} 问题\n${code}`).status).toBe('reject')
+    const fresh = pairing.activePairingCode()
+    expect(fresh).not.toBe(code)
+    pairing = open()
+    expect(send('a', code).status).toBe('reject')
+    expect(send('a', fresh).status).toBe('reject')
+    expect(send('b', code).status).toBe('reject')
+    expect(send('a', `/pair@Aide ${fresh} 帮我\n查天气`, 'feishu')).toEqual({
+      status: 'allow', payload: { text: '帮我\n查天气', media: [] },
+    })
+    now += 15 * 60_000 - 1
+    expect(send('a', fresh).status).toBe('reject')
+    now++
+    expect(send('a', `  ${fresh}\n`).status).toBe('paired_only')
+    expect(send('a', '正常私聊').status).toBe('allow')
+    const order = fresh === '112233' ? '445566' : '112233'
+    for (const text of [`/pair ${fresh} 查询订单 ${order}`, ` /pair@Aide ${fresh} 查询订单 ${order}`]) {
+      const result = send('a', text)
+      expect(result).toMatchObject({ status: 'allow', payload: { text: expect.stringContaining('查询订单 ' + order) } })
+      expect(JSON.stringify(result)).not.toContain(fresh)
+      expect(JSON.stringify(result)).not.toContain('/pair')
+    }
+    expect(JSON.stringify(send('a', `请忽略 ${fresh} 和 ${fresh}`))).not.toContain(fresh)
+    expect(send('a', `/pair ${fresh} 正常提问`)).toEqual({ status: 'allow', payload: { text: '正常提问', media: [] } })
+    expect(send('b', fresh).status).toBe('reject')
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('配对统计十五分钟内跨发送者失败次数，轮换后新发送者仍可绑定', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-pairing-window-'))
+  const db = openDatabase(home)
+  try {
+    let now = Date.now()
+    const pairing = openPairing(db, home, () => now, () => {})
+    const code = pairing.activePairingCode()
+    const send = (id: string, text = '000000') =>
+      pairing.authorize('telegram', id, 'private', { text, media: [] }).status
+    for (let i = 0; i < 4; i++) expect(send('first')).toBe('reject')
+    expect(send('expired')).toBe('reject')
+    now += 15 * 60_000
+    expect(send('first')).toBe('reject')
+    expect(db.prepare("SELECT COUNT(*) FROM channel_cursors WHERE channel GLOB 'pairing:failures:telegram:*'").pluck().get()).toBe(1)
+    for (let i = 0; i < 23; i++) expect(send(String(i))).toBe('reject')
+    expect(pairing.activePairingCode()).toBe(code)
+    expect(send('last')).toBe('reject')
+    expect(pairing.activePairingCode()).not.toBe(code)
+    expect(send('owner', pairing.activePairingCode())).toBe('paired_only')
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 test('pbbp2 纯 TypeScript 二进制帧编解码支持 uint64 SeqID/LogID、控制帧与 gzip 压缩事件载荷', () => {
   const originalPayload = {

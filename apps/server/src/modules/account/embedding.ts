@@ -8,6 +8,8 @@ import {
   normalizeModelBase,
 } from '@aide/contracts'
 import type { FetchLike } from './model.js'
+import { redactSecrets } from '../../inference-guard.js'
+import { collectForbiddenSecrets } from './secrets.js'
 
 const StoredEmbeddingSecret = z.object({
   reuseMainProvider: z.boolean().default(false),
@@ -202,9 +204,12 @@ export function embeddingAccess(
     if (!texts.length) return null
     const conn = connection()
     if (!conn) return null
+    const secrets = collectForbiddenSecrets(home, conn.key)
+    const safe = texts.map(text => redactSecrets(text, secrets))
+    if (texts.length === 1 && safe[0] !== texts[0]) return null
     const timeoutSignal = AbortSignal.timeout(8000)
     const activeSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
-    const res = await requestEmbeddings(conn, texts, activeSignal)
+    const res = await requestEmbeddings(conn, safe, activeSignal)
     if (res.status !== 200 || !res.vectors) return null
     return {
       modelKey: `cloud:${conn.base}|${conn.model}`,

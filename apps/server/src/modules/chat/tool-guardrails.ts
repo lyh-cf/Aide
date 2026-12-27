@@ -67,10 +67,10 @@ function unwrapPoliteMemoryRequest(clause: string): string {
   return base
 }
 
-function maskTitlesAndValueQuotes(text: string): string {
+export function maskTitlesAndValueQuotes(text: string, capture?: (value: string) => string): string {
   return text.replace(
-    /《[^》\n]*》|〈[^〉\n]*〉|「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|"[^"\n]*"|(?<![\p{L}\p{N}])'(?:[^'\n]|(?<=[\p{L}\p{N}])'(?=[\p{L}\p{N}]))*'(?![\p{L}\p{N}])|\x60[^\x60\n]*\x60/gu,
-    ' VAL ',
+    /《[^》]*》|〈[^〉]*〉|「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|"(?:\\.|[^"\\])*"|(?<![a-zA-Z0-9])'(?:[^']|(?<=[a-zA-Z0-9])'(?=[a-zA-Z0-9]))*'(?![a-zA-Z0-9])|\x60[^\x60\n]*\x60/gu,
+    match => capture ? capture(match.slice(1, -1)) : ' VAL ',
   )
 }
 
@@ -137,8 +137,9 @@ function extractDeclarativeClauses(rawSentence: string): string[] {
   return sliced ? [sliced] : []
 }
 
-export function directUserClauses(question: string) {
-  return directUserSentences(question).flatMap(extractDeclarativeClauses)
+export function directUserClauses(question: string, acceptSentence?: (sentence: string) => boolean) {
+  const sentences = directUserSentences(question)
+  return (acceptSentence ? sentences.filter(acceptSentence) : sentences).flatMap(extractDeclarativeClauses)
 }
 
 export function isOwnerInstruction(clause: string) {

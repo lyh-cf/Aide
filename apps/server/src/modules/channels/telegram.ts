@@ -171,6 +171,7 @@ export async function downloadTelegramFile(input: {
   apiBase: string
   botToken: string
   fileId: string
+  checkName?: (name: string) => void
   tempDir?: string
   maxBytes?: number
   fetchImpl?: typeof fetch
@@ -193,6 +194,7 @@ export async function downloadTelegramFile(input: {
   if (!filePath) {
     throw new ChannelUpstreamError('Telegram getFile 未返回有效文件路径')
   }
+  input.checkName?.(filePath)
   const timeout = AbortSignal.timeout(60_000)
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout
   const response = await fetchFn(`${input.apiBase}/file/bot${input.botToken}/${filePath}`, {

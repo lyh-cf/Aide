@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import type { TrajectoryStep } from '@aide/contracts'
 import type { ConverseDraft, ConverseRoundStep } from '../../adapters/pi/index.js'
+import { containsSecret, redactSecrets, type trackSecrets } from '../../inference-guard.js'
 import type { ActivityItem } from './runtime.js'
 import { EXTERNAL_TAINT_TOOL_NAMES } from './tool-loop-guard.js'
 
@@ -20,9 +21,40 @@ export function splitCitation(raw: string, writing = false) {
   return { text, ids: ids.map((id) => id.toLowerCase()) }
 }
 
+function outputJson(value: unknown, redact: (text: string) => string) {
+  return JSON.stringify(value, (key, field) => {
+    if (typeof field !== 'string') return field
+    if (key === 'thinking' || key === 'narration')
+      return redact(field).slice(0, key === 'thinking' ? 8000 : 4000).replace(/[\uD800-\uDBFF]$/, '')
+    if (key === 'text' || key === 'id' || key === 'tool' || key === 'label' || key === 'actionLabel') return redact(field)
+    return field
+  })
+}
+
+export function redactTurnOutput(db: Database.Database, id: string, secrets: readonly string[], generation?: number) {
+  if (!secrets.length) return
+  const row = db.prepare('SELECT generation,progress_json,draft_json,activity,tool_trace FROM turns JOIN turn_output ON turn_id=id WHERE id=?')
+    .get(id) as { generation: number; progress_json: string; draft_json: string | null; activity: string; tool_trace: string } | undefined
+  if (!row || (generation !== undefined && generation !== row.generation)) return
+  function scrub(raw: string) {
+    if (!raw.includes('\\') && !containsSecret(raw, secrets)) return raw
+    return outputJson(JSON.parse(raw), text => redactSecrets(text, secrets))
+  }
+  const progress = scrub(row.progress_json)
+  const draft = row.draft_json && scrub(row.draft_json)
+  const activity = scrub(row.activity)
+  const trace = scrub(row.tool_trace)
+  if (progress !== row.progress_json || draft !== row.draft_json)
+    db.prepare('UPDATE turn_output SET progress_json=?,draft_json=?,seq=seq+1 WHERE turn_id=?').run(progress, draft, id)
+  if (activity !== row.activity || trace !== row.tool_trace)
+    db.prepare('UPDATE turns SET activity=?,tool_trace=? WHERE id=?').run(activity, trace, id)
+}
+
 export function turnOutput(
   db: Database.Database, id: string, generation: number, signal: AbortSignal, onFirstText?: () => void,
+  secrets?: ReturnType<typeof trackSecrets>,
 ) {
+  const redact = secrets?.redact ?? ((text: string) => text)
   const steps: TrajectoryStep[] = []
   let current: TrajectoryStep | undefined
   // IDs can repeat in later model requests. Bind each batch to its own slice of the activity log.
@@ -38,13 +70,13 @@ export function turnOutput(
     // Pi may reject every call before execute. Keep an empty round pending until a tool actually starts.
     if (!current || !hasContent(current)) return
     if (steps.at(-1) !== current) steps.push(current)
-    writeSteps.run(JSON.stringify(steps.filter(hasContent)), id, generation)
+    writeSteps.run(outputJson(steps.filter(hasContent), redact), id, generation)
   }
   const publish = db.transaction((activity: ActivityItem[]) => {
     const changed = db.prepare(`UPDATE turns SET activity=?,tool_trace=?,tainted=MAX(tainted,?) WHERE ${WRITING_GENERATION}`)
       .run(
-        JSON.stringify(activity.map(({ id, ...item }) => item)),
-        JSON.stringify(activity.map(({ browser, ...item }) => item)),
+        outputJson(activity.map(({ id, ...item }) => item), redact),
+        outputJson(activity.map(({ browser, ...item }) => item), redact),
         Number(activity.some((item) => EXTERNAL_TAINT_TOOL_NAMES.has(item.tool))),
         id, generation,
       ).changes
@@ -62,7 +94,9 @@ export function turnOutput(
       // Terminal prose stays visible until settle_turn_output clears it atomically with the answer or partial.
       if (!draft && !toolDraft) return
       toolDraft = draft?.phase === 'tool'
-      const preview = draft ? { ...draft, text: splitCitation(draft.text, true).text } : null
+      const preview = draft ? {
+        ...draft, text: redact(splitCitation(draft.text, true).text), thinking: redact(draft.thinking).slice(0, 8000),
+      } : null
       if (!writeDraft.run(preview ? JSON.stringify(preview) : null, id, generation).changes) return
       if (onFirstText && preview?.text && preview.phase !== 'tool' && preview.round !== streamedRound) {
         streamedRound = preview.round
@@ -72,10 +106,14 @@ export function turnOutput(
     },
     onRoundStep({ toolCallIds, ...step }: ConverseRoundStep) {
       if (!db.open || signal.aborted) return
+      secrets?.forSettlement()
       start = count
       ids = new Set(toolCallIds)
       current = { ...step, toolCalls: [] }
       persistStep()
+    },
+    onRoundEnd() {
+      if (secrets && db.open && !signal.aborted) redactTurnOutput(db, id, secrets.forSettlement(), generation)
     },
     setActivity(activity: ActivityItem[]) {
       if (db.open && !signal.aborted) publish.immediate(activity)

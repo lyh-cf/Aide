@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
+import { assertSafeModelText, SECRET_TRIPWIRE, SECRET_UNAVAILABLE, trackSecrets } from '../../inference-guard.js'
 import { openSpillover, type Picture } from '../attachments/index.js'
 import {
   converseResult,
@@ -12,6 +13,7 @@ import { buildCoreProfileSnapshot, memoryContext, recallEpisodicContext } from '
 
 import { type ChatRuntime, type ActivityItem, LIMITS, controlLabels } from './runtime.js'
 import { responseBudget } from './response-budget.js'
+import { imageTextContext, quarantineMedia } from './recent-context.js'
 import type { createClarifier } from './clarification.js'
 import { clarificationOwnerText } from '../memory/index.js'
 import { splitCitation, turnOutput, WRITING_GENERATION } from './turn-output.js'
@@ -19,7 +21,6 @@ import type { WorkTool } from './tool-context.js'
 import {
   historyPermission,
   type TurnTaint,
-  wrapToolsWithSpillover,
   guardTools,
 } from './tool-guardrails.js'
 import {
@@ -104,7 +105,7 @@ export function openResponder(runtime: ChatRuntime) {
   }
   function failureFor(cause: unknown, name: string, mode?: Picture['mode']) {
     const failure = describeModelFailure(cause, name)
-    if (mode && failure.kind === 'other') {
+    if (mode && failure.kind === 'other' && failure.message !== SECRET_TRIPWIRE && failure.message !== SECRET_UNAVAILABLE) {
       failure.message =
         mode === 'vision' ? '图片请求失败，请检查模型服务后重试。' : '识别文字发送失败，请检查模型服务后重试。'
     }
@@ -239,6 +240,7 @@ export function openResponder(runtime: ChatRuntime) {
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
+    const secrets = runtime.answering.get(id)?.secrets ?? trackSecrets(runtime.forbiddenSecrets, config.key)
     const background = streamSink !== undefined
     const queryForMemory = memoryScope && 'query' in memoryScope ? memoryScope.query : prompt
     if (memory && memoryScope) {
@@ -277,9 +279,10 @@ export function openResponder(runtime: ChatRuntime) {
             excludeIds: alreadyRenderedIds,
           })
         : null
+    if (picture?.mode === 'text') assertSafeModelText(picture.text, secrets.refresh())
     const basePrompt =
       picture?.mode === 'text'
-        ? `图片识别文字${picture.truncated ? '（仅前 12000 码元，后文未提供）' : ''}：\n${JSON.stringify(picture.text)}\n\n用户问题：${prompt}`
+        ? `${imageTextContext(picture)}\n\n用户问题：${prompt}`
         : prompt
     const hasRecalledExternal = Boolean(
       ('externalEntries' in recalled && recalled.externalEntries?.length) || episodic?.externalEntries.length,
@@ -325,7 +328,7 @@ export function openResponder(runtime: ChatRuntime) {
     ])
     const output = foreground && turnOutput(db, id, foreground.generation, signal, () => {
       firstText.dispatchEvent(new Event(id))
-    })
+    }, secrets)
     const publishActivity = () => {
       if (signal.aborted) return
       retainLatestBrowserThumbnails(activity)
@@ -360,17 +363,19 @@ export function openResponder(runtime: ChatRuntime) {
     })
     return converseResult({
       system,
+      get forbiddenSecrets() { return secrets.refresh() },
       reportTools: background ? ['notify_user', 'create_artifact', 'update_artifact'] : undefined,
       ...(background ? {} : { sessionId: `topic-${topic}` }),
       history,
       prompt: effectivePrompt,
       image: picture?.mode === 'vision' ? { data: picture.jpeg, mimeType: picture.mimeType ?? 'image/jpeg' } : undefined,
       disableVision: disableVision || nonVisionModels.has(config.base + '|' + config.model),
+      quarantineMedia: id => quarantineMedia(db, topic, id),
       onVisionDowngraded: () => {
         nonVisionModels.add(config.base + '|' + config.model)
       },
       onVisionToolResult,
-      tools: guardTools(wrapToolsWithSpillover(activeTools, spilloverStore)),
+      tools: guardTools(activeTools, spilloverStore, text => assertSafeModelText(text, secrets.refresh())),
       config,
       signal: budget.signal,
       limits: budget.limits,
@@ -379,7 +384,10 @@ export function openResponder(runtime: ChatRuntime) {
       onText: streamSink?.onText,
       onDraft: output?.onDraft,
       onRoundStep: output?.onRoundStep,
-      onRoundEnd: releaseBrowserBatch,
+      onRoundEnd() {
+        releaseBrowserBatch()
+        output?.onRoundEnd()
+      },
       authorizeToolCall(info) {
         if (info.toolName === 'browser') {
           // Round numbers restart on every response, including retries on the same tab.
@@ -400,19 +408,24 @@ export function openResponder(runtime: ChatRuntime) {
           activity.push({
             id: event.id,
             tool: event.tool,
-            label: activityLabel(event.tool, event.args),
+            label: secrets.redact(activityLabel(event.tool, event.args)),
             status: event.status,
           })
         publishActivity()
       },
     }).then(
       (result) => {
+        secrets.forSettlement()
         if (!signal.aborted) model.report(null)
         const { text, ids } = splitCitation(result.text)
         const memories = [...citableIds].filter((cid) => ids.includes(cid))
-        return { ...result, text: background ? result.text : text, memories }
+        return { ...result, text: secrets.redact(background ? result.text : text), memories }
       },
       (cause) => {
+        if (cause instanceof Error) {
+          const message = secrets.redact(cause.message)
+          if (message !== cause.message) cause = Error(message)
+        }
         if (reportFailure) model.report(failureFor(cause, config.model, picture?.mode))
         throw cause
       },

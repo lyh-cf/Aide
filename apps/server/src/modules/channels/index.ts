@@ -4,6 +4,8 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { ArtifactRef, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
+import { assertSafeModelText, containsSecret, isSecretFailure, SECRET_TRIPWIRE, sensitiveFileName, trackSecrets } from '../../inference-guard.js'
+import { collectForbiddenSecrets } from '../account/index.js'
 import type { ArtifactService } from '../artifacts/index.js'
 import type { AttachmentService } from '../attachments/index.js'
 import { formatClarificationForChannel, type Chat, type MainDeliveryEvent } from '../chat/index.js'
@@ -70,6 +72,8 @@ const DeferredDeliveryItem = z.object({
   artifacts: z.array(ArtifactRef),
 })
 type DeferredDeliveryItem = z.infer<typeof DeferredDeliveryItem>
+type InboxPayload = ChannelInboxPayload & { secretBlocked?: boolean }
+const blockedInbox: InboxPayload = { text: '[REDACTED_SECRET]', media: [], secretBlocked: true }
 
 type ChannelInboxRow = {
   id: string
@@ -127,6 +131,15 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     return overview()
   }
 
+  function protectInbound(payload: InboxPayload, secrets: readonly string[] = collectForbiddenSecrets(home)): InboxPayload {
+    if (payload.secretBlocked || containsSecret(payload.text, secrets)) return blockedInbox
+    const imageName = payload.resolvedImageId && options.attachments.find(payload.resolvedImageId)?.name
+    if ((imageName && sensitiveFileName(imageName, secrets)) ||
+        payload.media.some(item => sensitiveFileName(item.fileName, secrets)) ||
+        payload.resolvedFiles?.some(file => sensitiveFileName(file.name, secrets))) return blockedInbox
+    return payload
+  }
+
   function enqueueInbound(
     channel: 'telegram' | 'feishu',
     entry: {
@@ -144,68 +157,38 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
            id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt
          ) VALUES(?, ?, ?, ?, ?, ?, 'queued', NULL, ?)`,
       )
-      .run(randomUUID(), channel, entry.externalMessageId, entry.senderId, entry.chatId, JSON.stringify(entry.payload), now)
+      .run(randomUUID(), channel, entry.externalMessageId, entry.senderId, entry.chatId, JSON.stringify(protectInbound(entry.payload)), now)
     if (!inserted.changes) return false
     runtime[channel].lastMessageAt = now
     void drainInbox()
     return true
   }
 
-  async function resolvePayloadMedia(
-    rowId: string,
-    payload: ChannelInboxPayload,
-  ): Promise<{ imageId: string | undefined; files: MediaRef[] }> {
-    let imageId = payload.resolvedImageId
-    const files: MediaRef[] = [...(payload.resolvedFiles ?? [])]
-
-    if (
-      (imageId || files.length > 0 || payload.media.length === 0) &&
-      (payload.resolvedImageId !== undefined || payload.resolvedFiles !== undefined || payload.media.length === 0)
-    ) {
-      return { imageId, files }
-    }
-
+  async function resolvePayloadMedia(payload: ChannelInboxPayload, refresh: () => readonly string[]): Promise<InboxPayload> {
+    const checkName = (name: string) => assertSafeModelText(name, refresh())
+    let imageId: string | undefined
+    const files: MediaRef[] = []
     for (const item of payload.media) {
+      let downloaded: StreamedDownloadFile
+      let name = item.fileName
       if (item.kind === 'telegram_file') {
         if (!pairing.secret.telegram.botToken) {
           throw new ChannelUpstreamError('Telegram Bot Token 未配置，无法下载入站媒体')
         }
-        const downloaded = await downloadTelegramFile({
+        const file = await downloadTelegramFile({
           apiBase: pairing.secret.telegram.apiBase,
           botToken: pairing.secret.telegram.botToken,
           fileId: item.fileId,
           tempDir: downloadTempDir,
           fetchImpl: options.fetchImpl,
+          checkName,
         })
-        const pathTail = downloaded.filePath.split('/').pop() || item.fileName
-        const effectiveName = item.asVisionImage ? pathTail : item.fileName || pathTail
-        const saved = await saveStreamedDownloadToAttachments(
-          options.attachments,
-          downloaded,
-          effectiveName,
-          item.mimeHint ?? downloaded.contentType,
-          item.asVisionImage ? 'image/jpeg' : 'text/plain',
-        )
-        if (!saved) continue
-        if (item.asVisionImage && saved.type.startsWith('image/') && !imageId) {
-          imageId = saved.id
-        } else {
-          files.push(
-            MediaRef.parse({
-              id: saved.id,
-              name: saved.name,
-              mime: saved.type,
-              size: saved.bytes,
-              sha256: saved.digest,
-            }),
-          )
-        }
-      } else if (item.kind === 'feishu_resource') {
+        if (item.asVisionImage || !name) name = file.filePath.split('/').pop() || name
+        downloaded = file
+      } else {
         const tokenProvider = ensureFeishuTokenProvider()
-        if (!tokenProvider) {
-          throw new ChannelUpstreamError('飞书凭证未配置，无法下载入站媒体')
-        }
-        const downloaded = await downloadFeishuResource({
+        if (!tokenProvider) throw new ChannelUpstreamError('飞书凭证未配置，无法下载入站媒体')
+        downloaded = await downloadFeishuResource({
           apiBase: pairing.secret.feishu.apiBase,
           getToken: (sig) => tokenProvider.getToken(sig),
           messageId: item.messageId,
@@ -214,39 +197,19 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
           tempDir: downloadTempDir,
           fetchImpl: options.fetchImpl,
         })
-        const saved = await saveStreamedDownloadToAttachments(
-          options.attachments,
-          downloaded,
-          item.fileName,
-          item.mimeHint ?? downloaded.contentType,
-          item.asVisionImage ? 'image/png' : 'text/plain',
-        )
-        if (!saved) continue
-        if (item.asVisionImage && saved.type.startsWith('image/') && !imageId) {
-          imageId = saved.id
-        } else {
-          files.push(
-            MediaRef.parse({
-              id: saved.id,
-              name: saved.name,
-              mime: saved.type,
-              size: saved.bytes,
-              sha256: saved.digest,
-            }),
-          )
-        }
       }
+      const saved = await saveStreamedDownloadToAttachments(
+        options.attachments, downloaded, name, item.mimeHint ?? downloaded.contentType,
+        item.asVisionImage ? (item.kind === 'telegram_file' ? 'image/jpeg' : 'image/png') : 'text/plain', checkName,
+      )
+      if (!saved) continue
+      checkName(saved.name)
+      if (item.asVisionImage && saved.type.startsWith('image/') && !imageId) imageId = saved.id
+      else files.push(MediaRef.parse({
+        id: saved.id, name: saved.name, mime: saved.type, size: saved.bytes, sha256: saved.digest,
+      }))
     }
-
-    const updatedPayload: ChannelInboxPayload = {
-      ...payload,
-      resolvedImageId: imageId,
-      resolvedFiles: files,
-    }
-    if (db.open) {
-      db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(updatedPayload), rowId)
-    }
-    return { imageId, files }
+    return protectInbound({ ...payload, resolvedImageId: imageId, resolvedFiles: files }, refresh())
   }
 
   function ensureFeishuTokenProvider() {
@@ -306,15 +269,8 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       .immediate()
   }
 
-  async function askInbound(row: ChannelInboxRow) {
-    let payload: ChannelInboxPayload
-    try {
-      payload = JSON.parse(row.payload) as ChannelInboxPayload
-    } catch {
-      payload = { text: '', media: [] }
-    }
-
-    const { imageId, files } = await resolvePayloadMedia(row.id, payload)
+  async function askInbound(row: ChannelInboxRow, payload: ChannelInboxPayload) {
+    const { resolvedImageId: imageId, resolvedFiles: files = [] } = payload
     const question = (payload.text.trim() || defaultPromptForInboundMedia(Boolean(imageId), files)).slice(0, 16_000)
     if (!question) {
       if (db.open) db.prepare("UPDATE channel_inbound_dedup SET state='done' WHERE id=?").run(row.id)
@@ -338,8 +294,28 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
 
   async function processInboxRow(row: ChannelInboxRow): Promise<void> {
     let settledTurn = row.turnId ? chat.get(row.turnId) : undefined
-    if (settledTurn?.state !== 'done' && !settledTurn?.stopped) {
-      const result = settledTurn ? await chat.retryAndWait(settledTurn.id) : await askInbound(row)
+    let payload: InboxPayload | undefined
+    try {
+      payload = JSON.parse(row.payload)
+    } catch {}
+    if (typeof payload?.text !== 'string' || !Array.isArray(payload.media)) {
+      payload = { text: '', media: [] }
+      db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(payload), row.id)
+    }
+    const secrets = trackSecrets(() => collectForbiddenSecrets(home))
+    try {
+      payload = settledTurn?.failure?.message === SECRET_TRIPWIRE ? blockedInbox : protectInbound(payload, secrets.refresh())
+      if (!settledTurn && payload.media.length && !payload.resolvedImageId && !payload.resolvedFiles?.length) {
+        payload = await resolvePayloadMedia(payload, secrets.refresh)
+        if (!db.open) return
+        db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(payload), row.id)
+      }
+    } catch (cause) {
+      if (!isSecretFailure(cause)) throw cause
+      payload = blockedInbox
+    }
+    if (!payload.secretBlocked && settledTurn?.state !== 'done' && !settledTurn?.stopped) {
+      const result = settledTurn ? await chat.retryAndWait(settledTurn.id) : await askInbound(row, payload)
       if (!result) return
       if (result.status === 422) {
         await deliverReplyToChannel(row.channel, row.chatId, {
@@ -352,6 +328,13 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       }
 
       settledTurn = result.turn
+    }
+
+    if (payload.secretBlocked || settledTurn?.failure?.message === SECRET_TRIPWIRE) {
+      db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(blockedInbox), row.id)
+      await deliverReplyToChannel(row.channel, row.chatId, { text: SECRET_TRIPWIRE, plainText: true })
+      if (db.open) db.prepare("UPDATE channel_inbound_dedup SET state='done' WHERE id=?").run(row.id)
+      return
     }
 
     if (!settledTurn) {

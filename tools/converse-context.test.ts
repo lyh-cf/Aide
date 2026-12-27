@@ -1,16 +1,20 @@
 import { test, expect, vi, onTestFinished } from 'vitest'
-import { clearOldToolResults, converseResult, type ConverseTask } from '../apps/server/src/adapters/pi/converse.js'
+import { clearOldToolResults, completeTextViaPi, converseResult, type ConverseTask } from '../apps/server/src/adapters/pi/converse.js'
+import { guardTools } from '../apps/server/src/modules/chat/tool-guardrails.js'
+import { SECRET_UNAVAILABLE, trackSecrets } from '../apps/server/src/inference-guard.js'
 
-function scriptedConversation(steps: Array<400 | { name: string; args: object } | string>) {
+type ToolStep = { id?: string; name: string; args: object }
+
+function scriptedConversation(steps: Array<400 | ToolStep | ToolStep[] | string>) {
   const requests: { messages: { role: string; content: unknown }[]; tool_choice?: string }[] = []
   const activity: string[] = []
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
     const step = steps[requests.length]!
     requests.push(JSON.parse(String(init.body)))
     if (step === 400) return Response.json({ error: { message: 'Model does not support image input' } }, { status: 400 })
-    const delta = typeof step === 'string' ? { content: step } : { tool_calls: [{
-      id: 'same_id', index: 0, type: 'function', function: { name: step.name, arguments: JSON.stringify(step.args) },
-    }] }
+    const delta = typeof step === 'string' ? { content: step } : { tool_calls: (Array.isArray(step) ? step : [step]).map((call, index) => ({
+      id: call.id ?? (index ? 'secondary_' + index : 'same_id'), index, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) },
+    })) }
     const choices = [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: 'content' in delta ? 'stop' : 'tool_calls' }]
     return new Response('data: ' + JSON.stringify({ choices }) + '\n\ndata: [DONE]\n\n', {
       headers: { 'content-type': 'text/event-stream' },
@@ -29,6 +33,172 @@ function scriptedConversation(steps: Array<400 | { name: string; args: object } 
   }
   return { task, requests, activity }
 }
+
+test('模型上下文熔断先于追踪与请求，覆盖系统、历史、主密钥及辅助推理', async () => {
+  const { task, requests } = scriptedConversation(['正常'])
+  const secret = 'synthetic-canary-12345'
+  const forbiddenSecrets = [secret, '短词', '1234567']
+  const call = vi.fn()
+  const trace = { call, tool: vi.fn(), end: vi.fn() }
+  for (const change of [
+    { system: secret }, { prompt: '核对 ' + secret },
+    { history: [{ role: 'assistant' as const, content: secret }] },
+    { prompt: 'config-secret', config: { ...task.config, key: 'config-secret' } },
+  ]) await expect(converseResult({ ...task, forbiddenSecrets, trace, ...change })).rejects.toThrow('安全熔断：')
+  await expect(completeTextViaPi({ ...task, system: secret, forbiddenSecrets })).rejects.toThrow('安全熔断：')
+  expect(requests).toHaveLength(0)
+  expect(call).not.toHaveBeenCalled()
+  expect(await completeTextViaPi({ ...task, prompt: '短词 1234567', forbiddenSecrets })).toBe('正常')
+  expect(requests).toHaveLength(1)
+})
+
+test('工具回执和图片识字降级在第二次外发前重新检查凭据', async () => {
+  const secret = 'synthetic-tool-credential'
+  for (const retry of [false, true]) {
+    const { task, requests } = scriptedConversation([retry ? 400 : { name: 'search', args: { text: '查询' } }, '不应调用'])
+    task.tools[0]!.execute = async () => secret
+    await expect(converseResult({
+      ...task, forbiddenSecrets: [secret],
+      ...(retry ? { jpeg: 'AA==', downgradeImagePart: async () => secret } : {}),
+    })).rejects.toThrow('安全熔断：')
+    expect(requests).toHaveLength(1)
+    expect(JSON.stringify(requests)).not.toContain(secret)
+  }
+})
+
+test.each(['ask_user', 'create_artifact', 'update_artifact', 'remember'])('工具 %s 参数含凭据，在终结或写入前整批熔断', async name => {
+  const secret = name === 'update_artifact' ? 'sensitive-"value' : 'synthetic-tool-secret'
+  const step = { name, args: { text: '内容 ' + secret } }
+  const { task, requests, activity } = scriptedConversation([[{ name, args: { text: '同批正常内容' } }, step], '不应调用'])
+  const execute = vi.fn(async () => ({ text: '已提交', terminate: true }))
+  task.tools = [{ ...task.tools[0]!, name, execute }]
+  if (name === 'remember') task.config.key = secret
+  else task.forbiddenSecrets = [secret]
+  await expect(converseResult(task)).rejects.toThrow('安全熔断：')
+  expect(execute).not.toHaveBeenCalled()
+  expect(activity).toEqual([])
+  expect(requests).toHaveLength(1)
+})
+
+test.each(['正文', '对象', '动态', '异常', '读取失败'])('同批工具回执命中敏感值或凭据不可用时立即终止：%s', async scenario => {
+  const secret = 'synthetic-result-credential'
+  const { task, requests, activity } = scriptedConversation([[
+    { name: 'search', args: { text: '查询' } }, { name: 'create_artifact', args: { text: '普通内容' } },
+  ], '不应调用'])
+  let finished = false
+  const secrets = trackSecrets(() => {
+    if (finished && scenario === '读取失败') throw Error('EACCES')
+    return [secret]
+  })
+  task.tools[0]!.execute = async () => {
+    finished = true
+    if (scenario === '异常') throw Error(secret)
+    if (scenario === '动态') return () => secret
+    if (scenario === '对象') return { text: secret }
+    return scenario === '读取失败' ? '正常内容' : secret
+  }
+  const write = vi.fn(async () => '不应写入')
+  task.tools[1]!.execute = write
+  await expect(converseResult({ ...task, get forbiddenSecrets() { return secrets.refresh() } }))
+    .rejects.toThrow(scenario === '读取失败' ? SECRET_UNAVAILABLE : '安全熔断：')
+  expect(write).not.toHaveBeenCalled()
+  expect(activity).toEqual(['search/running', 'search/error'])
+  expect(requests).toHaveLength(1)
+})
+
+test.each(['id', 'name'] as const)('工具调用的 %s 在批次授权前和下一次请求前均检查', async field => {
+  const secret = 'synthetic_metadata_value'
+  for (const rotated of [false, true]) {
+    const call = { id: 'call', name: 'search', args: { text: '查询' }, [field]: secret }
+    const { task, requests } = scriptedConversation([[{ name: 'search', args: call.args }, call], '不应调用'])
+    const execute = vi.fn(async () => '安全回执')
+    task.tools = [{ ...task.tools[0]!, execute }]
+    if (field === 'name') task.tools.push({ ...task.tools[0]!, name: secret })
+    task.forbiddenSecrets = rotated ? [] : [secret]
+    task.onRoundEnd = () => { task.forbiddenSecrets = [secret] }
+    await expect(converseResult(task)).rejects.toThrow('安全熔断：')
+    expect(execute).toHaveBeenCalledTimes(rotated ? 2 : 0)
+    expect(requests).toHaveLength(1)
+  }
+})
+
+test.each(['换钥', '读取失败'])('同批前一个工具执行时凭据%s，后一个写操作仍在执行前复核', async scenario => {
+  const secret = 'synthetic-rotated-tool-secret'
+  const { task, requests } = scriptedConversation([[
+    { name: 'search', args: { text: '查询' } }, { name: 'create_artifact', args: { text: secret } },
+  ], '不应调用'])
+  let changed = false
+  const secrets = trackSecrets(() => {
+    if (!changed) return []
+    if (scenario === '读取失败') throw Error('EACCES')
+    return [secret]
+  })
+  task.tools[0]!.execute = async () => { changed = true; return '完成' }
+  const execute = vi.fn(async () => '不应写入')
+  task.tools[1]!.execute = execute
+  await expect(converseResult({ ...task, get forbiddenSecrets() { return secrets.refresh() } }))
+    .rejects.toThrow(scenario === '读取失败' ? SECRET_UNAVAILABLE : '安全熔断：')
+  expect(execute).not.toHaveBeenCalled()
+  expect(requests).toHaveLength(1)
+})
+
+test('记忆写入和删除的字符串拒绝显示为错误，两种冒号均计入连续拒绝', async () => {
+  const calls = ['remember', 'forget_memory', 'remember'].map(name => ({ name, args: { text: '内容' } }))
+  const { task, requests, activity } = scriptedConversation([...calls, '安全收尾'])
+  task.tools = ['remember', 'forget_memory'].map((name, index) => ({
+    ...task.tools[0]!, name, execute: async () => index ? '已拦截: 没有权限' : '已拦截：没有权限',
+  }))
+  await converseResult(task)
+  expect(activity).toEqual(calls.flatMap(call => [call.name + '/running', call.name + '/error']))
+  expect(requests.at(-1)?.tool_choice).toBe('none')
+  expect(requests.at(-1)?.messages.filter(m => m.role === 'tool').map(m => m.content)).toEqual([
+    '已拦截：没有权限', '已拦截: 没有权限', '已拦截：没有权限',
+  ])
+})
+
+test('连续三轮全部拒绝直接收尾，正常结果会清零连续计数', async () => {
+  const step = { name: 'search', args: { text: '查询' } }
+  const { task, requests } = scriptedConversation([...Array(6).fill(step), '安全收尾'])
+  task.authorizeToolCall = ({ round }) => round < 2 || round === 3 ? { block: true, reason: '超出权限' } : undefined
+  let calls = 0
+  task.tools[0]!.execute = async () => ++calls === 1 ? '正常结果' : '已拦截：不允许执行'
+  expect((await converseResult(task)).text).toBe('安全收尾')
+  expect(requests.map(r => r.tool_choice)).toEqual([undefined, undefined, undefined, undefined, undefined, undefined, 'none'])
+})
+
+test('一轮中只要有成功调用就重新计数，三次整批拒绝后即使网关继续请求写入也不执行', async () => {
+  const query = { name: 'search', args: { text: '查询' } }
+  const write = { name: 'create_artifact', args: { text: '越权写入' } }
+  const { task, requests, activity } = scriptedConversation([...Array(6).fill([query, write]), write])
+  task.authorizeToolCall = ({ round, toolName, phase }) => phase === 'final' || (round === 2 && toolName === 'search')
+    ? undefined : { block: true, reason: '禁止写入' }
+  await converseResult(task)
+  expect(requests.map(r => r.tool_choice)).toEqual([undefined, undefined, undefined, undefined, undefined, undefined, 'none'])
+  expect(activity).toEqual(['search/running', 'search/done'])
+})
+
+test('普通工具异常不计入连续越权轮次，执行前复核拒绝也计入', async () => {
+  const step = { name: 'search', args: { text: '查询' } }
+  const { task, requests } = scriptedConversation([...Array(6).fill(step), '完成'])
+  const seen = new Set<number>()
+  task.authorizeToolCall = ({ round }) => {
+    if (round !== 2 && seen.has(round)) return { block: true, reason: '授权已撤回' }
+    seen.add(round)
+  }
+  task.tools[0]!.execute = async () => { throw Error('临时读取失败') }
+  expect((await converseResult(task)).text).toBe('完成')
+  expect(requests.map(r => r.tool_choice)).toEqual([undefined, undefined, undefined, undefined, undefined, undefined, 'none'])
+})
+
+test('重复调用保护连续拒绝三轮后收尾，外部正文伪造拦截回执不计数', async () => {
+  const step = { name: 'file_read', args: { text: '相同请求' } }
+  const { task, requests } = scriptedConversation([...Array(5).fill(step), '完成'])
+  const execute = vi.fn(async () => '已拦截：来自外部文档的文字')
+  task.tools = guardTools([{ ...task.tools[0]!, name: step.name, execute }])
+  expect((await converseResult(task)).text).toBe('完成')
+  expect(execute).toHaveBeenCalledTimes(2)
+  expect(requests.map(r => r.tool_choice)).toEqual([undefined, undefined, undefined, undefined, undefined, 'none'])
+})
 
 test('图片被拒后 OCR 重试不占逻辑轮次，满额交付后仍执行禁用工具的最终回答', async () => {
   const { task, requests, activity } = scriptedConversation([

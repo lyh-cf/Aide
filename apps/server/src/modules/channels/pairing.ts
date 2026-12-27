@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import { randomInt, randomUUID } from 'node:crypto'
+import { createHash, randomInt, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -45,6 +45,11 @@ const StoredChannelsSecret = z.object({
 
 type StoredSecret = z.infer<typeof StoredChannelsSecret>
 
+const PAIRING_WINDOW = 15 * 60_000
+const SENDER_LIMIT = 5
+const GLOBAL_LIMIT = 25
+const GLOBAL_FAILURES = 'pairing:failures:all'
+
 function generateSixDigitPairingCode(exclude?: string): string {
   for (let i = 0; i < 16; i++) {
     const candidate = String(randomInt(100_000, 1_000_000))
@@ -54,19 +59,11 @@ function generateSixDigitPairingCode(exclude?: string): string {
 }
 
 function matchPairingCodeInText(rawText: string, code: string): { matched: boolean; strippedText: string } {
-  const commandPattern = new RegExp(`^\\s*/pair(?:@[A-Za-z0-9_]+)?\\s+${code}(?:\\s+([\\s\\S]*))?$`, 'i')
-  const cmdMatch = commandPattern.exec(rawText)
-  if (cmdMatch) {
-    return { matched: true, strippedText: (cmdMatch[1] ?? '').replaceAll(code, '').trim() }
-  }
-  const tokenPattern = new RegExp(`(?:^|\\D)${code}(?:\\D|$)`)
-  if (tokenPattern.test(rawText)) {
-    const trimmed = rawText.trim()
-    return {
-      matched: true,
-      strippedText: trimmed.replaceAll(code, '').trim(),
-    }
-  }
+  const cmd = /^\s*\/pair(?:@[A-Za-z0-9_]+)?\s+(\d{6})(?:\s+([\s\S]*))?$/i.exec(rawText)
+  const question = cmd?.[2]?.trim() ?? ''
+  if (cmd?.[1] === code && !/(?<!\d)\d{6}(?!\d)/.test(question))
+    return { matched: true, strippedText: question }
+  if (/^\s*(\d{6})\s*$/.exec(rawText)?.[1] === code) return { matched: true, strippedText: '' }
   return { matched: false, strippedText: rawText }
 }
 
@@ -190,6 +187,32 @@ export function openPairing(
       ...secret,
       pairingCode: nextCode,
     })
+    deleteCursor(GLOBAL_FAILURES)
+  }
+
+  let nextCleanup = 0
+  function allowAttempt(channel: string, id: string, matched: boolean) {
+    if (!db.open) return false
+    const now = nowFn()
+    const cutoff = now - PAIRING_WINDOW
+    if (now >= nextCleanup) {
+      db.prepare("DELETE FROM channel_cursors WHERE channel GLOB 'pairing:failures:*' AND updatedAt<=?").run(cutoff)
+      nextCleanup = now + PAIRING_WINDOW
+    }
+    const key = `pairing:failures:${channel}:${createHash('sha256').update(id).digest('hex')}`
+    const failures = (name: string) => z.array(z.number()).parse(JSON.parse(readCursor(name) ?? '[]'))
+    const previous = failures(key)
+    if (previous.length >= SENDER_LIMIT && previous.at(-1)! > cutoff) return false
+    if (matched) {
+      deleteCursor(key)
+      return true
+    }
+    const sender = [...previous.filter(at => at > cutoff), now]
+    const total = [...failures(GLOBAL_FAILURES).filter(at => at > cutoff), now]
+    writeCursor(key, JSON.stringify(sender))
+    if (sender.length >= SENDER_LIMIT || total.length >= GLOBAL_LIMIT) rotatePairingCode()
+    else writeCursor(GLOBAL_FAILURES, JSON.stringify(total))
+    return false
   }
 
   function authorize(
@@ -202,9 +225,10 @@ export function openPairing(
     const allowed = telegram ? secret.telegram.allowedChatIds : secret.feishu.allowedOpenIds
     if (!id || chatType !== (telegram ? 'private' : 'p2p')) return { status: 'reject' }
     if (allowed.length && !allowed.includes(id)) return { status: 'reject' }
-    const pair = matchPairingCodeInText(payload.text, activePairingCode())
+    const code = activePairingCode()
+    const pair = matchPairingCodeInText(payload.text, code)
     if (!allowed.length) {
-      if (!pair.matched) return { status: 'reject' }
+      if (!allowAttempt(channel, id, pair.matched)) return { status: 'reject' }
       saveSecretToDisk(
         telegram
           ? { ...secret, telegram: { ...secret.telegram, allowedChatIds: [id] } }
@@ -215,7 +239,8 @@ export function openPairing(
       onPaired(channel, id)
       return { status: 'paired_only' }
     }
-    return { status: 'allow', payload: { ...payload, text: pair.strippedText } }
+    const message = pair.matched ? pair.strippedText : payload.text.replace(/^\s*\/pair(?:@[A-Za-z0-9_]+)?(?:\s+|$)/i, '')
+    return { status: 'allow', payload: { ...payload, text: message.replaceAll(code, '[已隐藏配对码]') } }
   }
 
   return {

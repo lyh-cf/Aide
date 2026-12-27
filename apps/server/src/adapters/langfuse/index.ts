@@ -6,6 +6,8 @@ import { resourceFromAttributes } from '@opentelemetry/resources'
 import { LangfuseSpanProcessor } from '@langfuse/otel'
 import { setLangfuseTracerProvider, startObservation, type LangfuseObservation } from '@langfuse/tracing'
 import type { ConverseTrace } from '../pi/index.js'
+import { trackSecrets } from '../../inference-guard.js'
+import { collectForbiddenSecrets } from '../../modules/account/index.js'
 
 /** ~/.aide/langfuse.secret 的内容；正文默认不发送。 */
 const Config = z
@@ -45,11 +47,14 @@ function redact(text: string) {
 const MAX_CHARS = 20000
 
 /** 逐个截断过长的字符串，保持 JSON 结构不变。 */
-function clip(value: unknown): unknown {
-  if (typeof value === 'string')
-    return value.length > MAX_CHARS ? `${value.slice(0, MAX_CHARS)}…（共 ${value.length} 字，已截断）` : value
-  if (Array.isArray(value)) return value.map(clip)
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clip(v)]))
+function clip(value: unknown, secrets: readonly string[]): unknown {
+  if (typeof value === 'string') {
+    const safe = secrets.reduce((text, secret) => text.replaceAll(secret, '[redacted]'), value)
+    return safe.length > MAX_CHARS ? `${safe.slice(0, MAX_CHARS)}…（共 ${safe.length} 字，已截断）` : safe
+  }
+  if (Array.isArray(value)) return value.map(item => clip(item, secrets))
+  if (value && typeof value === 'object')
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [clip(k, secrets), clip(v, secrets)]))
   return value
 }
 
@@ -107,20 +112,24 @@ export function openObserver(home: string, test: { exporter?: SpanExporter } = {
   })
   setLangfuseTracerProvider(provider)
   const content = config.captureContent
-  const body = (value: unknown) => (content && value !== undefined ? clip(value) : undefined)
   console.log(`Langfuse 追踪已开启（环境 ${config.environment}，${content ? '发送正文' : '不发送正文'}）`)
 
   function start(run: Parameters<Observer['start']>[0]): RunTrace {
-    const root = startObservation(run.name, { input: body(run.input) }, { asType: 'agent' })
-    const tag = (span: LangfuseObservation) => span.otelSpan.setAttribute('session.id', run.session)
+    const secrets = trackSecrets(() => collectForbiddenSecrets(home).flatMap(value => [value, JSON.stringify(value).slice(1, -1)]))
+    const body = (value: unknown, known = secrets.refresh()) => content ? clip(value, known) : undefined
+    const status = (text: string) => redact(String(clip(text, secrets.refresh())))
+    const initial = secrets.refresh()
+    const root = startObservation(secrets.redact(run.name), { input: body(run.input, initial) }, { asType: 'agent' })
+    const tag = (span: LangfuseObservation) => span.otelSpan.setAttribute('session.id', secrets.redact(run.session))
     tag(root)
     for (const [key, value] of Object.entries(run.metadata))
-      root.otelSpan.setAttribute(`langfuse.trace.metadata.${key}`, String(value))
+      root.otelSpan.setAttribute(`langfuse.trace.metadata.${secrets.redact(key)}`, String(clip(String(value), initial)))
     return {
       call: safely<Parameters<RunTrace['call']>, ReturnType<RunTrace['call']>>((request) => {
+        const known = secrets.refresh()
         const generation = root.startObservation(
           'call-model',
-          { model: request.model, input: content ? clip(request.messages()) : undefined },
+          { model: secrets.redact(request.model), input: content ? body(request.messages(), known) : undefined },
           { asType: 'generation' },
         )
         tag(generation)
@@ -129,7 +138,7 @@ export function openObserver(home: string, test: { exporter?: SpanExporter } = {
           generation
             .update({
               output: body(result.output),
-              metadata: { stop_reason: result.stopReason },
+              metadata: { stop_reason: secrets.redact(result.stopReason) },
               ...(usage
                 ? {
                     usageDetails: {
@@ -141,15 +150,16 @@ export function openObserver(home: string, test: { exporter?: SpanExporter } = {
                   }
                 : {}),
               ...(result.firstTokenAt ? { completionStartTime: new Date(result.firstTokenAt) } : {}),
-              ...(result.error ? { level: 'ERROR' as const, statusMessage: redact(result.error) } : {}),
+              ...(result.error ? { level: 'ERROR' as const, statusMessage: status(result.error) } : {}),
             })
             .end()
         }, undefined)
       }, () => {}),
       tool: safely<Parameters<RunTrace['tool']>, ReturnType<RunTrace['tool']>>((call) => {
+        const known = secrets.refresh()
         const span = root.startObservation(
-          call.name,
-          { input: body(call.args), metadata: { tool_call_id: call.id } },
+          secrets.redact(call.name),
+          { input: body(call.args, known), metadata: { tool_call_id: secrets.redact(call.id) } },
           { asType: 'tool' },
         )
         tag(span)
@@ -167,9 +177,9 @@ export function openObserver(home: string, test: { exporter?: SpanExporter } = {
           .update({
             output: body(result.output),
             ...(result.error
-              ? { level: 'ERROR' as const, statusMessage: redact(result.error) }
+              ? { level: 'ERROR' as const, statusMessage: status(result.error) }
               : result.warning
-                ? { level: 'WARNING' as const, statusMessage: result.warning }
+                ? { level: 'WARNING' as const, statusMessage: status(result.warning) }
                 : {}),
           })
           .end()

@@ -230,6 +230,7 @@ export async function saveStreamedDownloadToAttachments(
   rawName: string,
   rawMime?: string | null,
   fallbackMime: AttachmentMime = 'text/plain',
+  checkName?: (name: string) => void,
 ) {
   try {
     if (downloaded.bytes <= 0) return null
@@ -240,6 +241,8 @@ export async function saveStreamedDownloadToAttachments(
       const ext = MIME_DEFAULT_EXT[inferred] ?? 'bin'
       safeName = `${safeName}.${ext}`
     }
+    checkName?.(rawName)
+    checkName?.(safeName)
     const stream = createReadStream(downloaded.tempPath, { highWaterMark: 64 * 1024 })
     const saved = await attachments.save(
       {
@@ -248,7 +251,10 @@ export async function saveStreamedDownloadToAttachments(
         bytes: downloaded.bytes,
       },
       stream,
-      () => true,
+      () => {
+        if (stream.readableEnded) checkName?.(safeName)
+        return true
+      },
     )
     if (typeof saved === 'string') return null
     return saved

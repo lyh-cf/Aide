@@ -2,14 +2,16 @@ import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { z } from 'zod'
 import type {
-  Ask, ClarificationAnswerItem, ClarificationQuestion, ClarificationState, SubmitClarification,
+  ClarificationAnswerItem, ClarificationQuestion, ClarificationState, SubmitClarification,
 } from '@aide/contracts'
+import { redactSecrets } from '../../inference-guard.js'
 import type { ConverseTool, ToolAuthorization } from '../../adapters/pi/index.js'
 import {
   clarificationFields, cleanClarificationText, continuation, credentialName,
   matchClarificationShorthand, resolveClarificationReply, validateAnswers,
 } from '../clarification/index.js'
 import type { ChatRuntime } from './runtime.js'
+import { protectQuestion, type GuardedAsk } from './history-secrets.js'
 import type { TurnTaint } from './tool-guardrails.js'
 
 export { matchClarificationShorthand }
@@ -144,7 +146,7 @@ function consume(db: Database.Database, card: StoredCard, replyId: string, answe
 }
 
 // The caller has already inserted the inbound turn in the same immediate transaction.
-export function acceptChatReply(db: Database.Database, topic: number, input: typeof Ask._output, now: number) {
+export function acceptChatReply(db: Database.Database, topic: number, input: GuardedAsk, now: number) {
   const card = db.prepare(`SELECT c.*, t.memoryDisabled FROM turn_clarifications c
     JOIN turns t ON t.id=c.parent_turn_id LEFT JOIN turn_output o ON o.turn_id=t.id
     WHERE c.topic=? AND c.status='pending' AND t.state='done' AND c.parent_generation=COALESCE(o.generation,0)`)
@@ -161,8 +163,8 @@ export function acceptChatReply(db: Database.Database, topic: number, input: typ
   return { ...input, memoryDisabled }
 }
 
-export function submitCard({ db, chatClock, model }: ChatRuntime, parentId: string, payload: SubmitClarification) {
-  return db.transaction((): 204 | 400 | 409 | 422 | typeof Ask._output => {
+export function submitCard({ db, chatClock, model, forbiddenSecrets }: ChatRuntime, parentId: string, payload: SubmitClarification) {
+  return db.transaction((): 204 | 400 | 409 | 422 | GuardedAsk => {
     const card = db.prepare(`SELECT c.*, t.memoryDisabled, t.state, COALESCE(o.generation,0) AS generation
       FROM turn_clarifications c JOIN turns t ON t.id=c.parent_turn_id LEFT JOIN turn_output o ON o.turn_id=t.id
       WHERE c.id=? AND c.parent_turn_id=?`).get(payload.cardId, parentId) as
@@ -173,26 +175,36 @@ export function submitCard({ db, chatClock, model }: ChatRuntime, parentId: stri
     const questions = questionsOf(card)
     const answers = validateAnswers(questions, payload.answers ?? [], card.intro)
     if (!answers || (payload.action === 'answer') !== Boolean(answers.length)) return 400
-    const question = continuation(questions, answers)
+    const secrets = forbiddenSecrets()
+    let secretBlocked = false
+    for (const answer of answers) {
+      if (!answer.custom) continue
+      const safe = redactSecrets(answer.custom, secrets)
+      secretBlocked ||= safe !== answer.custom
+      answer.custom = safe.slice(0, 400).replace(/[\uD800-\uDBFF]$/, '')
+    }
     const effectiveMemoryDisabled = Boolean(card.memoryDisabled) || Boolean(payload.memoryDisabled)
+    const input = protectQuestion({
+      id: payload.id, topic: card.topic, question: continuation(questions, answers), memoryDisabled: effectiveMemoryDisabled, secretBlocked,
+    }, secrets)
     const existing = db.prepare('SELECT question,memoryDisabled FROM turns WHERE id=?').get(payload.id) as
       { question: string; memoryDisabled: number } | undefined
     if (card.reply_turn_id === payload.id) {
       // Identical labels can represent distinct options or a custom answer with different provenance.
       const key = (items: ClarificationAnswerItem[]) => JSON.stringify(items.map(a =>
         [a.questionId, [...a.optionIds].sort(), a.custom]))
-      return existing?.question === question && Boolean(existing.memoryDisabled) === effectiveMemoryDisabled &&
+      return existing?.question === input.question && Boolean(existing.memoryDisabled) === effectiveMemoryDisabled &&
         key(answers) === key(JSON.parse(card.selection_json ?? '[]')) ? 204 : 409
     }
     if (existing) return 409
     if (!model.info().model) return 422
     const now = chatClock()
     db.prepare(`INSERT INTO turns(id,question,state,topic,memoryDisabled,created,sourceChannel)
-      VALUES(?,?,'writing',?,?,?,'web')`).run(payload.id, question, card.topic, Number(effectiveMemoryDisabled), now)
+      VALUES(?,?,'writing',?,?,?,'web')`).run(payload.id, input.question, card.topic, Number(effectiveMemoryDisabled), now)
     db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(payload.id)
     consume(db, card, payload.id, answers, now)
     db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(now, card.topic)
-    return { id: payload.id, topic: card.topic, question, memoryDisabled: effectiveMemoryDisabled }
+    return input
   }).immediate()
 }
 

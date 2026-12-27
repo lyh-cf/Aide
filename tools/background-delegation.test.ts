@@ -257,7 +257,7 @@ test('一次性委托只读取资料库中的文件，执行一次后不再触�
 test('未入库文件不出现在委托的资料列表中', async () => {
   const app = await fixture(() => [
     { tool: 'list_library', args: {} },
-    { answer: (r) => r[0]! },
+    { answer: r => r[0]!.includes('资料库暂无文件。') ? '资料库暂无文件。' : r[0]! },
   ])
   try {
     const file = await app.attachments.createNote({ title: '我的简历', content: '八年后端经验', note: '' })
@@ -266,7 +266,9 @@ test('未入库文件不出现在委托的资料列表中', async () => {
     oneShot(app, '根据我的简历写自我介绍')
     app.clock.now += 2000
     await app.scheduler.tick()
-    expect(app.chat.timeline().find((t) => t.kind === 'task')!.answer).toBe('资料库暂无文件。')
+    const listed = app.model.requests.at(-1)!.messages.find(m => m.role === 'tool')!.content
+    expect(listed).toBe('<untrusted_external_content source="list_library">\n资料库暂无文件。\n</untrusted_external_content>')
+    expect(app.chat.timeline().find(t => t.kind === 'task')!.answer).toBe('资料库暂无文件。')
   } finally {
     app.close()
   }

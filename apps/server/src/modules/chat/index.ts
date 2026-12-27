@@ -72,6 +72,7 @@ import { openWorkTools } from './tools.js'
 import { openActionTools } from './action-tools.js'
 import { openDelegationRunner } from './delegation-runner.js'
 import { openTurnRunner } from './turn-runner.js'
+import { protectQuestion, type GuardedAsk } from './history-secrets.js'
 import { acceptChatReply, submitCard } from './clarification.js'
 export { formatClarificationForChannel } from './clarification.js'
 import type { NotificationService } from '../notifications/index.js'
@@ -254,7 +255,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       .get(id)
     if (hasDependentDelegation) return 409
     const writingIds = db.prepare("SELECT id FROM turns WHERE topic=? AND state='writing'").pluck().all(id) as string[]
-    for (const turnId of writingIds) answering.get(turnId)?.abort()
+    for (const turnId of writingIds) answering.get(turnId)?.stop.abort()
     db.transaction(() => {
       db.prepare('DELETE FROM turns WHERE topic=?').run(id)
       db.prepare("DELETE FROM chat_topics WHERE id=? AND kind='thread'").run(id)
@@ -371,10 +372,11 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   }
 
   function admitTurn(
-    input: typeof Ask._output,
+    input: GuardedAsk,
     turnOptions?: AskTurnOptions,
   ): { status: 204 | 404 | 409 | 422 } |
-     { status: 202; input: typeof Ask._output; targetTopic: number; sourceChannel: TurnSourceChannel } {
+     { status: 202; input: GuardedAsk; targetTopic: number; sourceChannel: TurnSourceChannel } {
+    input = protectQuestion(input, runtime.forbiddenSecrets())
     const targetTopic = input.topic ?? MAIN_TOPIC_ID
     const sourceChannel = resolveTurnSourceChannel(turnOptions)
     const image = input.image ? JSON.stringify(input.image) : null
@@ -443,7 +445,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       })
       .immediate()
     if (!changed) return 409
-    answering.get(id)?.abort()
+    answering.get(id)?.stop.abort()
     topicSlotReleases.get(id)?.()
     return 202
   }
@@ -541,6 +543,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
           })
         : null
       if (!input?.success || !model.info().model) return 422
+      const guarded = protectQuestion(input.data, runtime.forbiddenSecrets())
       const targetTopic = row?.topic ?? MAIN_TOPIC_ID
       const invalidateCheckpoint = (topicId: number, turnId: string) => {
         db.prepare('UPDATE chat_topics SET anchor_turn_id = NULL, anchor_prompt_tokens = 0 WHERE anchor_turn_id = ?').run(
@@ -571,9 +574,9 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
         .transaction(() => {
           const count = db
             .prepare(
-              "UPDATE turns SET state='writing',answer=CASE WHEN state='done' OR image IS NULL THEN '' ELSE answer END,activity='[]',artifacts='[]',tainted=CASE WHEN state='done' OR image IS NULL OR answer='' THEN 0 ELSE tainted END,history_tainted=CASE WHEN state='done' OR image IS NULL OR answer='' THEN 0 ELSE history_tainted END,tool_trace='[]',stopped=0,failure=NULL,memories=NULL WHERE id=? AND kind='chat' AND state IN ('done','interrupted')",
+              "UPDATE turns SET question=?,state='writing',answer=CASE WHEN state='done' OR image IS NULL THEN '' ELSE answer END,activity='[]',artifacts='[]',tainted=CASE WHEN state='done' OR image IS NULL OR answer='' THEN 0 ELSE tainted END,history_tainted=CASE WHEN state='done' OR image IS NULL OR answer='' THEN 0 ELSE history_tainted END,tool_trace='[]',stopped=0,failure=NULL,memories=NULL WHERE id=? AND kind='chat' AND state IN ('done','interrupted')",
             )
-            .run(id).changes
+            .run(guarded.question, id).changes
           if (count) {
             restartOutput(id, row?.state === 'interrupted' && row.image !== null)
             invalidateCheckpoint(targetTopic, id)
@@ -584,7 +587,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       if (!updated) return 409
       const src = row?.sourceChannel
       void enqueueTopicTask(targetTopic, id, () =>
-        produce(input.data, { channel: src, unattended: Boolean(src && src !== 'web') }),
+        produce(guarded, { channel: src, unattended: Boolean(src && src !== 'web') }),
       )
       return 202
     },
@@ -615,6 +618,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       })
       if (!input.success) return 400
       if (!model.info().model) return 422
+      const guarded = protectQuestion(input.data, runtime.forbiddenSecrets())
       const targetTopic = row.topic ?? MAIN_TOPIC_ID
       const updated = db
         .transaction(() => {
@@ -622,7 +626,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
             .prepare(
               "UPDATE turns SET question=?,state='writing',answer='',activity='[]',artifacts='[]',tainted=0,history_tainted=0,tool_trace='[]',stopped=0,failure=NULL,memories=NULL WHERE id=? AND kind='chat' AND state IN ('done','interrupted')",
             )
-            .run(input.data.question, id).changes
+            .run(guarded.question, id).changes
           if (count) {
             restartOutput(id)
             // Fence late timeline snapshots carrying the old selection without changing its stored provenance.
@@ -661,7 +665,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       if (!updated) return 409
       const src = row.sourceChannel
       void enqueueTopicTask(targetTopic, id, () =>
-        produce(input.data, { channel: src, unattended: Boolean(src && src !== 'web') }),
+        produce(guarded, { channel: src, unattended: Boolean(src && src !== 'web') }),
       )
       return 202
     },
@@ -681,6 +685,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       turnOptions?: AskTurnOptions,
     ): Promise<{ status: 200 | 204 | 404 | 409 | 422; turn: typeof Turn._output | undefined }> {
       const targetTopic = input.topic ?? MAIN_TOPIC_ID
+      input = protectQuestion(input, runtime.forbiddenSecrets())
       const result = await enqueueTopicTask(targetTopic, input.id, async () => {
         const admitted = admitTurn(input, turnOptions)
         if (admitted.status !== 202) {

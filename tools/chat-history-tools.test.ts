@@ -17,6 +17,8 @@ import { resolveClarificationReply } from '../apps/server/src/modules/clarificat
 import { clarificationOwnerText, openMemory } from '../apps/server/src/modules/memory/index.js'
 import { describeModelFailure } from '../apps/server/src/adapters/pi/index.js'
 import { turnOutput } from '../apps/server/src/modules/chat/turn-output.js'
+import { openActionTools } from '../apps/server/src/modules/chat/action-tools.js'
+import { createChatRuntime } from '../apps/server/src/modules/chat/runtime.js'
 
 type Step = { tool: string; args: object } | {
   answer: (results: string[]) => string
@@ -40,7 +42,9 @@ async function fixture(script: (question: string) => Step[], clock?: () => numbe
     const question = String(users.at(-1)?.content ?? '').split('\n\n').at(-1)!
     const lastUser = input.messages.map((m: { role: string }) => m.role).lastIndexOf('user')
     const results = input.messages.slice(lastUser).filter((m: { role: string }) => m.role === 'tool').map((m: { content: string }) => String(m.content))
-    const step = script(question)[results.length] ?? { answer: () => '默认回答' }
+    const step: Step = input.tool_choice === 'none'
+      ? { answer: () => '已停止工具调用，未执行被拦截的操作。' }
+      : script(question)[results.length] ?? { answer: () => '默认回答' }
     if ('status' in step) {
       res.writeHead(step.status, { 'content-type': 'application/json' })
       res.end(step.body)
@@ -559,6 +563,59 @@ test('改写父轮后旧简码按字面重试、回放、搜索和压缩，索�
     expect(db.prepare('SELECT checkpoint_anchors FROM chat_topics WHERE id=1').pluck().get()).not.toContain('680')
   } finally {
     app.close()
+  }
+})
+
+test.each(['query', 'window', 'recent'])('历史凭据在 %s 回读时修复原轮、澄清卡及双方索引，换钥后仍安全', async mode => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-repair-history-'))
+  const db = openDatabase(home)
+  try {
+    const secret = 'synthetic-history-secret'
+    writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: secret }))
+    const runtime = createChatRuntime(db, openAccount(home, db).model, openDelegations(db))
+    const topic = Number(db.prepare("INSERT INTO chat_topics(kind,title,created,updated) VALUES('thread',?,0,0)")
+      .run('旧话题 ' + secret).lastInsertRowid)
+    const parent = randomUUID()
+    const reply = randomUUID()
+    const record = randomUUID()
+    const insert = db.prepare("INSERT INTO turns(id,topic,question,answer,state,compacted) VALUES(?,?,?,?,'done',?)")
+    insert.run(parent, topic, '行程', '', Number(mode !== 'recent'))
+    insert.run(reply, topic, '1A', '确认', Number(mode !== 'recent'))
+    insert.run(record, topic, '湖畔 ' + secret, '湖畔' + '甲'.repeat(406) + secret, Number(mode !== 'recent'))
+    db.prepare('INSERT INTO turn_output(turn_id,partial) VALUES(?,?)').run(record, '片段 ' + secret)
+    db.prepare(`INSERT INTO turn_clarifications(id,topic,parent_turn_id,status,intro,questions_json,selection_json,reply_turn_id,created,updated)
+      VALUES(?,?,?,'answered',?,?,?,?,0,0)`).run(randomUUID(), topic, parent, '路线 ' + secret,
+      JSON.stringify([{ id: 'q1', question: '偏好 ' + secret, options: [
+        { id: 'a', label: '湖畔 ' + secret, description: '沿河 ' + secret }, { id: 'b', label: '山路' },
+      ] }]), JSON.stringify([{ questionId: 'q1', optionIds: [], custom: '偏好 ' + secret }]), reply)
+    rebuildTurnSearchIndex(db)
+    expect(sessionSearch(db, { query: '湖畔' }).hits).toHaveLength(3)
+    if (mode !== 'recent') {
+      const stale = randomUUID()
+      insert.run(stale, topic, '湖畔旧记录', '已经遮盖', 1)
+      db.prepare('UPDATE turns_fts SET answer=? WHERE turn_id=?').run(secret, stale)
+    }
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'找行程','writing')").run(origin)
+    const tool = openActionTools(runtime, () => []).chatTools(() => null, origin, false).find(t => t.name === 'session_search')!
+    const result = mode === 'recent' ? JSON.stringify(recentContext(db, topic, undefined, runtime.forbiddenSecrets()))
+      : await tool.execute(mode === 'query' ? { query: '湖畔' } : { around_turn_id: reply }, new AbortController().signal)
+    expect.soft(result).toContain('湖畔 [REDACTED_SECRET]')
+    expect.soft(result).not.toContain('synthetic-')
+    writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: 'rotated-search-key' }))
+    const raw = ['turns', 'turn_output', 'turn_clarifications', 'turns_fts', 'chat_topics']
+      .map(table => db.prepare('SELECT * FROM ' + table).all())
+    expect.soft(JSON.stringify(raw).includes(secret)).toBe(false)
+    const read = () => sessionSearch(db, { aroundTurnId: reply }).windowTurns
+    const indexed = read()
+    expect.soft(indexed.find(t => t.turnId === parent)?.answer).toContain('山路')
+    expect.soft(indexed.find(t => t.turnId === reply)?.question).toContain('湖畔 [REDACTED_SECRET]')
+    rebuildTurnSearchIndex(db)
+    expect(read()).toEqual(indexed)
+    expect(JSON.stringify([read(), recentContext(db, topic, undefined, runtime.forbiddenSecrets())]).includes(secret)).toBe(false)
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
   }
 })
 

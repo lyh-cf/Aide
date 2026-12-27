@@ -1,7 +1,7 @@
 import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
 import { ArtifactRef, Profile, SchedulePlan, type ToolActivity, TurnSourceChannel } from '@aide/contracts'
-import type { Account } from '../account/index.js'
+import { type Account, collectForbiddenSecrets, ensureCanarySecret } from '../account/index.js'
 import type { ArtifactService } from '../artifacts/index.js'
 import { type AttachmentService, type SpilloverStore } from '../attachments/index.js'
 import { type MemoryService } from '../memory/index.js'
@@ -10,6 +10,7 @@ import type { SandboxService } from '../sandbox/index.js'
 import type { SearchService } from '../search/index.js'
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import type { Observer } from '../../adapters/langfuse/index.js'
+import type { trackSecrets } from '../../inference-guard.js'
 
 export type ActivityItem = typeof ToolActivity._output & { id: string }
 
@@ -89,6 +90,8 @@ export function createChatRuntime(
   getProfile?: () => typeof Profile._output | null,
   options: ChatOptions = {},
 ) {
+  const { home } = options
+  if (home) ensureCanarySecret(home)
   const chatClock = options.clock ?? Date.now
   const mainDeliveryListeners = new Set<(delivery: MainDeliveryEvent) => void | Promise<void>>()
   if (options.onMainDelivery) {
@@ -103,7 +106,7 @@ export function createChatRuntime(
     }
   }
 
-  const answering = new Map<string, AbortController>()
+  const answering = new Map<string, { stop: AbortController; secrets: ReturnType<typeof trackSecrets> }>()
   const topicQueues = new Map<number, Promise<void>>()
   const topicSlotReleases = new Map<string, () => void>()
 
@@ -142,6 +145,7 @@ export function createChatRuntime(
   return {
     db: db as Database.Database,
     model,
+    forbiddenSecrets: home ? () => collectForbiddenSecrets(home, model.connection()?.key) : model.forbiddenSecrets,
     delegations,
     memory,
     getProfile,

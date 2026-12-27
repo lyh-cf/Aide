@@ -2,15 +2,22 @@ import { beginArtifactAttempt, type ArtifactAttempt } from './artifact-attempt.j
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { z } from 'zod'
-import { ArtifactRef, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
-import type { SandboxService, SandboxOutputFile } from '../sandbox/index.js'
-import { type ConverseHistoryMessage, type ConverseTool } from '../../adapters/pi/index.js'
+import { MAIN_TOPIC_ID, type MediaRef } from '@aide/contracts'
+import { assertSafeModelText, isSecretFailure, trackSecrets } from '../../inference-guard.js'
+import type { SandboxCompletedResult, SandboxService } from '../sandbox/index.js'
+import type { ConverseTool } from '../../adapters/pi/index.js'
 import { estimateTurnTokens } from './compaction.js'
 import { recentContext } from './recent-context.js'
 
 import { type ChatRuntime } from './runtime.js'
 import type { Responder } from './response.js'
 import type { ArtifactToolContext } from './tool-context.js'
+import { fenceExternal } from '../../untrusted-content.js'
+
+function backgroundFailure(cause: unknown) {
+  return isSecretFailure(cause) ? cause.message : '沙盒后台任务执行失败。'
+}
+
 export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
   const { db, model, options, enqueueTopicTask, chatClock, emitMainDelivery } = runtime
   const { respond } = responder
@@ -29,20 +36,13 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
   ): ConverseTool {
     function formatSandboxCompletion(
       language: 'python' | 'sh',
-      completed: {
-        ok: boolean
-        timedOut: boolean
-        exitCode: number | null
-        stdout: string
-        stderr: string
-        outputs: SandboxOutputFile[]
-      },
+      completed: SandboxCompletedResult,
       registerCtx?: {
         turnId: string | null
         delegationId: string | null
         attempt?: ArtifactAttempt
       },
-    ): { text: string; artifacts: ArtifactRef[] } {
+    ) {
       const sections: string[] = [
         `沙盒执行结果（language=${language}，退出码=${completed.exitCode ?? '未知'}${completed.timedOut ? '，执行超时已终止' : ''}）：`,
       ]
@@ -51,7 +51,6 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
       if (!completed.stdout.trim() && !completed.stderr.trim() && !completed.outputs.length) {
         sections.push('（无标准输出与标准错误输出）')
       }
-      const artifacts: ArtifactRef[] = []
       if (completed.outputs.length > 0) {
         const outputLines = completed.outputs.map((f) => {
           const input = {
@@ -63,13 +62,105 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
           const registered = registerCtx?.attempt
             ? registerCtx.attempt.registerAttachment(input, f.createdByAttempt)
             : options.artifacts?.registerAttachment(input)
-          if (registered && 'ref' in registered) artifacts.push(ArtifactRef.parse(registered.ref))
           const artifactInfo = registered ? ` | artifact_id=${registered.artifact.id} (v${registered.version.version})` : ''
           return `- ${f.name} (${f.size} bytes, ${f.mime}) | attachment_id=${f.id}${artifactInfo} | 下载链接: ${f.url}`
         })
         sections.push('已从 /outputs 生成并自动注册为产物的文件：\n' + outputLines.join('\n'))
       }
-      return { text: sections.join('\n\n'), artifacts }
+      return sections.join('\n\n')
+    }
+
+    async function completeBackground(
+      completion: Promise<SandboxCompletedResult>, language: 'python' | 'sh', jobId: string, originMemoryDisabled: number,
+      secrets: ReturnType<typeof trackSecrets>,
+    ) {
+      const turnId = randomUUID()
+      const question = `沙盒后台任务完成（${language}）`
+      const drafts = options.artifacts && beginArtifactAttempt(options.artifacts)
+      let delivered = false
+      let completed: SandboxCompletedResult | undefined
+      let failure: string | null = null
+      let log = ''
+      try {
+        // Register private drafts before waiting in the topic queue so their blobs stay reserved.
+        try {
+          completed = await completion
+          log = formatSandboxCompletion(language, completed, {
+            turnId, attempt: drafts, delegationId: artifactContext?.delegationId ?? null,
+          })
+          assertSafeModelText(log, secrets.refresh())
+        } catch (cause) {
+          failure = backgroundFailure(cause)
+        }
+        const topicExists = () => db.open && db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic)
+        await enqueueTopicTask(topic, null, async () => {
+          if (!topicExists()) return
+          let promptTokens = 0
+          let completionTokens = 0
+          let totalTokens = 0
+          let answer = ''
+          if (!failure) {
+            try {
+              const initial = secrets.refresh()
+              assertSafeModelText(log, initial)
+              if (model.info().model) {
+                const prompt = `之前转为后台继续运行的沙盒脚本（job_id=${jobId}）已执行完毕，请向用户简洁汇报执行结果与生成的产物（不要重复粘贴超长日志）：\n\n${fenceExternal('sandbox_exec', log)}`
+                const history = recentContext(db, topic, undefined, initial).map(({ role, content }) => ({ role, content }))
+                const summary = await respond(
+                  turnId, prompt, history, null, [],
+                  { maxTurns: 1, softMs: 25_000, hardMs: 30_000 }, AbortSignal.timeout(30_000),
+                  usage => {
+                    if (usage.promptTokens > 0) promptTokens = usage.promptTokens
+                    completionTokens += usage.completionTokens
+                    totalTokens += usage.totalTokens
+                  },
+                  undefined, undefined, true, false, undefined, topic, {},
+                ).catch(cause => {
+                  if (isSecretFailure(cause)) throw cause
+                  return null
+                })
+                answer = summary?.text.trim() ?? ''
+              }
+              const final = secrets.refresh()
+              assertSafeModelText(log, final)
+              assertSafeModelText(answer, final)
+              answer ||= log
+            } catch (cause) {
+              failure = backgroundFailure(cause)
+            }
+          }
+          if (!topicExists()) return
+          if (failure) answer = failure
+          const at = chatClock()
+          const currentOriginDisabled = artifactContext?.turnId
+            ? Number(Boolean(db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(artifactContext.turnId)))
+            : 0
+          const artifacts = db.transaction(() => {
+            db.prepare(
+              `INSERT INTO turns(id,question,topic,created,answer,prompt_tokens,completion_tokens,total_tokens,
+                estimated_tokens,state,kind,tainted,memoryDisabled,failure)
+               VALUES(?,?,?,?,?,?,?,?,?,'done','task',1,?,?)`,
+            ).run(
+              turnId, question, topic, at, answer, promptTokens, completionTokens, totalTokens || promptTokens + completionTokens,
+              estimateTurnTokens({ question, answer }), Math.max(originMemoryDisabled, currentOriginDisabled),
+              failure ? JSON.stringify({ kind: 'other', message: failure }) : null,
+            )
+            db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(at, topic)
+            return !failure && drafts ? drafts.publish() : []
+          }).immediate()
+          delivered = !failure
+          if (topic === MAIN_TOPIC_ID) emitMainDelivery({ turnId, question, answer, artifacts, backgroundJobId: jobId, at })
+        })
+      } finally {
+        drafts?.discard()
+        if (!drafts && !delivered && db.open && options.attachments && completed) {
+          for (const file of completed.outputs) {
+            if (!file.createdByAttempt) continue
+            const path = options.attachments.releaseArtifactBlob(file.id)
+            if (path) rmSync(path, { force: true })
+          }
+        }
+      }
     }
 
     return {
@@ -98,6 +189,8 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
       async execute(args, signal) {
         const parsed = SandboxExecArgs.safeParse(args)
         if (!parsed.success) throw Error('sandbox_exec 参数无效')
+        const secrets = trackSecrets(runtime.forbiddenSecrets)
+        secrets.refresh()
         const effectiveTimeout = Math.max(1, Math.min(300, Math.floor(parsed.data.timeoutSeconds ?? 120)))
         const res = await sandbox.exec(
           {
@@ -119,158 +212,21 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
             turnId: artifactContext.turnId ?? null,
             delegationId: artifactContext.delegationId ?? null,
             attempt: artifactContext.attempt,
-          }).text
+          })
         }
         if (res.backgrounded && res.completion) {
           const jobId = res.jobId ?? randomUUID()
           const originMemoryDisabled = artifactContext?.turnId
             ? Number(Boolean(db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(artifactContext.turnId)))
             : 0
-          void res.completion
-            .then((completed) => {
-              const preRetainedIds: string[] = []
-              if (options.artifacts) {
-                for (const f of completed.outputs) {
-                  options.artifacts.retainPendingBlob(f.id)
-                  preRetainedIds.push(f.id)
-                }
-              }
-              const releasePreRetained = () => {
-                if (!options.artifacts || !preRetainedIds.length) return
-                const orphans = new Set<string>()
-                for (const id of preRetainedIds.splice(0)) {
-                  if (options.artifacts.releasePendingBlob(id)) orphans.add(id)
-                }
-                if (orphans.size > 0) options.artifacts.discardUnpublished([], orphans)
-              }
-              return enqueueTopicTask(topic, null, async () => {
-                try {
-                  if (!db.open) return
-                  const topicExists =
-                    topic === MAIN_TOPIC_ID || Boolean(db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic))
-                  if (!topicExists) {
-                    const unreferencedOutputs = new Set(
-                      completed.outputs.filter((f) => f.createdByAttempt).map((f) => f.id),
-                    )
-                    if (unreferencedOutputs.size > 0) {
-                      if (options.artifacts) {
-                        releasePreRetained()
-                        options.artifacts.discardUnpublished([], unreferencedOutputs)
-                      } else if (options.attachments) {
-                        for (const id of unreferencedOutputs) {
-                          const released = options.attachments.releaseArtifactBlob(id)
-                          if (released) rmSync(released, { force: true })
-                        }
-                      }
-                    }
-                    return
-                  }
-                  const drafts = options.artifacts && beginArtifactAttempt(options.artifacts)
-                  try {
-                  const bgTurnId = randomUUID()
-                  const turnQuestion = `沙盒后台任务完成（${parsed.data.language}）`
-                  const formatted = formatSandboxCompletion(parsed.data.language, completed, {
-                    turnId: bgTurnId,
-                    attempt: drafts,
-                    delegationId: artifactContext?.delegationId ?? null,
-                  })
-                  let summary = ''
-                  let bgPromptTokens = 0
-                  let bgCompletionTokens = 0
-                  let bgTotalTokens = 0
-                  if (model.info().model) {
-                    const wakePrompt = `之前转为后台继续运行的沙盒脚本（job_id=${jobId}）已执行完毕，请向用户简洁汇报执行结果与生成的产物（不要重复粘贴超长日志）：\n\n${formatted.text}`
-                    try {
-                      const historyForWake: ConverseHistoryMessage[] = recentContext(db, topic).map(({ role, content }) => ({
-                        role,
-                        content,
-                      }))
-                      const wakeRes = await respond(
-                        bgTurnId,
-                        wakePrompt,
-                        historyForWake,
-                        null,
-                        [],
-                        { maxTurns: 1, softMs: 25_000, hardMs: 30_000 },
-                        AbortSignal.timeout(30_000),
-                        (usage) => {
-                          if (usage.promptTokens > 0) bgPromptTokens = usage.promptTokens
-                          bgCompletionTokens += usage.completionTokens
-                          bgTotalTokens += usage.totalTokens
-                        },
-                        undefined,
-                        undefined,
-                        true,
-                        false,
-                        undefined,
-                        topic,
-                        {},
-                      )
-                      summary = wakeRes.text
-                    } catch {
-                      summary = ''
-                    }
-                  }
-                  if (!db.open || !db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic)) return
-                  const finalAnswer = summary.trim() || formatted.text
-                  const settledAt = chatClock()
-                  const est = estimateTurnTokens({
-                    question: turnQuestion,
-                    answer: finalAnswer,
-                  })
-                  const currentOriginDisabled = artifactContext?.turnId
-                    ? Number(Boolean(db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(artifactContext.turnId)))
-                    : 0
-                  const bgMemoryDisabled = Math.max(originMemoryDisabled, currentOriginDisabled)
-                  db.transaction(() => {
-                    db.prepare(
-                      `INSERT INTO turns(id,question,topic,created,answer,artifacts,prompt_tokens,
-                      completion_tokens,total_tokens,estimated_tokens,state,kind,tainted,memoryDisabled)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,'done','task',1,?)`,
-                    ).run(
-                      bgTurnId,
-                      turnQuestion,
-                      topic,
-                      settledAt,
-                      finalAnswer,
-                      JSON.stringify(formatted.artifacts),
-                      bgPromptTokens,
-                      bgCompletionTokens,
-                      bgTotalTokens || bgPromptTokens + bgCompletionTokens,
-                      est,
-                      bgMemoryDisabled,
-                    )
-                    if (drafts) formatted.artifacts.push(...drafts.publish())
-                    db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(settledAt, topic)
-                  }).immediate()
-                  if (topic === MAIN_TOPIC_ID) {
-                    emitMainDelivery({
-                      turnId: bgTurnId,
-                      question: turnQuestion,
-                      answer: finalAnswer,
-                      artifacts: formatted.artifacts,
-                      backgroundJobId: jobId,
-                      at: settledAt,
-                    })
-                  }
-                  } finally {
-                    drafts?.discard()
-                  }
-                } finally {
-                  releasePreRetained()
-                }
-              }).catch(() => {
-                releasePreRetained()
-              })
-            })
-            .catch(() => {})
+          void completeBackground(res.completion, parsed.data.language, jobId, originMemoryDisabled, secrets).catch(() => {})
           return `沙盒任务已转为后台继续执行（job_id=${jobId}，上限 ${effectiveTimeout} 秒）。当前轮次可先告知用户脚本正在后台运行；执行结束后结果与 /outputs 产物会自动投递回当前话题。`
         }
         return formatSandboxCompletion(parsed.data.language, res, {
           turnId: artifactContext?.turnId ?? null,
           delegationId: artifactContext?.delegationId ?? null,
           attempt: artifactContext?.attempt,
-        }).text
+        })
       },
     }
   }

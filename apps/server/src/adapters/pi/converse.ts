@@ -2,6 +2,8 @@ import type { LiveDraft } from '@aide/contracts'
 import { runAgentLoop, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
 import { normalizeContext, validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
+import { assertSafeModelText, containsSecret, SECRET_TRIPWIRE, SECRET_UNAVAILABLE } from '../../inference-guard.js'
+import { fenceExternal, truncateToolText } from '../../untrusted-content.js'
 import { recognizeImagePart } from '../../modules/attachments/index.js'
 import { isVisionUnsupportedError } from './failure.js'
 import type { AssistantMessage, Context, ImageContent, Model } from '@earendil-works/pi-ai'
@@ -24,6 +26,16 @@ export type ConverseTrace = {
 function textOf(content: unknown) {
   if (typeof content === 'string') return content
   return Array.isArray(content) ? content.map((c) => (c?.type === 'text' ? c.text : '')).join('') : ''
+}
+
+const denied = (text: string) => /^已拦截[：:]/u.test(text)
+
+function checkToolCall(id: string, name: string, secrets: readonly string[], args?: unknown) {
+  assertSafeModelText(id, secrets)
+  assertSafeModelText(name, secrets)
+  if (args === undefined) return
+  const serialized = JSON.stringify(args)
+  if (secrets.some(s => s.length >= 8 && serialized.includes(JSON.stringify(s).slice(1, -1)))) throw Error(SECRET_TRIPWIRE)
 }
 
 /** 把发给模型的上下文转成 OpenAI 格式的聊天消息，工具调用与结果用同一个 id 对应。 */
@@ -85,7 +97,8 @@ export function traceEvents(trace: ConverseTrace | undefined) {
       if (event.type === 'tool_execution_start')
         tools.set(event.toolCallId, trace.tool({ id: event.toolCallId, name: event.toolName, args: event.args }))
       if (event.type === 'tool_execution_end') {
-        tools.get(event.toolCallId)?.({ output: textOf(event.result?.content), error: event.isError })
+        const output = textOf(event.result?.content)
+        tools.get(event.toolCallId)?.({ output, error: event.isError || denied(output) })
         tools.delete(event.toolCallId)
       }
     },
@@ -143,6 +156,7 @@ export type ConverseHistoryMessage = {
   role: 'user' | 'assistant'
   content: string
   image?: ConverseImage
+  media?: { id: string; ocr?: string }
 }
 
 export type ConverseUsage = {
@@ -156,6 +170,7 @@ export type ConverseUsage = {
 
 export type ConverseTask = {
   system: string
+  forbiddenSecrets?: readonly string[]
   sessionId?: string
   history: ConverseHistoryMessage[]
   prompt: string
@@ -164,6 +179,7 @@ export type ConverseTask = {
   disableVision?: boolean
   onVisionToolResult?: () => void
   onVisionDowngraded?: () => void
+  quarantineMedia?: (id: string) => void
   downgradeImagePart?: (imagePart: ImageContent) => Promise<string>
   tools: ConverseTool[]
   reportTools?: readonly string[]
@@ -207,16 +223,12 @@ export function clearOldToolResults(
     const limit = free + row.reserved
     let text = row.text
     if (text.length > limit) {
-      const note = '\n（尾部已省略，末条信息可能不完整，请核对后使用。）'
       const fit = formats?.get(row.message.content)
       if (hasLongResult) text = row.omitted
       else if (fit) {
         const formatted = fit(limit)
         text = formatted && formatted.length <= limit ? formatted : row.omitted
-      } else {
-        text =
-          limit > note.length ? text.slice(0, limit - note.length).replace(/[\uD800-\uDBFF]$/, '') + note : row.omitted
-      }
+      } else text = truncateToolText(text, limit, row.omitted)
     }
     if (text.length > row.reserved) hasLongResult = true
     free = limit - text.length
@@ -249,20 +261,38 @@ function piModel(config: ConverseTask['config'], allowImages: boolean): Model<'o
   }
 }
 
+function checkContext(context: Context, secrets: readonly string[]) {
+  if (!secrets.length) return
+  assertSafeModelText(context.systemPrompt ?? '', secrets)
+  for (const message of context.messages) {
+    assertSafeModelText(textOf(message.content), secrets)
+    if (message.role === 'toolResult') checkToolCall(message.toolCallId, message.toolName, secrets)
+    if (message.role === 'assistant') {
+      for (const part of message.content) {
+        if (part.type === 'thinking') assertSafeModelText(part.thinking, secrets)
+        if (part.type === 'toolCall') checkToolCall(part.id, part.name, secrets, part.arguments)
+      }
+    }
+  }
+}
+
 // Stateless auxiliary passes share the foreground provider, credential and redirect policy.
 // Never commit a partial or refused summary, even when the gateway returns HTTP 200.
 export async function completeTextViaPi(input: {
   config: ConverseTask['config']
+  forbiddenSecrets?: readonly string[]
   system: string
   prompt: string
   maxTokens?: number
   signal?: AbortSignal
 }): Promise<string | null> {
+  const context = normalizeContext({
+    systemPrompt: input.system,
+    messages: [{ role: 'user', content: input.prompt, timestamp: Date.now() }],
+  })
+  checkContext(context, [...(input.forbiddenSecrets ?? []), input.config.key])
   try {
-    const result = await streamSimple(piModel(input.config, false), normalizeContext({
-      systemPrompt: input.system,
-      messages: [{ role: 'user', content: input.prompt, timestamp: Date.now() }],
-    }), {
+    const result = await streamSimple(piModel(input.config, false), context, {
       apiKey: input.config.key,
       maxTokens: input.maxTokens ?? 1200,
       maxRetries: 0,
@@ -295,6 +325,7 @@ export async function converse(task: ConverseTask) {
 }
 
 export async function converseResult(task: ConverseTask): Promise<ConverseResult> {
+  const credentials = () => [...(task.forbiddenSecrets ?? []), task.config.key]
   const currentImage = task.disableVision
     ? undefined
     : (task.image ?? (task.jpeg ? { data: task.jpeg, mimeType: 'image/jpeg' as const } : undefined))
@@ -316,7 +347,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
             : await recognizeImagePart(part.data, task.signal)
           recognized.set(part.data, text)
         }
-        message.content[index] = { type: 'text', text: `[图片本地识字回退]\n${text}` }
+        message.content[index] = { type: 'text', text: fenceExternal('ocr', `[图片本地识字回退]\n${text}`) }
       }
     }
   }
@@ -329,6 +360,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
     async execute(id: string, params: unknown) {
       task.signal.throwIfAborted()
       if (!permits.has(id)) throw Error(blocked.get(id) ?? budgetDenied)
+      checkToolCall(id, tool.name, credentials(), params)
       startedCalls.add(id)
       task.onTool({ id, tool: tool.name, args: params, status: 'running' })
       const result = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
@@ -387,6 +419,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   let phase: ToolAuthorization['phase'] = 'work'
   let pendingSteer: keyof typeof steering | null = null
   let workRounds = 0
+  let deniedRounds = 0
   let deliverySelection: Promise<void> | undefined
   let terminated = false
   let requests = 0
@@ -401,7 +434,9 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   function planBatch(calls: ToolCall[], truncated: boolean) {
     const batchToolNames = calls.map((call) => call.name)
     const ids = new Set<string>()
+    const secrets = credentials()
     for (const call of calls) {
+      checkToolCall(call.id, call.name, secrets, call.arguments)
       if (ids.has(call.id)) blocked.set(call.id, '重复的工具调用编号，未执行。')
       ids.add(call.id)
     }
@@ -504,8 +539,12 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           pendingSteer = null
           return [{ role: 'user', timestamp: Date.now(), content: steering[phase] }]
         },
-        finishTurn: () => {
+        finishTurn: ({ toolResults }) => {
           if (terminated || phase === 'final' || requests >= limits.maxTurns + 2) return { action: 'end' }
+          const allDenied = toolResults.length > 0 && toolResults.every(result =>
+            !permits.has(result.toolCallId) || denied(textOf(result.content)))
+          deniedRounds = allDenied ? deniedRounds + 1 : 0
+          if (deniedRounds >= 3) pendingSteer = 'final'
           // The last work tool itself may have exhausted the soft deadline.
           if (phase === 'work' && !pendingSteer && terminal.stopReason === 'toolUse' && Date.now() - started >= limits.softMs)
             pendingSteer = task.reportTools?.length ? 'final' : 'delivery'
@@ -513,6 +552,23 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         },
       },
       (event) => {
+        if (event.type === 'tool_execution_end') {
+          const text = textOf(event.result?.content)
+          let failed = true
+          try {
+            if (event.isError && (text === SECRET_TRIPWIRE || text === SECRET_UNAVAILABLE)) throw Error(text)
+            const secrets = credentials()
+            checkToolCall(event.toolCallId, event.toolName, secrets)
+            assertSafeModelText(text, secrets)
+            failed = event.isError || denied(text)
+          } finally {
+            if (startedCalls.delete(event.toolCallId)) task.onTool({
+              id: event.toolCallId, tool: event.toolName, args: null, status: failed ? 'error' : 'done',
+            })
+          }
+          if (failed || /^(?:(?:创建|更新|写入|交付)?失败|未成功|未能|未记录|无法|没有|找不到|参数无效|错误|已拦截|error|failed)/i.test(text.trim()))
+            adjacentReport = ''
+        }
         traced.on(event)
         if (event.type === 'turn_end') task.onRoundEnd?.()
         if (event.type === 'message_start' && event.message.role === 'assistant') {
@@ -541,17 +597,6 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           } else if (delta.type === 'toolcall_start') draft.phase = 'tool'
           else return
           task.onDraft?.({ ...draft })
-        }
-        if (event.type === 'tool_execution_end') {
-          if (event.isError || /^(?:(?:创建|更新|写入|交付)?失败|未成功|未能|未记录|无法|没有|找不到|参数无效|错误|已拦截|error|failed)/i.test(textOf(event.result?.content).trim()))
-            adjacentReport = ''
-          if (!startedCalls.delete(event.toolCallId)) return
-          task.onTool({
-            id: event.toolCallId,
-            tool: event.toolName,
-            args: null,
-            status: event.isError ? 'error' : 'done',
-          })
         }
         if (event.type === 'message_end' && event.message.role === 'assistant') {
           const message = event.message
@@ -605,6 +650,18 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         // A rejected image request and its text-only retry produce one assistant turn.
         if (++requests > limits.maxTurns + 2) throw Error('模型请求次数已达上限。')
         const generate = (onStatus?: (status: number) => void) => {
+          const secrets = credentials()
+          let blockedMedia = false
+          for (const { media, image } of task.history) {
+            if (!media) continue
+            const text = media.ocr ?? (image && recognized.get(image.data))
+            if (text && containsSecret(text, secrets)) {
+              task.quarantineMedia?.(media.id)
+              blockedMedia = true
+            }
+          }
+          if (blockedMedia) throw Error(SECRET_TRIPWIRE)
+          checkContext(context, secrets)
           traced.begin(model.id, context)
           return streamSimple(model, context, {
             ...options,

@@ -1,4 +1,5 @@
-import { Ask, MediaRef, safeSandboxFileName } from '@aide/contracts'
+import { MediaRef, safeSandboxFileName } from '@aide/contracts'
+import { assertSafeModelText, SECRET_TRIPWIRE, trackSecrets } from '../../inference-guard.js'
 import { type Picture } from '../attachments/index.js'
 import { isVisionUnsupportedError, type ConverseUsage } from '../../adapters/pi/index.js'
 import {
@@ -9,6 +10,7 @@ import {
   estimateTextTokens,
   estimateToolsTokens,
   estimateTurnTokens,
+  loadActiveTopicTurns,
   resolveTailTokenBudget,
   resolveTopicContextBudget,
   runStage2TopicCompaction,
@@ -22,15 +24,16 @@ import {
 } from './recent-context.js'
 
 import { type ChatRuntime, LIMITS } from './runtime.js'
-import { historyPermission, type TurnTaint, wrapToolsWithSpillover } from './tool-guardrails.js'
+import { historyPermission, type TurnTaint } from './tool-guardrails.js'
 import type { Responder } from './response.js'
 import { createObservationLog } from './delegation-baseline.js'
 import type { ActionTools } from './action-tools.js'
 import { createClarifier, expandClarification } from './clarification.js'
 import { supersedeParentCard } from '../clarification/index.js'
 import { clarificationOwnerText } from '../memory/index.js'
-import { replayAssistantText, replayTurns, type ReplayText } from '../history/index.js'
-import { WRITING_GENERATION } from './turn-output.js'
+import { replayAssistantText, replayTurns } from '../history/index.js'
+import { redactReplay, redactTopic, type GuardedAsk, type StoredReplay } from './history-secrets.js'
+import { redactTurnOutput, WRITING_GENERATION } from './turn-output.js'
 
 export function formatMediaPointer(
   file: MediaRef,
@@ -56,17 +59,30 @@ export function openTurnRunner(
   controlTask: Parameters<ActionTools['chatTools']>[0],
 ) {
   const { db, options, model, memory, answering, chatClock } = runtime
-  const { respond, nonVisionModels, failureFor, resolveStableSystemPrefix, spilloverStore } = responder
-  const recent = db.transaction((topic: number, id: string) => recentContext(db, topic, id))
+  const { respond, nonVisionModels, failureFor, resolveStableSystemPrefix } = responder
+  const recent = db.transaction((topic: number, id: string, secrets: readonly string[]) => recentContext(db, topic, id, secrets))
   const compactingTopics = new Map<number, Promise<CompactionRunResult | null>>()
-  const settledText = db.prepare(`SELECT replayQuestion,replayAnswer,partial,state,stopped,
+  const settledText = db.prepare(`SELECT id,question,answer,replayQuestion,replayAnswer,partial,state,stopped,
     json_array_length(files) AS fileCount, json_extract(image,'$.mode') AS imageMode
     FROM ${replayTurns} WHERE id=? AND state!='writing'`)
   const setEstimate = db.prepare('UPDATE turns SET estimated_tokens=? WHERE id=?')
 
+  function repairBlockedHistory(topic: number, cause: unknown, tracked = trackSecrets(runtime.forbiddenSecrets)) {
+    if (!db.open || !(cause instanceof Error) || cause.message !== SECRET_TRIPWIRE) return
+    const secrets = tracked.forSettlement()
+    db.transaction(() => {
+      redactTopic(db, topic, secrets)
+      for (const row of loadActiveTopicTurns(db, topic)) redactReplay(db, row, secrets)
+    })()
+  }
+
   // Run after the state update, in its transaction. The settlement trigger has now saved any partial text.
   function updateTurnEstimate(id: string, vision?: boolean) {
-    const row = settledText.get(id) as ReplayText & { imageMode: string | null; fileCount: number }
+    const row = settledText.get(id) as StoredReplay & { imageMode: string | null; fileCount: number }
+    const secrets = answering.get(id)?.secrets ?? trackSecrets(runtime.forbiddenSecrets)
+    const known = secrets.forSettlement()
+    redactReplay(db, row, known)
+    redactTurnOutput(db, id, known)
     const answer = replayAssistantText(row)
     setEstimate.run(estimateTurnTokens({
       question: row.replayQuestion, answer, hasVisionImage: vision ?? row.imageMode === 'vision', fileCount: row.fileCount,
@@ -98,9 +114,13 @@ export function openTurnRunner(
       toolsTokens: params.toolsTokens,
       memory,
       modelConfig: model.connection(),
+      forbiddenSecrets: runtime.forbiddenSecrets,
       excludeTurnId: params.excludeTurnId,
     })
-      .catch(() => null)
+      .catch(cause => {
+        repairBlockedHistory(topic, cause)
+        return null
+      })
       .finally(() => {
         if (compactingTopics.get(topic) === job) {
           compactingTopics.delete(topic)
@@ -184,7 +204,7 @@ export function openTurnRunner(
     return lines
   }
 
-  async function produce(input: typeof Ask._output, turnOptions?: { channel?: string; unattended?: boolean }) {
+  async function produce(input: GuardedAsk, turnOptions?: { channel?: string; unattended?: boolean }) {
     if (!db.open) return
     const current = db.prepare(`SELECT topic,memoryDisabled,files,generation FROM turns JOIN turn_output ON turn_id=id
       WHERE id=? AND state='writing'`).get(input.id) as
@@ -196,7 +216,8 @@ export function openTurnRunner(
     const turnFiles =
       input.files ?? (current.files ? (MediaRef.array().safeParse(JSON.parse(current.files)).data ?? []) : [])
     const stop = new AbortController()
-    answering.set(input.id, stop)
+    const secrets = trackSecrets(runtime.forbiddenSecrets)
+    answering.set(input.id, { stop, secrets })
     const trace = options.observer?.start({
       name: 'answer-chat-message',
       session: `chat-topic-${current.topic}`,
@@ -206,11 +227,13 @@ export function openTurnRunner(
     let error: string | undefined
     let activeMode: Picture['mode'] | undefined = input.image?.mode
     try {
+      if (input.secretBlocked) throw Error(SECRET_TRIPWIRE)
       const pendingCompaction = compactingTopics.get(current.topic)
       if (pendingCompaction) {
         await pendingCompaction.catch(() => null)
       }
       if (stop.signal.aborted || !db.open) return
+      assertSafeModelText(input.question, secrets.refresh())
 
       const key = currentModelKey()
       const forceText = Boolean(key && nonVisionModels.has(key))
@@ -237,10 +260,10 @@ export function openTurnRunner(
         activeMode = picture.mode
       }
 
+      let rawRecent = recent(current.topic, input.id, secrets.refresh())
       const safeNames = topicSafeFileNames(current.topic, turnFiles, input.id)
       const currentPointers = turnFiles.length ? await resolvePointersForFiles(turnFiles, safeNames) : []
       if (stop.signal.aborted || !db.open) return
-      let rawRecent = recent(current.topic, input.id)
       const promptForHistory = () => [...currentPointers,
         expandClarification(db, input.id, input.question, rawRecent)].join('\n')
       let expandedPrompt = promptForHistory()
@@ -267,24 +290,23 @@ export function openTurnRunner(
         options.unattended ||
         (options.channel && options.channel !== 'web'),
       )
-      const observations = createObservationLog()
+      const observations = createObservationLog(secrets.refresh)
       const activeTools = chatTools(
         controlTask, input.id, temporary, current.topic, turnFiles, turnTaint, turnUnattended, observations,
       )
       const foreground = createClarifier(runtime, input.id, current.topic, generation, turnTaint)
       activeTools.push(foreground.tool)
-      const wrappedForEstimate = wrapToolsWithSpillover(activeTools, spilloverStore)
       const { system: stableSystem } = await resolveStableSystemPrefix({
         topic: current.topic,
         prompt: expandedPrompt,
         memoryScope,
-        toolNames: wrappedForEstimate.map((t) => t.name),
+        toolNames: activeTools.map((t) => t.name),
         background: false,
         turnId: input.id,
         now: chatClock(),
       })
       const systemTokens = estimateTextTokens(stableSystem)
-      const toolsTokens = estimateToolsTokens(wrappedForEstimate)
+      const toolsTokens = estimateToolsTokens(activeTools)
       const budgetTokens = resolveTopicContextBudget(options.compactionBudget)
       const tailBudgetTokens = resolveTailTokenBudget(budgetTokens, options.compactionTailTokens)
       const preEstimate = computeTopicContextEstimate(db, {
@@ -311,7 +333,7 @@ export function openTurnRunner(
           excludeTurnId: input.id,
         })
         if (stop.signal.aborted || !db.open) return
-        rawRecent = recent(current.topic, input.id)
+        rawRecent = recent(current.topic, input.id, secrets.refresh())
         expandedPrompt = promptForHistory()
       }
 
@@ -551,6 +573,7 @@ export function openTurnRunner(
     } catch (cause) {
       if (stop.signal.aborted || !db.open) return
       const failure = failureFor(cause, model.connection()?.model ?? '', activeMode)
+      repairBlockedHistory(current.topic, cause, secrets)
       model.report(failure)
       error = failure.message
       db.transaction(() => {
@@ -564,7 +587,7 @@ export function openTurnRunner(
         }
       }).immediate()
     } finally {
-      if (answering.get(input.id) === stop) answering.delete(input.id)
+      if (answering.get(input.id)?.stop === stop) answering.delete(input.id)
       if (db.open) {
         db.transaction(() => {
           const row = db.prepare(`SELECT t.rowid, compacted FROM turns t JOIN turn_output o ON o.turn_id=t.id

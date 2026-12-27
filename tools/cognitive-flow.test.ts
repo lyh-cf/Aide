@@ -1035,7 +1035,7 @@ test.each([
   const fx = await createCognitiveFixture((req, i) => {
     if (!i && saved) return { calls: [remember(first)] }
     if (!i && origin === 'external_untrusted') return { calls: [{ name: 'web_search', args: { query: '公开资料' } }] }
-    if (i < 20) return { calls: [{ name: 'list_delegations', args: {} }] }
+    if (i < 20) return { calls: [{ name: 'session_search', args: { query: '回查资料' + i } }] }
     if (req.toolChoice === 'none') return { answer: '完成' }
     if (previous) fx.memory.forget(previous.id)
     return { calls: [remember(first), remember(next)] }
@@ -1059,7 +1059,7 @@ test('收尾跳过不存在和已失效的替换目标，只执行后续有效�
   const quote = '我喜欢安静'
   const args = { text: quote, quote, scope: 'global' }
   const fx = await createCognitiveFixture((req, i) => {
-    if (i < 20) return { calls: [{ name: 'list_delegations', args: {} }] }
+    if (i < 20) return { calls: [{ name: 'session_search', args: { query: '回查资料' + i } }] }
     if (req.toolChoice === 'none') return { answer: '完成' }
     return { calls: [
       { name: 'remember', args: { ...args, replaces: randomUUID() } },
@@ -1109,7 +1109,7 @@ test('收尾跳过已执行两次的相同产物，把唯一写入机会留给�
   const final = { name: 'create_artifact', args: { title: '终稿.md', content: '定稿' } }
   const fx = await createCognitiveFixture((req, i) => {
     if (i < 2) return { calls: [draft] }
-    if (i < 20) return { calls: [{ name: 'list_delegations', args: {} }] }
+    if (i < 20) return { calls: [{ name: 'session_search', args: { query: '回查资料' + i } }] }
     if (req.toolChoice === 'none') return { answer: '完成' }
     return { calls: [draft, final] }
   })

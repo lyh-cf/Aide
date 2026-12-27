@@ -1,5 +1,7 @@
-import type { ConverseTool } from '../../adapters/pi/index.js'
+import { TOOL_RESULT_BUDGET, type ConverseTool } from '../../adapters/pi/index.js'
+import { isSecretFailure } from '../../inference-guard.js'
 import type { SpilloverStore } from '../attachments/index.js'
+import { fenceExternal } from '../../untrusted-content.js'
 
 export const EXTERNAL_TAINT_TOOL_NAMES = new Set([
   'web_search',
@@ -12,24 +14,51 @@ export const EXTERNAL_TAINT_TOOL_NAMES = new Set([
   'view_media',
 ])
 
-export function wrapToolsWithSpillover(tools: ConverseTool[], spillover?: SpilloverStore): ConverseTool[] {
-  if (!spillover) return tools
-  return tools.map((tool) => ({
-    ...tool,
-    async execute(args, signal) {
-      const result = await tool.execute(args, signal)
-      if (typeof result === 'string') {
-        return spillover.spill(result).text
-      }
-      if (typeof result === 'object' && result !== null && 'text' in result) {
-        return {
-          ...result,
-          text: spillover.spill(result.text).text,
+class RepeatedCall extends Error {}
+
+type Result = Awaited<ReturnType<ConverseTool['execute']>>
+
+function renderResult(result: Result, spillover?: SpilloverStore, source?: string, check?: (text: string) => void): Result {
+  const render = (raw: string) => {
+    check?.(raw)
+    const text = spillover?.spill(raw).text ?? raw
+    return source ? fenceExternal(source, text, raw) : text
+  }
+  if (typeof result === 'string') return render(result)
+  if (typeof result === 'object') return { ...result, text: render(result.text) }
+  if (!source) return result
+  const full = result(TOOL_RESULT_BUDGET * 2)
+  if (full) check?.(full)
+  const overhead = fenceExternal(source, '', full ?? '').length
+  return limit => {
+    let available = limit - overhead
+    for (let pass = 0; pass < 2 && available > 0; pass++) {
+      const body = result(available)
+      if (body === null || body.length > available) return null
+      const text = fenceExternal(source, body, full ?? body)
+      if (text.length <= limit) return text
+      available -= text.length - limit
+    }
+    return null
+  }
+}
+
+export function wrapToolsWithSpillover(tools: ConverseTool[], spillover?: SpilloverStore, check?: (text: string) => void): ConverseTool[] {
+  return tools.map(tool => {
+    const external = EXTERNAL_TAINT_TOOL_NAMES.has(tool.name) || tool.name === 'session_search' || tool.name === 'list_delegations'
+    if (!external && !spillover) return tool
+    return {
+      ...tool,
+      async execute(args, signal) {
+        try {
+          return renderResult(await tool.execute(args, signal), spillover, external ? tool.name : undefined, check)
+        } catch (error) {
+          if (!external || signal.aborted || error instanceof RepeatedCall || isSecretFailure(error)) throw error
+          throw Error(fenceExternal(tool.name, error instanceof Error ? error.message : '无法读取外部资料'))
         }
-      }
-      return result
-    },
-  }))
+      },
+    }
+  })
 }
 
 function canonicalArgsJson(args: unknown): string {
@@ -43,20 +72,11 @@ function canonicalArgsJson(args: unknown): string {
   })
 }
 
-function enclose(source: string, text: string) {
-  const open = '<untrusted_web_content source="' + source + '">\n'
-  const close = '\n</untrusted_web_content>'
-  // Browser snapshots already have a URL-delimited envelope. Normalize it once.
-  if (source === 'browser' && text.includes('<untrusted_web_content url="') && text.endsWith('</untrusted_web_content>'))
-    return text.replace('<untrusted_web_content url="', '<untrusted_web_content source="browser" url="')
-  return open + text.replace(/<(\/?untrusted_web_content\b)/gi, '&lt;$1') + close
-}
-
-export function guardTools(tools: ConverseTool[]): ConverseTool[] {
+export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, check?: (text: string) => void): ConverseTool[] {
   const counts = new Map<string, number>()
   let last: { key: string; text: string; count: number } | undefined
   const repeatLimit = 2
-  const repeated = '相同工具和参数已调用两次。停止重复调用，依据已有结果综合回答或改用其他方案。'
+  const repeated = '已拦截：相同工具和参数已调用两次。停止重复调用，依据已有结果综合回答或改用其他方案。'
   function repetition(name: string, args: Record<string, unknown>) {
     const key = name + '\n' + canonicalArgsJson(args)
     const action = name === 'browser' ? String(args.action) : ''
@@ -70,7 +90,7 @@ export function guardTools(tools: ConverseTool[]): ConverseTool[] {
       : /"action":"(?:snapshot|screenshot|extract)"/
     for (const k of [...counts.keys()]) if (k.startsWith('browser\n') && pattern.test(k)) counts.delete(k)
   }
-  return tools.map((tool) => ({
+  const guarded = tools.map((tool): ConverseTool => ({
     ...tool,
     acceptsDelivery(args, signal) {
       if (repetition(tool.name, args).exhausted) return false
@@ -78,7 +98,7 @@ export function guardTools(tools: ConverseTool[]): ConverseTool[] {
     },
     async execute(args, signal) {
       const { key, action, stateful, previous, exhausted } = repetition(tool.name, args)
-      if (exhausted) throw Error(repeated)
+      if (exhausted) throw new RepeatedCall(repeated)
       if (!stateful) {
         if (!['snapshot', 'screenshot', 'extract'].includes(action)) last = undefined
         counts.set(key, previous + 1)
@@ -86,28 +106,16 @@ export function guardTools(tools: ConverseTool[]): ConverseTool[] {
       if (['open', 'type', 'select', 'request_human_takeover'].includes(action)) {
         clearBrowserState(action === 'open' || action === 'request_human_takeover')
       }
-      const web = ['web_search', 'fetch_page', 'browser'].includes(tool.name)
-      try {
-        const result = await tool.execute(args, signal)
-        if (stateful) {
-          const text = typeof result === 'function' ? result(30_000) ?? '' : typeof result === 'string' ? result : result.text
-          const count = last?.key === key && last.text === text ? last.count + 1 : 1
-          if (!last || last.key !== key || last.text !== text) clearBrowserState(true)
-          last = { key, text, count }
-          if (count > repeatLimit) throw Error(repeated)
-        }
-        if (!web) return result
-        if (typeof result === 'function')
-          return (limit: number) => {
-            const text = result(limit - enclose(tool.name, '').length)
-            return text === null ? null : enclose(tool.name, text)
-          }
-        if (typeof result === 'string') return enclose(tool.name, result)
-        return { ...result, text: enclose(tool.name, result.text) }
-      } catch (error) {
-        if (!web || signal.aborted) throw error
-        throw Error(enclose(tool.name, error instanceof Error ? error.message : '无法读取网页'))
+      const result = await tool.execute(args, signal)
+      if (stateful) {
+        const text = typeof result === 'function' ? result(30_000) ?? '' : typeof result === 'string' ? result : result.text
+        const count = last?.key === key && last.text === text ? last.count + 1 : 1
+        if (!last || last.key !== key || last.text !== text) clearBrowserState(true)
+        last = { key, text, count }
+        if (count > repeatLimit) throw new RepeatedCall(repeated)
       }
+      return result
     },
   }))
+  return wrapToolsWithSpillover(guarded, spillover, check)
 }

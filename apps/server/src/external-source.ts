@@ -139,11 +139,15 @@ function mask(block: string) {
   return '\n'.padStart(block.length)
 }
 
-export function maskExternalSourceBlocks(text: string) {
+export function maskSourceBlocks(text: string) {
   return text
-    .replace(/<untrusted_web_content\b[^>]*>[\s\S]*?(?:<\/untrusted_web_content>|$)/gi, mask)
+    .replace(/<(untrusted_[\w-]+)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, mask)
     .replace(/(\x60{3,}|~{3,})[\s\S]*?(?:\1|$)/g, mask)
     .replace(/^\s*>.*$/gm, mask)
+}
+
+export function maskExternalSourceBlocks(text: string) {
+  return maskSourceBlocks(text)
     .replace(multiLineQuotedSpan, (m) => (m.includes('\n') ? mask(m) : m))
     .replace(unclosedTrailingQuote, (m) => (m.includes('\n') ? mask(m) : m))
     .replace(externalHeaderLinesPayload, mask)
