@@ -39,8 +39,12 @@ function scriptedConversation(steps: Array<400 | ToolStep | ToolStep[] | string>
 }
 
 test.each([
-  ['https://openrouter.invalid/v1', 'sample', true, 'short'],
-  ['https://ANTHROPIC.invalid/v1', 'sample', true, 'short'],
+  ['https://openrouter.ai/api/v1', 'openai/gpt-4.1', false, 'short'],
+  ['https://model.invalid/openrouter/v1', 'deepseek/deepseek-chat', false, 'short'],
+  ['https://model.invalid/openrouter/v1', 'anthropic/claude-sonnet-4-5', true, 'short'],
+  ['https://ANTHROPIC.invalid/v1', 'sample', false, 'short'],
+  ['https://api.anthropic.com/v1', 'sample', true, 'short'],
+  ['https://model.invalid/anthropic/v1', 'sample', true, 'short'],
   ['https://model.invalid/v1', 'proxy/Claude', true, 'short'],
   ['https://model.invalid/v1', 'anthropic/sample', true, 'short'],
   ['https://model.invalid/v1', 'sample', false, 'short'],
@@ -54,7 +58,7 @@ test.each([
   await converseResult(task)
   await completeTextViaPi(task)
   const [main, followup, aux] = requests
-  expect(urls.map(url => new URL(url).pathname)).toEqual(Array(3).fill('/v1/chat/completions'))
+  expect(urls.map(url => new URL(url).pathname)).toEqual(Array(3).fill(new URL(base).pathname + '/chat/completions'))
   expect(followup?.messages.slice(0, 3)).toEqual(main?.messages.slice(0, 3))
   if (!enabled) {
     expect(JSON.stringify(requests)).not.toContain('cache_control')
@@ -102,6 +106,7 @@ test('同一分片的 choice 与顶层互补，后续兼容别名报零不覆盖
       usage: { cache_creation_input_tokens: 100, completion_tokens: 2 } },
     { choices: [], usage: { cache_creation_input_tokens: 140, completion_tokens: 8 } },
     { choices: [], usage: { prompt_tokens_details: { cached_tokens: 0, cache_creation_tokens: 0 }, output_tokens: 0 } },
+    { choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
   ]
   vi.stubGlobal('fetch', async () => new Response(
     chunks.map(chunk => 'data: ' + JSON.stringify(chunk) + '\n\n').join('') + 'data: [DONE]\n\n',

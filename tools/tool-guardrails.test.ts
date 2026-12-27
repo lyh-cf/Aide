@@ -48,6 +48,11 @@ test('委托授权逐段匹配动作和目标，保留引文边界、排除名�
       }
     }
     expect(allowed('恢复「每日英语晨读」', 'resume', '每日英语晨读')).toBe(true)
+    for (const [request, title] of [['取消后续的天气提醒', '天气提醒'], ['停止以后的早报提醒', '早报']] as const) {
+      expect.soft(allowed(request, 'stop_future', title)).toBe(true)
+      expect.soft(allowed(request, 'stop_future', '地铁到站提醒')).toBe(false)
+      expect.soft(allowed(request, 'cancel', title)).toBe(false)
+    }
     expect(allowed('恢复「每日英语晨读」', 'resume', '天气提醒')).toBe(false)
     expect(allowed('暂停“早报，含天气”', 'pause', '早报，含天气')).toBe(true)
     expect.soft(allowed('暂停“早报，含天气”', 'pause', '早报')).toBe(false)
@@ -280,7 +285,7 @@ test('同意仅承接紧邻的无污点委托提议，模型选项和历史引�
     const runtime = createChatRuntime(db, openAccount(home, db).model, delegations)
     const { chatTools } = openActionTools(runtime, () => [])
     const proposal = '我可以帮你每天整理一份简报，需要我安排吗？'
-    async function consent(answer: string, tainted = false, preset = false) {
+    async function consent(answer: string, { tainted = false, preset = false, external = true } = {}) {
       const parent = randomUUID()
       const id = randomUUID()
       db.prepare("INSERT INTO turns(id,question,answer,state,tainted) VALUES(?,'工作很忙',?,'done',?)")
@@ -293,14 +298,15 @@ test('同意仅承接紧邻的无污点委托提议，模型选项和历史引�
         JSON.stringify([{ questionId: 'q', optionIds: ['a'] }]), id)
       const taint = { taintedByExternal: false }
       const tools = chatTools(() => null, id, true, 1, [], taint)
-      taint.taintedByExternal = true
+      taint.taintedByExternal = external
       return tools.find(t => t.name === 'create_delegation')!.execute({ title: '简报', instruction: '整理简报', schedule: 'now' }, signal)
     }
-    await expect(consent(proposal, true)).rejects.toThrow(/^已拦截：/)
+    await expect(consent(proposal, { tainted: true })).rejects.toThrow(/^已拦截：/)
     await expect(consent('我可以帮你翻译“每天整理一份简报”')).rejects.toThrow(/^已拦截：/)
     await expect(consent('我可以先帮你分析需求。')).rejects.toThrow(/^已拦截：/)
-    await expect(consent(proposal, false, true)).rejects.toThrow(/^已拦截：/)
-    expect(await consent(proposal)).toContain('已建立')
+    await expect(consent(proposal, { preset: true })).rejects.toThrow(/^已拦截：/)
+    await expect(consent(proposal)).rejects.toThrow(/^已拦截：/)
+    expect(await consent(proposal, { external: false })).toContain('已建立')
     expect(delegations.listScheduled()).toHaveLength(1)
   } finally {
     db.close()

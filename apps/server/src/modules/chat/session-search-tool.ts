@@ -95,7 +95,8 @@ export function sessionSearchTool(runtime: ChatRuntime, origin: string, currentT
           "SELECT 1 FROM turns WHERE topic=? AND rowid<=(SELECT rowid FROM turns WHERE id=?) AND (tainted=1 OR history_tainted=1 OR image IS NOT NULL OR files!='[]') LIMIT 1",
         )
         .pluck()
-      if (ranked.some(r => 'artifact' in r) || retrieved.some((item) => Boolean(tainted.get(item.topicId, item.turnId)))) {
+      if (ranked.some(r => 'artifact' in r && Boolean(r.artifact.tainted)) ||
+          retrieved.some((item) => Boolean(tainted.get(item.topicId, item.turnId)))) {
         turnTaint.taintedByExternal = true
         db.prepare('UPDATE turns SET tainted=1 WHERE id=?').run(origin)
       }

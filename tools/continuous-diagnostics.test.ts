@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -48,8 +48,12 @@ test('诊断跨七个子系统汇总，交付轮次不重复计费，静默任�
       security: { taintedTurns: 2, historyTaintedTurns: 1, interruptedTurns: 1 },
       storage: { journalMode: 'wal' }, secretsIncluded: false,
     })
-    expect(result.storage.approxBytes).toBe(result.storage.pageCount * result.storage.pageSizeBytes)
-    expect(result.storage.approxBytes).toBeGreaterThan(0)
+    const walBytes = statSync(db.name + '-wal').size
+    expect(walBytes).toBeGreaterThan(0)
+    expect(result.storage.approxBytes).toBe(result.storage.pageCount * result.storage.pageSizeBytes + walBytes)
+    db.pragma('journal_mode = DELETE')
+    const { storage } = diagnostics.overview()
+    expect(storage.approxBytes).toBe(storage.pageCount * storage.pageSizeBytes)
     expect(JSON.stringify(result)).not.toContain('private-content')
   } finally {
     db.close()

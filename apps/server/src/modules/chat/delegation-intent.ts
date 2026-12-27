@@ -15,7 +15,7 @@ const controls = {
   resume: /^(?:恢复|重启|重新启动|重新开启|继续(?:执行|运行)|resume\b|restart\b|unpause\b)/iu,
   cancel: /^(?:取消|终止|停止|停掉|结束|撤销|删掉|删除|cancel\b|stop\b|end\b|terminate\b)/iu,
 }
-const futureOnly = /^(?:(?:停(?:止|掉)?|取消|终止|结束).{0,20}(?:后续|今后|之后|以后|未来|接下来)的?(?:全部|所有)?(?:定时)?(?:执行|运行|提醒|推送|巡检|计划|任务)?$|(?:stop|cancel|end) (?:all )?future (?:runs?|executions?|reminders?|checks?|tasks?)\b)/iu
+const futureOnly = /^(?:(?:停(?:止|掉)?|取消|终止|结束).{0,20}(?:后续|今后|之后|以后|未来|接下来)的?(?:全部|所有)?(?:定时)?(.{0,60}?)(?:执行|运行|提醒|推送|巡检|计划|任务|委托)?$|(?:stop|cancel|end) (?:all )?future (?:runs?|executions?|reminders?|checks?|tasks?)\b)/iu
 const noMoreRuns = /^(?:后续|今后|以后|之后)(?:不再|不要再|别再|停止)(?:运行|执行|提醒|推送|巡检)/u
 const agreement = /^(?:好(?:的|啊)?|同意|可以|就这么办|按你说的办|就按这个计划|确认|yes|ok(?:ay)?|go ahead|please do)[!！。.\s]*$/iu
 
@@ -71,8 +71,11 @@ function targetsOf(span: string, { titles, quotes }: Vocabulary): Targets {
   return { names, generic: false }
 }
 
-function controlVerb(command: string) {
-  if (futureOnly.test(command) || noMoreRuns.test(command)) return 'stop_future'
+function controlVerb(command: string, names?: ReadonlySet<string>) {
+  const future = futureOnly.exec(command)
+  const title = future?.[1]?.trim()
+  if (noMoreRuns.test(command) || (future && (!title || !names ||
+      [...names].some(name => title === 'VAL' || name.includes(normalize(title)))))) return 'stop_future'
   for (const verb of ['pause', 'resume', 'cancel'] as const) if (controls[verb].test(command)) return verb
 }
 
@@ -92,7 +95,7 @@ function requestedAction(clause: string, names: ReadonlySet<string>): Mutation |
     return
   }
   const command = clause.replace(/^(?:把|将).{1,60}(?=暂停|恢复|取消|终止|停止|结束|删除|删掉)/u, '')
-  const action = controlVerb(command)
+  const action = controlVerb(command, names)
   if (!action) return createsTask(clause) ? 'create' : undefined
   if (action === 'stop_future') return action
   if (action === 'cancel' && /后续|今后|之后|以后|未来|接下来|\bfuture\b/iu.test(command)) return
@@ -220,7 +223,8 @@ export function delegationPermission(
   const goal = normalize(targetGoal)
   const titles = [...new Set([...tasks.map(t => normalize(t.terms.goal)), goal])].filter(Boolean)
   if (authorized(clauses, action, goal, { titles, quotes })) return { tainted }
-  if (action === 'create' && !taint.history && clauses.length === 1 && agreement.test(clauses[0]!) && cleanProposal(db, origin))
+  if (action === 'create' && !taint.taintedByExternal && !taint.history &&
+      clauses.length === 1 && agreement.test(clauses[0]!) && cleanProposal(db, origin))
     return { tainted }
   return { tainted, denial: '已拦截：本轮已接触外部资料，用户本人未明确要求这项委托操作。请保持委托和计划不变。' }
 }

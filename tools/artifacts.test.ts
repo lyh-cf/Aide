@@ -297,6 +297,20 @@ test('产物回放检索将原文和产物合并后再截断，优先当前话�
   expect(single).not.toContain(other.id)
 })
 
+test('产物回放检索只继承实际返回的产物污点', async () => {
+  const { db, artifacts, turn, call } = artifactSession()
+  const clean = artifacts.createText({ title: '自写提纲', content: '自写', turnId: turn() }).artifact
+  const source = turn()
+  db.prepare('UPDATE turns SET history_tainted=1 WHERE id=?').run(source)
+  const tainted = artifacts.createText({ title: '网页提纲', content: '摘录', turnId: source }).artifact
+  const origin = turn()
+  const status = () => db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(origin)
+  expect(await call(origin, 'session_search', { query: clean.title })).toContain(clean.id)
+  expect(status()).toBe(0)
+  expect(await call(origin, 'session_search', { query: tainted.title })).toContain(tainted.id)
+  expect(status()).toBe(1)
+})
+
 test('产物文件分页读取最新版本，局部修订逐字保留锚点，拒绝重复、重叠和缺失匹配', async () => {
   const { artifacts, turn, call } = artifactSession()
   const content = '# 行程\r\n  旧值\r\n\r\n[来源](https://example.invalid/a)  \n🙂aaa'

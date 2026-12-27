@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { InMemorySpanExporter } from '@opentelemetry/sdk-trace-base'
 import { openObserver } from '../apps/server/src/adapters/langfuse/index.js'
+import { requestUsage } from '../apps/server/src/adapters/pi/prompt-cache.js'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openChat, recentContext } from '../apps/server/src/modules/chat/index.js'
@@ -51,6 +52,16 @@ function reply(content: string | { name: string; args: object }, usage?: object)
     headers: { 'content-type': 'text/event-stream' },
   })
 }
+
+test('SSE 全零尾帧即使换用高优先级别名也不抹去本次请求的用量', () => {
+  const meter = requestUsage()
+  meter.observe({ usage: { input_tokens: 32, output_tokens: 4,
+    prompt_tokens_details: { cached_tokens: 60, cache_creation_tokens: 8 } } })
+  meter.observe({ usage: { prompt_tokens: 0, completion_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+  expect(meter.finish({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })).toMatchObject({
+    input: 32, output: 4, cacheRead: 60, cacheWrite: 8, promptTokens: 100, totalTokens: 104,
+  })
+})
 
 test('前台按轮累计净输入、输出和缓存读写，后台运行、追踪与交付记录分账一致', async () => {
   const exporter = new InMemorySpanExporter()

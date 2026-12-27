@@ -249,7 +249,7 @@ function piModel(config: ConverseTask['config'], allowImages: boolean): Model<'o
   return {
     api: 'openai-completions',
     provider: 'aide',
-    compat: /openrouter|anthropic/i.test(config.base) || /claude|^anthropic\//i.test(config.model)
+    compat: /claude|^anthropic\//i.test(config.model) || /(?:^|[./])anthropic\.com(?=[:/]|$)|\/anthropic(?:\/|$)/i.test(config.base)
       ? { cacheControlFormat: 'anthropic' } : undefined,
     baseUrl: config.base,
     id: config.model,

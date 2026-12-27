@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs'
 import type Database from 'better-sqlite3'
 import { DiagnosticsOverview } from '@aide/contracts'
 
@@ -71,6 +72,14 @@ export function openDiagnostics(db: Database.Database) {
     `).get()
     const pageCount = Number(db.pragma('page_count', { simple: true }))
     const pageSizeBytes = Number(db.pragma('page_size', { simple: true }))
+    let approxBytes = pageCount * pageSizeBytes
+    if (db.name && db.name !== ':memory:') {
+      try {
+        approxBytes += statSync(db.name + '-wal').size
+      } catch {
+        // A checkpoint can remove the WAL before we sample it.
+      }
+    }
     return DiagnosticsOverview.parse({
       runs,
       attempts,
@@ -81,7 +90,7 @@ export function openDiagnostics(db: Database.Database) {
       compaction,
       storage: {
         journalMode: db.pragma('journal_mode', { simple: true }), pageCount, pageSizeBytes,
-        approxBytes: pageCount * pageSizeBytes,
+        approxBytes,
       },
       security,
       secretsIncluded: false,

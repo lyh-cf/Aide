@@ -37,10 +37,12 @@ function tokenFields<K extends string>(...keys: K[]) {
     if (!record(source)) return
     for (const key of keys) {
       const value = tokens(source[key])
-      if (value !== undefined) counts[key] = value
+      // Cumulative counters can be repeated as zero in a trailing heartbeat.
+      if (value !== undefined) counts[key] = Math.max(counts[key] ?? 0, value)
     }
   }
-  return { counts, merge }
+  const positive = (source: unknown) => record(source) && keys.some(key => (tokens(source[key]) ?? 0) > 0)
+  return { counts, merge, positive }
 }
 
 // Merge cumulative fields first. A later compatibility alias cannot override the provider's own counter.
@@ -48,6 +50,8 @@ export function requestUsage() {
   const raw = tokenFields('prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens',
     'cache_read_input_tokens', 'cache_creation_input_tokens', 'prompt_cache_hit_tokens', 'cached_tokens')
   const details = tokenFields('cached_tokens', 'cache_creation_tokens', 'cache_write_tokens')
+  let measured = false
+  const hasUsage = (usage: unknown) => raw.positive(usage) || (record(usage) && details.positive(usage.prompt_tokens_details))
   function merge(usage: unknown) {
     if (!record(usage)) return
     raw.merge(usage)
@@ -56,7 +60,11 @@ export function requestUsage() {
   return {
     observe(event: unknown) {
       if (!record(event)) return
-      if (Array.isArray(event.choices)) merge(event.choices[0]?.usage)
+      const choice = Array.isArray(event.choices) ? event.choices[0]?.usage : undefined
+      // Ignore a zero-only trailer even if it introduces a higher-priority alias.
+      if (hasUsage(choice) || hasUsage(event.usage)) measured = true
+      else if (measured) return
+      merge(choice)
       merge(event.usage)
     },
     finish(fallback: TokenCounts): ConverseUsage {
