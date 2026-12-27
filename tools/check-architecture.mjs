@@ -2,11 +2,13 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const productionRoots = ['apps/server/src/', 'apps/web/src/', 'packages/contracts/src/']
+const isProductionSource = (file) => productionRoots.some((prefix) => file.startsWith(prefix))
 
 const webLineLimits = new Map(Object.entries({
   'Account.tsx': 650,
@@ -186,15 +188,16 @@ const BANNED_SERVER_PATTERNS = [
   },
 ]
 
-function walkFiles(dir, out = []) {
+function walkFiles(root, path, out = []) {
+  const dir = join(root, path)
   if (!existsSync(dir)) return out
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'dist' || entry.name === 'node_modules' || entry.name.startsWith('.')) {
+    const file = `${path}/${entry.name}`
+    if (!isProductionSource(file) && (entry.name === 'dist' || entry.name === 'node_modules' || entry.name.startsWith('.'))) {
       continue
     }
-    const full = join(dir, entry.name)
-    if (entry.isDirectory()) walkFiles(full, out)
-    else if (entry.isFile()) out.push(full)
+    if (entry.isDirectory()) walkFiles(root, file, out)
+    else if (entry.isFile()) out.push(file)
   }
   return out
 }
@@ -267,14 +270,14 @@ export function runArchitectureCheck(options = {}) {
 
   // 3. Single-file line limits & banned anti-patterns
   const scannedFiles = [
-    ...walkFiles(join(root, 'apps')),
-    ...walkFiles(join(root, 'packages')),
+    ...walkFiles(root, 'apps'),
+    ...walkFiles(root, 'packages'),
   ]
 
-  for (const abs of scannedFiles) {
-    const rel = relative(root, abs).replaceAll('\\', '/')
+  for (const rel of scannedFiles) {
+    const abs = join(root, rel)
     const ext = extname(rel)
-    if (!['.ts', '.tsx', '.css'].includes(ext)) continue
+    if (!['.ts', '.tsx', '.mts', '.cts', '.css'].includes(ext)) continue
     if (statSync(abs).size === 0) continue
 
     const content = readFileSync(abs, 'utf8')
@@ -289,10 +292,10 @@ export function runArchitectureCheck(options = {}) {
       })
     }
 
-    if (!isCss && (rel.startsWith('apps/web/src/') || rel.startsWith('apps/server/src/routes/'))) {
+    if (!isCss && isProductionSource(rel)) {
       const line = explicitAnyLine(rel, content)
       if (line) violations.push({
-        rule: 'explicit-any',
+        rule: 'no-explicit-any',
         file: rel,
         detail: `Line ${line} uses explicit any. Use a contract or validate unknown input.`,
       })

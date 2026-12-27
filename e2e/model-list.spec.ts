@@ -120,10 +120,21 @@ test('首次配置在手机首屏可找到，诊断按需加载，设置目录�
     await expect(page.getByText('执行尝试与用量')).toBeVisible()
     expect(calls).toHaveLength(1)
     const diagnostics = page.locator('#settings-diagnostics')
-    for (const label of ['提示缓存命中率', '收件箱', '发件箱', '核心记忆', '情景记忆', 'WAL', '历史继承']) {
+    for (const label of [
+      '提示缓存命中率', '收件箱', '发件箱', '重试积压 0', '核心记忆', '情景记忆',
+      'WAL', '待结算沙盒 0', '历史继承', '巡检连续失败 0',
+    ]) {
       await expect(diagnostics).toContainText(label)
     }
-    expect(await diagnostics.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 730 })
+      for (const colorScheme of ['dark', 'light'] as const) {
+        await page.emulateMedia({ colorScheme })
+        await expect(diagnostics.getByText(/巡检连续失败 0/)).toBeVisible()
+        expect(await diagnostics.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
+      }
+    }
     await page.getByRole('button', { name: '连接模型', exact: true }).click()
     await expect(page.getByLabel('服务地址', { exact: true })).toBeInViewport({ ratio: 1 })
   } finally {

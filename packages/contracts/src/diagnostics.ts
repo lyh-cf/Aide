@@ -25,12 +25,18 @@ export const DiagnosticsOverview = z.object({
     inputTokens: count, outputTokens: count, cacheReadTokens: count, cacheWriteTokens: count,
     hitRate: z.number().min(0).max(1),
   }),
-  channels: z.object({ inboundByState: states, outboxByState: states, pendingOutbox: count, failedOutbox: count }),
+  channels: z.object({
+    inboundByState: states, outboxByState: states, pendingOutbox: count, failedOutbox: count, outboxRetryBacklog: count,
+  }),
   compaction: z.object({
     topicCount: count, checkpointCount: count, activeCoreMemories: count, activeEpisodicMemories: count,
   }),
-  storage: z.object({ journalMode: z.string(), pageCount: count, pageSizeBytes: count, approxBytes: count }),
-  security: z.object({ taintedTurns: count, historyTaintedTurns: count, interruptedTurns: count }),
+  storage: z.object({
+    journalMode: z.string(), pageCount: count, pageSizeBytes: count, approxBytes: count, pendingSandboxSettlements: count,
+  }),
+  security: z.object({
+    taintedTurns: count, historyTaintedTurns: count, interruptedTurns: count, readFailedStreaks: count,
+  }),
   secretsIncluded: z.literal(false),
 })
 export type DiagnosticsOverview = z.infer<typeof DiagnosticsOverview>

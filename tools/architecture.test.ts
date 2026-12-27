@@ -88,7 +88,7 @@ test('仅可信入口可标记主人记忆，类型声明、注释和字符串�
   }
 })
 
-test('Web 与路由按语法节点拒绝显式 any，忽略文案、注释和属性名', () => {
+test('服务端、Web 和契约按语法节点拒绝显式 any，忽略文案、注释和属性名', () => {
   const root = mkdtempSync(join(tmpdir(), 'aide-any-'))
   try {
     const web = 'apps/web/src/page.tsx'
@@ -96,14 +96,31 @@ test('Web 与路由按语法节点拒绝显式 any，忽略文案、注释和属
     writeFixtureFiles(root, {
       [web]: 'const node = <span>text: any</span> // as any',
       [route]: 'const value: { any: string } = { any: "as any" }',
-      'apps/server/src/adapters/example.ts': 'type Internal = any',
+      'apps/server/src/modules/sample/index.ts': 'const signal = AbortSignal.any([])',
+      'packages/contracts/src/sample.ts': 'type Name = "any"',
+      'packages/contracts/test/fixture.ts': 'type Fixture = any',
     })
     const check = () => runArchitectureCheck({ root, skipDepcruise: true }).violations
     expect(check()).toEqual([])
-    writeFileSync(join(root, web), 'function render(data: /* unsafe */ any) { return <span>{data}</span> }')
-    writeFileSync(join(root, route), 'const payload = request.body as\n any')
-    expect(check()).toHaveLength(2)
-    for (const file of [web, route]) expect(check()).toContainEqual(expect.objectContaining({ file, rule: 'explicit-any' }))
+    const unsafe = {
+      [web]: 'function render(data: /* unsafe */ any) { return <span>{data}</span> }',
+      [route]: 'const payload = request.body as\n any',
+      'apps/server/src/modules/sample/index.ts': 'function parse(row: any) {}',
+      'apps/server/src/adapters/sample/index.tsx': 'type Tool = AgentTool<any>',
+      'apps/server/src/modules/sample/worker.mts': 'export const parse = (row: any) => row',
+      'apps/server/src/adapters/sample/bridge.cts': 'const payload = input as any',
+      'apps/web/src/.nested/sample.d.ts': 'declare const value: any',
+      'packages/contracts/src/sample.ts': 'export type Values = any[]',
+      'packages/contracts/src/sample.d.mts': 'export declare function parse(input: any): string',
+      'packages/contracts/src/sample.d.cts': 'export type Value = Promise<any>',
+      'packages/contracts/src/dist/schema.tsx': 'export type Schema = { value: any }',
+    }
+    writeFixtureFiles(root, unsafe)
+    const violations = check()
+    expect(violations).toHaveLength(Object.keys(unsafe).length)
+    for (const file of Object.keys(unsafe))
+      expect(violations).toContainEqual(expect.objectContaining({ file, rule: 'no-explicit-any' }))
+    expect(violations.find(v => v.file === route)?.detail).toContain('Line 2 ')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -238,6 +255,35 @@ test('模型提示逐通道说明在线、配对、投递状态，并解释本�
     }
   } finally {
     await browser.shutdown()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('单轮、整条时间线与分页返回相同的通道、澄清卡和附件指针，排除原始工具轨迹', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-turn-row-'))
+  const db = openDatabase(home)
+  try {
+    const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
+    const id = randomUUID()
+    const card = randomUUID()
+    const files = [{ id: randomUUID(), name: 'sample.mp4', mime: 'video/mp4', size: 12 }]
+    const questions = [{ id: 'q', question: '选择范围', options: [{ id: 'a', label: '全部' }, { id: 'b', label: '首段' }] }]
+    db.prepare(`INSERT INTO turns(id,state,question,files,sourceChannel,tainted,tool_trace)
+      VALUES (?,'done','整理片段',?,'telegram',1,'["PRIVATE_TRACE"]')`).run(id, JSON.stringify(files))
+    db.prepare('INSERT INTO turn_output(turn_id,generation,seq) VALUES (?,2,7)').run(id)
+    db.prepare(`INSERT INTO turn_clarifications(id,topic,parent_turn_id,parent_generation,status,questions_json,created,updated)
+      VALUES (?,1,?,2,'pending',?,1,1)`).run(card, id, JSON.stringify(questions))
+    const turn = chat.get(id)
+    expect(turn).toMatchObject({
+      id, sourceChannel: 'telegram', tainted: true, files, generation: 2, seq: 7, delivery: null,
+      clarification: { id: card, status: 'pending', questions, answers: [], replyTurnId: null },
+    })
+    expect(JSON.stringify(turn)).not.toContain('PRIVATE_TRACE')
+    expect(chat.timeline()).toEqual([turn])
+    expect(chat.timeline(1)).toEqual([turn])
+    expect(chat.page({ around: id })?.entries[0]?.turn).toEqual(turn)
+  } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })
   }

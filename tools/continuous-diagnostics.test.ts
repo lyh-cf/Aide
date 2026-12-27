@@ -15,7 +15,10 @@ test('诊断跨七个子系统汇总，交付轮次不重复计费，静默任�
     const diagnostics = openDiagnostics(db)
     expect(diagnostics.overview()).toMatchObject({
       promptCache: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, hitRate: 0 },
-      channels: { inboundByState: {}, outboxByState: {}, pendingOutbox: 0, failedOutbox: 0 },
+      channels: { inboundByState: {}, outboxByState: {}, pendingOutbox: 0, failedOutbox: 0, outboxRetryBacklog: 0 },
+      security: { readFailedStreaks: 0 },
+      storage: { pendingSandboxSettlements: 0 },
+      secretsIncluded: false,
     })
     db.exec(`
       INSERT INTO turns(id,kind,question,state,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,tainted,history_tainted)
@@ -34,6 +37,11 @@ test('诊断跨七个子系统汇总，交付轮次不重复计费，静默任�
              ('d','global','private-content','','user','forgotten',0,NULL,1,'core','owner');
       INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,state,createdAt)
       VALUES ('in','telegram','msg','owner','room','private-content','queued',1);
+      INSERT INTO sandbox_completions(turnId,topic,payload)
+      VALUES ('one',1,'{"answer":"private-content","outputs":[]}'),
+             ('two',1,'{"answer":"SANDBOX_SECRET","outputs":[{},{}]}');
+      INSERT INTO channel_outbox(id,channel,recipientId,text,state,deliverAt,createdAt,updatedAt)
+      VALUES ('later','telegram','PRIVATE_RECIPIENT','OUTBOX_SECRET','retry',9999999999999,1,1);
     `)
     for (const state of ['pending', 'retry', 'sending', 'failed', 'sent']) {
       db.prepare(`INSERT INTO channel_outbox(id,channel,recipientId,text,state,deliverAt,createdAt,updatedAt)
@@ -43,10 +51,11 @@ test('诊断跨七个子系统汇总，交付轮次不重复计费，静默任�
     const result = await response.json()
     expect(result).toMatchObject({
       promptCache: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 40, cacheWriteTokens: 10, hitRate: 0.4 },
-      channels: { inboundByState: { queued: 1 }, outboxByState: { sent: 1, retry: 1 }, pendingOutbox: 3, failedOutbox: 1 },
+      channels: { inboundByState: { queued: 1 }, outboxByState: { sent: 1, retry: 2 },
+        pendingOutbox: 4, failedOutbox: 1, outboxRetryBacklog: 2 },
       compaction: { topicCount: 1, checkpointCount: 2, activeCoreMemories: 1, activeEpisodicMemories: 1 },
       security: { taintedTurns: 2, historyTaintedTurns: 1, interruptedTurns: 1 },
-      storage: { journalMode: 'wal' }, secretsIncluded: false,
+      storage: { journalMode: 'wal', pendingSandboxSettlements: 2 }, secretsIncluded: false,
     })
     const walBytes = statSync(db.name + '-wal').size
     expect(walBytes).toBeGreaterThan(0)
@@ -54,7 +63,33 @@ test('诊断跨七个子系统汇总，交付轮次不重复计费，静默任�
     db.pragma('journal_mode = DELETE')
     const { storage } = diagnostics.overview()
     expect(storage.approxBytes).toBe(storage.pageCount * storage.pageSizeBytes)
-    expect(JSON.stringify(result)).not.toContain('private-content')
+    expect(JSON.stringify(result)).not.toMatch(/private-content|PRIVATE_RECIPIENT|OUTBOX_SECRET|SANDBOX_SECRET/)
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('巡检连续失败按活跃委托计数，第三次起计入，暂停、取消、完成或恢复后排除', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-streaks-'))
+  const db = openDatabase(home)
+  try {
+    const diagnostics = openDiagnostics(db)
+    const insert = db.prepare(`INSERT INTO delegations(id,origin,state,terms,lastCheckOutcome,consecutiveReadFailures)
+      VALUES (@id,@id,@state,'{"goal":"DELEGATION_SECRET"}','read_failed',@failures)`)
+    for (const state of ['Active', 'Paused', 'Cancelled', 'Completed']) {
+      for (const failures of [2, 3, 4]) insert.run({ id: state + failures, state, failures })
+    }
+    const result = diagnostics.overview()
+    expect(result.security.readFailedStreaks).toBe(2)
+    expect(result.secretsIncluded).toBe(false)
+    expect(JSON.stringify(result)).not.toContain('DELEGATION_SECRET')
+    db.exec("UPDATE delegations SET state='Paused' WHERE id='Active3'")
+    expect(diagnostics.overview().security.readFailedStreaks).toBe(1)
+    db.exec("UPDATE delegations SET lastCheckOutcome='failed' WHERE id='Active4'")
+    expect(diagnostics.overview().security.readFailedStreaks).toBe(1)
+    db.exec("UPDATE delegations SET consecutiveReadFailures=0,lastCheckOutcome='no_change' WHERE id='Active4'")
+    expect(diagnostics.overview().security.readFailedStreaks).toBe(0)
   } finally {
     db.close()
     rmSync(home, { recursive: true, force: true })
@@ -96,6 +131,7 @@ test('诊断脱敏 JSON 密钥、Bearer/Token 并排除原始工具记录', () =
     )
 
     const overview = openDiagnostics(db).overview()
+    expect(overview.secretsIncluded).toBe(false)
     const serialized = JSON.stringify(overview)
     expect(serialized).not.toContain('SECRET_PROBE')
     expect(serialized).not.toContain('PASSWORD_PROBE')

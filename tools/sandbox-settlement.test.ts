@@ -120,12 +120,15 @@ test('沙盒复查中止时附件摘要只读首块，后续普通下载仍可�
   const prototype = Object.getPrototypeOf(probe) as FileHandle
   await probe.close()
   const controller = new AbortController()
-  const create = prototype.createReadStream
+  const originalRead = prototype.read
   let chunks = 0
-  const read = vi.spyOn(prototype, 'createReadStream').mockImplementation(function (this: FileHandle, options) {
-    const stream = create.call(this, options)
-    if (options?.autoClose === false) stream.on('data', () => { chunks++; controller.abort() })
-    return stream
+  const read = vi.spyOn(prototype, 'read').mockImplementation(async function (this: FileHandle, ...args) {
+    const result = await originalRead.apply(this, args)
+    if (result.bytesRead > 0) {
+      chunks++
+      if (chunks === 1) controller.abort()
+    }
+    return result
   })
   try {
     await expect(checkSandboxFiles(runtime, [file], [], controller.signal)).rejects.toMatchObject({ name: 'AbortError' })

@@ -35,9 +35,8 @@ export function openAccount(
     db.prepare('INSERT INTO sessions(digest,expires) VALUES(?,?)').run(digest(token), now + 86400000)
     return token
   }
-  const valid = (token: string) => Boolean(token && db.prepare(
-    'SELECT 1 FROM sessions WHERE digest=? AND expires>?',
-  ).get(digest(token), Date.now()))
+  const activeSession = db.prepare('SELECT 1 FROM sessions WHERE digest=? AND expires>?')
+  const valid = (token: string) => Boolean(token && activeSession.get(digest(token), Date.now()))
   const model = modelAccess(home, customFetch)
   const embedding = embeddingAccess(home, () => model.connection(), customFetch)
   return {

@@ -68,8 +68,11 @@ export function openDiagnostics(db: Database.Database) {
     const security = db.prepare(`
       SELECT COUNT(*) FILTER (WHERE tainted=1) AS taintedTurns,
              COUNT(*) FILTER (WHERE history_tainted=1) AS historyTaintedTurns,
-             COUNT(*) FILTER (WHERE state='interrupted') AS interruptedTurns FROM turns
+             COUNT(*) FILTER (WHERE state='interrupted') AS interruptedTurns,
+             (SELECT COUNT(*) FROM delegations WHERE state='Active' AND consecutiveReadFailures>=3) AS readFailedStreaks
+      FROM turns
     `).get()
+    const pendingSandboxSettlements = db.prepare('SELECT COUNT(*) FROM sandbox_completions').pluck().get()
     const pageCount = Number(db.pragma('page_count', { simple: true }))
     const pageSizeBytes = Number(db.pragma('page_size', { simple: true }))
     let approxBytes = pageCount * pageSizeBytes
@@ -86,11 +89,14 @@ export function openDiagnostics(db: Database.Database) {
       eventCounts,
       schedules,
       promptCache: { ...usage, hitRate },
-      channels: { inboundByState, outboxByState, pendingOutbox, failedOutbox: outboxByState.failed ?? 0 },
+      channels: {
+        inboundByState, outboxByState, pendingOutbox, failedOutbox: outboxByState.failed ?? 0,
+        outboxRetryBacklog: outboxByState.retry ?? 0,
+      },
       compaction,
       storage: {
         journalMode: db.pragma('journal_mode', { simple: true }), pageCount, pageSizeBytes,
-        approxBytes,
+        approxBytes, pendingSandboxSettlements,
       },
       security,
       secretsIncluded: false,

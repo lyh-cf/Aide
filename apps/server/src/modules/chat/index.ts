@@ -13,6 +13,7 @@ import {
   Turn,
   TurnSourceChannel,
   timelinePageSize,
+  type ClarificationStatus,
   type CreateTopicInput,
   type SubmitClarification,
   type TimelineQuery,
@@ -97,7 +98,9 @@ export {
 const RATEABLE = `SELECT d.id FROM delegations d JOIN schedules s ON s.delegation=d.id
   WHERE d.state IN ('Active','Paused') AND s.status IN ('active','paused')`
 // 每轮对话连同它作为后台交付的评价
-const TURNS = `SELECT u.*, r.id IS NOT NULL AS rateable, r.rating AS rating, r.note AS note,
+const TURNS = `SELECT u.id, u.topic, u.kind, u.question, u.answer, u.state, u.memoryDisabled, u.created,
+    u.activity, u.stopped, u.failure, u.memories, u.image, u.files, u.artifacts, u.tainted, u.sourceChannel,
+    r.id IS NOT NULL AS rateable, r.rating, r.note,
     o.generation, o.seq, o.progress_json, o.draft_json, o.partial,
     c.id AS clarification_id, c.status AS clarification_status, c.intro, c.questions_json, c.selection_json, c.reply_turn_id,
     rep.question AS reply_question
@@ -107,9 +110,48 @@ const TURNS = `SELECT u.*, r.id IS NOT NULL AS rateable, r.rating AS rating, r.n
   LEFT JOIN turns rep ON rep.id=c.reply_turn_id
   LEFT JOIN task_runs r ON r.turn=u.id AND r.state='succeeded' AND r.delegation IN (${RATEABLE})`
 
-function parseTurn(row: any) {
+interface TurnRow extends Pick<typeof Turn._output, 'id' | 'topic' | 'kind' | 'question' | 'answer' | 'state' | 'created' | 'sourceChannel'> {
+  memoryDisabled: number
+  activity: string
+  stopped: number
+  failure: string | null
+  memories: string | null
+  image: string | null
+  files: string
+  artifacts: string
+  tainted: number
+  rateable: number
+  rating: typeof DeliveryFeedback._output['rating'] | null
+  note: string | null
+  generation: number | null
+  seq: number | null
+  progress_json: string | null
+  draft_json: string | null
+  partial: string | null
+  clarification_id: string | null
+  clarification_status: ClarificationStatus | null
+  intro: string | null
+  questions_json: string | null
+  selection_json: string | null
+  reply_turn_id: string | null
+  reply_question: string | null
+}
+
+function parseClarification(row: TurnRow) {
+  if (!row.clarification_id) return null
+  if (row.questions_json === null || row.clarification_status === null) throw Error('澄清卡记录不完整')
+  const questions = JSON.parse(row.questions_json)
+  return {
+    id: row.clarification_id,
+    intro: row.intro ?? '',
+    questions,
+    ...displayedSelection(row.clarification_status, questions, JSON.parse(row.selection_json ?? '[]'), row.reply_question),
+    replyTurnId: row.reply_turn_id,
+  }
+}
+
+function parseTurn(row: TurnRow) {
   const delivery = row.rateable ? { feedback: row.rating ? { rating: row.rating, note: row.note } : null } : null
-  const questions = row.clarification_id && JSON.parse(row.questions_json)
   return Turn.parse({
     ...row,
     image: row.image ? JSON.parse(row.image) : undefined,
@@ -120,13 +162,7 @@ function parseTurn(row: any) {
     progress: row.progress_json ?? [],
     draft: row.draft_json ?? null,
     partial: row.partial ?? null,
-    clarification: row.clarification_id ? {
-      id: row.clarification_id,
-      intro: row.intro ?? '',
-      questions,
-      ...displayedSelection(row.clarification_status, questions, JSON.parse(row.selection_json ?? '[]'), row.reply_question),
-      replyTurnId: row.reply_turn_id ?? null,
-    } : null,
+    clarification: parseClarification(row),
     delivery,
   })
 }
@@ -201,8 +237,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   const timeline = (topic?: number) =>
     Timeline.parse(
       (topic === undefined
-        ? db.prepare(`${TURNS} ORDER BY u.rowid`).all()
-        : db.prepare(`${TURNS} WHERE u.topic=? ORDER BY u.rowid`).all(topic)
+        ? db.prepare<[], TurnRow>(`${TURNS} ORDER BY u.rowid`).all()
+        : db.prepare<[number], TurnRow>(`${TURNS} WHERE u.topic=? ORDER BY u.rowid`).all(topic)
       ).map(parseTurn),
     )
 
@@ -307,13 +343,13 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
         .all(activeTopic, ids[0], activeTopic, ids[0]) as number[]
       for (const rowid of pinned) indexes.set(rowid, Number(position.get(activeTopic, rowid)))
     }
-    const get = db.prepare(`${TURNS} WHERE u.rowid=?`)
+    const get = db.prepare<[number], TurnRow>(`${TURNS} WHERE u.rowid=?`)
     const prior = db.prepare('SELECT created FROM turns WHERE topic=? AND rowid < ? ORDER BY rowid DESC LIMIT 1').pluck()
     const DAY_GAP_MS = 6 * 3600_000
     const entries = [...indexes]
       .sort((a, b) => a[0] - b[0])
       .map(([rowid, index]) => {
-        const turn = parseTurn(get.get(rowid))
+        const turn = parseTurn(get.get(rowid)!)
         const prevCreated = prior.get(activeTopic, rowid) as number | undefined
         const topicStart =
           prevCreated === undefined || (turn.created > 0 && prevCreated > 0 && turn.created - prevCreated >= DAY_GAP_MS)
@@ -512,7 +548,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       return triggerTopicCompaction(topic)
     },
     get(id: string) {
-      const row = db.prepare(`${TURNS} WHERE u.id=?`).get(id)
+      const row = db.prepare<[string], TurnRow>(`${TURNS} WHERE u.id=?`).get(id)
       return row ? parseTurn(row) : undefined
     },
 

@@ -15,17 +15,19 @@ function HealthSummary({ data }: { data: DiagnosticsOverview }) {
       </div>
       <div className="diagnostic-row">
         <div>收件箱 · 待处理 {(inbox.queued ?? 0) + (inbox.running ?? 0)} · 失败 {inbox.failed ?? 0}</div>
-        <div>发件箱 · 待送达 {channels.pendingOutbox} · 失败 {channels.failedOutbox}</div>
+        <div>发件箱 · 待送达 {channels.pendingOutbox}（含重试积压 {channels.outboxRetryBacklog}）· 失败 {channels.failedOutbox}</div>
       </div>
       <div className="diagnostic-row">
         <div>话题 {compaction.topicCount} · 已压缩 {compaction.checkpointCount} 次</div>
         <div>核心记忆 {compaction.activeCoreMemories} · 情景记忆 {compaction.activeEpisodicMemories}</div>
       </div>
       <div className="diagnostic-row">
-        数据库 · {storage.journalMode.toUpperCase()} · 约 {(storage.approxBytes / 1_048_576).toFixed(1)} MiB
+        <div>数据库 · {storage.journalMode.toUpperCase()} · 约 {(storage.approxBytes / 1_048_576).toFixed(1)} MiB</div>
+        <div>待结算沙盒 {storage.pendingSandboxSettlements}</div>
       </div>
       <div className="diagnostic-row">
-        外部内容标记 {security.taintedTurns} · 历史继承 {security.historyTaintedTurns} · 已中断 {security.interruptedTurns}
+        <div>外部内容标记 {security.taintedTurns} · 历史继承 {security.historyTaintedTurns} · 已中断 {security.interruptedTurns}</div>
+        <div>巡检连续失败 {security.readFailedStreaks} 项（活跃委托，至少 3 次）</div>
       </div>
     </>
   )

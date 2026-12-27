@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { createReadStream, existsSync } from 'node:fs'
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { lstat, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { isRasterImage, MAX_ATTACHMENT_BYTES, type Attachment } from '@aide/contracts'
+import { fileDigest, readCachedFile, readFlags } from './file-io.js'
 
 const executable = fileURLToPath(new URL('../../../dist/image-input', import.meta.url))
 const unavailable = '本机没有可用的图片识字程序。'
@@ -36,6 +36,8 @@ async function convert(
         'error',
         '-threads',
         '1',
+        '-filter_threads',
+        '1',
         '-protocol_whitelist',
         'file',
         '-format_whitelist',
@@ -50,6 +52,8 @@ async function convert(
         `scale=w='min(iw,${edge})':h='min(ih,${edge})':force_original_aspect_ratio=decrease`,
         '-c:v',
         'mjpeg',
+        '-threads:v',
+        '1',
         '-q:v',
         '4',
         '-f',
@@ -100,23 +104,20 @@ export async function prepareImage(
     return invalid
   const cache = options.cacheDir && join(options.cacheDir, `${file.digest}-${text ? 'text-v2.txt' : `${mode}.jpg`}`)
   if (cache) {
-    const entry = await lstat(cache).catch(() => null)
-    if (entry?.isFile() && entry.size <= maxVisionBytes) {
-      const bytes = await readFile(cache).catch(() => null)
-      const cached = bytes && decode(bytes, text)
-      if (cached && typeof cached !== 'string') return cached
-    }
+    const bytes = await readCachedFile(cache, maxVisionBytes)
+    signal.throwIfAborted()
+    const cached = bytes && decode(bytes, text)
+    if (cached && typeof cached !== 'string') return cached
   }
   try {
-    const hash = createHash('sha256')
-    for await (const chunk of createReadStream(path, { highWaterMark: 64 * 1024, signal, end: stat.size - 1 })) {
-      hash.update(chunk)
-      // ReadStream owns each unpooled block. Release its backing store after the synchronous
-      // hash update instead of retaining tens of MiB until V8 next collects external memory.
-      if (chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength)
-        chunk.buffer.transfer?.(0)
+    const handle = await open(path, readFlags)
+    try {
+      const current = await handle.stat()
+      if (!current.isFile() || current.size !== file.bytes || await fileDigest(handle, file.bytes, signal) !== file.digest)
+        return invalid
+    } finally {
+      await handle.close()
     }
-    if (hash.digest('hex') !== file.digest) return invalid
     const bytes = await convert(path, mode, signal, platform)
     const result = decode(bytes, text)
     if (cache && options.cacheDir && typeof result !== 'string') {

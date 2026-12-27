@@ -101,9 +101,15 @@ export {
 export { candidateSlotKey, slotEmbeddingInputs } from './supersede.js'
 export type { CloudEmbedService, MemoryOptions } from './recall.js'
 
-const record = (row: unknown) => MemoryRecord.parse(row)
+interface MemoryRow extends Omit<typeof MemoryRecord._output, 'triggers'> {
+  triggers: string
+  embedding: Buffer | null
+  embeddingModel: string | null
+}
 
-function currentRecord(row: unknown, now: number) {
+const record = (row: MemoryRow) => MemoryRecord.parse(row)
+
+function currentRecord(row: MemoryRow, now: number) {
   const item = record(row)
   if (item.status === 'active' && item.validUntil !== null && item.validUntil <= now) item.status = 'expired'
   return item
@@ -190,15 +196,16 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     )
   }
 
+  const byId = db.prepare<[string], MemoryRow>('SELECT * FROM memories WHERE id=?')
   function from(id: string) {
-    const row = db.prepare('SELECT * FROM memories WHERE id=?').get(id)
+    const row = byId.get(id)
     return row ? currentRecord(row, clock()) : null
   }
 
   function list() {
     const now = clock()
     return db
-      .prepare('SELECT * FROM memories ORDER BY rowid DESC')
+      .prepare<[], MemoryRow>('SELECT * FROM memories ORDER BY rowid DESC')
       .all()
       .map((row) => currentRecord(row, now))
   }
@@ -230,9 +237,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     if (input.scope === 'global')
       return input.scopeRef
         ? []
-        : (db.prepare("SELECT * FROM memories WHERE scope='global' AND scopeRef IS NULL").all() as any[])
+        : db.prepare<[], MemoryRow>("SELECT * FROM memories WHERE scope='global' AND scopeRef IS NULL").all()
     if (!input.scopeRef) return []
-    return db.prepare('SELECT * FROM memories WHERE scope=? AND scopeRef=?').all(input.scope, input.scopeRef) as any[]
+    return db.prepare<[string, string], MemoryRow>('SELECT * FROM memories WHERE scope=? AND scopeRef=?')
+      .all(input.scope, input.scopeRef)
   }
 
   function impact(input: { scope: 'exchange' | 'delegation' | 'global'; scopeRef?: string | null }) {
@@ -574,9 +582,8 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         const item = from(id)
         const now = clock()
         if (!item || item.status === 'active' || (item.expiresAt !== null && item.expiresAt <= now)) return null
-        const next = ((item.supersededBy
-          ? db.prepare('SELECT * FROM memories WHERE id=?').get(item.supersededBy)
-          : undefined) ?? db.prepare('SELECT * FROM memories WHERE supersedes=?').get(id)) as any
+        const next = (item.supersededBy ? byId.get(item.supersededBy) : undefined)
+          ?? db.prepare<[string], MemoryRow>('SELECT * FROM memories WHERE supersedes=?').get(id)
         if (next?.status === 'superseded') return null
         if (next?.status === 'active') {
           db.prepare("UPDATE memories SET status='forgotten',validUntil=? WHERE id=?").run(
@@ -674,13 +681,13 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
   ) {
     const at = input.at ?? clock()
     const rows = db
-      .prepare(
+      .prepare<[number, number, string, string], MemoryRow>(
         `SELECT * FROM memories
          WHERE status!='forgotten' AND validFrom<=? AND (validUntil IS NULL OR validUntil>?)
            AND (scope='global' OR (scope='delegation' AND scopeRef=?) OR (scope='exchange' AND scopeRef=?))
          ORDER BY CASE scope WHEN 'exchange' THEN 0 WHEN 'delegation' THEN 1 ELSE 2 END, created DESC`,
       )
-      .all(at, at, input.delegation ?? '', input.exchange ?? '') as any[]
+      .all(at, at, input.delegation ?? '', input.exchange ?? '')
     return { at, memories: rows.map(record) }
   }
 

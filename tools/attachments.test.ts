@@ -8,15 +8,18 @@ import { artifactRoutes } from '../apps/server/src/routes/artifacts.js'
 import { sessionSearch } from '../apps/server/src/modules/history/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { Readable } from 'node:stream'
+import { markAsUntransferable } from 'node:worker_threads'
 import { expect, test } from 'vitest'
 import { safeSandboxFileName } from '@aide/contracts'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openDatabase } from '../apps/server/src/database.js'
-import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
+import { hasFfmpegBinary, openAttachments, prepareImage } from '../apps/server/src/modules/attachments/index.js'
 import { createBackup, restoreBackup, verifyHome } from '../apps/server/src/modules/backup/index.js'
 
 const input = { name: '合成样本.mp4', type: 'video/mp4' as const, bytes: 8 }
@@ -91,6 +94,91 @@ test('同名同内容复用已校验的原件，同名异内容和已损坏文�
     expect(await store.save(photo, chunks(), valid)).not.toEqual(first)
     expect(store.list()).toHaveLength(3)
   }))
+
+test('上传路由逐块归还独占缓冲区，保留共享切片与不可转移的内存', () =>
+  isolated(async (store, home) => {
+    const block = Buffer.alloc(64 * 1024, 0x61)
+    const shared = Buffer.alloc(64 * 1024 + 2, 0x62)
+    const pinned = Buffer.alloc(64 * 1024, 0x63)
+    markAsUntransferable(pinned.buffer)
+    const expected = Buffer.concat([block, shared.subarray(1, -1), pinned])
+    async function* body() {
+      yield block
+      yield shared.subarray(1, -1)
+      yield pinned
+    }
+    const response = await attachmentRoutes(store, valid).request('/', {
+      method: 'POST', headers: {
+        'x-aide-filename': 'sample.mp4', 'content-type': 'video/mp4', 'content-length': String(expected.length),
+      },
+    }, { incoming: Readable.from(body()) })
+    expect(response.status).toBe(201)
+    const [file] = store.list()
+    expect(file?.digest).toBe(createHash('sha256').update(expected).digest('hex'))
+    expect(statSync(join(home, 'attachments', file!.id)).size).toBe(expected.length)
+    expect(block.byteLength).toBe(0)
+    expect(shared.byteLength).toBe(64 * 1024 + 2)
+    expect(pinned.byteLength).toBe(64 * 1024)
+  }))
+
+test('沙盒原件跨块和尾段的摘要一致，摘要不符不发布且释放暂存', () =>
+  isolated(async (store, home, db) => {
+    const bytes = Buffer.concat([Buffer.alloc(65536, 42), Buffer.alloc(65536, 43), Buffer.from('尾段')])
+    const path = join(home, 'output.mp4')
+    writeFileSync(path, bytes)
+    const digest = createHash('sha256').update(bytes).digest('hex')
+    await expect(store.saveFromPath(path, 'output.mp4', null, '0'.repeat(64))).rejects.toThrow('沙盒输出文件已变化')
+    expect(readdirSync(home).filter(name => name.endsWith('.part'))).toEqual([])
+    expect(db.prepare('SELECT count(*) FROM media_uploads').pluck().get()).toBe(0)
+    const file = await store.saveFromPath(path, 'output.mp4', null, digest)
+    expect(file).toMatchObject({ bytes: bytes.length, digest })
+    const item = await store.download(file!.id, { start: 65535, end: bytes.length - 1 })
+    expect(Buffer.concat(await item!.stream.toArray()).equals(bytes.subarray(65535))).toBe(true)
+  }))
+
+test.skipIf(!hasFfmpegBinary())('多块拼图与缓存一致，临时音轨已清理，缩略图按原字节返回', () =>
+  isolated(async (store, home) => {
+    const source = join(home, 'sample.mp4')
+    execFileSync('ffmpeg', [
+      '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=448x252:rate=5:duration=2',
+      '-f', 'lavfi', '-i', 'anullsrc=r=16000:cl=mono:d=2', '-threads', '1', '-c:v', 'mpeg4', '-c:a', 'aac', source,
+    ], { timeout: 10000, env: { PATH: process.env.PATH, HOME: home, TMPDIR: home, LC_ALL: 'C' } })
+    const file = (await store.saveFromPath(source, 'sample.mp4'))!
+    const frames = join(home, 'cache', 'frames')
+    const inspect = () => store.inspectMedia(file.id, AbortSignal.timeout(10000), {
+      transcribeAudio: async path => {
+        const wav = readFileSync(path)
+        expect(wav.readUInt16LE(22)).toBe(1)
+        expect(wav.readUInt32LE(24)).toBe(16000)
+        return '合成音轨'
+      },
+    })
+    const first = await inspect()
+    const [sheet] = readdirSync(frames)
+    const jpeg = readFileSync(join(frames, sheet!))
+    expect(jpeg.length).toBeGreaterThan(64 * 1024)
+    expect(jpeg.length).toBeLessThanOrEqual(2 * 1024 * 1024)
+    const encoded = jpeg.toString('base64')
+    for (const result of [first, await inspect()]) {
+      expect(result.contactSheetJpeg).toBe(encoded)
+      expect(result.contactSheetDataUrl).toBe('data:image/jpeg;base64,' + encoded)
+      expect(result.transcript).toBe('合成音轨')
+      expect(result.text).not.toContain(encoded)
+    }
+    expect(readdirSync(frames)).toEqual([sheet])
+
+    const photo = await store.save({ name: 'sheet.jpg', type: 'image/jpeg', bytes: jpeg.length }, Readable.from([jpeg]), valid)
+    if (typeof photo === 'string') throw Error(photo)
+    const path = store.verifiedPath(photo.id)!.path
+    const thumbnail = await prepareImage(path, photo, 'thumbnail', AbortSignal.timeout(10000), {
+      platform: 'linux', cacheDir: join(home, 'cache', 'images'),
+    })
+    if (typeof thumbnail === 'string' || thumbnail.mode !== 'vision') throw Error('未能生成缩略图')
+    const response = await attachmentRoutes(store, valid).request('/' + photo.id + '/thumbnail')
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toBe('image/jpeg')
+    expect(Buffer.from(await response.arrayBuffer()).toString('base64')).toBe(thumbnail.jpeg)
+  }), 30000)
 
 test('重复开库不修改既有对话，图片编号与发送方式随备份恢复', () =>
   isolated(async (store, home, db) => {

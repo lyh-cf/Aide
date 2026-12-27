@@ -1,9 +1,26 @@
+import { isMarkedAsUntransferable } from 'node:worker_threads'
 import { stream } from 'hono/streaming'
 import type { HttpBindings } from '@hono/node-server'
 import { Hono } from 'hono'
 import { getCookie } from 'hono/cookie'
 import { AttachmentInput, ImageText, LibraryNoteInput, LibraryPatchInput, inferAttachmentType } from '@aide/contracts'
 import type { AttachmentService } from '../modules/attachments/index.js'
+
+// This route is the sole consumer of the HTTP body. The store finishes hashing
+// and writing before requesting the next block. Never detach a slab or a slice.
+async function* uploadBody(incoming: HttpBindings['incoming']) {
+  const body: AsyncIterable<Buffer> = incoming.iterator({ destroyOnReturn: false })
+  for await (const chunk of body) {
+    try {
+      yield chunk
+    } finally {
+      const { buffer, byteOffset, byteLength } = chunk
+      if (buffer instanceof ArrayBuffer && byteOffset === 0 && byteLength === buffer.byteLength &&
+          !isMarkedAsUntransferable(buffer) && 'transfer' in buffer && typeof buffer.transfer === 'function')
+        buffer.transfer(0)
+    }
+  }
+}
 
 function byteRanges(header: string, size: number) {
   if (!/^bytes=/i.test(header)) return []
@@ -55,8 +72,7 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
     })
     if (!input.success) return c.body(null, 400)
     const token = getCookie(c, 'aide') ?? ''
-    const stream = c.env.incoming.iterator({ destroyOnReturn: false })
-    const result = await store.save(input.data, stream, () => valid(token), {
+    const result = await store.save(input.data, uploadBody(c.env.incoming), () => valid(token), {
       inLibrary: c.req.query('library') === '1',
     })
     if (result === 'expired') return c.body(null, 401)
@@ -79,7 +95,7 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
     if (typeof picture === 'string' || picture.mode !== 'vision') return c.body(null, 404)
     c.header('Content-Type', picture.mimeType ?? 'image/jpeg')
     c.header('X-Content-Type-Options', 'nosniff')
-    return c.body(new Uint8Array(Buffer.from(picture.jpeg, 'base64')))
+    return c.body(Buffer.from(picture.jpeg, 'base64'))
   })
   api.post('/:id/text', async (c) => {
     const picture = await store.picture(c.req.param('id'), 'text', c.req.raw.signal)

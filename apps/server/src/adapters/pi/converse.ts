@@ -1,6 +1,7 @@
 import type { LiveDraft } from '@aide/contracts'
 import { runAgentLoop, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
 import { validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
+import type { Schema } from '@earendil-works/pi-schema'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { assertSafeModelText, containsSecret, SECRET_TRIPWIRE, SECRET_UNAVAILABLE } from '../../inference-guard.js'
 import { fenceExternal, truncateToolText } from '../../untrusted-content.js'
@@ -305,11 +306,11 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   const footers = new WeakMap<object, string>()
   // Pi passes the original argument object to prepareArguments before its own schema rejection.
   const invalidArgs = new WeakSet<object>()
-  const tools: AgentTool<any>[] = task.tools.map((tool) => ({
+  const tools: AgentTool<Schema>[] = task.tools.map((tool) => ({
     name: tool.name,
     label: tool.label,
     description: tool.description,
-    parameters: tool.parameters as any,
+    parameters: tool.parameters,
     prepareArguments(args) {
       if (args && typeof args === 'object' && invalidArgs.has(args))
         throw Error(tool.invalidArgsHint ?? `${tool.name} 参数无效，请核对工具声明中的必填字段、类型和范围。`)

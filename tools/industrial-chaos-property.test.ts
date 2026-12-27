@@ -18,6 +18,7 @@ import { createPbbp2Assembler } from '../apps/server/src/modules/channels/pbbp2.
 import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { beginArtifactAttempt } from '../apps/server/src/modules/chat/artifact-attempt.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
+import { openDiagnostics } from '../apps/server/src/modules/diagnostics/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { ingestOutputs, snapshotOutputs } from '../apps/server/src/modules/sandbox/staging.js'
 import type { SandboxOutputFile } from '../apps/server/src/modules/sandbox/index.js'
@@ -139,6 +140,31 @@ function tempHome() {
   onTestFinished(() => rmSync(home, { recursive: true, force: true }))
   return home
 }
+
+test('重开数据库后只统计仍活跃的巡检连续失败，事务回滚不改变诊断', () => {
+  const home = tempHome()
+  let db = openDatabase(home)
+  onTestFinished(() => { if (db.open) db.close() })
+  const random = generator(181)
+  const states = ['Active', 'Paused', 'Cancelled', 'Completed']
+  const insert = db.prepare(`INSERT INTO delegations(id,origin,state,terms,lastCheckOutcome,consecutiveReadFailures)
+    VALUES (@id,@id,@state,'{"goal":"PRIVATE_GOAL"}','read_failed',@failures)`)
+  let expected = 0
+  for (let i = 0; i < 80; i++) {
+    const state = states[random(states.length)]!
+    const failures = random(7)
+    insert.run({ id: String(i), state, failures })
+    if (state === 'Active' && failures >= 3) expected++
+  }
+  expect(expected).toBeGreaterThan(0)
+  db.exec('BEGIN; UPDATE delegations SET consecutiveReadFailures=0; ROLLBACK')
+  db.close()
+  db = openDatabase(home)
+  const health = openDiagnostics(db).overview()
+  expect(health.security.readFailedStreaks).toBe(expected)
+  expect(health.secretsIncluded).toBe(false)
+  expect(JSON.stringify(health)).not.toContain('PRIVATE_GOAL')
+})
 
 test('旧 v2 库升级后同时接续排队、运行中和到期重试，未来重试保持原时刻', async () => {
   const home = tempHome()
@@ -303,12 +329,17 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
     db.exec('DROP TRIGGER refuse_stage')
     await expect.poll(() => db.prepare('SELECT count(*) FROM sandbox_completions').pluck().get()).toBe(1)
     writeFileSync(join(home, 'search.secret'), JSON.stringify({ key: summary }))
+    const health = openDiagnostics(db).overview()
+    expect(health.storage.pendingSandboxSettlements).toBe(1)
+    expect(health.secretsIncluded).toBe(false)
+    expect(JSON.stringify(health)).not.toContain(summary)
     await chat.recoverSandboxCompletions()
     await channels.waitForIdle()
     expect(db.prepare("SELECT answer,artifacts FROM turns WHERE kind='task'").all())
       .toEqual([{ answer: SECRET_TRIPWIRE, artifacts: '[]' }])
     expect(db.prepare('SELECT text FROM channel_outbox').pluck().all()).toEqual([expect.stringContaining(SECRET_TRIPWIRE)])
     expect(db.prepare('SELECT turnId FROM sandbox_completions').all()).toEqual([])
+    expect(openDiagnostics(db).overview().storage.pendingSandboxSettlements).toBe(0)
     expect(attachments.find(file.id)).toBeNull()
     expect(transport).toHaveBeenCalledTimes(3)
     expect(sends).toEqual([false])
@@ -344,9 +375,11 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
       expect(store.verifiedPath(file.id)).toBeTruthy()
     }
     db.exec('DROP TRIGGER IF EXISTS refuse_second')
+    expect(openDiagnostics(db).overview().storage.pendingSandboxSettlements).toBe(1)
     await Promise.all([producer.recoverSandboxCompletions(), producer.recoverSandboxCompletions()])
     expect(db.prepare("SELECT id FROM turns WHERE kind='task'").pluck().all()).toEqual([failedTurns[0]])
     expect(db.prepare('SELECT turnId FROM sandbox_completions').all()).toEqual([])
+    expect(openDiagnostics(db).overview().storage.pendingSandboxSettlements).toBe(0)
   }
   await expect.poll(() => db.prepare("SELECT topic,answer,json_array_length(artifacts) AS files FROM turns WHERE kind='task'").all())
     .toEqual([{ topic, answer: '文件已完成', files: 1 }])
@@ -404,11 +437,16 @@ test('免打扰后第二片收到 502，重试途中进程退出，重开数据�
   now = morning
   await outbox.flushDeferred()
   expect(state()).toMatchObject({ state: 'retry', attempts: 1, deliverAt: now + 30_000, receiptsJson: '["text:0"]' })
+  const health = openDiagnostics(db).overview()
+  expect(health.channels.outboxRetryBacklog).toBe(1)
+  expect(health.secretsIncluded).toBe(false)
+  expect(JSON.stringify(health)).not.toMatch(/fixture-token|甲甲|乙乙/)
   now += 30_000
   await outbox.flushDeferred()
   expect(db.open).toBe(false)
   db = openDatabase(home)
   expect(state()).toMatchObject({ state: 'sending' })
+  expect(openDiagnostics(db).overview().channels.outboxRetryBacklog).toBe(0)
   outbox = open()
   outbox.recover()
   await Promise.all([outbox.flushDeferred(), outbox.broadcast('event', text, [], false)])
@@ -416,6 +454,7 @@ test('免打扰后第二片收到 502，重试途中进程退出，重开数据�
   expect(acknowledged.join('')).toBe(text)
   expect(attempts.map(t => t[0])).toEqual(['甲', '乙', '乙', '乙', '尾'])
   expect(state()).toMatchObject({ state: 'sent', receiptsJson: '["text:0","text:1","text:2"]' })
+  expect(openDiagnostics(db).overview().channels.outboxRetryBacklog).toBe(0)
   expect(db.prepare('SELECT COUNT(*) FROM channel_outbox').pluck().get()).toBe(1)
 })
 

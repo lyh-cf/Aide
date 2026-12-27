@@ -1,10 +1,11 @@
 import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, lstatSync, type Stats, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { lstatSync, type Stats, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Attachment, AttachmentInput, LibraryNoteInput, LibraryPatchInput, inferAttachmentType, isRasterImage } from '@aide/contracts'
 import { readImageHeader } from './image-header.js'
+import { fileBlocks, fileDigest, readFlags } from './file-io.js'
 import { readVideoHeader } from './video-header.js'
 import { prepareImage, type ImageMime, type Picture } from './image-input.js'
 import { readAttachmentDocument } from './extract.js'
@@ -374,10 +375,7 @@ export function openAttachments(db: Database.Database, home: string) {
   ) {
     const file = find(id)
     if (!file || !(kind === 'image' ? isRasterImage(file.type) : file.type.startsWith('video/'))) return null
-    const handle = await open(
-      join(root, file.id),
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    ).catch(() => null)
+    const handle = await open(join(root, file.id), readFlags).catch(() => null)
     if (!handle) return null
     let header
     try {
@@ -455,12 +453,10 @@ export function openAttachments(db: Database.Database, home: string) {
     if (!info.isFile() || info.isSymbolicLink() || info.size <= 0) return null
     const mime = inferAttachmentType(name, rawType) ?? 'text/plain'
     async function* streamFile() {
-      const handle = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      const handle = await open(sourcePath, readFlags)
       try {
         if (!(await handle.stat()).isFile()) throw Error('输出原件不是普通文件')
-        for await (const chunk of handle.createReadStream({ autoClose: false, signal })) {
-          yield chunk as Uint8Array
-        }
+        yield* fileBlocks(handle, info.size, signal)
       } finally {
         await handle.close()
       }
@@ -502,26 +498,19 @@ export function openAttachments(db: Database.Database, home: string) {
   // Share the in-progress digest across concurrent ranges. Hash and serve the same descriptor.
   const digests = new Map<string, Promise<string>>()
   const identity = (st: Stats) => [st.dev, st.ino, st.mtimeMs, st.ctimeMs, st.size].join(':')
-  async function hashFile(handle: FileHandle, signal?: AbortSignal) {
-    const hash = createHash('sha256')
-    for await (const chunk of handle.createReadStream({ start: 0, autoClose: false, signal })) hash.update(chunk)
-    return hash.digest('hex')
-  }
-
   async function verifiedHandle(file: typeof Attachment._output, signal?: AbortSignal) {
     signal?.throwIfAborted()
-    const handle = await open(join(root, file.id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-      .catch(() => null)
+    const handle = await open(join(root, file.id), readFlags).catch(() => null)
     if (!handle) return null
     try {
       const stat = await handle.stat()
       if (stat.isFile() && stat.size === file.bytes) {
         const key = identity(stat)
-        // A cancellable verifier owns its stream. Its abort must not cancel other range reads.
-        let pending = signal ? hashFile(handle, signal) : digests.get(key)
+        // A cancellable verifier owns its reads. Its abort must not cancel other range reads.
+        let pending = signal ? fileDigest(handle, stat.size, signal) : digests.get(key)
         if (!pending) {
           if (digests.size >= 256) digests.delete(digests.keys().next().value!)
-          pending = hashFile(handle)
+          pending = fileDigest(handle, stat.size)
           digests.set(key, pending)
           void pending.catch(() => digests.delete(key))
         }

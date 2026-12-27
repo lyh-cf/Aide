@@ -1,23 +1,21 @@
 import { execFile, spawn } from 'node:child_process'
 import {
-  constants,
   openAsBlob,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
-  writeFileSync,
 } from 'node:fs'
-import { copyFile, open } from 'node:fs/promises'
+import { copyFile, link, open, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import { MAX_ATTACHMENT_BYTES, safeSandboxFileName, type Attachment } from '@aide/contracts'
 import { readVideoHeader } from './video-header.js'
+import { readCachedFile, readFlags } from './file-io.js'
 
 const speechExecutable = fileURLToPath(new URL('../../../dist/speech-input', import.meta.url))
 const MAX_SHEET_BYTES = 2 * 1024 * 1024
@@ -84,15 +82,22 @@ export function computeFrameTimestamps(
   return { intervalSec, timestampsSec: timestampsSec.length ? timestampsSec : [0] }
 }
 
-function validJpegBuffer(buf: Buffer): boolean {
-  return (
-    buf.length >= 4 &&
-    buf.length <= MAX_SHEET_BYTES &&
-    buf[0] === 0xff &&
-    buf[1] === 0xd8 &&
-    buf[buf.length - 2] === 0xff &&
-    buf[buf.length - 1] === 0xd9
-  )
+function validJpeg(chunks: Buffer[], size: number) {
+  const first = chunks[0]
+  const last = chunks.at(-1)
+  // Either two-byte marker can straddle a pipe read.
+  return size >= 4 && size <= MAX_SHEET_BYTES &&
+    first?.[0] === 0xff && (first[1] ?? chunks[1]?.[0]) === 0xd8 &&
+    last?.at(-1) === 0xd9 && (last.at(-2) ?? chunks.at(-2)?.at(-1)) === 0xff
+}
+
+function encodeSheet(chunks: Buffer[]) {
+  if (chunks.length === 1) return chunks[0]!.toString('base64')
+  // Carry incomplete three-byte groups across reads without joining the JPEG.
+  const encoder = new StringDecoder('base64')
+  let encoded = ''
+  for (const chunk of chunks) encoded += encoder.write(chunk)
+  return encoded + encoder.end()
 }
 
 async function probeWithFfprobe(
@@ -156,7 +161,7 @@ async function extractContactSheetJpeg(
   intervalSec: number,
   workDir: string,
   signal: AbortSignal,
-): Promise<Buffer> {
+): Promise<Buffer[]> {
   signal.throwIfAborted()
   const select = `select='isnan(prev_selected_t)+gte(t-start_t,selected_n*${intervalSec})'`
   const fit = 'scale=448:252:force_original_aspect_ratio=decrease,pad=448:252:(ow-iw)/2:(oh-ih)/2'
@@ -195,16 +200,18 @@ async function extractContactSheetJpeg(
     'image2pipe',
     '-vcodec',
     'mjpeg',
+    '-threads:v',
+    '1',
     'pipe:1',
   ]
-  return new Promise<Buffer>((resolve, reject) => {
+  return new Promise<Buffer[]>((resolve, reject) => {
     const chunks: Buffer[] = []
     let total = 0
     let failed: Error | null = null
     const child = spawn(ffmpegBin, args, {
       cwd: workDir,
       env: { PATH: defaultPathEnv(), HOME: workDir, TMPDIR: workDir, LC_ALL: 'C' },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'ignore'],
     })
     const stop = () => {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
@@ -217,9 +224,8 @@ async function extractContactSheetJpeg(
     child.on('error', (err) => {
       failed ??= err
     })
-    child.stderr.resume()
     child.stdout.on('data', (chunk: Buffer) => {
-      if (failed || signal.aborted) return
+      if (failed || signal.aborted || !chunk.length) return
       if (total + chunk.length > MAX_SHEET_BYTES) {
         failed = Error('关键帧拼图体积超过 2 MiB 安全上限')
         stop()
@@ -233,11 +239,10 @@ async function extractContactSheetJpeg(
       signal.removeEventListener('abort', stop)
       if (signal.aborted) return reject(signal.reason ?? Error('已取消'))
       if (failed) return reject(failed)
-      const out = Buffer.concat(chunks, total)
-      if (code !== 0 || !validJpegBuffer(out)) {
+      if (code !== 0 || !validJpeg(chunks, total)) {
         return reject(Error('无法从视频流解码有效的关键帧画面'))
       }
-      resolve(out)
+      resolve(chunks)
     })
   })
 }
@@ -250,6 +255,7 @@ async function extractMonoAudioClip(
   workDir: string,
   signal: AbortSignal,
 ): Promise<number | null> {
+  signal.throwIfAborted()
   return new Promise((resolve) => {
     const args = [
       '-nostdin',
@@ -259,6 +265,8 @@ async function extractMonoAudioClip(
       'error',
       '-max_alloc',
       '67108864',
+      '-filter_threads',
+      '1',
       '-threads',
       '1',
       ...(startSec ? ['-ss', String(startSec)] : []),
@@ -373,7 +381,7 @@ export async function inspectMediaAttachment(options: {
   if (!file.type.startsWith('video/') && !file.type.startsWith('audio/')) {
     throw Error(`附件《${file.name}》（${file.type}）不是视频或音频文件，请使用 file_read 工具读取。`)
   }
-  const handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null)
+  const handle = await open(filePath, readFlags).catch(() => null)
   if (!handle) throw Error('媒体原件不存在或已被删除')
 
   let headerWidth: number | null = null
@@ -456,23 +464,25 @@ export async function inspectMediaAttachment(options: {
       timestampsSec = schedule.timestampsSec.map(t => Number((startSec + t).toFixed(3)))
       // Cache only the default grid. Arbitrary seeks must not reuse it or grow an unbounded cache.
       const cacheSheet = cacheDir && !startSec ? join(cacheDir, `${file.digest}-sheet-448x252.jpg`) : null
-      const cacheInfo = cacheSheet && lstatSync(cacheSheet, { throwIfNoEntry: false })
-      if (cacheSheet && cacheInfo && cacheInfo.isFile() && cacheInfo.size <= MAX_SHEET_BYTES) {
-        try {
-          const cached = readFileSync(cacheSheet)
-          if (validJpegBuffer(cached)) contactSheetJpeg = cached.toString('base64')
-        } catch {}
+      if (cacheSheet) {
+        const cached = await readCachedFile(cacheSheet, MAX_SHEET_BYTES)
+        signal.throwIfAborted()
+        if (cached && validJpeg([cached], cached.length)) contactSheetJpeg = cached.toString('base64')
       }
       if (!contactSheetJpeg) {
         try {
-          const sheetBytes = await extractContactSheetJpeg(ffmpegBin, stagedPath, startSec, schedule.intervalSec, workDir, signal)
+          const chunks = await extractContactSheetJpeg(ffmpegBin, stagedPath, startSec, schedule.intervalSec, workDir, signal)
           if (cacheSheet) {
-            try {
-              writeFileSync(cacheSheet, sheetBytes, { mode: 0o600, flag: 'wx' })
-            } catch {}
+            // Publish only a finished JPEG. Cancellation leaves the partial file in workDir.
+            const stagedSheet = join(workDir, 'sheet.jpg')
+            await writeFile(stagedSheet, chunks, { mode: 0o600, flag: 'wx', signal })
+              .then(() => link(stagedSheet, cacheSheet))
+              .catch(() => {})
           }
-          contactSheetJpeg = sheetBytes.toString('base64')
+          signal.throwIfAborted()
+          contactSheetJpeg = encodeSheet(chunks)
         } catch (err) {
+          signal.throwIfAborted()
           frameError = err instanceof Error ? err.message : '关键帧抽取失败'
           timestampsSec = []
         }
@@ -515,17 +525,20 @@ export async function inspectMediaAttachment(options: {
         : '- 音轨状态：未检测到音轨（静音媒体）。',
     ].filter(Boolean)
 
-    return {
+    const result = {
       text: lines.join('\n'),
-      ...(contactSheetJpeg
-        ? { contactSheetJpeg, contactSheetDataUrl: `data:image/jpeg;base64,${contactSheetJpeg}` }
-        : {}),
       timestampsSec,
       width,
       height,
       durationMs,
       hasAudio,
       transcript,
+    }
+    if (!contactSheetJpeg) return result
+    return {
+      ...result,
+      contactSheetJpeg,
+      get contactSheetDataUrl() { return `data:image/jpeg;base64,${contactSheetJpeg}` },
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true })
