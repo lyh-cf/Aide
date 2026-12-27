@@ -148,6 +148,7 @@ export const AgreementVersion = z.object({
 export const DelegationCheckOutcome = z.enum([
   'delivered',
   'no_change',
+  'read_failed',
   'failed',
   'cap_paused',
 ])

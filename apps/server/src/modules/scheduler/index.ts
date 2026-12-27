@@ -131,6 +131,7 @@ export function openScheduler(
 ) {
   const clock = options.clock ?? Date.now
   const handlers = new Map<Purpose, Handler>()
+  const inFlight = new Set<string>()
   // 计划到了结束时间、刚变为已到期时调用一次
   let expired: (delegation: string) => void = () => {}
 
@@ -269,7 +270,7 @@ export function openScheduler(
     for (const row of due) {
       const plan = SchedulePlan.parse(JSON.parse(row.plan))
       const handler = handlers.get(plan.purpose)
-      if (!handler) continue
+      if (!handler || inFlight.has(row.delegation)) continue
       const next = advance(plan, row.nextRun, at)
       const claimed = db.transaction(() => {
         const current = scheduleRow(row.delegation)
@@ -285,12 +286,15 @@ export function openScheduler(
         return { kind: plan.purpose }
       }).immediate()
       if (!claimed) continue
+      inFlight.add(row.delegation)
       try {
         const handled = await handler(row.delegation, at)
         if (handled) triggered.push({ delegation: row.delegation, kind: claimed.kind })
       } catch {
         // The purpose handler owns failure coverage and backoff. The slot is
         // still advanced once, so a failed background fetch never hot-loops.
+      } finally {
+        inFlight.delete(row.delegation)
       }
     }
     return { at, triggered }

@@ -498,6 +498,7 @@ const SNAPSHOT_DOM_SCRIPT = `((redactAllValues, withNodes) => {
 })`
 
 export function formatSemanticSnapshot(snapshot: Omit<ExtractedPageSnapshot, 'formatted'>): string {
+  if (!snapshot.refs.length && ![snapshot.title, ...snapshot.headings, ...snapshot.textBlocks].some(text => text.trim())) return ''
   const lines: string[] = []
   lines.push(`页面标题：${snapshot.title || '（无标题）'}`)
   lines.push(`当前地址：${snapshot.url}`)

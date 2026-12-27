@@ -42,6 +42,8 @@ export function patrolSummary(item: Item) {
     }
     case 'delivered':
       return { tone: 'badge-ok', text: `最近交付 ${when}` }
+    case 'read_failed':
+      return { tone: 'badge-warn', text: `最近巡检 ${when} · 来源读取受阻，暂时无法确认变化` }
     case 'cap_paused':
       return { tone: 'badge-warn', text: `最近巡检 ${when} · 今日后台调用已达安全上限，已自动暂停` }
     case 'failed':

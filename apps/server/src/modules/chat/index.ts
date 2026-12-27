@@ -147,7 +147,6 @@ export function openChat(...args: [ChatServices] | Parameters<typeof createChatR
   const chat = assembleChat(
     createChatRuntime(db, account.model, delegations, memory, () => account.profile(), {
       ...options,
-      picture: options.picture ?? options.attachments?.picture,
       notify: options.notify ?? notifications?.enqueue,
       fetchPage:
         options.fetchPage ??

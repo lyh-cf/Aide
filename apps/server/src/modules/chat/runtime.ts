@@ -26,6 +26,7 @@ export type MainDeliveryEvent = {
   backgroundJobId?: string
   sourceChannel?: TurnSourceChannel
   recurring?: boolean
+  onTime?: boolean
   manual?: boolean
   at?: number
 }
@@ -90,6 +91,8 @@ export function createChatRuntime(
   getProfile?: () => typeof Profile._output | null,
   options: ChatOptions = {},
 ) {
+  const resolvedOptions: ChatOptions = options.attachments && !options.picture
+    ? { ...options, picture: options.attachments.picture } : options
   const { home } = options
   if (home) ensureCanarySecret(home)
   const chatClock = options.clock ?? Date.now
@@ -149,7 +152,7 @@ export function createChatRuntime(
     delegations,
     memory,
     getProfile,
-    options,
+    options: resolvedOptions,
     chatClock,
     mainDeliveryListeners,
     emitMainDelivery,

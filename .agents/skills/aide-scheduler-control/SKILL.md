@@ -70,7 +70,7 @@ npm run formal:scheduler-control:repro
 
 ## 覆盖同步记录
 
-- `2026-12-27` 核对 `a1b7d92` 及 Wave 0 工作区。`tick` 的认领条件未变，`controlTask` 与 `35fa647` 的函数体逐字一致。执行器内的任务去重和结算仍在模型边界外。
+- `2026-12-27` 核对 `42996de` 及 Wave 2（ADR 174）工作区。`openScheduler.tick` 采用按委托 ID 粒度的 `inFlight` 互斥集合避免慢巡检阻塞其他到期提醒，认领事务条件（`current.status === 'active' && current.nextRun === row.nextRun`）与 `controlTask` 状态转移保持逐字等价，模型判定 `in sync`。
 - `2026-12-22` 在 `35fa647` 和 ADR 169 工作区核对了自 `0fab9a5` 以来的变更。
   - `d9990ed`、`35fa647`（ADR 165 / ADR 168）：清退删除了 `apps/server/src/modules/research/index.ts`、`runs` 表与 `purpose='observe'`，`SchedulePlan.purpose` 仅保留 `'agent'`，`controlTask` 迁至 `apps/server/src/modules/chat/delegation-runner.ts`。模型同步移除已不存在的 `observe / runs.control / NoDispatchAfterControlIntent` 分支。
   - ADR 169：网页管理卡将「取消委托 / 只停未来」按钮合并为「结束委托」（调用 `cancel`），底层 `controlTask` 完整保留 `pause | resume | cancel | stop_future` 四种动作；新增 `ReconfigureFuture` 与 `NoStaleDispatchAfterReconfigure` 覆盖异步等待期间改期到未来的认领复查，并在 `repro.ts` 增加 `reconfigure_future` 真实代码回放。
@@ -79,8 +79,8 @@ npm run formal:scheduler-control:repro
 - 下列七项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
 
 ```text
-3b7e7298addc6ce9f4cf6748c434c0b4de252fa5035559e239b2cb98ef62be29  apps/server/src/modules/scheduler/index.ts
-99692136ad050de3a055e94a782312bea1235a50be2d296250cf791dac31bc4b  apps/server/src/modules/chat/delegation-runner.ts
+c1b0aa84f144ea81457e8b658e50ecd1527513df879c142bc68181800b43054e  apps/server/src/modules/scheduler/index.ts
+5e765aec8e9d1f1863af54be320df7b94af5e3299beb88a983589f94c43efe02  apps/server/src/modules/chat/delegation-runner.ts
 c2a22a9690a45cd573e5a805035d4f434d59936a001b6fd59d40762e30b2202e  formal/scheduler-control/SchedulerControl.tla
 4771278456f65654ce7ddb79e61f6026171da01080c2ad62b4401453891dc299  formal/scheduler-control/SchedulerControl.cfg
 e7531964e35c25ab0d10708de4e9cc87442f2671cdf37bc1697837c46a92ce9b  formal/scheduler-control/SchedulerControl.view.mjs

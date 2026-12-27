@@ -59,6 +59,15 @@ export class BrowserSession {
   private watch(page: Page) {
     page.setDefaultTimeout?.(this.hooks.timeout)
     let nextDocument: string | undefined
+    page.on?.('requestfailed', request => {
+      if (!request.isNavigationRequest()) return
+      try {
+        if (request.frame() !== page.mainFrame()) return
+      } catch {
+        if (request.url() !== this.requestedUrl) return
+      }
+      this.hooks.documentStatus.set(page, 0)
+    })
     page.on?.('response', (response) => {
       if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) return
       const status = response.status()

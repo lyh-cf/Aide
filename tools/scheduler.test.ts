@@ -60,6 +60,88 @@ test('计划与首版约定只保存一次，并发扫描与重启不会重复�
   }
 })
 
+test('慢巡检不阻塞新到期的提醒，同一委托的下一时隙仍等当前执行结束', async () => {
+  const { scheduler, create, calls, close } = fixture()
+  const at = start + hour
+  const patrol = create({ kind: 'fixed_interval', everyMs: hour })!
+  const reminder = create({ kind: 'at', at: at + hour, expiresAt: at + hour + 1_000 })!
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let nested!: ReturnType<typeof scheduler.tick>
+  scheduler.register('agent', async id => {
+    calls.push(id)
+    if (calls.length === 1) {
+      nested = scheduler.tick(at + hour)
+      await gate
+    }
+    return true
+  })
+  const first = scheduler.tick(at)
+  try {
+    expect(calls).toEqual([patrol.id, reminder.id])
+    expect((await nested).triggered).toEqual([{ delegation: reminder.id, kind: 'agent' }])
+    expect((await scheduler.tick(at + hour)).triggered).toEqual([])
+    expect(scheduler.state(patrol.id)?.nextRun).toBe(at + hour)
+    release()
+    await first
+    await scheduler.tick(at + hour + 2_000)
+    expect(calls).toEqual([patrol.id, reminder.id, patrol.id])
+  } finally {
+    release()
+    await Promise.all([first, nested])
+    close()
+  }
+})
+
+test('处理器抛错仍释放委托，旧时隙不重跑，下个时隙可领取', async () => {
+  const { scheduler, create, calls, close } = fixture()
+  try {
+    const patrol = create({ kind: 'fixed_interval', everyMs: hour })!
+    scheduler.register('agent', async id => {
+      calls.push(id)
+      if (calls.length === 1) throw Error('上游中断')
+      return true
+    })
+    expect((await scheduler.tick(start + hour)).triggered).toEqual([])
+    expect((await scheduler.tick(start + hour)).triggered).toEqual([])
+    expect((await scheduler.tick(start + 2 * hour)).triggered).toEqual([{ delegation: patrol.id, kind: 'agent' }])
+    expect(calls).toEqual([patrol.id, patrol.id])
+  } finally {
+    close()
+  }
+})
+
+test.each(['pause', 'cancel', 'stop_future', 'configure'] as const)('首个处理器等待期间 %s 后原扫描和重入扫描都不派发旧时隙', async action => {
+  const { scheduler, chat, create, calls, close } = fixture()
+  const at = start + hour
+  const ids = [create({ kind: 'at', at })!.id, create({ kind: 'at', at })!.id]
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  scheduler.register('agent', async id => {
+    calls.push(id)
+    if (calls.length === 1) await gate
+    return true
+  })
+  const first = scheduler.tick(at)
+  try {
+    expect(calls).toHaveLength(1)
+    const other = ids.find(id => id !== calls[0])!
+    if (action === 'configure') {
+      expect(scheduler.configure(other, SchedulePlan.parse({ kind: 'at', at: at + hour }), at)).toBe(true)
+    } else expect(chat.controlTask(other, action, at)).toBe(202)
+    const concurrent = scheduler.tick(at)
+    release()
+    const results = await Promise.all([first, concurrent])
+    expect(results.map(r => r.triggered.length)).toEqual([1, 0])
+    expect(scheduler.state(other)?.lastRun).toBeNull()
+    expect(calls).toHaveLength(1)
+  } finally {
+    release()
+    await first
+    close()
+  }
+})
+
 test('重复间隔跳过积压，过期后只通知一次，单次委托立即触发', async () => {
   const { scheduler, calls, create, close } = fixture()
   try {

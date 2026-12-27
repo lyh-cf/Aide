@@ -6,9 +6,13 @@ import {
   ChannelAuthError,
   ChannelUpstreamError,
   ChannelFormatError,
-  readArtifactPayloadBytes,
+  channelFetch,
+  deliverParts,
+  feishuThrottled,
+  numericCode,
   streamResponseToTempFile,
   type ChannelInboxPayload,
+  type DeliveryProgress,
   type InboundMediaDescriptor,
   type StreamedDownloadFile,
 } from './shared.js'
@@ -66,10 +70,11 @@ export async function validateFeishuApp(input: {
   if (response.status === 401 || response.status === 403) {
     throw new ChannelAuthError(parsed?.msg || '飞书 App ID 或 App Secret 认证失败')
   }
-  if (!response.ok) {
-    throw new ChannelUpstreamError(parsed?.msg || `飞书鉴权接口返回 HTTP ${response.status}`)
+  if (!response.ok || feishuThrottled(parsed?.code)) {
+    throw new ChannelUpstreamError(parsed?.msg || `飞书鉴权接口返回 HTTP ${response.status}`, response.status, numericCode(parsed?.code))
   }
-  if (!parsed || parsed.code !== 0 || !parsed.tenant_access_token) {
+  if (!parsed) throw new ChannelUpstreamError('飞书鉴权回执不完整')
+  if (parsed.code !== 0 || !parsed.tenant_access_token) {
     throw new ChannelAuthError(parsed?.msg || '飞书 App ID 或 App Secret 无效')
   }
   return {
@@ -166,7 +171,7 @@ export async function fetchFeishuWsEndpoint(input: {
     if (parsed && parsed.code && [10003, 10014, 99991663, 401, 403].includes(parsed.code)) {
       throw new ChannelAuthError(msg)
     }
-    throw new ChannelUpstreamError(msg)
+    throw new ChannelUpstreamError(msg, response.status, numericCode(parsed?.code))
   }
   const cfg = parsed.data.ClientConfig
   return {
@@ -188,7 +193,7 @@ export async function downloadFeishuResource(input: {
   fetchImpl?: typeof fetch
   signal?: AbortSignal
 }): Promise<StreamedDownloadFile> {
-  const fetchFn = input.fetchImpl ?? fetch
+  const fetchFn = channelFetch(input.fetchImpl)
   const token = await input.getToken(input.signal)
   const timeout = AbortSignal.timeout(60_000)
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout
@@ -201,8 +206,8 @@ export async function downloadFeishuResource(input: {
     },
   })
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {})
-    throw new ChannelUpstreamError(`下载飞书消息资源失败（HTTP ${response.status}）`)
+    const failure = await response.json().catch(() => null)
+    throw new ChannelUpstreamError(`下载飞书消息资源失败（HTTP ${response.status}）`, response.status, numericCode(failure?.code))
   }
   return streamResponseToTempFile({
     response,
@@ -242,10 +247,11 @@ export async function deliverFeishuContent(input: {
   plainText?: boolean
   artifacts?: readonly ArtifactRef[]
   artifactService?: ArtifactService
+  progress?: DeliveryProgress
   fetchImpl?: typeof fetch
   signal?: AbortSignal
 }): Promise<void> {
-  const fetchFn = input.fetchImpl ?? fetch
+  const fetchFn = channelFetch(input.fetchImpl)
   const token = await input.getToken(input.signal)
 
   async function sendImMessage(msgType: string, contentObj: Record<string, unknown>) {
@@ -268,16 +274,19 @@ export async function deliverFeishuContent(input: {
       code?: number
       msg?: string
     } | null
-    if (!response.ok || !parsed || parsed.code !== 0) {
+    if (response.status === 200 && typeof parsed?.code !== 'number')
+      throw new ChannelUpstreamError('飞书发送消息回执不完整')
+    if (response.status !== 200 || parsed?.code !== 0) {
       if (msgType === 'interactive' && (response.status === 400 || response.ok) &&
-        parsed && cardRejected(parsed.code, parsed.msg)) {
-        throw new ChannelFormatError(parsed.msg || '飞书拒绝卡片格式')
+        parsed && !feishuThrottled(parsed.code) && cardRejected(parsed.code, parsed.msg)) {
+        throw new ChannelFormatError(parsed.msg || '飞书拒绝卡片格式', response.status, numericCode(parsed.code))
       }
-      throw new ChannelUpstreamError(parsed?.msg || `飞书发送消息失败（HTTP ${response.status}）`)
+      throw new ChannelUpstreamError(parsed?.msg || `飞书发送消息失败（HTTP ${response.status}）`, response.status, numericCode(parsed?.code))
     }
   }
 
-  for (const message of feishuMessages(input.text, input.proactive, input.plainText)) {
+  const render = (text: string) => feishuMessages(text, input.proactive, input.plainText)
+  return deliverParts<ReturnType<typeof render>[number]>(input, 30, render, async message => {
     try {
       await sendImMessage(message.type, message.content)
     } catch (error) {
@@ -285,14 +294,7 @@ export async function deliverFeishuContent(input: {
       const text = plainMarkdown(message.content.body.elements[0]!.content)
       await sendImMessage('text', { text })
     }
-  }
-
-  if (!input.artifacts?.length || !input.artifactService) return
-
-  for (const ref of input.artifacts) {
-    const payload = await input.artifactService.download(ref.id, ref.version)
-    if (!payload) continue
-    const bytes = await readArtifactPayloadBytes(payload)
+  }, async (_ref, payload, bytes) => {
     const baseMime = payload.mimeType.split(';')[0]!.trim().toLowerCase() || 'application/octet-stream'
 
     const form = new FormData()
@@ -316,12 +318,14 @@ export async function deliverFeishuContent(input: {
       data?: { file_key?: string }
     } | null
     const fileKey = uploadJson?.data?.file_key
-    if (!uploadRes.ok || !uploadJson || uploadJson.code !== 0 || !fileKey) {
-      throw new ChannelUpstreamError(uploadJson?.msg || `飞书上传产物文件失败（HTTP ${uploadRes.status}）`)
+    if (uploadRes.status === 200 && (typeof uploadJson?.code !== 'number' || uploadJson.code === 0 && !fileKey))
+      throw new ChannelUpstreamError('飞书上传产物回执不完整')
+    if (uploadRes.status !== 200 || uploadJson?.code !== 0 || !fileKey) {
+      throw new ChannelUpstreamError(uploadJson?.msg || `飞书上传产物文件失败（HTTP ${uploadRes.status}）`, uploadRes.status, numericCode(uploadJson?.code))
     }
 
     await sendImMessage('file', { file_key: fileKey })
-  }
+  })
 }
 
 function parseFeishuPostObject(

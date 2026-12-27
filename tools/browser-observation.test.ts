@@ -2,10 +2,11 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chromium, type BrowserContext } from 'playwright-core'
+import { chromium, type BrowserContext, type Page } from 'playwright-core'
 import { expect, test, vi } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openBrowserPool } from '../apps/server/src/modules/browser/index.js'
+import { BrowserSession } from '../apps/server/src/modules/browser/session.js'
 
 function samplePage() {
   const events = new EventEmitter()
@@ -39,6 +40,27 @@ function samplePage() {
     async close() {},
   })
 }
+
+test('导航在主框架就绪前中断也标记加载失败，子框架失败不污染主文档', () => {
+  const page = samplePage()
+  const documentStatus = new WeakMap<Page, number>()
+  const tab = new BrowserSession(page as unknown as Page, {
+    timeout: 1000, documentStatus, validate: async url => new URL(url), findSite: () => undefined, closed() {},
+  })
+  tab.requestedUrl = 'https://example.invalid/page'
+  const fail = (frame: () => object) => page.emit('requestfailed', {
+    isNavigationRequest: () => true, url: () => tab.requestedUrl, frame,
+  })
+  page.respond(200)
+  fail(() => ({}))
+  expect(documentStatus.get(tab.page)).toBe(200)
+  fail(() => { throw Error('Frame is not available') })
+  expect(documentStatus.get(tab.page)).toBe(0)
+  page.respond(200)
+  expect(documentStatus.get(tab.page)).toBe(200)
+  fail(page.mainFrame)
+  expect(documentStatus.get(tab.page)).toBe(0)
+})
 
 test('主文档错误跨动作保留，子资源和其他标签页不影响基准，后续成功导航可恢复采集', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-browser-observation-'))

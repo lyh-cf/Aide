@@ -229,9 +229,11 @@ export async function observationResult(
     url: snap.url,
     text: input.action === 'extract' ? [...snap.headings, ...snap.textBlocks].join('\n') : snap.formatted,
   }
-  const failed = (httpStatus ?? 0) >= 400
-  const text = wrapUntrustedWebContent(snap.url, observation.text, failed ? `主文档 HTTP ${httpStatus}，无法作为有效观察` : summary)
-  const result: BrowserActionResult = failed ? { text } : { text, observation }
+  const failure = httpStatus === 0 ? '主文档加载失败'
+    : (httpStatus ?? 0) >= 400 ? `主文档 HTTP ${httpStatus}，无法作为有效观察`
+    : !observation.text.trim() ? '当前页面没有可读取的内容' : null
+  const text = wrapUntrustedWebContent(snap.url, observation.text, failure ?? summary)
+  const result: BrowserActionResult = failure ? { text } : { text, observation }
   if (input.action === 'screenshot') {
     const jpeg = await page.screenshot({
       type: 'jpeg', quality: 75, fullPage: false, scale: 'css',

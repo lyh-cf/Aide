@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Readable } from 'node:stream'
 import {
@@ -18,6 +18,7 @@ import { openAttachments, type AttachmentService } from '../attachments/index.js
 import type { Observer } from '../../adapters/langfuse/index.js'
 
 import type { ArtifactRow, ArtifactVersionRow, ArtifactFollowupRow } from './rows.js'
+import { readVersionBytes, versionFileSize } from './version-file.js'
 
 import {
   MAX_INLINE_TEXT_BYTES,
@@ -83,17 +84,7 @@ export function openArtifacts(
   }
 
   function readDiskVersionText(row: ArtifactVersionRow): string | null {
-    if (row.attachmentId === null) {
-      const diskPath = join(root, row.id)
-      if (!existsSync(diskPath)) return null
-      try {
-        const buf = readFileSync(diskPath)
-        if (sha256Buffer(buf) !== row.digest) return null
-        return buf.toString('utf8')
-      } catch {
-        return null
-      }
-    }
+    if (row.attachmentId === null) return readVersionBytes(root, row)?.toString('utf8') ?? null
     if (row.content !== null) return row.content
     if (row.size <= MAX_INLINE_TEXT_BYTES && isInlineReadableMime(row.mimeType, inferArtifactKind(row.mimeType))) {
       const located = attachments.verifiedPath(row.attachmentId)
@@ -636,6 +627,14 @@ export function openArtifacts(
     return { status: 200, artifact: updated.artifact, version: updated.version }
   }
 
+  function downloadSize(id: string, version: number) {
+    const row = db.prepare('SELECT id,attachmentId FROM artifact_versions WHERE artifactId=? AND version=?')
+      .get(id, version) as Pick<ArtifactVersionRow, 'id' | 'attachmentId'> | undefined
+    if (!row) return null
+    if (row.attachmentId) return attachments.verifiedPath(row.attachmentId)?.file.bytes ?? null
+    return versionFileSize(join(root, row.id))
+  }
+
   async function download(id: string, versionNumber?: number): Promise<ArtifactDownloadPayload | null> {
     const row = db.prepare('SELECT * FROM artifacts WHERE id=?').get(id) as ArtifactRow | undefined
     if (!row) return null
@@ -662,23 +661,17 @@ export function openArtifacts(
       }
     }
 
-    const diskPath = join(root, ver.id)
-    if (!existsSync(diskPath)) return null
-    try {
-      const buf = readFileSync(diskPath)
-      if (sha256Buffer(buf) !== ver.digest) return null
-      return {
-        ...names,
-        mimeType: ver.mimeType.includes('charset')
-          ? ver.mimeType
-          : ver.mimeType.startsWith('text/') || ver.mimeType === 'application/json'
-            ? `${ver.mimeType}; charset=utf-8`
-            : ver.mimeType,
-        size: buf.byteLength,
-        bytes: new Uint8Array(buf),
-      }
-    } catch {
-      return null
+    const buf = readVersionBytes(root, ver)
+    if (!buf) return null
+    return {
+      ...names,
+      mimeType: ver.mimeType.includes('charset')
+        ? ver.mimeType
+        : ver.mimeType.startsWith('text/') || ver.mimeType === 'application/json'
+          ? `${ver.mimeType}; charset=utf-8`
+          : ver.mimeType,
+      size: buf.byteLength,
+      bytes: new Uint8Array(buf),
     }
   }
 
@@ -761,6 +754,7 @@ export function openArtifacts(
     registerAttachment,
     ask,
     revise,
+    downloadSize,
     download,
     preview,
   }

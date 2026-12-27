@@ -22,6 +22,30 @@ const turnsTable = `CREATE TABLE IF NOT EXISTS turns(
 );
 `
 
+const delegationsTable = `CREATE TABLE IF NOT EXISTS delegations(
+  id TEXT PRIMARY KEY, origin TEXT UNIQUE NOT NULL, state TEXT NOT NULL
+  CHECK(state IN ('Active','Paused','Completed','Cancelled')), terms TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1, lastCheckAt INTEGER, lastCheckOutcome TEXT
+  CHECK(lastCheckOutcome IN ('delivered','no_change','read_failed','failed','cap_paused')),
+  silentChecksCount INTEGER NOT NULL DEFAULT 0, capResetAt INTEGER
+);`
+
+const taskRunsTable = `CREATE TABLE IF NOT EXISTS task_runs(
+  id TEXT PRIMARY KEY, delegation TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
+  scheduledAt INTEGER NOT NULL, state TEXT NOT NULL
+  CHECK(state IN ('queued','running','paused','retry','cancelled','failed','succeeded')),
+  attempts INTEGER NOT NULL DEFAULT 0, turn TEXT REFERENCES turns(id) ON DELETE SET NULL,
+  retryAt INTEGER, lastError TEXT, created INTEGER NOT NULL, finished INTEGER,
+  calls INTEGER NOT NULL DEFAULT 0, inputTokens INTEGER NOT NULL DEFAULT 0,
+  outputTokens INTEGER NOT NULL DEFAULT 0, cacheTokens INTEGER NOT NULL DEFAULT 0,
+  rating TEXT CHECK(rating IN ('useful','not_useful')), note TEXT NOT NULL DEFAULT '',
+  outcome TEXT CHECK(outcome IN ('delivered','no_change','read_failed','failed','cap_paused')),
+  manual INTEGER NOT NULL DEFAULT 0,
+  snapshot TEXT, snapshotTainted INTEGER NOT NULL DEFAULT 0,
+  CHECK(turn IS NULL OR state='succeeded'),
+  UNIQUE(delegation,scheduledAt)
+);`
+
 const V2_SCHEMA_VERSION = 2
 
 const schema = `
@@ -133,13 +157,7 @@ CREATE TABLE IF NOT EXISTS memory_suppressions(
 );
 CREATE INDEX IF NOT EXISTS suppression_fingerprint ON memory_suppressions(fingerprint);
 
-CREATE TABLE IF NOT EXISTS delegations(
-  id TEXT PRIMARY KEY, origin TEXT UNIQUE NOT NULL, state TEXT NOT NULL
-  CHECK(state IN ('Active','Paused','Completed','Cancelled')), terms TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 1, lastCheckAt INTEGER, lastCheckOutcome TEXT
-  CHECK(lastCheckOutcome IN ('delivered','no_change','failed','cap_paused')),
-  silentChecksCount INTEGER NOT NULL DEFAULT 0, capResetAt INTEGER
-);
+${delegationsTable}
 CREATE TABLE IF NOT EXISTS delegation_revisions(
   delegation TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
   terms TEXT NOT NULL, created INTEGER NOT NULL, tainted INTEGER NOT NULL DEFAULT 0,
@@ -153,21 +171,7 @@ CREATE TABLE IF NOT EXISTS schedules(
   FOREIGN KEY(delegation,revision) REFERENCES delegation_revisions(delegation,revision)
 );
 CREATE INDEX IF NOT EXISTS schedules_due ON schedules(status,nextRun);
-CREATE TABLE IF NOT EXISTS task_runs(
-  id TEXT PRIMARY KEY, delegation TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
-  scheduledAt INTEGER NOT NULL, state TEXT NOT NULL
-  CHECK(state IN ('queued','running','paused','retry','cancelled','failed','succeeded')),
-  attempts INTEGER NOT NULL DEFAULT 0, turn TEXT REFERENCES turns(id) ON DELETE SET NULL,
-  retryAt INTEGER, lastError TEXT, created INTEGER NOT NULL, finished INTEGER,
-  calls INTEGER NOT NULL DEFAULT 0, inputTokens INTEGER NOT NULL DEFAULT 0,
-  outputTokens INTEGER NOT NULL DEFAULT 0, cacheTokens INTEGER NOT NULL DEFAULT 0,
-  rating TEXT CHECK(rating IN ('useful','not_useful')), note TEXT NOT NULL DEFAULT '',
-  outcome TEXT CHECK(outcome IN ('delivered','no_change','failed','cap_paused')),
-  manual INTEGER NOT NULL DEFAULT 0,
-  snapshot TEXT, snapshotTainted INTEGER NOT NULL DEFAULT 0,
-  CHECK(turn IS NULL OR state='succeeded'),
-  UNIQUE(delegation,scheduledAt)
-);
+${taskRunsTable}
 CREATE TRIGGER IF NOT EXISTS keep_delegation_on_main BEFORE UPDATE OF topic,kind ON turns
 WHEN (NEW.topic!=1 OR NEW.kind!='task') AND EXISTS(SELECT 1 FROM task_runs WHERE turn=OLD.id)
 BEGIN SELECT RAISE(ABORT,'invalid delegation topic'); END;
@@ -263,10 +267,22 @@ CREATE TABLE IF NOT EXISTS channel_inbound_dedup(
   id TEXT PRIMARY KEY, channel TEXT NOT NULL CHECK(channel IN ('feishu','telegram')),
   externalMessageId TEXT NOT NULL, senderId TEXT NOT NULL, chatId TEXT NOT NULL, payload TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','running','done','failed')),
-  turnId TEXT, createdAt INTEGER NOT NULL, UNIQUE(channel,externalMessageId)
+  turnId TEXT, createdAt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  retryAt INTEGER NOT NULL DEFAULT 0, lastError TEXT, replyJson TEXT,
+  receiptsJson TEXT NOT NULL DEFAULT '[]', UNIQUE(channel,externalMessageId)
 );
 CREATE INDEX IF NOT EXISTS channel_queue ON channel_inbound_dedup(state,createdAt);
 CREATE TABLE IF NOT EXISTS channel_cursors(channel TEXT PRIMARY KEY, cursor TEXT NOT NULL, updatedAt INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS channel_outbox(
+  id TEXT PRIMARY KEY, channel TEXT NOT NULL CHECK(channel IN ('telegram','feishu')),
+  recipientId TEXT NOT NULL, text TEXT NOT NULL, artifactsJson TEXT NOT NULL DEFAULT '[]',
+  state TEXT NOT NULL CHECK(state IN ('pending','sending','retry','sent','failed')),
+  deliverAt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, lastError TEXT,
+  createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
+  deliveryId TEXT, onTime INTEGER NOT NULL DEFAULT 0, receiptsJson TEXT NOT NULL DEFAULT '[]',
+  UNIQUE(deliveryId,channel,recipientId)
+);
+CREATE INDEX IF NOT EXISTS channel_outbox_due ON channel_outbox(state,deliverAt);
 `
 
 const RETIRED_V1_TABLES = new Set([
@@ -356,22 +372,42 @@ export function openDatabase(home: string): Database.Database {
     db.pragma('journal_mode = WAL')
     db.pragma('synchronous = NORMAL')
     db.pragma('busy_timeout = 5000')
-    // SQLite cannot change a CHECK in place. Preserve rowids used by FTS and compaction.
-    const prior = db.prepare("SELECT sql FROM sqlite_schema WHERE name='turns'").pluck().get() as string | undefined
-    const rebuild = prior?.includes("topic=1 AND state='done'")
-    if (rebuild) db.exec('PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON')
+    // SQLite cannot change CHECK constraints in place. FTS and patrol ordering both depend on rowids.
+    const definition = db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?").pluck()
+    const rebuild = [
+      ['turns', turnsTable],
+      ['delegations', delegationsTable],
+      ['task_runs', taskRunsTable],
+    ] as const
+    const outdated = rebuild.filter(([table]) => {
+      const sql = definition.get(table) as string | undefined
+      return sql && (table === 'turns' ? sql.includes("topic=1 AND state='done'") : !sql.includes("'read_failed'"))
+    })
+    if (outdated.length) db.exec('PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON')
     db.transaction(() => {
-      if (rebuild) {
-        db.exec('ALTER TABLE turns RENAME TO constrained_turns')
-        db.exec(turnsTable)
-        const columns = db.prepare("SELECT name FROM pragma_table_info('turns')").pluck().all().join(',')
-        db.exec(`INSERT INTO turns(rowid,${columns}) SELECT rowid,${columns} FROM constrained_turns;
-          DROP TABLE constrained_turns;
-          DROP TRIGGER IF EXISTS task_delivery_insert;
-          DROP TRIGGER IF EXISTS task_delivery_update;`)
+      for (const [table, ddl] of outdated) {
+        db.exec(`ALTER TABLE ${table} RENAME TO prior_${table}; ${ddl}`)
+        const columns = db.prepare(`SELECT name FROM pragma_table_info(?)
+          INTERSECT SELECT name FROM pragma_table_info(?)`).pluck().all(table, 'prior_' + table).join(',')
+        db.exec(`INSERT INTO ${table}(rowid,${columns}) SELECT rowid,${columns} FROM prior_${table};
+          DROP TABLE prior_${table};`)
+        if (table === 'turns')
+          db.exec('DROP TRIGGER IF EXISTS task_delivery_insert; DROP TRIGGER IF EXISTS task_delivery_update')
       }
       db.exec(schema)
       db.prepare('INSERT OR IGNORE INTO schema_meta(id,schema_version) VALUES(1,?)').run(V2_SCHEMA_VERSION)
+      for (const [table, columns] of Object.entries({
+        channel_inbound_dedup: {
+          attempts: 'INTEGER NOT NULL DEFAULT 0', retryAt: 'INTEGER NOT NULL DEFAULT 0',
+          lastError: 'TEXT', replyJson: 'TEXT', receiptsJson: "TEXT NOT NULL DEFAULT '[]'",
+        },
+        channel_outbox: { onTime: 'INTEGER NOT NULL DEFAULT 0', receiptsJson: "TEXT NOT NULL DEFAULT '[]'" },
+      })) {
+        const existing = new Set(db.prepare('SELECT name FROM pragma_table_info(?)').pluck().all(table))
+        for (const [name, type] of Object.entries(columns)) {
+          if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`)
+        }
+      }
       const taskRunCols = new Set(
         db.prepare("SELECT name FROM pragma_table_info('task_runs')").pluck().all() as string[],
       )
@@ -445,10 +481,10 @@ export function openDatabase(home: string): Database.Database {
             BEGIN UPDATE progress SET version=version+1; END;`)
         }
       }
-      if (rebuild && db.pragma('foreign_key_check', { simple: true }) !== undefined)
-        throw Error('话题约束更新失败，原有记录关联不完整')
+      if (outdated.length && db.pragma('foreign_key_check', { simple: true }) !== undefined)
+        throw Error('数据库约束更新失败，原有记录关联不完整')
     }).immediate()
-    if (rebuild) db.exec('PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON')
+    if (outdated.length) db.exec('PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON')
     return db
   } catch (error) {
     db.close()

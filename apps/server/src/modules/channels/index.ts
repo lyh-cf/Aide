@@ -4,12 +4,13 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { ArtifactRef, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
+import { singleFlight } from '../../single-flight.js'
 import { assertSafeModelText, containsSecret, isSecretFailure, SECRET_TRIPWIRE, sensitiveFileName, trackSecrets } from '../../inference-guard.js'
 import { collectForbiddenSecrets } from '../account/index.js'
 import type { ArtifactService } from '../artifacts/index.js'
 import type { AttachmentService } from '../attachments/index.js'
 import { formatClarificationForChannel, type Chat, type MainDeliveryEvent } from '../chat/index.js'
-import { nextAllowedDeliveryAt, type NotificationService } from '../notifications/index.js'
+import type { NotificationService } from '../notifications/index.js'
 import {
   createFeishuTokenProvider,
   deliverFeishuContent,
@@ -31,15 +32,18 @@ import {
 import {
   ChannelAuthError,
   ChannelUpstreamError,
+  channelFailure,
   defaultPromptForInboundMedia,
   saveStreamedDownloadToAttachments,
   streamResponseToTempFile,
   type ChannelInboxPayload,
+  type DeliveryProgress,
   type StreamedDownloadFile,
 } from './shared.js'
 import { deliverTelegramContent, downloadTelegramFile } from './telegram.js'
 import { openPairing } from './pairing.js'
 import { openConnections } from './connections.js'
+import { openOutbox } from './outbox.js'
 
 export { chunkOutboundText } from './markdown.js'
 export {
@@ -65,15 +69,14 @@ export {
   type StreamedDownloadFile,
 }
 
-const DeferredDeliveryItem = z.object({
-  id: z.string(),
-  deliverAt: z.number(),
-  text: z.string(),
-  artifacts: z.array(ArtifactRef),
-})
-type DeferredDeliveryItem = z.infer<typeof DeferredDeliveryItem>
-type InboxPayload = ChannelInboxPayload & { secretBlocked?: boolean }
+type InboxPayload = ChannelInboxPayload & {
+  secretBlocked?: boolean
+  resolvedCount?: number
+}
 const blockedInbox: InboxPayload = { text: '[REDACTED_SECRET]', media: [], secretBlocked: true }
+const InboxReply = z.object({
+  text: z.string(), plainText: z.boolean().optional(), artifacts: ArtifactRef.array().optional(),
+})
 
 type ChannelInboxRow = {
   id: string
@@ -82,9 +85,13 @@ type ChannelInboxRow = {
   senderId: string
   chatId: string
   payload: string
+  replyJson: string | null
+  receiptsJson: string
   state: 'queued' | 'running' | 'done' | 'failed'
   turnId: string | null
   createdAt: number
+  attempts: number
+  retryAt: number
 }
 
 export type ChannelsOptions = {
@@ -105,12 +112,13 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
 
   let shuttingDown = false
   let drainingPromise: Promise<void> | null = null
+  let activeInboxId: string | null = null
+  let cancelRetry: (() => void) | undefined
 
   const pairing = openPairing(db, home, nowFn, (channel, id) => {
     runtime[channel].lastMessageAt = nowFn()
     void deliverReplyToChannel(channel, id, { text: '已完成主人配对，后续私聊消息将与桌面主对话实时同步。' }).catch(() => {})
   })
-  const { readCursor, writeCursor, deleteCursor, bumpProgress } = pairing
   const {
     runtime,
     startTelegramRuntimeIfEnabled,
@@ -164,16 +172,18 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     return true
   }
 
-  async function resolvePayloadMedia(payload: ChannelInboxPayload, refresh: () => readonly string[]): Promise<InboxPayload> {
+  async function resolvePayloadMedia(id: string, payload: InboxPayload, refresh: () => readonly string[]): Promise<InboxPayload> {
     const checkName = (name: string) => assertSafeModelText(name, refresh())
-    let imageId: string | undefined
-    const files: MediaRef[] = []
-    for (const item of payload.media) {
+    let imageId = payload.resolvedImageId
+    const files = [...(payload.resolvedFiles ?? [])]
+    const start = payload.resolvedCount ?? (imageId || files.length ? payload.media.length : 0)
+    for (let index = start; index < payload.media.length; index++) {
+      const item = payload.media[index]!
       let downloaded: StreamedDownloadFile
       let name = item.fileName
       if (item.kind === 'telegram_file') {
         if (!pairing.secret.telegram.botToken) {
-          throw new ChannelUpstreamError('Telegram Bot Token 未配置，无法下载入站媒体')
+          throw new ChannelAuthError('Telegram Bot Token 未配置，无法下载入站媒体')
         }
         const file = await downloadTelegramFile({
           apiBase: pairing.secret.telegram.apiBase,
@@ -187,7 +197,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
         downloaded = file
       } else {
         const tokenProvider = ensureFeishuTokenProvider()
-        if (!tokenProvider) throw new ChannelUpstreamError('飞书凭证未配置，无法下载入站媒体')
+        if (!tokenProvider) throw new ChannelAuthError('飞书凭证未配置，无法下载入站媒体')
         downloaded = await downloadFeishuResource({
           apiBase: pairing.secret.feishu.apiBase,
           getToken: (sig) => tokenProvider.getToken(sig),
@@ -202,14 +212,19 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
         options.attachments, downloaded, name, item.mimeHint ?? downloaded.contentType,
         item.asVisionImage ? (item.kind === 'telegram_file' ? 'image/jpeg' : 'image/png') : 'text/plain', checkName,
       )
-      if (!saved) continue
-      checkName(saved.name)
-      if (item.asVisionImage && saved.type.startsWith('image/') && !imageId) imageId = saved.id
-      else files.push(MediaRef.parse({
-        id: saved.id, name: saved.name, mime: saved.type, size: saved.bytes, sha256: saved.digest,
-      }))
+      if (saved) {
+        checkName(saved.name)
+        if (item.asVisionImage && saved.type.startsWith('image/') && !imageId) imageId = saved.id
+        else files.push(MediaRef.parse({
+          id: saved.id, name: saved.name, mime: saved.type, size: saved.bytes, sha256: saved.digest,
+        }))
+      }
+      payload = protectInbound({ ...payload, resolvedImageId: imageId, resolvedFiles: files, resolvedCount: index + 1 }, refresh())
+      if (!db.open) break
+      db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(payload), id)
+      if (payload.secretBlocked) break
     }
-    return protectInbound({ ...payload, resolvedImageId: imageId, resolvedFiles: files }, refresh())
+    return payload
   }
 
   function ensureFeishuTokenProvider() {
@@ -226,15 +241,24 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     return runtime.feishu.tokenProvider
   }
 
+  function requireRecipient(channel: ChannelInboxRow['channel'], recipientId: string) {
+    if (!pairing.recipients(channel)?.includes(recipientId)) throw new ChannelAuthError('通道已停用或收件人未获授权')
+  }
+
   async function deliverReplyToChannel(
     channel: 'telegram' | 'feishu',
     recipientId: string,
-    reply: { text: string; plainText?: boolean; artifacts?: readonly ArtifactRef[] },
+    reply: { text: string; plainText?: boolean; proactive?: boolean; artifacts?: readonly ArtifactRef[]; progress?: DeliveryProgress },
   ) {
     if (!reply.text.trim() && !reply.artifacts?.length) return
-    const content = { ...reply, artifactService: options.artifacts, fetchImpl: options.fetchImpl }
+    requireRecipient(channel, recipientId)
+    const fetchImpl: typeof fetch = async (url, init) => {
+      requireRecipient(channel, recipientId)
+      return (options.fetchImpl ?? fetch)(url, init)
+    }
+    const content = { ...reply, artifactService: options.artifacts, fetchImpl }
     if (channel === 'telegram') {
-      if (!pairing.secret.telegram.botToken) return
+      if (!pairing.secret.telegram.botToken) throw new ChannelAuthError('Telegram 未配置')
       await deliverTelegramContent({
         apiBase: pairing.secret.telegram.apiBase,
         botToken: pairing.secret.telegram.botToken,
@@ -244,7 +268,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       return
     }
     const tokenProvider = ensureFeishuTokenProvider()
-    if (!tokenProvider) return
+    if (!tokenProvider) throw new ChannelAuthError('飞书未配置')
     await deliverFeishuContent({
       apiBase: pairing.secret.feishu.apiBase,
       getToken: (sig) => tokenProvider.getToken(sig),
@@ -253,7 +277,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     })
   }
 
-  function claimNextQueuedInboxRow(): ChannelInboxRow | null {
+  function claimNextQueuedInboxRow(woken?: string): ChannelInboxRow | null {
     if (!db.open || shuttingDown) return null
     return db
       .transaction((): ChannelInboxRow | null => {
@@ -261,6 +285,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
           .prepare("SELECT * FROM channel_inbound_dedup WHERE state='queued' ORDER BY createdAt ASC, rowid ASC LIMIT 1")
           .get() as ChannelInboxRow | undefined
         if (!next) return null
+        if (next.retryAt > nowFn() && next.id !== woken) return next
         const claimed = db
           .prepare("UPDATE channel_inbound_dedup SET state='running' WHERE id=? AND state='queued'")
           .run(next.id)
@@ -292,8 +317,27 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     )
   }
 
+  async function deliverInboxReply(row: ChannelInboxRow, recipient: string, reply: z.infer<typeof InboxReply>) {
+    await deliverReplyToChannel(row.channel, recipient, {
+      ...reply,
+      progress: {
+        receiptsJson: row.receiptsJson,
+        confirm: keys => db.prepare('UPDATE channel_inbound_dedup SET receiptsJson=? WHERE id=?').run(keys, row.id),
+      },
+    })
+    if (db.open) db.prepare(`UPDATE channel_inbound_dedup SET state='done',retryAt=0,lastError=NULL,replyJson=NULL
+      WHERE id=?`).run(row.id)
+  }
+
   async function processInboxRow(row: ChannelInboxRow): Promise<void> {
+    const recipient = row.channel === 'telegram' ? row.chatId : row.senderId
+    requireRecipient(row.channel, recipient)
+    if (row.replyJson) {
+      if (!row.turnId || !db.prepare('SELECT 1 FROM turns WHERE id=?').get(row.turnId)) throw Error('入站消息关联的对话已删除')
+      return deliverInboxReply(row, recipient, InboxReply.parse(JSON.parse(row.replyJson)))
+    }
     let settledTurn = row.turnId ? chat.get(row.turnId) : undefined
+    if (row.turnId && !settledTurn) throw Error('入站消息关联的对话已删除')
     let payload: InboxPayload | undefined
     try {
       payload = JSON.parse(row.payload)
@@ -305,26 +349,23 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     const secrets = trackSecrets(() => collectForbiddenSecrets(home))
     try {
       payload = settledTurn?.failure?.message === SECRET_TRIPWIRE ? blockedInbox : protectInbound(payload, secrets.refresh())
-      if (!settledTurn && payload.media.length && !payload.resolvedImageId && !payload.resolvedFiles?.length) {
-        payload = await resolvePayloadMedia(payload, secrets.refresh)
+      if (!settledTurn && payload.media.length) {
+        payload = await resolvePayloadMedia(row.id, payload, secrets.refresh)
         if (!db.open) return
-        db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(payload), row.id)
       }
     } catch (cause) {
       if (!isSecretFailure(cause)) throw cause
       payload = blockedInbox
     }
     if (!payload.secretBlocked && settledTurn?.state !== 'done' && !settledTurn?.stopped) {
+      requireRecipient(row.channel, recipient)
       const result = settledTurn ? await chat.retryAndWait(settledTurn.id) : await askInbound(row, payload)
       if (!result) return
       if (result.status === 422) {
-        await deliverReplyToChannel(row.channel, row.chatId, {
+        await deliverReplyToChannel(row.channel, recipient, {
           text: 'Aide 尚未连接主对话模型，请先在桌面端「设置 → 模型服务」完成模型配置。',
         }).catch(() => {})
-        if (db.open) {
-          db.prepare("UPDATE channel_inbound_dedup SET state='failed' WHERE id=?").run(row.id)
-        }
-        return
+        throw Error('主对话模型未配置')
       }
 
       settledTurn = result.turn
@@ -332,17 +373,12 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
 
     if (payload.secretBlocked || settledTurn?.failure?.message === SECRET_TRIPWIRE) {
       db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(blockedInbox), row.id)
-      await deliverReplyToChannel(row.channel, row.chatId, { text: SECRET_TRIPWIRE, plainText: true })
-      if (db.open) db.prepare("UPDATE channel_inbound_dedup SET state='done' WHERE id=?").run(row.id)
+      await deliverReplyToChannel(row.channel, recipient, { text: SECRET_TRIPWIRE, plainText: true })
+      if (db.open) db.prepare("UPDATE channel_inbound_dedup SET state='done',retryAt=0,lastError=NULL WHERE id=?").run(row.id)
       return
     }
 
-    if (!settledTurn) {
-      if (db.open) {
-        db.prepare("UPDATE channel_inbound_dedup SET state='failed' WHERE id=?").run(row.id)
-      }
-      return
-    }
+    if (!settledTurn) throw Error('入站消息未完成')
 
     const card = !settledTurn.stopped && settledTurn.clarification?.status === 'pending' ? settledTurn.clarification : null
     let answerText =
@@ -356,32 +392,48 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     if (!answerText && settledTurn.state !== 'done')
       answerText = '本轮回答因输出过长或连接中断未能完整生成，请缩小范围或重试一次。'
 
-    await deliverReplyToChannel(row.channel, row.chatId, card
-      ? { text: formatClarificationForChannel(card), plainText: true }
-      : { text: answerText, artifacts: settledTurn.stopped ? [] : settledTurn.artifacts })
-
-    if (db.open) {
-      db.prepare("UPDATE channel_inbound_dedup SET state='done', turnId=? WHERE id=?").run(settledTurn.id, row.id)
-    }
+    const reply = card ? { text: formatClarificationForChannel(card), plainText: true }
+      : { text: answerText, artifacts: settledTurn.stopped ? [] : settledTurn.artifacts }
+    db.prepare('UPDATE channel_inbound_dedup SET turnId=?,replyJson=? WHERE id=?')
+      .run(settledTurn.id, JSON.stringify(reply), row.id)
+    await deliverInboxReply(row, recipient, reply)
   }
 
   function drainInbox(): Promise<void> {
     if (drainingPromise) return drainingPromise
-    const job = (async () => {
+    const job = Promise.resolve().then(async () => {
+      let woken: string | undefined
       while (db.open && !shuttingDown) {
-        const next = claimNextQueuedInboxRow()
+        const next = claimNextQueuedInboxRow(woken)
         if (!next) break
+        if (next.state === 'queued') {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, next.retryAt - nowFn())
+            cancelRetry = () => { clearTimeout(timer); resolve() }
+          })
+          cancelRetry = undefined
+          woken = next.id
+          continue
+        }
+        woken = undefined
+        activeInboxId = next.id
         try {
           await processInboxRow(next)
         } catch (error) {
-          const message = error instanceof Error ? error.message : '处理入站消息失败'
+          if (!db.open) break
+          const { retryable, message } = channelFailure(error)
+          const attempts = next.attempts + 1
+          const retry = retryable && attempts < 3
+          const retryAt = retry ? nowFn() + 150 * 2 ** (attempts - 1) : 0
+          db.prepare(`UPDATE channel_inbound_dedup SET state=?,attempts=?,retryAt=?,lastError=?,
+            replyJson=CASE WHEN ? THEN replyJson END
+            WHERE id=? AND state='running'`).run(retry ? 'queued' : 'failed', attempts, retryAt, message, Number(retry), next.id)
           runtime[next.channel].lastError = message
-          if (db.open) {
-            db.prepare("UPDATE channel_inbound_dedup SET state='failed' WHERE id=?").run(next.id)
-          }
+        } finally {
+          activeInboxId = null
         }
       }
-    })().finally(() => {
+    }).finally(() => {
       if (drainingPromise === job) {
         drainingPromise = null
       }
@@ -393,86 +445,14 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     return job
   }
 
-  function readDeferredOutbox(): DeferredDeliveryItem[] {
-    const raw = readCursor('outbox:deferred')
-    if (!raw) return []
-    try {
-      const parsed = z.array(DeferredDeliveryItem).safeParse(JSON.parse(raw))
-      return parsed.success ? parsed.data : []
-    } catch {
-      return []
-    }
-  }
-
-  function writeDeferredOutbox(items: readonly DeferredDeliveryItem[]) {
-    if (!items.length) {
-      deleteCursor('outbox:deferred')
-      return
-    }
-    writeCursor('outbox:deferred', JSON.stringify(items))
-  }
-
-  async function broadcastProactiveToPairedChannels(text: string, artifacts: readonly ArtifactRef[]) {
-    const tasks: Promise<void>[] = []
-
-    if (
-      pairing.secret.telegram.enabled &&
-      pairing.secret.telegram.botToken &&
-      pairing.secret.telegram.allowedChatIds.length > 0
-    ) {
-      for (const chatId of pairing.secret.telegram.allowedChatIds) {
-        tasks.push(
-          deliverTelegramContent({
-            apiBase: pairing.secret.telegram.apiBase,
-            botToken: pairing.secret.telegram.botToken,
-            chatId,
-            text,
-            artifacts,
-            artifactService: options.artifacts,
-            fetchImpl: options.fetchImpl,
-          }).catch((err) => {
-            runtime.telegram.lastError = err instanceof Error ? err.message : 'Telegram 主动推送失败'
-          }),
-        )
-      }
-    }
-
-    const feishuTokens = ensureFeishuTokenProvider()
-    if (pairing.secret.feishu.enabled && feishuTokens && pairing.secret.feishu.allowedOpenIds.length > 0) {
-      for (const openId of pairing.secret.feishu.allowedOpenIds) {
-        tasks.push(
-          deliverFeishuContent({
-            apiBase: pairing.secret.feishu.apiBase,
-            getToken: (sig) => feishuTokens.getToken(sig),
-            openId,
-            proactive: true,
-            text,
-            artifacts,
-            artifactService: options.artifacts,
-            fetchImpl: options.fetchImpl,
-          }).catch((err) => {
-            runtime.feishu.lastError = err instanceof Error ? err.message : '飞书主动推送失败'
-          }),
-        )
-      }
-    }
-
-    await Promise.all(tasks)
-  }
-
-  async function flushDeferred(at = nowFn()): Promise<number> {
-    if (!db.open || shuttingDown) return 0
-    const queued = readDeferredOutbox()
-    if (!queued.length) return 0
-    const due = queued.filter((item) => item.deliverAt <= at)
-    if (!due.length) return 0
-    const remaining = queued.filter((item) => item.deliverAt > at)
-    writeDeferredOutbox(remaining)
-    for (const item of due) {
-      await broadcastProactiveToPairedChannels(item.text, item.artifacts)
-    }
-    return due.length
-  }
+  const outbox = openOutbox(db, pairing, {
+    clock: nowFn,
+    closed: () => shuttingDown,
+    notifications: options.notifications,
+    deliver: deliverReplyToChannel,
+    onError: (channel, message) => { runtime[channel].lastError = message },
+  })
+  const { flushDeferred } = outbox
 
   async function handleMainDelivery(delivery: MainDeliveryEvent) {
     if (shuttingDown || !db.open) return
@@ -485,23 +465,8 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     const heading = delivery.question.trim() ? `【${delivery.question.trim()}】\n\n` : ''
     const combinedText = `${heading}${bodyText || `已生成产物：${delivery.artifacts.map((a) => a.title).join('、')}`}`
 
-    const refAt = delivery.at ?? nowFn()
-    if (delivery.recurring && !delivery.manual && options.notifications) {
-      const allowedAt = nextAllowedDeliveryAt(refAt, options.notifications.preferences())
-      if (allowedAt > refAt) {
-        const current = readDeferredOutbox()
-        current.push({
-          id: randomUUID(),
-          deliverAt: allowedAt,
-          text: combinedText,
-          artifacts: [...delivery.artifacts],
-        })
-        writeDeferredOutbox(current)
-        return
-      }
-    }
-
-    await broadcastProactiveToPairedChannels(combinedText, delivery.artifacts)
+    const onTime = !delivery.recurring && (delivery.onTime ?? delivery.recurring === false)
+    await outbox.broadcast(delivery.turnId, combinedText, delivery.artifacts, onTime)
   }
 
   const unsubscribeMainDelivery = chat.onMainDelivery((delivery) => handleMainDelivery(delivery))
@@ -511,26 +476,25 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
   }, 5_000)
   deferredTimer.unref?.()
 
-  async function startup(): Promise<void> {
+  const startup = singleFlight(async () => {
     if (shuttingDown || !db.open) return
-    db.exec(`UPDATE channel_inbound_dedup SET state='queued',
-      turnId=(SELECT id FROM turns WHERE id=channel_inbound_dedup.turnId) WHERE state='running'`)
+    outbox.recover()
+    db.prepare("UPDATE channel_inbound_dedup SET state='queued' WHERE state='running' AND id IS NOT ?").run(activeInboxId)
     await Promise.all([startTelegramRuntimeIfEnabled(), startFeishuRuntimeIfEnabled()])
-    await drainInbox()
-    await flushDeferred()
-  }
+    await Promise.all([drainInbox(), flushDeferred()])
+  })
 
   async function waitForIdle(): Promise<void> {
-    if (drainingPromise) {
-      await drainingPromise
-    }
+    while (drainingPromise) await drainingPromise
+    await outbox.waitForIdle()
   }
 
   async function shutdown(): Promise<void> {
     shuttingDown = true
+    cancelRetry?.()
     clearInterval(deferredTimer)
     unsubscribeMainDelivery()
-    await Promise.allSettled([stopTelegramRuntime(), stopFeishuRuntime()])
+    await Promise.allSettled([stopTelegramRuntime(), stopFeishuRuntime(), outbox.waitForIdle()])
     if (drainingPromise) {
       await drainingPromise.catch(() => {})
     }
@@ -541,10 +505,16 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     rotatePairingCode,
     testTelegram,
     configureTelegram,
-    removeTelegram,
+    async removeTelegram() {
+      await removeTelegram()
+      outbox.revoke('telegram')
+    },
     testFeishu,
     configureFeishu,
-    removeFeishu,
+    async removeFeishu() {
+      await removeFeishu()
+      outbox.revoke('feishu')
+    },
     enqueueInbound,
     drainInbox,
     flushDeferred,

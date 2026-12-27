@@ -90,10 +90,19 @@ export function unwrapSearchTargetUrl(rawHref: string): string | null {
   return finalUrl
 }
 
-function parseJsonResults(data: unknown, maxResults: number, strictEmptyValidUrl: boolean): SearchHit[] {
+export function assertSourceResponse(result: object) {
+  const status = 'status' in result ? result.status : null
+  if (('isError' in result && result.isError) || ('ok' in result && result.ok === false) ||
+      ('success' in result && result.success === false) || ('error' in result && result.error) ||
+      status === 'failed' || status === 'error' || Number(status) >= 400 && Number(status) < 600)
+    throw new SearchError('外部来源读取失败')
+}
+
+function parseJsonResults(data: unknown, maxResults: number): SearchHit[] {
   if (!data || typeof data !== 'object' || !('results' in data) || !Array.isArray(data.results)) {
     throw new SearchError('搜索服务返回格式无效')
   }
+  assertSourceResponse(data)
   const hits: SearchHit[] = []
   for (const item of data.results) {
     if (typeof item?.url !== 'string' || !/^https?:\/\//.test(item.url) || item.url.length > 2000) {
@@ -110,7 +119,7 @@ function parseJsonResults(data: unknown, maxResults: number, strictEmptyValidUrl
     })
     if (hits.length >= maxResults) break
   }
-  if (strictEmptyValidUrl && data.results.length && !hits.length) {
+  if (data.results.length && !hits.length) {
     throw new SearchError('搜索结果没有可用的来源链接')
   }
   return hits
@@ -118,11 +127,14 @@ function parseJsonResults(data: unknown, maxResults: number, strictEmptyValidUrl
 
 export function parseKeylessSearchHtml(rawBody: string, maxResults: number): SearchHit[] {
   const trimmed = rawBody.trim()
-  if (!trimmed) return []
   if (trimmed.startsWith('{')) {
+    let data: unknown
     try {
-      return parseJsonResults(JSON.parse(trimmed), maxResults, false)
-    } catch {}
+      data = JSON.parse(trimmed)
+    } catch {
+      throw new SearchError('公开搜索返回格式无效')
+    }
+    return parseJsonResults(data, maxResults)
   }
 
   const hits: SearchHit[] = []
@@ -188,6 +200,8 @@ export function parseKeylessSearchHtml(rawBody: string, maxResults: number): Sea
     )
     pushHit(link[2]!, link[1]!, snippet?.[1] ?? '')
   }
+  if (!hits.length && !/(?:class|id)=["'][^"']*\bno-results\b|>\s*No results (?:found|for)\b/i.test(rawBody))
+    throw new SearchError('公开搜索未返回可核实的结果页')
   return hits
 }
 
@@ -224,7 +238,7 @@ async function readTavilyResults(response: Response, maxResults: number) {
   } catch {
     throw new SearchError('搜索服务返回格式无效')
   }
-  return parseJsonResults(data, maxResults, true)
+  return parseJsonResults(data, maxResults)
 }
 
 function buildKeylessSearchUrl(baseUrl: string, query: string, timeRange?: SearchOptions['timeRange']): string {

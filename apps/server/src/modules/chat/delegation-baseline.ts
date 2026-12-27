@@ -69,43 +69,107 @@ const Observation = z.object({
   text: z.string(),
   tainted: z.literal(true),
 })
+type Observation = z.infer<typeof Observation>
+
+function sourceKey({ tool, target }: Observation) {
+  if (tool === 'web_search') return tool + ':' + target.trim().replace(/\s+/gu, ' ').toLowerCase()
+  const url = URL.parse(target)
+  if (url) url.hash = ''
+  return tool + ':' + (url?.href ?? target)
+}
+
+function parseSnapshot(snapshot?: string | null) {
+  if (!snapshot) return null
+  try {
+    return Observation.array().parse(JSON.parse(snapshot))
+  } catch {
+    return null // Earlier v2 snapshots were plain text.
+  }
+}
 
 const MAX_SNAPSHOT_CHARS = 16_000
+const MAX_SOURCE_CHARS = 8_000
 const clip = (text: string, limit: number) =>
-  text.length > limit ? text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '') + '…' : text
+  text.length > limit ? text.slice(0, Math.max(0, limit - 1)).replace(/[\uD800-\uDBFF]$/, '') + '…' : text
+
+function combinePages(pages: Map<number, string>, limit: number) {
+  const ordered = [...pages].sort(([a], [b]) => a - b).map(([, text]) => text)
+  const full = ordered.join('\n')
+  if (full.length <= limit || ordered.length === 1) return clip(full, limit)
+  let remaining = limit - (ordered.length - 1)
+  let share = 0
+  for (const [i, length] of ordered.map(text => text.length).sort((a, b) => a - b).entries()) {
+    share = Math.floor(remaining / (ordered.length - i))
+    if (length > share) break
+    remaining -= length
+  }
+  return share > 0 ? ordered.map(text => clip(text, share)).join('\n') : clip(full, limit)
+}
 
 /** Only successful tools can supply observations. The model cannot write a baseline via delegation arguments. */
 export function createObservationLog(readSecrets?: () => readonly string[]) {
-  const entries: z.infer<typeof Observation>[] = []
+  let attemptedExternalReads = 0
+  let succeededExternalReads = 0
+  const entries = new Map<string, Observation>()
+  const pages = new Map<string, Map<number, string>>()
   function check(target: string, text: string, secrets: readonly string[]) {
     assertSafeModelText(target, secrets)
     assertSafeModelText(text, secrets)
   }
   return {
-    record(tool: z.infer<typeof Observation>['tool'], target: string, text: string) {
-      if (!text.trim()) return
-      if (readSecrets) check(target, text, readSecrets())
-      entries.push({ tool, target: clip(target, 2000), text: clip(text.trim(), 8000), tainted: true })
+    attempt(tool: string) {
+      if (tool === 'fetch_page' || tool === 'web_search' || tool === 'browser') attemptedExternalReads++
     },
-    snapshot() {
-      if (!entries.length) return null
+    get readFailed() {
+      return attemptedExternalReads > 0 && succeededExternalReads === 0
+    },
+    record(tool: Observation['tool'], target: string, text: string, offset = 0) {
+      const content = text.trim()
+      if (!content) {
+        if (tool === 'web_search') succeededExternalReads++
+        return
+      }
+      if (readSecrets) check(target, text, readSecrets())
+      const entry: Observation = { tool, target: clip(target, 2000), text: clip(content, MAX_SOURCE_CHARS), tainted: true }
+      const key = sourceKey(entry)
+      if (tool === 'fetch_page') {
+        const slices = pages.get(key) ?? new Map<number, string>()
+        slices.set(offset, entry.text)
+        pages.set(key, slices)
+      }
+      entries.set(key, entry)
+      succeededExternalReads++
+    },
+    snapshot(previous?: string | null) {
+      if (!entries.size) return null
       const secrets = readSecrets?.()
-      if (secrets) for (const { target, text } of entries) check(target, text, secrets)
-      const share = Math.floor(MAX_SNAPSHOT_CHARS / entries.length)
-      return JSON.stringify(entries.map((entry) => ({ ...entry, text: clip(entry.text, share) })))
+      const merged = new Map(entries)
+      for (const entry of parseSnapshot(previous) ?? []) {
+        const key = sourceKey(entry)
+        if (!merged.has(key)) merged.set(key, entry)
+      }
+      const sources: Observation[] = []
+      let budget = MAX_SNAPSHOT_CHARS
+      for (const entry of merged.values()) {
+        const overhead = entry.tool.length + entry.target.length + 8
+        if (budget - overhead <= sources.length) break
+        budget -= overhead
+        sources.push(entry)
+      }
+      const share = Math.min(MAX_SOURCE_CHARS, Math.floor(budget / sources.length))
+      return JSON.stringify(sources.map(entry => {
+        const slices = pages.get(sourceKey(entry))
+        const text = slices ? combinePages(slices, share) : clip(entry.text, share)
+        if (secrets) check(entry.target, text, secrets)
+        return { ...entry, text }
+      }))
     },
   }
 }
 export type ObservationLog = ReturnType<typeof createObservationLog>
 
 function describeSnapshot(snapshot: string) {
-  try {
-    const entries = Observation.array().parse(JSON.parse(snapshot))
-    return entries.map((entry) => `[${entry.tool}] ${entry.target}\n${entry.text}`).join('\n---\n')
-  } catch {
-    // Earlier v2 snapshots were plain text.
-    return snapshot
-  }
+  return parseSnapshot(snapshot)?.map(entry => `[${entry.tool}] ${entry.target}\n${entry.text}`).join('\n---\n') ?? snapshot
 }
 
 type ComparisonObservation = {

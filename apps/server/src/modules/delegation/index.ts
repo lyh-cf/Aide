@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import {
   ArtifactRef,
+  type DelegationCheckOutcome,
   Delegations,
   DeletionImpact,
   SchedulePlan,
@@ -35,7 +36,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
           id: string
           terms: string
           lastCheckAt: number | null
-          lastCheckOutcome: string | null
+          lastCheckOutcome: DelegationCheckOutcome | null
           silentChecksCount: number | null
           futureStopped: number
           scheduleStatus: string | null

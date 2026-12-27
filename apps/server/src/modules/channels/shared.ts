@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import { createReadStream,mkdirSync } from 'node:fs'
-import { open,unlink } from 'node:fs/promises'
+import { createReadStream, mkdirSync } from 'node:fs'
+import { open, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
-MAX_ATTACHMENT_BYTES,
-inferAttachmentType,
-safeSandboxFileName,
-type AttachmentMime,
-type MediaRef,
+  MAX_ATTACHMENT_BYTES,
+  inferAttachmentType,
+  safeSandboxFileName,
+  type ArtifactRef,
+  type AttachmentMime,
+  type MediaRef,
 } from '@aide/contracts'
-import type { ArtifactDownloadPayload } from '../artifacts/index.js'
+import type { ArtifactDownloadPayload, ArtifactService } from '../artifacts/index.js'
 import type { AttachmentService } from '../attachments/index.js'
 
 export type InboundMediaDescriptor =
@@ -38,9 +39,99 @@ export type ChannelInboxPayload = {
 }
 
 export class ChannelAuthError extends Error {}
-export class ChannelUpstreamError extends Error {}
+export class ChannelUpstreamError extends Error {
+  constructor(message?: string, readonly status?: number, readonly code?: number) {
+    super(message)
+  }
+}
 
 export class ChannelFormatError extends ChannelUpstreamError {}
+
+export function numericCode(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+export function feishuThrottled(code?: number) {
+  return code === 230020 || code === 99991400 || code === 99991401
+}
+
+export function channelFailure(error: unknown) {
+  if (error instanceof ChannelAuthError) return { retryable: false, message: '通道认证失败' }
+  if (error instanceof ChannelUpstreamError) {
+    const { status, code } = error
+    const retryable = !(error instanceof ChannelFormatError) &&
+      (status === undefined || status === 408 || status === 429 || status >= 500 && status < 600 || feishuThrottled(code))
+    return { retryable, message: status ? `通道请求失败（HTTP ${status}）` : '通道请求失败' }
+  }
+  return { retryable: false, message: '通道消息处理失败' }
+}
+
+export function channelFetch(fetchImpl: typeof fetch = fetch): typeof fetch {
+  return async (url, init) => {
+    try {
+      return await fetchImpl(url, init)
+    } catch (error) {
+      if (error instanceof ChannelAuthError || error instanceof ChannelUpstreamError) throw error
+      throw new ChannelUpstreamError('通道网络请求中断')
+    }
+  }
+}
+
+export type DeliveryProgress = { receiptsJson: string; confirm: (receiptsJson: string) => void }
+
+export async function deliverParts<Message>(
+  input: { text: string; artifacts?: readonly ArtifactRef[]; artifactService?: ArtifactService; progress?: DeliveryProgress },
+  limitMiB: number,
+  render: (text: string) => Message[],
+  send: (message: Message) => Promise<void>,
+  upload: (ref: ArtifactRef, file: ArtifactDownloadPayload, bytes: Uint8Array<ArrayBuffer>) => Promise<void>,
+) {
+  const receipts = new Set<string>(JSON.parse(input.progress?.receiptsJson ?? '[]'))
+  function confirm(...keys: string[]) {
+    for (const key of keys) receipts.add(key)
+    input.progress?.confirm(JSON.stringify([...receipts]))
+  }
+  const limit = limitMiB * 1024 * 1024
+  const files = (input.artifacts ?? []).flatMap(ref => {
+    const key = `${ref.id}:${ref.version}`
+    const artifact = 'artifact:' + key
+    const warning = 'warning:' + key
+    if (receipts.has(artifact) || receipts.has(warning)) return []
+    const size = ref.size > limit ? ref.size : input.artifactService?.downloadSize(ref.id, ref.version)
+    const unavailable = `附件「${ref.title}」已变更或不可用，请在本地工作台核对。`
+    const notice = size != null && size > limit
+      ? `附件「${ref.title}」超过 ${limitMiB} MiB 上传上限，请在本地工作台查看或下载。`
+      : size !== ref.size ? unavailable : null
+    return [{ ref, artifact, warning, notice, unavailable }]
+  })
+  const warnings = files.filter(file => file.notice)
+  // Never change the chunk boundaries of a partially acknowledged message.
+  const combined = !receipts.size && warnings.length
+    ? render([input.text, ...warnings.map(file => file.notice)].filter(Boolean).join('\n\n')) : []
+  if (combined.length === 1) {
+    await send(combined[0]!)
+    confirm('text:0', ...warnings.map(file => file.warning))
+  } else {
+    for (const [index, message] of render(input.text).entries()) {
+      const key = 'text:' + index
+      if (receipts.has(key)) continue
+      await send(message)
+      confirm(key)
+    }
+  }
+  for (const { ref, artifact, warning, notice, unavailable } of files) {
+    if (receipts.has(artifact) || receipts.has(warning)) continue
+    const file = !notice && await input.artifactService?.download(ref.id, ref.version)
+    const bytes = file && await readArtifactPayloadBytes(file, limit)
+    if (file && bytes) {
+      await upload(ref, file, bytes)
+      confirm(artifact)
+    } else {
+      for (const message of render(notice ?? unavailable)) await send(message)
+      confirm(warning)
+    }
+  }
+}
 
 function sniffMagicMime(bytes: Uint8Array): AttachmentMime | null {
   if (
@@ -185,13 +276,13 @@ export async function streamResponseToTempFile(input: {
         await reader.cancel().catch(() => {})
         throw input.signal.reason instanceof Error ? input.signal.reason : Error('下载已取消')
       }
-      const { done, value } = await reader.read()
+      const { done, value } = await reader.read().catch(() => { throw new ChannelUpstreamError('通道下载中断') })
       if (done) break
       if (!value || value.byteLength === 0) continue
       total += value.byteLength
       if (total > maxBytes) {
         await reader.cancel().catch(() => {})
-        throw new ChannelUpstreamError(input.overLimitMessage)
+        throw new ChannelUpstreamError(input.overLimitMessage, 413)
       }
       if (headerLen < headerBuf.byteLength) {
         const take = Math.min(headerBuf.byteLength - headerLen, value.byteLength)
@@ -263,19 +354,25 @@ export async function saveStreamedDownloadToAttachments(
   }
 }
 
-export async function readArtifactPayloadBytes(
+async function readArtifactPayloadBytes(
   payload: ArtifactDownloadPayload,
-): Promise<Uint8Array<ArrayBuffer>> {
-  if (payload.bytes) return payload.bytes
-  if (!payload.stream) return new Uint8Array(0)
-  const parts: Buffer[] = []
-  for await (const chunk of payload.stream) {
-    parts.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  limit: number,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (payload.size > limit || (payload.bytes?.byteLength ?? 0) > limit) {
+    payload.stream?.destroy()
+    return null
   }
-  const merged = Buffer.concat(parts)
-  const out = new Uint8Array(merged.byteLength)
-  out.set(merged)
-  return out
+  if (payload.bytes) return payload.bytes
+  if (!payload.stream) return null
+  const bytes = new Uint8Array(payload.size)
+  let offset = 0
+  for await (const chunk of payload.stream) {
+    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    if (offset + part.byteLength > payload.size) return null
+    bytes.set(part, offset)
+    offset += part.byteLength
+  }
+  return offset === payload.size ? bytes : null
 }
 
 export function defaultPromptForInboundMedia(

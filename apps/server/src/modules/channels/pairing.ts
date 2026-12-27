@@ -119,14 +119,9 @@ export function openPairing(
         const parsed = StoredChannelsSecret.safeParse(JSON.parse(readFileSync(secretFile, 'utf8')))
         if (parsed.success) base = parsed.data
       } catch {}
-    }
-    if (!base.telegram.allowedChatIds.length) {
-      const paired = readPairedCursor('telegram:paired')
-      if (paired.length) base.telegram.allowedChatIds = paired
-    }
-    if (!base.feishu.allowedOpenIds.length) {
-      const paired = readPairedCursor('feishu:paired')
-      if (paired.length) base.feishu.allowedOpenIds = paired
+    } else {
+      base.telegram.allowedChatIds = readPairedCursor('telegram:paired')
+      base.feishu.allowedOpenIds = readPairedCursor('feishu:paired')
     }
     const storedCode = readCursor('pairing:code')
     if (!base.pairingCode) {
@@ -215,6 +210,12 @@ export function openPairing(
     return false
   }
 
+  function recipients(channel: 'telegram' | 'feishu') {
+    const { telegram, feishu } = secret
+    if (channel === 'telegram') return telegram.enabled && telegram.botToken ? telegram.allowedChatIds : undefined
+    return feishu.enabled && feishu.appId && feishu.appSecret ? feishu.allowedOpenIds : undefined
+  }
+
   function authorize(
     channel: 'telegram' | 'feishu',
     id: string,
@@ -248,6 +249,7 @@ export function openPairing(
       return secret
     },
     authorize,
+    recipients,
     bumpProgress,
     readCursor,
     writeCursor,

@@ -1,4 +1,4 @@
-import { expect, test, vi } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -33,6 +33,296 @@ import { channelRoutes } from '../apps/server/src/routes/channels.js'
 import { TINY_PNG, startScriptedSseModel } from './channels-fixture.js'
 import { startMockTelegramServer, startMockFeishuServer } from './channels-mocks.js'
 
+function inboxFixture() {
+  const home = mkdtempSync(join(tmpdir(), 'aide-inbox-retry-'))
+  const db = openDatabase(home)
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { enabled: true, botToken: 'sample-inbox-token', allowedChatIds: ['owner'] },
+  }))
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
+  const ask = vi.spyOn(chat, 'askAndWait').mockImplementation(async (input, options) => {
+    db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,?,'done',?)")
+      .run(input.id, input.question, '回信 ' + input.question)
+    options?.onTurnInserted?.(input.id)
+    return { status: 200, turn: chat.get(input.id) }
+  })
+  const retry = vi.spyOn(chat, 'retryAndWait')
+  const download = vi.fn(async () => new Response('sample', { headers: { 'content-type': 'text/plain' } }))
+  const send = vi.fn(async (_text: string) => Response.json({ ok: true, result: { message_id: 1 } }))
+  const clock = { now: 1_000 }
+  const open = () => openChannels(db, home, chat, {
+    attachments: openAttachments(db, home), clock: () => clock.now,
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/getMe')) return Response.json({ ok: true, result: { id: 1, username: 'bot' } })
+      if (String(url).endsWith('/getUpdates')) return new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+      if (String(url).endsWith('/getFile')) return Response.json({ ok: true, result: { file_path: 'docs/a.txt' } })
+      if (String(url).includes('/file/bot')) return download()
+      return send(JSON.parse(String(init?.body)).text)
+    },
+  })
+  let channels = open()
+  onTestFinished(async () => {
+    await channels.shutdown()
+    vi.useRealTimers()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const enqueue = (externalMessageId: string, files = 0) => channels.enqueueInbound('telegram', {
+    externalMessageId, senderId: 'owner', chatId: 'owner', payload: {
+      text: externalMessageId, media: Array.from({ length: files }, (_, i) => ({
+        kind: 'telegram_file' as const, fileId: externalMessageId + i, fileName: i ? 'b.txt' : 'a.txt',
+        mimeHint: 'text/plain', asVisionImage: false,
+      })),
+    },
+  })
+  const rows = () => db.prepare('SELECT state,attempts,retryAt,lastError,turnId FROM channel_inbound_dedup ORDER BY rowid').all()
+  async function restart() {
+    await channels.shutdown()
+    channels = open()
+    await channels.startup()
+  }
+  return { home, db, clock, ask, retry, download, send, enqueue, rows, restart, get channels() { return channels } }
+}
+
+test.each([false, true])('收件箱照片下载 503 后复用附件服务读取图片，显式 picture 优先=%s', async override => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-inbox-image-'))
+  const db = openDatabase(home)
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { enabled: true, botToken: 'sample-bot-token', allowedChatIds: ['owner'] },
+  }))
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: 'https://example.invalid/v1', model: 'sample', key: 'test' }))
+  const attachments = openAttachments(db, home)
+  const image = { mode: 'vision' as const, jpeg: TINY_PNG.toString('base64'), mimeType: 'image/png' as const }
+  const picture = vi.spyOn(attachments, 'picture').mockResolvedValue(image)
+  const explicit = vi.fn(async () => image)
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, {
+    attachments, ...(override ? { picture: explicit } : {}),
+  })
+  const model = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    const data = { choices: [{ index: 0, delta: { role: 'assistant', content: '已看到图片' }, finish_reason: 'stop' }] }
+    return new Response('data: ' + JSON.stringify(data) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })
+  })
+  let downloads = 0
+  const replies: string[] = []
+  const channels = openChannels(db, home, chat, { attachments, fetchImpl: async (url, init) => {
+    if (String(url).endsWith('/getFile')) return Response.json({ ok: true, result: { file_path: 'image.png' } })
+    if (String(url).includes('/file/bot')) return ++downloads === 1
+      ? new Response('', { status: 503 }) : new Response(TINY_PNG, { headers: { 'content-type': 'image/png' } })
+    replies.push(JSON.parse(String(init?.body)).text)
+    return Response.json({ ok: true, result: { message_id: 1 } })
+  } })
+  try {
+    channels.enqueueInbound('telegram', {
+      externalMessageId: 'photo', senderId: 'owner', chatId: 'owner', payload: { text: '', media: [{
+        kind: 'telegram_file', fileId: 'photo', fileName: 'image.png', mimeHint: 'image/png', asVisionImage: true,
+      }] },
+    })
+    await channels.waitForIdle()
+    expect(downloads).toBe(2)
+    expect(picture).toHaveBeenCalledTimes(override ? 0 : 1)
+    expect(explicit).toHaveBeenCalledTimes(override ? 1 : 0)
+    expect(model).toHaveBeenCalledOnce()
+    expect(String(model.mock.calls[0]![1]?.body)).toContain('image_url')
+    expect(replies).toEqual(['已看到图片'])
+    expect(db.prepare('SELECT state,attempts FROM channel_inbound_dedup').get()).toEqual({ state: 'done', attempts: 1 })
+  } finally {
+    model.mockRestore()
+    await channels.shutdown()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('收件箱下载 503 与回信网络中断各重试一次，复用已落库的对话并维持 FIFO', async () => {
+  const app = inboxFixture()
+  app.download.mockResolvedValueOnce(new Response('', { status: 503 }))
+  app.send.mockRejectedValueOnce(new TypeError('connection lost'))
+  expect(app.enqueue('文件', 1)).toBe(true)
+  expect(app.enqueue('文件', 1)).toBe(false)
+  app.enqueue('下一条')
+  await app.channels.waitForIdle()
+  expect(app.download).toHaveBeenCalledTimes(2)
+  expect(app.ask.mock.calls.map(([input]) => input.question)).toEqual(['文件', '下一条'])
+  expect(app.ask.mock.calls[0]![0].files).toMatchObject([{ name: 'a.txt' }])
+  expect(app.retry).not.toHaveBeenCalled()
+  expect(app.send.mock.calls.flat()).toEqual(['回信 文件', '回信 文件', '回信 下一条'])
+  expect(app.rows()).toMatchObject([
+    { state: 'done', attempts: 2, retryAt: 0, lastError: null, turnId: app.ask.mock.calls[0]![0].id },
+    { state: 'done', attempts: 0 },
+  ])
+})
+
+test('收件箱仅重取尚未保存的媒体，重试不复制已下载附件', async () => {
+  const app = inboxFixture()
+  app.download.mockResolvedValueOnce(new Response('first')).mockResolvedValueOnce(new Response('', { status: 503 }))
+    .mockResolvedValueOnce(new Response('second'))
+  app.enqueue('两份文件', 2)
+  await app.channels.waitForIdle()
+  expect(app.download).toHaveBeenCalledTimes(3)
+  expect(app.db.prepare('SELECT count(*) FROM attachments').pluck().get()).toBe(2)
+  expect(app.ask.mock.calls[0]![0].files).toMatchObject([{ name: 'a.txt' }, { name: 'b.txt' }])
+  expect(app.rows()).toMatchObject([{ state: 'done', attempts: 1 }])
+})
+
+test('收件箱回信退避 150 和 300 毫秒，第三次失败终止，永久拒绝不重试', async () => {
+  vi.useFakeTimers()
+  const app = inboxFixture()
+  app.send.mockImplementation(async () => new Response('sample-inbox-token', { status: 502 }))
+  app.enqueue('消息')
+  const done = app.channels.waitForIdle()
+  await vi.advanceTimersByTimeAsync(149)
+  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 1, retryAt: 1150 }])
+  app.clock.now += 150
+  await vi.advanceTimersByTimeAsync(1)
+  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 2, retryAt: 1450 }])
+  await vi.advanceTimersByTimeAsync(299)
+  expect(app.send).toHaveBeenCalledTimes(2)
+  app.clock.now += 300
+  await vi.advanceTimersByTimeAsync(1)
+  await done
+  expect(app.send).toHaveBeenCalledTimes(3)
+  expect(app.ask).toHaveBeenCalledOnce()
+  app.download.mockResolvedValueOnce(new Response('', { status: 400 }))
+  app.enqueue('无效文件', 1)
+  await app.channels.waitForIdle()
+  expect(app.download).toHaveBeenCalledOnce()
+  expect(app.rows()).toMatchObject([
+    { state: 'failed', attempts: 3, lastError: expect.any(String) },
+    { state: 'failed', attempts: 1, lastError: expect.any(String) },
+  ])
+  expect(JSON.stringify(app.rows())).not.toContain('sample-inbox-token')
+})
+
+test('收件箱关停取消退避，重启恢复回信不再执行原问题', async () => {
+  vi.useFakeTimers()
+  const app = inboxFixture()
+  app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
+  app.enqueue('重要的指令')
+  await vi.advanceTimersByTimeAsync(0)
+  const waiting = app.channels.waitForIdle()
+  await app.channels.shutdown()
+  await waiting
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(app.send).toHaveBeenCalledOnce()
+  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 1, turnId: expect.any(String) }])
+  app.clock.now += 1000
+  await app.restart()
+  expect(app.ask).toHaveBeenCalledOnce()
+  expect(app.retry).not.toHaveBeenCalled()
+  expect(app.send.mock.calls.flat()).toEqual(['回信 重要的指令', '回信 重要的指令'])
+  expect(app.rows()).toMatchObject([{ state: 'done', lastError: null }])
+})
+
+test('收件箱回信第二段失败后重启，只补未确认分片并清除回复快照', async () => {
+  vi.useFakeTimers()
+  const app = inboxFixture()
+  app.send.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 1 } }))
+    .mockResolvedValueOnce(new Response('', { status: 503 }))
+  const question = '内容'.repeat(2500)
+  app.enqueue(question)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 1 }])
+  app.clock.now += 150
+  await app.restart()
+  const parts = app.send.mock.calls.flat()
+  expect(parts).toHaveLength(3)
+  expect(parts[0]! + parts[1]!).toBe('回信 ' + question)
+  expect(parts[2]).toBe(parts[1])
+  expect(app.ask).toHaveBeenCalledOnce()
+  expect(app.db.prepare('SELECT state,replyJson FROM channel_inbound_dedup').get()).toEqual({ state: 'done', replyJson: null })
+})
+
+test.each(['停用', '换绑', '重启后撤销'])('收件箱回信退避期间%s不再投递或重跑对话', async mode => {
+  vi.useFakeTimers()
+  const app = inboxFixture()
+  app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
+  app.enqueue('原收件人')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 1 }])
+  if (mode === '重启后撤销') {
+    await app.channels.shutdown()
+    app.db.prepare("INSERT OR REPLACE INTO channel_cursors VALUES('telegram:paired',?,?)").run('["owner"]', app.clock.now)
+    writeFileSync(join(app.home, 'channels.secret'), JSON.stringify({
+      telegram: { enabled: true, botToken: 'sample-inbox-token', allowedChatIds: [] },
+    }))
+    app.clock.now += 1000
+    await app.restart()
+  } else {
+    const enabled = mode === '换绑'
+    expect((await app.channels.configureTelegram({ enabled, allowedChatIds: [enabled ? 'other' : 'owner'] })).status).toBe(200)
+    await vi.advanceTimersByTimeAsync(150)
+  }
+  await app.channels.waitForIdle()
+  expect(app.rows()).toMatchObject([{ state: 'failed', retryAt: 0 }])
+  expect(app.send).toHaveBeenCalledOnce()
+  expect(app.ask).toHaveBeenCalledOnce()
+  expect(app.retry).not.toHaveBeenCalled()
+})
+
+test('收件箱生成答案期间停用渠道，首次回信也要重查授权', async () => {
+  const app = inboxFixture()
+  const ask = app.ask.getMockImplementation()!
+  app.ask.mockImplementationOnce(async (...args) => {
+    const result = await ask(...args)
+    await app.channels.configureTelegram({ enabled: false })
+    return result
+  })
+  app.enqueue('等待回复')
+  await app.channels.waitForIdle()
+  expect(app.ask).toHaveBeenCalledOnce()
+  expect(app.send).not.toHaveBeenCalled()
+  expect(app.rows()).toMatchObject([{ state: 'failed', retryAt: 0 }])
+})
+
+test.each(['writing', 'done'])('收件箱重启补发固定使用原回信，Web 重新生成至 %s 不改变回信', async state => {
+  vi.useFakeTimers()
+  const app = inboxFixture()
+  app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
+  app.enqueue('原问题')
+  await vi.advanceTimersByTimeAsync(0)
+  await app.channels.shutdown()
+  app.db.prepare("UPDATE turns SET state=?,answer='网页重新生成'").run(state)
+  app.clock.now += 1000
+  await app.restart()
+  expect(app.send.mock.calls.flat()).toEqual(['回信 原问题', '回信 原问题'])
+  expect(app.ask).toHaveBeenCalledOnce()
+  expect(app.retry).not.toHaveBeenCalled()
+  expect(app.rows()).toMatchObject([{ state: 'done', attempts: 1 }])
+})
+
+test('收件箱旧库重复升级保留去重键、历史回信和到期时间', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-inbox-migration-'))
+  let db = openDatabase(home)
+  try {
+    db.exec(`ALTER TABLE channel_inbound_dedup DROP COLUMN attempts;
+      ALTER TABLE channel_inbound_dedup DROP COLUMN retryAt;
+      ALTER TABLE channel_inbound_dedup DROP COLUMN lastError;
+      ALTER TABLE channel_inbound_dedup DROP COLUMN replyJson;
+      ALTER TABLE channel_inbound_dedup DROP COLUMN receiptsJson;
+      ALTER TABLE channel_outbox DROP COLUMN onTime;
+      ALTER TABLE channel_outbox DROP COLUMN receiptsJson;
+      INSERT INTO channel_inbound_dedup VALUES('old','telegram','m1','owner','owner','{}','queued','turn',1)`)
+    db.close()
+    db = openDatabase(home)
+    expect(db.prepare('SELECT replyJson,receiptsJson FROM channel_inbound_dedup').get()).toEqual({ replyJson: null, receiptsJson: '[]' })
+    expect(db.prepare('SELECT onTime,receiptsJson FROM channel_outbox').all()).toEqual([])
+    expect(db.prepare('SELECT attempts,retryAt,lastError,turnId FROM channel_inbound_dedup').get())
+      .toEqual({ attempts: 0, retryAt: 0, lastError: null, turnId: 'turn' })
+    db.exec("UPDATE channel_inbound_dedup SET retryAt=999,attempts=2,lastError='temporary'")
+    db.close()
+    db = openDatabase(home)
+    expect(db.prepare('SELECT attempts,retryAt,lastError,turnId FROM channel_inbound_dedup').get())
+      .toEqual({ attempts: 2, retryAt: 999, lastError: 'temporary', turnId: 'turn' })
+    expect(() => db.exec(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,createdAt)
+      VALUES('copy','telegram','m1','owner','owner','{}',2)`)).toThrow(/UNIQUE/)
+  } finally {
+    if (db.open) db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('收件箱落库前遮盖凭据，排队时换钥仍只回熔断提示且不重试', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-channel-secrets-'))
   const db = openDatabase(home)
@@ -42,7 +332,7 @@ test('收件箱落库前遮盖凭据，排队时换钥仍只回熔断提示且�
   }))
   save(key)
   writeFileSync(join(home, 'channels.secret'), JSON.stringify({
-    telegram: { botToken: 'synthetic-channel-token', allowedChatIds: ['owner'] },
+    telegram: { enabled: true, botToken: 'synthetic-channel-token', allowedChatIds: ['owner'] },
   }))
   const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
   const ask = vi.spyOn(chat, 'askAndWait').mockResolvedValue({ status: 422, turn: undefined })
@@ -105,7 +395,7 @@ test('收件箱在入队和下载时检查附件名，命中时不存文件、�
   const save = (key: string) => writeFileSync(join(home, 'search.secret'), JSON.stringify({ key }))
   save(key)
   writeFileSync(join(home, 'channels.secret'), JSON.stringify({
-    telegram: { botToken: 'synthetic-channel-token', allowedChatIds: ['owner'] },
+    telegram: { enabled: true, botToken: 'synthetic-channel-token', allowedChatIds: ['owner'] },
   }))
   const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
   const ask = vi.spyOn(chat, 'askAndWait').mockResolvedValue({ status: 422, turn: undefined })
@@ -698,14 +988,12 @@ test(
       artifacts,
     })
 
-    db.prepare(
+    const interrupted = db.prepare(
       `INSERT INTO channel_inbound_dedup(id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt)
-       VALUES(?, 'feishu', 'om_crash_recover_1', 'ou_owner_001', 'ou_owner_001', ?, 'running', NULL, ?)`,
-    ).run(
-      randomUUID(),
-      JSON.stringify({ text: '崩溃前未执行完的飞书消息', media: [] }),
-      Date.now() - 5_000,
+       VALUES(?, 'feishu', ?, 'ou_owner_001', 'ou_owner_001', ?, 'running', NULL, ?)`,
     )
+    const pending = JSON.stringify({ text: '崩溃前未执行完的飞书消息', media: [] })
+    interrupted.run(randomUUID(), 'om_revoked', pending, Date.now() - 5_000)
 
     const channels = openChannels(db, home, chat, {
       attachments,
@@ -755,15 +1043,8 @@ test(
       expect(feishu.connectedCount()).toBeGreaterThanOrEqual(1)
       expect(feishu.wsEndpointPaths).toContain('/callback/ws/endpoint')
 
-      await expect
-        .poll(
-          () =>
-            feishu.sentMessages.some((m) =>
-              String(m.content.text ?? '').includes('服务重启后已自动恢复'),
-            ),
-          { timeout: 6_000 },
-        )
-        .toBe(true)
+      expect(feishu.sentMessages).toHaveLength(0)
+      expect(db.prepare("SELECT state FROM channel_inbound_dedup WHERE externalMessageId='om_revoked'").pluck().get()).toBe('failed')
 
       feishu.sendReceiveMessageEvent({
         seqId: 99n,
@@ -908,6 +1189,10 @@ test(
         )
         .toBe(true)
 
+      await channels.waitForIdle()
+      interrupted.run(randomUUID(), 'om_crash_recover_1', pending, Date.now() - 5_000)
+      await channels.startup()
+      expect(feishu.sentMessages.some(m => String(m.content.text ?? '').includes('服务重启后已自动恢复'))).toBe(true)
       const feishuTurns = chat.timeline(MAIN_TOPIC_ID)
       expect(feishuTurns.map((t) => t.sourceChannel)).toEqual([
         'feishu',
@@ -915,8 +1200,8 @@ test(
         'feishu',
         'feishu',
       ])
-      expect(feishuTurns[2]!.image?.mode).toBe('vision')
-      expect(feishuTurns[3]!.files[0]!.name).toContain('露营预算.csv')
+      expect(feishuTurns[1]!.image?.mode).toBe('vision')
+      expect(feishuTurns[2]!.files[0]!.name).toContain('露营预算.csv')
 
       const snapshotOut = join(backupDir, 'snap')
       const manifest = createBackup(db, home, snapshotOut)

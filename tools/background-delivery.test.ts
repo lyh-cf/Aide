@@ -1,7 +1,56 @@
 import { test, expect } from 'vitest'
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describeCadence } from '@aide/contracts'
+import { openDatabase } from '../apps/server/src/database.js'
+import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { fixture, terms, oneShot, taskRuns, taskNotices } from './background-fixture.js'
+
+test('巡检健康迁移多次重开保留行序、尝试、外键和交付约束', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-health-'))
+  let db = openDatabase(home)
+  try {
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'定期查看','done')").run(origin)
+    const { id } = openDelegations(db).createScheduled(origin, terms('定期查看', '关注更新'),
+      { kind: 'fixed_interval', everyMs: 600_000 }, 1000)!
+    db.prepare("INSERT INTO task_runs(rowid,id,delegation,scheduledAt,state,created) VALUES(27,'old',?,1,'queued',1)").run(id)
+    db.exec(`UPDATE task_runs SET state='running',attempts=1;
+      UPDATE task_runs SET state='succeeded',outcome='no_change',snapshot='有效基准',snapshotTainted=1;
+      PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON`)
+    for (const table of ['delegations', 'task_runs']) {
+      const ddl = db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').pluck().get(table) as string
+      db.exec(`ALTER TABLE ${table} RENAME TO prior;
+        ${ddl.replace(/'read_failed',\s*/, '')};
+        INSERT INTO ${table} SELECT * FROM prior; DROP TABLE prior;`)
+    }
+    db.exec('UPDATE task_runs SET rowid=27')
+    expect(() => db.exec("UPDATE task_runs SET outcome='read_failed'")).toThrow()
+    for (let i = 0; i < 2; i++) {
+      db.close()
+      db = openDatabase(home)
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1)
+      expect(db.pragma('foreign_key_check')).toEqual([])
+      expect(db.prepare("SELECT rowid,snapshot,snapshotTainted FROM task_runs WHERE id='old'").get())
+        .toEqual({ rowid: 27, snapshot: '有效基准', snapshotTainted: 1 })
+      expect(db.prepare("SELECT state FROM delegation_attempts WHERE run='old'").pluck().get()).toBe('succeeded')
+      db.exec("UPDATE delegations SET lastCheckOutcome='read_failed'")
+      expect(openDelegations(db).listScheduled()[0]?.lastCheckOutcome).toBe('read_failed')
+    }
+    db.prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES('new',?,2,'queued',2)").run(id)
+    db.exec(`UPDATE task_runs SET state='running',attempts=1 WHERE id='new';
+      UPDATE task_runs SET state='succeeded',outcome='read_failed' WHERE id='new'`)
+    expect(db.prepare("SELECT state FROM delegation_attempts WHERE run='new'").pluck().get()).toBe('succeeded')
+    expect(() => db.prepare("UPDATE task_runs SET turn=? WHERE id='new'").run(origin)).toThrow(/invalid delegation delivery/)
+    db.exec('DELETE FROM delegations')
+    expect(db.prepare('SELECT COUNT(*) FROM delegation_attempts').pluck().get()).toBe(0)
+  } finally {
+    if (db.open) db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 test('二十条长链接和摘要不会让整批搜索证据从下一次模型请求中消失', async () => {
   const app = await fixture(() => [

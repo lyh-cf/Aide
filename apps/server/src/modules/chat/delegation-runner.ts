@@ -2,6 +2,7 @@ import { beginArtifactAttempt } from './artifact-attempt.js'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { ArtifactRef, MAIN_TOPIC_ID, SchedulePlan, Terms, shortDateTime } from '@aide/contracts'
+import { singleFlight } from '../../single-flight.js'
 import { describeModelFailure, type ConverseTool } from '../../adapters/pi/index.js'
 import { estimateTurnTokens } from './compaction.js'
 import { nextRunFor } from '../scheduler/index.js'
@@ -47,6 +48,7 @@ export function openDelegationRunner(
   const { db, model, memory, options, chatClock, emitMainDelivery } = runtime
   const { respond } = responder
   const MAX_ATTEMPTS = 3
+  const RECOVERY_CONCURRENCY = 3
   const activeAttempts = new Map<string, { delegation: string; controller: AbortController }>()
 
   function pauseForDailyCap(delegation: string, refAt: number) {
@@ -369,10 +371,10 @@ export function openDelegationRunner(
           },
           taskTaint,
         )
-        if (result.stopReason !== 'stop') {
-          error = result.stopReason === 'length' ? '模型回复被截断' : '模型未完成回复'
-        } else {
+        if (result.stopReason === 'stop') {
           answer = result.text
+        } else if (!observations.readFailed) {
+          error = result.stopReason === 'length' ? '模型回复被截断' : '模型未完成回复'
         }
       } catch (cause) {
         error = describeModelFailure(cause, model.connection()?.model ?? '').message
@@ -391,8 +393,9 @@ export function openDelegationRunner(
       const chosen = decision as z.infer<typeof NotifyArgs> | null
       const noReply = isNoReplyToken(answer)
       const declined = (chosen?.should_notify ?? chosen?.worth_notifying) === false
+      const readFailed = observations.readFailed
       const silent = isRecurring && (isInitialSilentBaseline || noReply || declined)
-      if (!error && !answer && !hasArtifacts && !(isRecurring && declined)) error = '模型没有给出结果'
+      if (!error && !readFailed && !answer && !hasArtifacts && !(isRecurring && declined)) error = '模型没有给出结果'
 
       if (!stillOwned || error) {
         discardAttemptMemories(db, memory, turn)
@@ -414,8 +417,8 @@ export function openDelegationRunner(
       const settledAt = chatClock()
       const capRefAt = Math.max(settledAt, run.scheduledAt)
 
-      const snapshot = observations.snapshot()
-      const recordSuccess = (outcome: 'no_change' | 'delivered', observed: string | null) => {
+      const snapshot = observations.snapshot(previous?.observation?.snapshot)
+      const recordOutcome = (outcome: 'no_change' | 'delivered' | 'read_failed', observed: string | null) => {
         db.prepare(
           `UPDATE task_runs SET state='succeeded',outcome=?,turn=?,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL
            WHERE id=?`,
@@ -443,14 +446,15 @@ export function openDelegationRunner(
           }
         }
       }
-      if (silent) {
-        const baselineSnapshot = snapshot ?? (previous ? null : privateSnapshot(answer, chosen?.headline, localSnippets))
+      if (readFailed || silent) {
+        const baselineSnapshot = readFailed ? null : snapshot ?? (previous ? null : privateSnapshot(answer, chosen?.headline, localSnippets))
         db.transaction(() => {
           if (!ownsAttempt()) throw Error('委托状态已变化')
-          memory?.settleSilentMemories(turn)
-          recordSuccess('no_change', baselineSnapshot)
+          if (readFailed) discardAttemptMemories(db, memory, turn)
+          else memory?.settleSilentMemories(turn)
+          recordOutcome(readFailed ? 'read_failed' : 'no_change', baselineSnapshot)
         }).immediate()
-        trace?.end({ output: baselineSnapshot ? 'SILENT_BASELINE' : 'NO_REPLY' })
+        trace?.end({ output: readFailed ? 'READ_FAILED' : baselineSnapshot ? 'SILENT_BASELINE' : 'NO_REPLY' })
         return true
       }
 
@@ -487,7 +491,7 @@ export function openDelegationRunner(
         )
         if (drafts) settledArtifacts.push(...drafts.publish())
         db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(settledAt, MAIN_TOPIC_ID)
-        recordSuccess('delivered', snapshot)
+        recordOutcome('delivered', snapshot)
         options.notify?.({
           delegation: run.delegation,
           kind: 'task',
@@ -507,6 +511,7 @@ export function openDelegationRunner(
         artifacts: settledArtifacts,
         delegationId: run.delegation,
         recurring: isRecurring,
+        onTime: !isRecurring && !!plan && !plan.immediate,
         manual: Boolean(execOptions.manual),
         at: settledAt,
       })
@@ -603,7 +608,7 @@ export function openDelegationRunner(
             row.lastCheckOutcome === 'cap_paused'
               ? ((db
                   .prepare(
-                    "SELECT outcome FROM task_runs WHERE delegation=? AND outcome IN ('delivered','no_change','failed') ORDER BY rowid DESC LIMIT 1",
+                    "SELECT outcome FROM task_runs WHERE delegation=? AND outcome IN ('delivered','no_change','read_failed','failed') ORDER BY rowid DESC LIMIT 1",
                   )
                   .pluck()
                   .get(delegation) as string | undefined) ?? null)
@@ -662,7 +667,7 @@ export function openDelegationRunner(
   }
 
   /** 找回中断的执行：进程退出时仍在运行的记录转为待重试，到期的重试重新执行。 */
-  async function recoverDelegations() {
+  const recoverDelegations = singleFlight(async () => {
     const orphaned = db.prepare("SELECT id FROM task_runs WHERE state='running'").pluck().all() as string[]
     for (const id of orphaned) {
       if (activeAttempts.has(id)) continue
@@ -679,11 +684,20 @@ export function openDelegationRunner(
         )
     }
     const due = db
-      .prepare("SELECT id FROM task_runs WHERE state='queued' OR (state='retry' AND retryAt<=?)")
+      .prepare("SELECT id FROM task_runs WHERE state='queued' OR (state='retry' AND retryAt<=?) ORDER BY rowid")
       .pluck()
       .all(chatClock()) as string[]
-    await Promise.all(due.map((id) => execute(id)))
-  }
+    const pending = due.values()
+    async function worker() {
+      for (const id of pending) {
+        if (!db.open) break
+        await execute(id)
+      }
+    }
+    const results = await Promise.allSettled(Array.from({ length: Math.min(due.length, RECOVERY_CONCURRENCY) }, worker))
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) throw failed.reason
+  })
 
   /** 后台委托到了结束时间：通知用户一次，「查看」跳到最后一次交付，没有交付时跳到建立它的那一轮。 */
   function notifyExpired(delegation: string) {

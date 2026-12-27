@@ -1,8 +1,8 @@
-import { expect, test, vi } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,6 +20,348 @@ import { openNotifications } from '../apps/server/src/modules/notifications/inde
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { resolveChromeBinary, readRawBody, startScriptedSseModel } from './channels-fixture.js'
 import { startMockTelegramServer, startMockFeishuServer } from './channels-mocks.js'
+
+const morning = Date.parse('2031-03-04T07:00:00+08:00')
+const ack = () => Response.json({ ok: true, result: { message_id: 1 } })
+
+function deliveryFixture(telegram = ['owner'], feishu: string[] = []) {
+  const home = mkdtempSync(join(tmpdir(), 'aide-outbox-'))
+  const db = openDatabase(home)
+  const clock = { now: morning }
+  const attachments = openAttachments(db, home)
+  const artifacts = openArtifacts(db, home, { attachments })
+  const notifications = openNotifications(db)
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db))
+  const send = vi.fn<typeof fetch>(async url => String(url).includes('open-apis') ? Response.json({ code: 0 }) : ack())
+  const fetchImpl: typeof fetch = async (url, init) => {
+    if (String(url).endsWith('/getMe')) return Response.json({ ok: true, result: { id: 1, username: 'bot' } })
+    if (String(url).endsWith('/getUpdates')) return new Promise((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+    })
+    if (String(url).endsWith('/tenant_access_token/internal')) return Response.json({ code: 0, tenant_access_token: 'token' })
+    return send(url, init)
+  }
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { enabled: telegram.length > 0, botToken: 'test-token', allowedChatIds: telegram },
+    feishu: { enabled: feishu.length > 0, appId: 'test-app', appSecret: 'test-secret', allowedOpenIds: feishu },
+  }))
+  let emit!: Parameters<typeof chat.onMainDelivery>[0]
+  const open = () => openChannels(db, home, {
+    ...chat, onMainDelivery(fn) { emit = fn; return () => {} },
+  }, { attachments, artifacts, notifications, clock: () => clock.now, fetchImpl })
+  let channels = open()
+  onTestFinished(async () => {
+    await channels.shutdown()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const deliver = (event: Partial<MainDeliveryEvent> = {}) => emit({
+    turnId: randomUUID(), delegationId: randomUUID(), recurring: true, at: clock.now,
+    question: '巡检', answer: '发现更新', artifacts: [], ...event,
+  })
+  const rows = () => db.prepare('SELECT channel,recipientId,state,attempts,deliverAt,lastError FROM channel_outbox ORDER BY rowid').all()
+  async function restart() {
+    await channels.shutdown()
+    channels = open()
+    await channels.startup()
+  }
+  return { home, db, clock, artifacts, send, get channels() { return channels }, deliver, rows, restart }
+}
+
+test('发件箱免打扰结束只补发未确认收件人，重启后按时重试并拒绝重复事件', async () => {
+  const app = deliveryFixture(['a', 'b'])
+  app.clock.now = morning - 8 * 3_600_000
+  const turnId = randomUUID()
+  await app.deliver({ turnId })
+  expect(await app.channels.flushDeferred()).toBe(0)
+  expect(app.send).not.toHaveBeenCalled()
+  expect(app.rows()).toMatchObject(['a', 'b'].map(recipientId => ({ recipientId, state: 'pending', deliverAt: morning })))
+  app.clock.now = morning + 300_000
+  app.send.mockResolvedValueOnce(ack()).mockResolvedValueOnce(new Response('unavailable', { status: 503 }))
+  await Promise.all([app.channels.flushDeferred(), app.channels.flushDeferred()])
+  expect(app.rows()).toMatchObject([
+    { state: 'sent', attempts: 0 }, { state: 'retry', attempts: 1, deliverAt: app.clock.now + 30_000, lastError: expect.any(String) },
+  ])
+  app.clock.now += 120_000
+  await app.restart()
+  await app.deliver({ turnId })
+  await app.channels.waitForIdle()
+  expect(app.send.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).chat_id)).toEqual(['a', 'b', 'b'])
+  expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sent', attempts: 1, lastError: null }])
+})
+
+test('发件箱立即入库，收到成功回执前保持 sending，等待空闲涵盖在途及并发入队', async () => {
+  const app = deliveryFixture()
+  let finish!: (response: Response) => void
+  app.send.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  void app.deliver()
+  await expect.poll(() => app.send.mock.calls.length).toBe(1)
+  void app.deliver()
+  let idle = false
+  const pending = app.channels.waitForIdle().then(() => { idle = true })
+  try {
+    await Promise.resolve()
+    expect(idle).toBe(false)
+    expect(app.rows()).toMatchObject([{ state: 'sending' }, { state: 'pending' }])
+  } finally {
+    finish(ack())
+  }
+  await pending
+  expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sent' }])
+})
+
+test('发件箱免打扰期间按时发送一次性提醒，失败重启仍按时补发，巡检和立即开始的任务继续等待', async () => {
+  const app = deliveryFixture()
+  app.clock.now = morning - 8 * 3_600_000
+  await app.deliver()
+  await app.deliver({ recurring: false, onTime: false })
+  app.send.mockResolvedValueOnce(new Response('', { status: 502 }))
+  await app.deliver({ recurring: false, answer: '定时提醒' })
+  expect(app.send).toHaveBeenCalledOnce()
+  expect(app.rows()).toMatchObject([
+    { state: 'pending', deliverAt: morning }, { state: 'pending', deliverAt: morning },
+    { state: 'retry', deliverAt: app.clock.now + 30_000 },
+  ])
+  app.clock.now += 30_000
+  await app.restart()
+  expect(app.send).toHaveBeenCalledTimes(2)
+  expect(String(app.send.mock.calls.at(-1)![1]?.body)).toContain('定时提醒')
+  expect(app.rows()).toMatchObject([{ state: 'pending' }, { state: 'pending' }, { state: 'sent' }])
+})
+
+test('发件箱恢复后未配置凭据时保留待发与重试，重新配置只发给仍获授权者', async () => {
+  const app = deliveryFixture(['owner', 'old'])
+  app.send.mockImplementation(async () => new Response('', { status: 503 }))
+  await app.deliver()
+  app.clock.now += 17 * 3_600_000
+  await app.deliver()
+  await app.channels.shutdown()
+  rmSync(join(app.home, 'channels.secret'))
+  app.clock.now += 7 * 3_600_000
+  await app.restart()
+  expect(app.send).toHaveBeenCalledTimes(2)
+  expect(app.rows()).toMatchObject([
+    { state: 'retry', attempts: 1 }, { state: 'retry', attempts: 1 },
+    { state: 'pending', attempts: 0 }, { state: 'pending', attempts: 0 },
+  ])
+  app.send.mockImplementation(async () => ack())
+  expect((await app.channels.configureTelegram({
+    enabled: true, botToken: 'new-bot-token', allowedChatIds: ['owner'],
+  })).status).toBe(200)
+  await app.channels.flushDeferred()
+  expect(app.rows()).toMatchObject([
+    { state: 'sent' }, { state: 'failed' }, { state: 'sent' }, { state: 'failed' },
+  ])
+  expect(app.send.mock.calls.slice(2).map(([, init]) => JSON.parse(String(init?.body)).chat_id)).toEqual(['owner', 'owner'])
+})
+
+test('发件箱幂等迁移旧游标，启动恢复中断领取，失败重试仍遵守免打扰', async () => {
+  const app = deliveryFixture()
+  app.clock.now = morning - 3_600_000
+  const old = [{ id: randomUUID(), deliverAt: morning, text: '待发', artifacts: [] }]
+  app.db.prepare("INSERT INTO channel_cursors VALUES('outbox:deferred',?,?)").run(JSON.stringify(old), app.clock.now)
+  await app.restart()
+  expect(app.db.prepare("SELECT 1 FROM channel_cursors WHERE channel='outbox:deferred'").get()).toBeUndefined()
+  expect(app.rows()).toMatchObject([{ recipientId: 'owner', state: 'pending' }])
+  app.db.exec("UPDATE channel_outbox SET state='sending'")
+  await app.restart()
+  expect(app.send).not.toHaveBeenCalled()
+  expect(app.rows()).toMatchObject([{ state: 'retry', deliverAt: app.clock.now }])
+  app.clock.now = morning
+  expect(await app.channels.flushDeferred()).toBe(1)
+  expect(app.send).toHaveBeenCalledOnce()
+  expect(app.rows()).toMatchObject([{ state: 'sent' }])
+})
+
+test('发件箱网络错误和限流按指数退避至第六次，永久拒绝不重试，诊断不保存上游正文', async () => {
+  const app = deliveryFixture()
+  app.send.mockRejectedValueOnce(new TypeError('connection lost'))
+    .mockImplementation(async () => Response.json({ ok: false, description: 'test-token' }, { status: 429 }))
+  await app.deliver()
+  for (const [index, delay] of [30, 60, 120, 240, 300].entries()) {
+    expect(app.rows()).toMatchObject([{ state: 'retry', attempts: index + 1, deliverAt: app.clock.now + delay * 1000 }])
+    app.clock.now += delay * 1000 - 1
+    await app.channels.flushDeferred()
+    expect(app.send).toHaveBeenCalledTimes(index + 1)
+    app.clock.now++
+    await app.channels.flushDeferred()
+  }
+  app.send.mockResolvedValueOnce(Response.json({ ok: false, description: 'test-token' }, { status: 403 }))
+  await app.deliver()
+  expect(app.rows()).toMatchObject([{ state: 'failed', attempts: 6 }, { state: 'failed', attempts: 1 }])
+  expect(JSON.stringify(app.rows())).not.toContain('test-token')
+})
+
+test('发件箱对双端分别确认，失败附件重试时跳过已确认的正文', async () => {
+  const app = deliveryFixture(['owner'], ['ou_owner'])
+  const { ref } = app.artifacts.createText({ title: '速递', content: '新内容', kind: 'markdown' })
+  let fail = true
+  app.send.mockImplementation(async url => {
+    if (String(url).endsWith('/sendDocument') && fail) {
+      fail = false
+      return new Response('', { status: 502 })
+    }
+    if (String(url).includes('open-apis')) return Response.json({ code: 0, data: { file_key: 'doc' } })
+    return ack()
+  })
+  await app.deliver({ artifacts: [ref] })
+  expect(app.rows()).toMatchObject([{ channel: 'telegram', state: 'retry' }, { channel: 'feishu', state: 'sent' }])
+  app.clock.now += 30_000
+  await app.channels.flushDeferred()
+  expect(app.send.mock.calls.map(([url]) => new URL(String(url)).pathname.split('/').pop()))
+    .toEqual(['sendMessage', 'sendDocument', 'messages', 'files', 'messages', 'sendDocument'])
+  expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sent' }])
+})
+
+test('发件箱重启接着发未确认附件，解除配对后不再向旧收件人重试', async () => {
+  const app = deliveryFixture()
+  const { ref } = app.artifacts.createText({ title: '速递', content: '新内容', kind: 'markdown' })
+  app.send.mockResolvedValueOnce(ack()).mockResolvedValueOnce(new Response('', { status: 503 }))
+  await app.deliver({ artifacts: [ref] })
+  expect(JSON.parse(String(app.db.prepare('SELECT receiptsJson FROM channel_outbox').pluck().get()))).toEqual(['text:0'])
+  app.db.exec("UPDATE channel_outbox SET state='sending'")
+  await app.restart()
+  expect(app.send.mock.calls.map(([url]) => String(url).split('/').pop()))
+    .toEqual(['sendMessage', 'sendDocument', 'sendDocument'])
+  app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
+  await app.deliver()
+  await app.channels.removeTelegram()
+  app.clock.now += 30_000
+  await app.channels.flushDeferred()
+  expect(app.send).toHaveBeenCalledTimes(4)
+  expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'failed' }])
+})
+
+test('收件箱飞书按发送者核对授权，解除配对后不再补发', async () => {
+  vi.useFakeTimers()
+  try {
+    const app = deliveryFixture([], ['ou_owner'])
+    const turn = randomUUID()
+    app.db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'请求','done','回复')").run(turn)
+    app.db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,createdAt)
+      VALUES(?,'feishu','message','ou_owner','oc_private',?,?,?)`)
+      .run(randomUUID(), JSON.stringify({ text: '请求', media: [] }), turn, app.clock.now)
+    app.send.mockResolvedValueOnce(Response.json({ code: 230020 }, { status: 400 }))
+    const pending = app.channels.drainInbox()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(JSON.parse(String(app.send.mock.calls[0]![1]?.body)).receive_id).toBe('ou_owner')
+    expect(app.db.prepare('SELECT state FROM channel_inbound_dedup').pluck().get()).toBe('queued')
+    await app.channels.removeFeishu()
+    await vi.advanceTimersByTimeAsync(150)
+    await pending
+    expect(app.send).toHaveBeenCalledOnce()
+    expect(app.db.prepare('SELECT state FROM channel_inbound_dedup').pluck().get()).toBe('failed')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('发件箱飞书只接受 HTTP 200 成功回执，网络和上游故障可恢复', async () => {
+  const app = deliveryFixture([], ['ou_owner'])
+  app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
+    .mockRejectedValueOnce(Error('disconnected'))
+    .mockResolvedValueOnce(new Response('{"code":'))
+    .mockResolvedValueOnce(Response.json({ code: 0 }))
+    .mockResolvedValueOnce(Response.json({ code: 0 }, { status: 202 }))
+    .mockResolvedValueOnce(Response.json({ code: 230001, msg: 'rejected' }))
+  await app.deliver()
+  for (const delay of [30_000, 60_000, 120_000]) {
+    expect(app.rows()).toMatchObject([{ state: 'retry', deliverAt: app.clock.now + delay }])
+    app.clock.now += delay
+    await app.channels.flushDeferred()
+  }
+  await app.deliver()
+  await app.deliver()
+  expect(app.rows()).toMatchObject([{ state: 'sent', attempts: 3 }, { state: 'failed' }, { state: 'failed' }])
+})
+
+test.each([230020, 99991400])('发件箱飞书 HTTP 400 限流码 %i 仍按退避时间重试', async code => {
+  const app = deliveryFixture([], ['ou_owner'])
+  app.send.mockResolvedValueOnce(Response.json({ code, msg: 'rate limited' }, { status: 400 }))
+  await app.deliver()
+  expect(app.rows()).toMatchObject([{ state: 'retry', deliverAt: app.clock.now + 30_000 }])
+  app.clock.now += 30_000
+  await app.channels.flushDeferred()
+  expect(app.rows()).toMatchObject([{ state: 'sent', attempts: 1 }])
+})
+
+test('发件箱 Telegram 非数字 error_code 不进入诊断', async () => {
+  const app = deliveryFixture()
+  app.send.mockResolvedValueOnce(Response.json({ ok: false, error_code: 'test-token' }))
+  await app.deliver()
+  expect(JSON.stringify([app.rows(), app.channels.overview()])).not.toContain('test-token')
+  expect(app.rows()).toMatchObject([{ state: 'retry' }])
+})
+
+test.each(['telegram', 'feishu'])('发件箱 %s 部分确认后附件消失，只补发新警告', async channel => {
+  const telegram = channel === 'telegram'
+  const app = telegram ? deliveryFixture() : deliveryFixture([], ['ou_owner'])
+  const a = app.artifacts.createText({ title: '甲', content: '甲', kind: 'markdown' }).ref
+  const b = app.artifacts.createText({ title: '乙', content: '乙', kind: 'markdown' }).ref
+  let uploads = 0
+  app.send.mockImplementation(async url => {
+    if (/\/(sendDocument|files)$/.test(String(url)) && ++uploads === 2)
+      return new Response('', { status: 503 })
+    return telegram ? ack() : Response.json({ code: 0, data: { file_key: 'doc' } })
+  })
+  await app.deliver({ answer: '原消息'.repeat(4_000), artifacts: [a, b] })
+  expect(app.rows()).toMatchObject([{ state: 'retry' }])
+  expect(uploads).toBe(2)
+  app.artifacts.remove(b.id)
+  app.send.mockClear()
+  app.clock.now += 30_000
+  await app.channels.flushDeferred()
+  expect(app.send).toHaveBeenCalledOnce()
+  expect(String(app.send.mock.calls[0]![1]?.body)).toContain('本地工作台')
+  expect(String(app.send.mock.calls[0]![1]?.body)).not.toContain('原消息')
+  expect(uploads).toBe(2)
+  expect(app.rows()).toMatchObject([{ state: 'sent' }])
+})
+
+test('发件箱两端遇到同尺寸内容篡改时提示单份不可用，其余附件继续发送', async () => {
+  const app = deliveryFixture(['owner'], ['ou_owner'])
+  const a = app.artifacts.createText({ title: '甲', content: '甲', kind: 'markdown' })
+  const b = app.artifacts.createText({ title: '乙', content: '乙', kind: 'markdown' })
+  writeFileSync(join(app.home, 'artifacts', a.version.id), '丙')
+  app.send.mockImplementation(async url => String(url).includes('open-apis')
+    ? Response.json({ code: 0, data: { file_key: 'doc' } }) : ack())
+  await app.deliver({ artifacts: [a.ref, b.ref] })
+  expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sent' }])
+  const bodies = app.send.mock.calls.map(([, init]) => init?.body)
+  expect(bodies.filter(body => String(body).includes('不可用'))).toHaveLength(2)
+  const forms = bodies.filter((body): body is FormData => body instanceof FormData)
+  expect(forms).toHaveLength(2)
+  for (const form of forms) expect(await ((form.get('document') ?? form.get('file')) as File).text()).toBe('乙')
+})
+
+test('发件箱两端按各自限额预检磁盘尺寸，超限只发正文和工作台提示', async () => {
+  const app = deliveryFixture(['owner'], ['ou_owner'])
+  const { ref, version } = app.artifacts.createText({ title: '汇总', content: '小文件', kind: 'markdown' })
+  truncateSync(join(app.home, 'artifacts', version.id), 50 * 1024 * 1024 + 1)
+  const download = vi.spyOn(app.artifacts, 'download')
+  await app.deliver({ artifacts: [ref] })
+  expect(download).not.toHaveBeenCalled()
+  expect(app.send).toHaveBeenCalledTimes(2)
+  for (const [, init] of app.send.mock.calls) expect(String(init?.body)).toMatch(/发现更新.*工作台/)
+  expect(String(app.send.mock.calls[0]![1]?.body)).toContain('50 MiB')
+  expect(String(app.send.mock.calls[1]![1]?.body)).toContain('30 MiB')
+  expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sent' }])
+})
+
+test('发件箱延后期间删除的文件只提示工作台核对，同批其他文件继续投递', async () => {
+  const app = deliveryFixture()
+  const first = app.artifacts.createText({ title: '第一份', content: '第一份内容', kind: 'markdown' })
+  const second = app.artifacts.createText({ title: '第二份', content: '第二份内容', kind: 'markdown' })
+  app.clock.now = morning - 60_000
+  await app.deliver({ artifacts: [first.ref, second.ref] })
+  app.artifacts.remove(first.ref.id)
+  app.clock.now = morning
+  await app.channels.flushDeferred()
+  expect(app.send).toHaveBeenCalledTimes(2)
+  expect(String(app.send.mock.calls[0]![1]?.body)).toContain('本地工作台核对')
+  expect(String(app.send.mock.calls[1]![0])).toMatch(/sendDocument$/)
+  expect(app.rows()).toMatchObject([{ state: 'sent' }])
+})
 
 test.skipIf(process.platform !== 'darwin')('Chromium 包缺少框架或框架目录为空时直接回退系统浏览器', () => {
   const root = mkdtempSync(join(tmpdir(), 'aide-chrome-'))
@@ -676,6 +1018,7 @@ test('交互式长耗时 sandbox_exec 转入后台完成后，无 delegationId �
     attachments,
     artifacts,
     notifications,
+    clock: () => morning,
     telegramPollTimeoutSeconds: 0,
     retryDelayMs: 50,
   })
@@ -699,7 +1042,7 @@ test('交互式长耗时 sandbox_exec 转入后台完成后，无 delegationId �
       artifacts: [ref],
       backgroundJobId: 'bg-job-01',
       sourceChannel: 'telegram',
-      at: Date.now(),
+      at: morning,
     })
 
     const deadline = Date.now() + 5000

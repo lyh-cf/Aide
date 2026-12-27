@@ -1,6 +1,62 @@
-import { test, expect } from 'vitest'
+import { test, expect, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openDatabase } from '../apps/server/src/database.js'
+import { openAccount } from '../apps/server/src/modules/account/index.js'
+import { openChat } from '../apps/server/src/modules/chat/index.js'
+import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { fixture, terms, oneShot, taskRuns, taskNotices } from './background-fixture.js'
+
+test('恢复扫描并发重入时至多三项同时执行，重启中断和排队任务各交付一次', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-recovery-limit-'))
+  const db = openDatabase(home)
+  const now = Date.now()
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: 'https://example.invalid/v1', model: 'sample', key: 'test' }))
+  const delegations = openDelegations(db)
+  const chat = openChat(db, openAccount(home, db).model, delegations)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let active = 0
+  let peak = 0
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    peak = Math.max(peak, ++active)
+    await gate
+    active--
+    const choices = [{ index: 0, delta: { role: 'assistant', content: '已完成' }, finish_reason: 'stop' }]
+    return new Response('data: ' + JSON.stringify({ choices }) + '\n\ndata: [DONE]\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  })
+  const sweeps: Promise<void>[] = []
+  try {
+    for (let i = 0; i < 8; i++) {
+      const task = delegations.createScheduled(randomUUID(), terms('巡检' + i, '核实'), { kind: 'once' }, now)!
+      const run = randomUUID()
+      db.prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES(?,?,?,'queued',?)")
+        .run(run, task.id, now, now)
+      if (!i) db.prepare("UPDATE task_runs SET state='running',attempts=1 WHERE id=?").run(run)
+    }
+    sweeps.push(chat.recoverDelegations(), chat.recoverDelegations())
+    await expect.poll(() => fetch.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(db.prepare("SELECT count(*) FROM task_runs WHERE state='running'").pluck().get()).toBe(3)
+    release()
+    await Promise.all(sweeps)
+    expect(peak).toBe(3)
+    expect(fetch).toHaveBeenCalledTimes(8)
+    expect(db.prepare("SELECT count(DISTINCT turn) AS turns,sum(attempts) AS attempts FROM task_runs WHERE state='succeeded'").get())
+      .toEqual({ turns: 8, attempts: 9 })
+    await chat.recoverDelegations()
+    expect(fetch).toHaveBeenCalledTimes(8)
+  } finally {
+    release()
+    await Promise.allSettled(sweeps)
+    fetch.mockRestore()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 test('每天执行的委托：到点触发一次，结果写入时间线并只通知一次；取消后不再执行', async () => {
   const app = await fixture(() => [

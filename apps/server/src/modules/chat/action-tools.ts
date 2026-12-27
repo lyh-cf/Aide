@@ -174,7 +174,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
                     ? `｜最近巡检暂无新变化（已静默检查 ${d.silentChecksCount} 次）`
                     : d.lastCheckOutcome === 'cap_paused'
                       ? '｜今日后台调用已达安全上限，已自动暂停'
-                      : ''
+                      : d.lastCheckOutcome === 'read_failed' ? '｜最近巡检来源读取受阻，无法确认变化' : ''
                 return `- ${d.terms.goal.slice(0, 80)}｜后台委托｜${state}${plan}${health}｜id=${d.id}`
               })
               .join('\n')

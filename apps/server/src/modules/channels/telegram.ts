@@ -1,20 +1,19 @@
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-MAX_ATTACHMENT_BYTES,
-type ArtifactRef,
-type ChannelRuntimeState,
-} from '@aide/contracts'
+import { MAX_ATTACHMENT_BYTES, type ArtifactRef, type ChannelRuntimeState } from '@aide/contracts'
 import type { ArtifactService } from '../artifacts/index.js'
 import {
-ChannelAuthError,
-ChannelUpstreamError,
-ChannelFormatError,
-readArtifactPayloadBytes,
-streamResponseToTempFile,
-type ChannelInboxPayload,
-type InboundMediaDescriptor,
-type StreamedDownloadFile,
+  ChannelAuthError,
+  ChannelUpstreamError,
+  ChannelFormatError,
+  channelFetch,
+  deliverParts,
+  numericCode,
+  streamResponseToTempFile,
+  type ChannelInboxPayload,
+  type DeliveryProgress,
+  type InboundMediaDescriptor,
+  type StreamedDownloadFile,
 } from './shared.js'
 
 import { telegramMessages } from './markdown.js'
@@ -110,11 +109,11 @@ async function callTelegramJson<T>(input: {
       body: input.body ? JSON.stringify(input.body) : undefined,
     })
   } catch (error) {
-    if (input.signal?.aborted) throw error
+    if (input.signal?.aborted || error instanceof ChannelAuthError) throw error
     if (timeout.aborted) throw new ChannelUpstreamError('连接 Telegram 服务超时')
     throw new ChannelUpstreamError('无法连接 Telegram 服务，请检查网络或代理配置')
   }
-  const text = await response.text()
+  const text = await response.text().catch(() => { throw new ChannelUpstreamError('Telegram 响应中断') })
   let parsed: TelegramApiEnvelope<T> | null = null
   try {
     parsed = JSON.parse(text) as TelegramApiEnvelope<T>
@@ -132,9 +131,10 @@ async function callTelegramJson<T>(input: {
   if (response.status === 400 && /can(?:not|'t) parse (?:message )?entit|invalid (?:message )?entit|entity (?:offset|length|bounds|ends)|can't find end of the entity/i.test(parsed?.description ?? '')) {
     throw new ChannelFormatError(parsed?.description)
   }
-  if (!response.ok || !parsed?.ok || parsed.result === undefined) {
+  if (response.status !== 200 || parsed?.ok !== true || parsed.result == null) {
     throw new ChannelUpstreamError(
       parsed?.description || `Telegram 接口 ${input.method} 返回 HTTP ${response.status}`,
+      response.status === 200 ? numericCode(parsed?.error_code) : response.status,
     )
   }
   return parsed.result
@@ -177,7 +177,7 @@ export async function downloadTelegramFile(input: {
   fetchImpl?: typeof fetch
   signal?: AbortSignal
 }): Promise<StreamedDownloadFile & { filePath: string }> {
-  const fetchFn = input.fetchImpl ?? fetch
+  const fetchFn = channelFetch(input.fetchImpl)
   const fileInfo = await callTelegramJson<{ file_path?: string; file_size?: number }>({
     apiBase: input.apiBase,
     botToken: input.botToken,
@@ -188,7 +188,7 @@ export async function downloadTelegramFile(input: {
     timeoutMs: 15_000,
   })
   if (typeof fileInfo.file_size === 'number' && fileInfo.file_size > (input.maxBytes ?? MAX_ATTACHMENT_BYTES)) {
-    throw new ChannelUpstreamError('Telegram 附件超过 256 MiB 上限')
+    throw new ChannelUpstreamError('Telegram 附件超过 256 MiB 上限', 413)
   }
   const filePath = (fileInfo.file_path ?? '').trim().replace(/^\/+/, '')
   if (!filePath) {
@@ -203,7 +203,7 @@ export async function downloadTelegramFile(input: {
   })
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
-    throw new ChannelUpstreamError(`下载 Telegram 媒体失败（HTTP ${response.status}）`)
+    throw new ChannelUpstreamError(`下载 Telegram 媒体失败（HTTP ${response.status}）`, response.status)
   }
   const streamed = await streamResponseToTempFile({
     response,
@@ -226,11 +226,13 @@ export async function deliverTelegramContent(input: {
   plainText?: boolean
   artifacts?: readonly ArtifactRef[]
   artifactService?: ArtifactService
+  progress?: DeliveryProgress
   fetchImpl?: typeof fetch
   signal?: AbortSignal
 }): Promise<void> {
-  const fetchFn = input.fetchImpl ?? fetch
-  for (const { text, entities, fallback } of telegramMessages(input.text, input.plainText)) {
+  const fetchFn = channelFetch(input.fetchImpl)
+  const render = (text: string) => telegramMessages(text, input.plainText)
+  return deliverParts(input, 50, render, async ({ text, entities, fallback }) => {
     const send = (rich: boolean) => callTelegramJson({
       apiBase: input.apiBase,
       botToken: input.botToken,
@@ -246,14 +248,7 @@ export async function deliverTelegramContent(input: {
       if (!entities.length || !(error instanceof ChannelFormatError)) throw error
       await send(false)
     }
-  }
-
-  if (!input.artifacts?.length || !input.artifactService) return
-
-  for (const ref of input.artifacts) {
-    const payload = await input.artifactService.download(ref.id, ref.version)
-    if (!payload) continue
-    const bytes = await readArtifactPayloadBytes(payload)
+  }, async (ref, payload, bytes) => {
     const baseMime =
       payload.mimeType.split(';')[0]!.trim().toLowerCase() || 'application/octet-stream'
     const isImage = ref.kind === 'image' || baseMime.startsWith('image/')
@@ -275,17 +270,15 @@ export async function deliverTelegramContent(input: {
       signal,
       body: form,
     })
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => '')
-      throw new ChannelUpstreamError(
-        `Telegram ${method} 投递产物失败（HTTP ${response.status}）：${errBody.slice(0, 200)}`,
-      )
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => {})
+      throw new ChannelUpstreamError(`Telegram ${method} 投递产物失败（HTTP ${response.status}）`, response.status)
     }
     const parsed = (await response.json().catch(() => null)) as TelegramApiEnvelope<unknown> | null
-    if (!parsed?.ok) {
-      throw new ChannelUpstreamError(parsed?.description || `Telegram ${method} 投递产物被拒绝`)
+    if (parsed?.ok !== true || parsed.result == null) {
+      throw new ChannelUpstreamError(parsed?.description || `Telegram ${method} 投递产物被拒绝`, numericCode(parsed?.error_code))
     }
-  }
+  })
 }
 
 function pickLargestPhoto(photos: readonly TelegramPhotoSize[]): TelegramPhotoSize | null {
