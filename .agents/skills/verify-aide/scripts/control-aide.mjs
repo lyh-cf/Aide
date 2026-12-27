@@ -343,7 +343,14 @@ const server = createServer(async (req, res) => {
   const toolNames = Array.isArray(body.tools)
     ? body.tools.map((t) => t.function?.name).filter(Boolean)
     : []
-  const lastUserIdx = messages.map((m) => m.role).lastIndexOf('user')
+  const lastUserIdx = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'user' && !textOf(messages[i]?.content).startsWith('（Aide 提示）')) {
+        return i
+      }
+    }
+    return messages.map((m) => m.role).lastIndexOf('user')
+  })()
   const lastUserMsg = lastUserIdx >= 0 ? messages[lastUserIdx] : null
   const turnTools =
     lastUserIdx >= 0
@@ -1423,6 +1430,9 @@ async function checkTimelineWindow(page, meta, viewport) {
     db.transaction(() => {
       for (const id of ids) if (id) remove.run(id)
       db.prepare('UPDATE turns SET compacted = 0 WHERE topic = 1').run()
+      try {
+        db.prepare('DELETE FROM checkpoint_anchors WHERE topic = 1').run()
+      } catch {}
       db.prepare(
         `UPDATE chat_topics
          SET compacted_through_rowid = 0,
@@ -2054,9 +2064,20 @@ async function driveDelegationAndResearch(page, meta) {
     .getByRole('article')
     .filter({ hasText: deliveryText })
     .count()
+  // 向上滚到顶；若前序旅程累积超过单页窗口而存在 .timeline-gap，先让向上分页全部展开并再次归零，避免将分页锚点补偿误判为后台交付拉动滚动条
+  for (let pass = 0; pass < 4; pass++) {
+    await scroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await page.waitForTimeout(220)
+    const hasGap = await scroller.locator('.timeline-gap').count()
+    const pos = await scroller.evaluate((el) => el.scrollTop)
+    if (hasGap === 0 && pos === 0) break
+  }
   await scroller.evaluate((el) => {
     el.scrollTop = 0
   })
+  const settledTopBeforeDelivery = await scroller.evaluate((el) => el.scrollTop)
   await page
     .getByRole('button', { exact: true, name: '回到最新' })
     .waitFor({ timeout: 3000 })
@@ -2096,7 +2117,7 @@ async function driveDelegationAndResearch(page, meta) {
   await newMessages.waitFor({ timeout: 3000 }).catch(() => {
     throw new Error('No 1 条新消息 pill while scrolled up during a delivery')
   })
-  if ((await scroller.evaluate((el) => el.scrollTop)) !== 0) {
+  if ((await scroller.evaluate((el) => el.scrollTop)) !== settledTopBeforeDelivery) {
     throw new Error('Delivery moved the page while the user was scrolled up')
   }
   const pillBox = await newMessages.boundingBox()
@@ -2917,7 +2938,7 @@ async function driveContinuousAndResponsive(page, meta) {
     .click()
   await patrolCard.waitFor({ state: 'detached' })
 
-  // 8. 开发诊断：从设置目录直达自动展开且不泄露任何测试密钥
+  // 8. 开发诊断：从设置目录直达自动展开，渲染七子系统运行概况（含 WAL 与缓存/收发箱/安全计数）且不泄露任何测试密钥
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await page
     .getByRole('complementary', { exact: true, name: '设置目录' })
@@ -2925,6 +2946,9 @@ async function driveContinuousAndResponsive(page, meta) {
     .click()
   const diagnostics = page.locator('#settings-diagnostics details')
   await diagnostics.getByText('运行记录').waitFor()
+  await diagnostics.getByText('运行概况').waitFor()
+  await diagnostics.getByText(/提示缓存命中率/).waitFor()
+  await diagnostics.getByText(/数据库 · WAL/).waitFor()
   if (!(await diagnostics.evaluate((el) => el.open))) {
     throw new Error('Diagnostics did not open from the settings sidebar')
   }
