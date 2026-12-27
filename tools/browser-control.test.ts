@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -15,6 +15,7 @@ import { openAccount } from '../apps/server/src/modules/account/index.js'
 import {
   detectPageGate, extractPageSnapshot, openBrowserPool, type BrowserPoolOptions, type SnapshotRefEntry,
 } from '../apps/server/src/modules/browser/index.js'
+import { lastBlockedRequest } from '../apps/server/src/modules/browser/ssrf.js'
 import { openResponder, retainLatestBrowserThumbnails } from '../apps/server/src/modules/chat/response.js'
 import { createChatRuntime, type ActivityItem } from '../apps/server/src/modules/chat/runtime.js'
 import { openWorkTools } from '../apps/server/src/modules/chat/tools.js'
@@ -41,9 +42,11 @@ function fixture(options: BrowserPoolOptions = {}) {
   const pageState = { ...challenge, rawRefs: [] as Omit<SnapshotRefEntry, 'irreversibleReason'>[] }
   const calls: string[] = []
   const sources: ReturnType<typeof session>[] = []
-  function session() {
+  function session(page: Page) {
     const source = Object.assign(new EventEmitter(), {
       send: vi.fn(async (method: string, _params?: unknown) => {
+        // A separate CDP session handles network interception. Count live video sources only.
+        if (method === 'Page.startScreencast') sources.push(Object.assign(source, { page }))
         calls.push(method)
         return { data: 'seed-' + pageState.title }
       }),
@@ -94,9 +97,7 @@ function fixture(options: BrowserPoolOptions = {}) {
     async cookies() { return cookies.map((name) => ({ name, expires: -1, value: 'test', domain: '127.0.0.1' })) },
     async clearCookies() { cookies.length = 0 },
     async newCDPSession(page: Page) {
-      const source = session()
-      sources.push(Object.assign(source, { page }))
-      return source
+      return session(page)
     },
     async newPage() { return fakePage() },
   }
@@ -127,6 +128,61 @@ function fixture(options: BrowserPoolOptions = {}) {
   }
   return { home, db, pool, site, pageState, cookies, sources, calls, goto, evaluate, launch, peer, unlock, pages, fakePage, click, handles }
 }
+
+test('真实 Chromium 专用 Worker 能返回结果，fetch 重定向到元数据地址被拦截且第二个标签页保持可用', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-worker-'))
+  const db = openDatabase(home)
+  const pool = openBrowserPool(db, home, { allowLoopbackTest: true })
+  const launch = vi.spyOn(chromium, 'launchPersistentContext') // Observe the real context without replacing its transport.
+  let redirects = 0
+  const server = createServer((req, res) => {
+    if (req.url === '/worker.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' })
+      return res.end(`onmessage = async ({ data }) => {
+        postMessage('worker=' + (data * 2))
+        try { await fetch('/bounce'); postMessage(' allowed') }
+        catch { postMessage(' denied') }
+      }`)
+    }
+    if (req.url === '/bounce') {
+      redirects++
+      res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' })
+      return res.end()
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(req.url === '/run' ? `<h1>计算结果</h1><output></output><script>
+      const worker = new Worker('/worker.js')
+      worker.onmessage = event => document.querySelector('output').textContent += event.data
+      worker.postMessage(21)
+    </script>` : '<h1>另一页仍可读取</h1>')
+  })
+  try {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw Error('临时站点启动失败')
+    const origin = 'http://127.0.0.1:' + address.port
+    await pool.executeAction({ action: 'open', sessionKey: 'other', url: origin + '/other' })
+    const ctx = await launch.mock.results[0]!.value as BrowserContext
+    const other = ctx.pages().find(page => page.url() === origin + '/other')!
+    await pool.executeAction({ action: 'open', sessionKey: 'worker', url: origin + '/run' })
+    const owner = ctx.pages().find(page => page.url() === origin + '/run')!
+    await owner.getByText('worker=42 denied', { exact: true }).waitFor({ timeout: 5000 })
+    expect(redirects).toBe(1)
+    expect(lastBlockedRequest(owner)?.message).toBe('已拦截受限或私网地址重定向（防 SSRF）：169.254.169.254')
+    expect(other.isClosed()).toBe(false)
+    expect((await pool.executeAction({ action: 'snapshot', sessionKey: 'other' })).observation?.text).toContain('另一页仍可读取')
+    expect(pool.overview().sessions).toHaveLength(2)
+    expect(launch).toHaveBeenCalledOnce()
+  } finally {
+    launch.mockRestore()
+    await pool.shutdown()
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+}, 35_000)
 
 test('短标题、指令和挑战地址与长文分开判断', () => {
   expect(detectPageGate(challenge).kind).toBe('verification_required')

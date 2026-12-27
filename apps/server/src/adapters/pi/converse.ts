@@ -153,6 +153,7 @@ export type ConverseTool = {
   label: string
   description: string
   parameters: Record<string, unknown>
+  invalidArgsHint?: string
   acceptsDelivery?: (args: Record<string, unknown>, signal?: AbortSignal) => DeliveryDecision | Promise<DeliveryDecision>
   execute: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string | FitResult | ConverseToolResult>
 }
@@ -302,11 +303,18 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   }
   const formats = new WeakMap<object, FitResult>()
   const footers = new WeakMap<object, string>()
+  // Pi passes the original argument object to prepareArguments before its own schema rejection.
+  const invalidArgs = new WeakSet<object>()
   const tools: AgentTool<any>[] = task.tools.map((tool) => ({
     name: tool.name,
     label: tool.label,
     description: tool.description,
     parameters: tool.parameters as any,
+    prepareArguments(args) {
+      if (args && typeof args === 'object' && invalidArgs.has(args))
+        throw Error(tool.invalidArgsHint ?? `${tool.name} 参数无效，请核对工具声明中的必填字段、类型和范围。`)
+      return args
+    },
     async execute(id: string, params: unknown) {
       task.signal.throwIfAborted()
       if (!permits.has(id)) throw Error(blocked.get(id) ?? budgetDenied)
@@ -396,20 +404,22 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       ids.add(call.id)
     }
     for (const call of calls) {
-      if (blocked.has(call.id)) continue
       const tool = tools.find((t) => t.name === call.name)
+      let args = call.arguments
+      if (tool && !truncated) {
+        try {
+          const validated = validateToolArguments(tool, call)
+          if (phase === 'delivery') args = validated
+        } catch {
+          invalidArgs.add(call.arguments)
+          blocked.set(call.id, '参数无效，未执行该调用。')
+          continue
+        }
+      }
+      if (blocked.has(call.id)) continue
       if (truncated || !tool || phase === 'final' || (phase === 'delivery' && !DELIVERY_TOOLS.has(call.name))) {
         blocked.set(call.id, phase === 'work' ? '工具不可用或参数不完整。' : budgetDenied)
         continue
-      }
-      let args = call.arguments
-      if (phase === 'delivery') {
-        try {
-          args = validateToolArguments(tool, call)
-        } catch {
-          blocked.set(call.id, '参数无效，未执行交付。')
-          continue
-        }
       }
       const info = { toolName: call.name, toolCallId: call.id, args, batchToolNames, round, phase }
       const denial = task.authorizeToolCall?.(info)

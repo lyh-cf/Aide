@@ -29,6 +29,8 @@ export function agreementStatus(item: Item) {
   if (item.state === 'Paused') return { label: '已暂停', tone: 'badge-warn' }
   if (item.schedule.status === 'expired') return { label: '计划已到期，本次尚未结束', tone: 'badge-warn' }
   if (item.futureStopped) return { label: '已停止后续执行', tone: 'badge-muted' }
+  if (item.state === 'Active' && item.consecutiveReadFailures >= 3)
+    return { label: `连续 ${item.consecutiveReadFailures} 次读取失败`, tone: 'badge-warn' }
   return { label: '约定已生效', tone: 'badge-ok' }
 }
 

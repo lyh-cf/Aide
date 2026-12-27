@@ -3,6 +3,7 @@ import type { ElementHandle, Page } from 'playwright-core'
 import type { BrowserActivity, BrowserGateKind, BrowserSessionSummary, BrowserSite } from '@aide/contracts'
 import { extractPageSnapshot, type ExtractedPageSnapshot, type SnapshotRefEntry } from './snapshot.js'
 import { Screencast, viewport } from './screencast.js'
+import { BrowserGuardError, guardedNavigation } from './ssrf.js'
 
 type Lease = {
   connectionId: string
@@ -16,6 +17,7 @@ type PageHooks = {
   timeout: number
   documentStatus: WeakMap<Page, number>
   validate(url: string): Promise<URL>
+  guardPage?(page: Page): Promise<void>
   findSite(url: string): BrowserSite | undefined
   closed(tab: BrowserSession): void
 }
@@ -25,6 +27,7 @@ export class BrowserSession {
   readonly stream = new Screencast(this)
   pageGeneration = 1
   readonly popupStack: Page[] = []
+  private readonly crashed = new WeakSet<Page>()
   requestedUrl?: string
   onNavigation?: (url: string) => void
   humanInputTouched = false
@@ -92,7 +95,30 @@ export class BrowserSession {
     })
     page.on?.('load', () => void this.syncLocation(page))
     page.on?.('popup', popup => void this.openPopup(page, popup))
+    page.once?.('crash', () => this.pageCrashed(page))
     page.once?.('close', () => this.pageClosed(page))
+  }
+
+  get healthy() {
+    return !this.disposed && !this.crashed.has(this.page) && !this.page.isClosed()
+  }
+
+  async goto(target: string, timeout: number) {
+    const page = this.page
+    await this.navigate(page, () => page.goto(target, { waitUntil: 'domcontentloaded', timeout }), true)
+  }
+
+  async navigate<T>(page: Page, action: () => Promise<T>, explicitOpen = false) {
+    try {
+      return await guardedNavigation(page, action, explicitOpen)
+    } catch (error) {
+      if (error instanceof BrowserGuardError) {
+        // Chromium may commit chrome-error:// after goto rejects. Retire it under the action lock.
+        this.pageClosed(page)
+        await page.close().catch(() => {})
+      }
+      throw error
+    }
   }
 
   private async syncLocation(page: Page) {
@@ -129,16 +155,24 @@ export class BrowserSession {
     }
     this.watch(popup)
     try {
+      await this.hooks.guardPage?.(popup)
       if (popup.url() !== 'about:blank') await this.hooks.validate(popup.url())
     } catch {
       await popup.close().catch(() => {})
       return
     }
-    if (popup.isClosed()) return
+    if (popup.isClosed() || this.crashed.has(popup)) return
     if (this.disposed || this.page !== opener) return void popup.close().catch(() => {})
     void popup.setViewportSize?.(viewport).catch(() => {})
     this.popupStack.push(opener)
     this.switchPage(popup)
+  }
+
+  private pageCrashed(page: Page) {
+    if (this.disposed) return
+    this.crashed.add(page)
+    this.pageClosed(page)
+    void page.close().catch(() => {})
   }
 
   private pageClosed(page: Page) {
@@ -147,9 +181,12 @@ export class BrowserSession {
     if (index >= 0) this.popupStack.splice(index, 1)
     if (page !== this.page) return
     let opener = this.popupStack.pop()
-    while (opener?.isClosed()) opener = this.popupStack.pop()
+    while (opener && (opener.isClosed() || this.crashed.has(opener))) opener = this.popupStack.pop()
     if (opener) this.switchPage(opener)
-    else this.hooks.closed(this)
+    else {
+      this.dispose()
+      this.hooks.closed(this)
+    }
   }
 
   private switchPage(page: Page) {
@@ -163,8 +200,13 @@ export class BrowserSession {
   }
 
   async replacePage(fresh: Page) {
-    const previous = [this.page, ...this.popupStack.splice(0)]
     this.watch(fresh)
+    await this.hooks.guardPage?.(fresh)
+    if (this.disposed || fresh.isClosed() || this.crashed.has(fresh)) {
+      await fresh.close().catch(() => {})
+      throw Error('浏览器页面已关闭，请重试。')
+    }
+    const previous = [this.page, ...this.popupStack.splice(0)]
     this.humanInputTouched = false
     this.switchPage(fresh)
     await Promise.all(previous.map(page => page.close().catch(() => {})))

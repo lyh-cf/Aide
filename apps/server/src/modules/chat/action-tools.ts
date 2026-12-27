@@ -71,8 +71,8 @@ function planFor(
       at: now + args.every_minutes * 60000,
     }
   }
-  if (!args.time_of_day) return `${args.schedule} 需要 time_of_day`
-  if (args.schedule === 'weekly' && !args.weekdays?.length) return 'weekly 需要 weekdays'
+  if (!args.time_of_day) return `${args.schedule} 需要 time_of_day，请用 24 小时制 HH:MM`
+  if (args.schedule === 'weekly' && !args.weekdays?.length) return 'weekly 需要 weekdays，请传 0 至 6 的整数数组，0 表示周日'
   return {
     ...base,
     kind: 'calendar' as const,
@@ -110,6 +110,16 @@ const BackgroundRememberArgs = z.object({
 })
 
 const ForgetArgs = z.object({ id: z.string().uuid() })
+const missingDelegation = '找不到该委托，请先调用 list_delegations。按目标和计划核对最新 id，无法确定时请用户指明。'
+const memoryIdHint = '请核对「有效的个人记忆」中的 id，无法确定时先请用户指明。'
+const controlArgsHint = '参数无效：先用 list_delegations 核对 id，action 取 pause、resume、cancel 或 stop_future。'
+const rememberArgsHint = '参数无效：请用 text 概括事实，quote 逐字引用本轮用户原话，scope 选 global（长期）或 exchange（仅当前交流）。'
+
+function invalidArgs(error: z.ZodError, hint: string) {
+  const issue = error.issues[0]
+  const field = issue?.path.join('.')
+  return `参数无效：${field ? field + ' ' : ''}${issue?.message ?? ''}。${hint}`
+}
 
 const stateLabels: Record<string, string> = {
   Active: '生效中',
@@ -167,8 +177,11 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
                     ? `｜最近巡检暂无新变化（已静默检查 ${d.silentChecksCount} 次）`
                     : d.lastCheckOutcome === 'cap_paused'
                       ? '｜今日后台调用已达安全上限，已自动暂停'
-                      : d.lastCheckOutcome === 'read_failed' ? '｜最近巡检来源读取受阻，无法确认变化' : ''
-                return `- ${d.terms.goal.slice(0, 80)}｜后台委托｜${state}${plan}${health}｜id=${d.id}`
+                      : d.lastCheckOutcome === 'read_failed'
+                        ? '｜最近巡检来源读取受阻，无法确认变化'
+                        : ''
+                const streak = d.consecutiveReadFailures >= 3 ? `｜连续 ${d.consecutiveReadFailures} 次读取失败` : ''
+                return `- ${d.terms.goal.slice(0, 80)}｜后台委托｜${state}${plan}${health}${streak}｜id=${d.id}`
               })
               .join('\n')
           )
@@ -177,6 +190,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     ]
     tools.push({
       name: 'control_delegation',
+      invalidArgsHint: controlArgsHint,
       label: '控制委托',
       description:
         '暂停、恢复、取消一项委托，或只停止它以后的定时执行。只在用户本轮明确要求这样做时调用；用户的话含糊、编号对不上或可能有别的意思时，先问清楚，不要调用。必须使用 list_delegations 返回的 id；用户的说法可能对应多项委托时，先列出候选让用户选择，不要猜。取消后不可恢复。',
@@ -190,16 +204,16 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       },
       async execute(args) {
         const parsed = ControlArgs.safeParse(args)
-        if (!parsed.success) throw Error('参数无效')
+        if (!parsed.success) throw Error(controlArgsHint)
         const tasks = delegations.listScheduled()
         const target = tasks.find((d) => d.id === parsed.data.id)
-        if (!target) return '找不到该委托，请先调用 list_delegations。'
+        if (!target) return missingDelegation
         const { denial } = delegationPermission(db, origin, turnTaint, parsed.data.action, target.terms.goal, tasks)
         if (denial) throw Error(denial)
         const status = controlTask(parsed.data.id, parsed.data.action)
         const name = `「${target.terms.goal.slice(0, 40)}」`
         if (status === 202 || status === 204) return `已${controlLabels[parsed.data.action]}${name}。`
-        return `无法${controlLabels[parsed.data.action]}${name}：当前状态 ${target.state} 不支持该操作。`
+        return `无法${controlLabels[parsed.data.action]}${name}：当前状态 ${target.state} 不支持该操作。请用 list_delegations 核对状态，目标已达成时无需重试。`
       },
     })
     return tools
@@ -208,6 +222,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
   function updateTool(origin: string, turnTaint: TurnTaint, urls: NonNullable<TurnTaint['urls']>): ConverseTool {
     return {
       name: 'update_delegation',
+      invalidArgsHint: '参数无效：请用 list_delegations 核对 id，只传要改的字段。修改计划时请传 schedule 和对应时间字段。',
       label: '修改委托',
       description:
         '修改一项委托的名称、要做的工作、完成标准或执行计划，修改立即生效。只在用户本轮明确要求修改、或明确同意你提出的具体修改时调用；用户的话含糊、编号对不上或可能有别的意思时，先问清楚，不要调用。适用于 list_delegations 中类型为「后台委托」的委托，不论主题是什么；其他类型不支持修改约定。必须使用 list_delegations 返回的 id；用户的说法可能对应多项委托时先让用户选择。只传需要改的字段；改计划时传 schedule 及对应的时间字段。',
@@ -234,11 +249,11 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       },
       async execute(args) {
         const parsed = UpdateArgs.safeParse(args)
-        if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+        if (!parsed.success) return invalidArgs(parsed.error, '请用 list_delegations 核对 id，只传要改的字段。')
         const input = parsed.data
         const tasks = delegations.listScheduled()
         const target = tasks.find((d) => d.id === input.id)
-        if (!target) return '找不到该委托，请先调用 list_delegations。'
+        if (!target) return missingDelegation
         const { tainted, denial } = delegationPermission(db, origin, turnTaint, 'update', target.terms.goal, tasks)
         if (denial) throw Error(denial)
         if (!['Active', 'Paused'].includes(target.state))
@@ -266,12 +281,12 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         })
         if (tainted) urls.assertAllowed(args, next, target)
         const termsChanged = JSON.stringify(next) !== JSON.stringify(target.terms)
-        if (!termsChanged && !plan) return '没有需要修改的内容。'
+        if (!termsChanged && !plan) return '没有需要修改的内容。可用 list_delegations 核对现有计划，改时间时请同时传 schedule 和对应时间字段。'
         const result = db
           .transaction(() => {
-            if (plan && !options.configureSchedule?.(target.id, plan)) return '计划无效，未修改委托。'
+            if (plan && !options.configureSchedule?.(target.id, plan)) return '计划无效，未修改委托。请核对 schedule、timezone 和下次执行时间，确保未超过 until。'
             if (termsChanged && delegations.reviseTask(target.id, next, { tainted, at: chatClock() }) !== 204)
-              throw Error('委托已变化，请刷新后重试。')
+              throw Error('委托已变化，请刷新后重试。先用 list_delegations 核对最新 id、状态和计划。')
             return null
           })
           .immediate()
@@ -295,6 +310,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     const limit = '已拦截：本次后台运行已保存三条线索。'
     return {
       name: 'remember',
+      invalidArgsHint: '参数无效：请用 text 简述线索，scope 选 global 或 delegation。',
       label: '记住线索',
       description:
         '在后台巡检或调研中沉淀高价值的新发现、外部事实或兴趣线索到「情景与外部线索」（30天自然衰减，绝不覆盖用户核心画像）。',
@@ -331,7 +347,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       async execute(args, signal) {
         const parsed = BackgroundRememberArgs.safeParse(args)
         if (!parsed.success) {
-          return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+          return invalidArgs(parsed.error, '请用 text 简述线索，scope 选 global 或 delegation。')
         }
         if (capped()) return limit
         await store.prepareTextEmbedding(parsed.data.text, parsed.data.triggers)
@@ -462,6 +478,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     return [
       {
         name: 'remember',
+        invalidArgsHint: rememberArgsHint,
         async acceptsDelivery(args) {
           const parsed = RememberArgs.safeParse(args)
           if (!parsed.success) return false
@@ -509,7 +526,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         },
         async execute(args, signal) {
           const parsed = RememberArgs.safeParse(args)
-          if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+          if (!parsed.success) return rememberArgsHint
           await prepare(parsed.data)
           signal.throwIfAborted()
           const decision = assess(parsed.data)
@@ -535,6 +552,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       },
       {
         name: 'forget_memory',
+        invalidArgsHint: '记忆 id 无效。' + memoryIdHint,
         label: '忘记',
         description:
           '用户要求忘掉某条个人记忆时调用。id 取自系统提示中“有效的个人记忆”列出的 id；可能对应多条时先让用户确认。忘记后这条信息不再使用，也不会被自动重新写入。用户是在更正为新内容时，改用 remember 并填 replaces，不要先忘记再记住。',
@@ -545,7 +563,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         },
         async execute(args, signal) {
           const parsed = ForgetArgs.safeParse(args)
-          if (!parsed.success) return '记忆 id 无效'
+          if (!parsed.success) return '记忆 id 无效。' + memoryIdHint
           if (typeof turnQuestion === 'string') {
             const toWarm = [turnQuestion]
             if (!/[\u4e00-\u9fff]/u.test(turnQuestion)) {
@@ -556,7 +574,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           signal.throwIfAborted()
           const items = store.list()
           const item = items.find((m) => m.id === parsed.data.id)
-          if (!item) return '找不到这条记忆，请核对 id。'
+          if (!item) return '找不到这条记忆。' + memoryIdHint
           const activeItems = items.filter(
             (m) => m.status === 'active' && (item.origin === 'external_untrusted' || m.origin !== 'external_untrusted'),
           )
@@ -588,7 +606,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     turnTaint.urls ??= delegationUrlProvenance(db, origin)
     const urls = turnTaint.urls
     const tools: ConverseTool[] = [
-      ...workTools(topic, inputFiles, { turnId: origin, unattended, sources }, turnTaint, observations),
+      ...workTools(topic, inputFiles, { turnId: origin, unattended, sources, canSearchHistory: !memoryDisabled }, turnTaint, observations),
       ...delegationTools(controlTask, origin, turnTaint, sources),
       updateTool(origin, turnTaint, urls),
     ]
@@ -596,6 +614,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     if (memory && !memoryDisabled) tools.push(...memoryTools(origin, turnTaint))
     tools.push({
       name: 'create_delegation',
+      invalidArgsHint: '参数无效：请核对 title、instruction、schedule 和对应的时间字段。',
       label: '建立委托',
       description:
         '把一件事交给 Aide 在后台执行：可以立即开始（now）、在指定时间执行一次（at）、每天（daily）、每周（weekly）或每隔一段时间（interval）。只在用户要求你接手、或同意了你提议的委托时调用。委托立即生效，每次执行都能使用联网搜索、读取网页和用户授权的资料，用户可随时取消。用户要求在某个时间之前交付（例如“明早给我”）时用 now 立即开始，不要等到截止时间才开始；只有用户要求在某个时刻才做的事才用 at。为有日期的事建立周期委托时用 until 设结束时间，不要让它在那件事过后继续执行。instruction 写清每次要完成的工作、关注对象和输出格式，不要写时间描述。周期关注会自动记录本轮成功的网页观察。无实质新变化时后台自动静默（NO_REPLY），除非用户明确要求每次都收空报告，否则不要在 instruction 或 acceptance 中添加“没有新增就写今日无新增”等要求。',
@@ -625,7 +644,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       },
       async execute(args) {
         const parsed = DelegationArgs.safeParse(args)
-        if (!parsed.success) return '参数无效：' + parsed.error.issues.map((i) => i.message).join('；')
+        if (!parsed.success) return invalidArgs(parsed.error, '请核对 title、instruction、schedule 和对应的时间字段。')
         const { tainted, denial } = delegationPermission(db, origin, turnTaint, 'create')
         if (denial) throw Error(denial)
         const now = chatClock()
@@ -645,7 +664,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         })
         if (tainted) urls.assertAllowed(args, terms)
         const created = delegations.createScheduled(origin, terms, plan.data, now, { tainted, initialObservation })
-        if (!created) return '创建失败：本轮已建立过委托，或计划时间无效。'
+        if (!created) return '创建失败：本轮已建立过委托，或计划时间无效。请先用 list_delegations 查重，再核对计划时间和时区。'
         const when = new Date(created.nextRun).toLocaleString('zh-CN', { timeZone: plan.data.timezone })
         const receipt = !recurring ? '' : initialObservation
           ? '已记录本轮观察内容作为初始基准，后续按约定提醒。'

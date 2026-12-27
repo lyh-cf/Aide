@@ -178,6 +178,7 @@ export const Delegation = z.object({
   lastCheckAt: z.number().int().nullable().default(null),
   lastCheckOutcome: DelegationCheckOutcome.nullable().default(null),
   silentChecksCount: z.number().int().nonnegative().default(0),
+  consecutiveReadFailures: z.number().int().nonnegative().default(0),
   latestArtifact: ArtifactRef.nullable().default(null),
 })
 export const DelegationControl = z.object({
@@ -194,4 +195,5 @@ export const DeletionImpact = z.object({
   effects: z.array(z.string()),
 })
 export const DeleteDelegation = z.object({ confirm: z.literal(true) })
-export const Delegations = Delegation.array()
+export const ScheduledDelegation = Delegation
+export const Delegations = ScheduledDelegation.array()

@@ -311,6 +311,31 @@ test('产物回放检索只继承实际返回的产物污点', async () => {
   expect(status()).toBe(1)
 })
 
+test('产物纠错提示给出可用的查找、分页与逐字修订步骤，不透露不可见内容', async () => {
+  const { artifacts, turn, call, work } = artifactSession()
+  const { id } = artifacts.createText({ title: '计划', content: '第一段 旧值\n第二段 旧值', turnId: turn() }).artifact
+  const origin = turn()
+  const missing = randomUUID()
+  await expect(call(origin, 'update_artifact', { id: missing, content: '修订' })).rejects
+    .toThrow(/找不到该 artifact_id.*session_search.*file_read/)
+  const unavailable = await call(origin, 'file_read', { attachment_id: 'artifact:' + missing })
+  expect(unavailable).toMatch(/未找到该文件.*artifact_id/)
+  expect(unavailable).not.toMatch(/list_artifacts|list_library/)
+  const background = work(1, [], { delegationId: randomUUID() }).find(tool => tool.name === 'file_read')!
+  const hint = await background.execute({ attachment_id: missing }, new AbortController().signal)
+  expect(hint).toMatch(/生成回执.*artifact_id/)
+  expect(hint).not.toContain('session_search')
+  for (const args of [{ offset: -1 }, { offset: 1.5 }, { limit: 0 }, { limit: 12001 }])
+    await expect(call(origin, 'file_read', { attachment_id: id, ...args })).rejects.toThrow(/file_read 参数无效.*offset.*0.*limit.*12000/)
+  expect(await call(origin, 'file_read', { attachment_id: id, offset: 80 })).toMatch(/已到正文末尾.*offset=0/)
+  for (const old_text of ['旧值', '找不到的原文']) {
+    await expect(call(origin, 'update_artifact', { id, old_text, new_text: '新值' })).rejects
+      .toThrow(/old_text.*唯一匹配.*file_read.*attachment_id.*上下文/)
+  }
+  expect(artifacts.current(id)?.currentVersion).toBe(1)
+  expect(await call(origin, 'update_artifact', { id, old_text: '第二段 旧值', new_text: '第二段 新值' })).toContain('v2')
+})
+
 test('产物文件分页读取最新版本，局部修订逐字保留锚点，拒绝重复、重叠和缺失匹配', async () => {
   const { artifacts, turn, call } = artifactSession()
   const content = '# 行程\r\n  旧值\r\n\r\n[来源](https://example.invalid/a)  \n🙂aaa'

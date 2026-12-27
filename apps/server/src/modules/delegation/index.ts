@@ -7,6 +7,7 @@ import {
   DeletionImpact,
   SchedulePlan,
   ScheduleState,
+  ScheduledDelegation,
   TaskTermsInput,
   Terms,
 } from '@aide/contracts'
@@ -17,20 +18,21 @@ type CreationOptions = { tainted?: boolean; initialObservation?: string | null }
 type RevisionOptions = { tainted?: boolean; at?: number }
 
 export function openDelegations(db: Database.Database, memory: Pick<MemoryService, 'remove'> = openMemory(db)) {
-  const readRows = () =>
+  const readRows = (id?: string) =>
     db
       .prepare(
         `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,
-          d.lastCheckAt,d.lastCheckOutcome,d.silentChecksCount,
+          d.lastCheckAt,d.lastCheckOutcome,d.silentChecksCount,d.consecutiveReadFailures,
           (SELECT t.state FROM task_runs t WHERE t.delegation=d.id
            ORDER BY t.state IN ('queued','running','retry','paused') DESC, t.rowid DESC LIMIT 1) AS runState,
           CASE WHEN s.status='future_stopped' THEN 1 ELSE 0 END AS futureStopped,
           s.status AS scheduleStatus,s.plan AS schedulePlan,s.nextRun AS scheduleNextRun,
           s.lastRun AS scheduleLastRun,s.missed AS scheduleMissed
          FROM delegations d JOIN schedules s ON s.delegation=d.id
+         ${id === undefined ? '' : 'WHERE d.id=?'}
          ORDER BY runState IN ('running','queued') DESC, d.rowid DESC`,
       )
-      .all()
+      .all(...(id === undefined ? [] : [id]))
       .map((raw) => {
         const row = raw as {
           id: string
@@ -38,6 +40,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
           lastCheckAt: number | null
           lastCheckOutcome: DelegationCheckOutcome | null
           silentChecksCount: number | null
+          consecutiveReadFailures: number
           futureStopped: number
           scheduleStatus: string | null
           schedulePlan: string
@@ -181,7 +184,11 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
         options?.at ?? Date.now(),
         nextTainted,
       )
-      db.prepare('UPDATE delegations SET revision=?,terms=? WHERE id=?').run(revision, updated, id)
+      db.prepare(`UPDATE delegations SET revision=?,terms=?,
+        preCapCheckAt=NULL,preCapCheckOutcome=NULL,
+        readFailedAlertEpoch=readFailedAlertEpoch+(consecutiveReadFailures>0),consecutiveReadFailures=0,
+        lastCheckAt=CASE WHEN lastCheckOutcome='read_failed' THEN NULL ELSE lastCheckAt END,
+        lastCheckOutcome=NULLIF(lastCheckOutcome,'read_failed') WHERE id=?`).run(revision, updated, id)
       db.prepare('UPDATE schedules SET revision=? WHERE delegation=?').run(revision, id)
       return 204
     },
@@ -234,6 +241,10 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
 
   return {
     listScheduled: () => Delegations.parse(readRows()),
+    get(id: string) {
+      const row = readRows(id)[0]
+      return row ? ScheduledDelegation.parse(row) : null
+    },
     reviseTask: (id: string, input: typeof TaskTermsInput._input, options?: RevisionOptions) =>
       reviseTask.immediate(id, input, options),
     impact,

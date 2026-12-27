@@ -1,7 +1,109 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readlinkSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { chromium, type Page } from 'playwright-core'
+import { chromium, type CDPSession, type Page } from 'playwright-core'
+
+export type ChromiumChannel = Pick<CDPSession, 'on' | 'send'>
+type AttachedTarget = { sessionId: string; targetInfo: { type: string; targetId: string } }
+type FlatSession = ChromiumChannel & Pick<CDPSession, 'off'> & {
+  createChildSession(sessionId: string): FlatSession
+  dispose(): void
+}
+
+// Playwright Core 1.58.2 exposes only send(method, params). Flattened sessions need the
+// sessionId on the CDP envelope, not inside params. Reuse its in-process CRConnection
+// multiplexer, without exposing a debugging port or using Target.sendMessageToTarget.
+function flatSession(cdp: CDPSession) {
+  const client = cdp as CDPSession & { _connection?: { toImpl?(session: CDPSession): { _session?: FlatSession } } }
+  const raw = client._connection?.toImpl?.(cdp)?._session
+  if (!client._connection) return undefined // Protocol-free test doubles.
+  if (!raw?.createChildSession) throw Error('无法路由 Chromium 子会话')
+  return raw
+}
+
+const autoAttach = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }
+// Chromium 145 exposes dedicated workers' network requests on the owning document.
+// Their own targets support neither Fetch.enable nor Target.closeTarget.
+const fetchTargets = new Set(['page', 'iframe', 'service_worker', 'shared_worker'])
+const DEFAULT_GUARD_TIMEOUT_MS = 5_000
+
+export function bounded<T>(command: Promise<T>, timeoutMs = DEFAULT_GUARD_TIMEOUT_MS) {
+  let timer: NodeJS.Timeout
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Error('浏览器防护命令超时')), timeoutMs)
+    timer.unref()
+  })
+  return Promise.race([command, timeout]).finally(() => clearTimeout(timer))
+}
+
+// Bound each await by the same deadline so a late result cannot start the next CDP command.
+export function guardDeadline(timeoutMs = DEFAULT_GUARD_TIMEOUT_MS) {
+  const until = performance.now() + timeoutMs
+  return <T>(command: Promise<T>) => bounded(command, Math.max(1, Math.ceil(until - performance.now())))
+}
+
+export async function guardChildTargets(
+  cdp: CDPSession,
+  install: (child: ChromiumChannel, pageId: string | undefined, main: boolean) => Promise<void>,
+  pages: ReadonlyMap<string, Page>,
+  wait: ReturnType<typeof guardDeadline>,
+  pageId?: string,
+) {
+  const root = flatSession(cdp)
+  if (!root) return
+  const closeTarget = (targetId: string) => root.send('Target.closeTarget', { targetId })
+  function watch(parent: FlatSession, owner: string | undefined) {
+    const children = new Map<string, () => void>()
+    const detached = ({ sessionId }: { sessionId: string }) => children.get(sessionId)?.()
+    async function attached({ sessionId, targetInfo: { type, targetId } }: AttachedTarget) {
+      const child = parent.createChildSession(sessionId)
+      const page = type === 'page' ? targetId : owner
+      const release = watch(child, page)
+      children.set(sessionId, () => {
+        children.delete(sessionId)
+        release()
+        child.dispose()
+      })
+      let detach = false
+      try {
+        if (!fetchTargets.has(type) && type !== 'tab') return
+        const ready = guardDeadline()
+        if (type !== 'tab') await ready(install(child, page, type === 'page'))
+        if (children.has(sessionId)) await ready(child.send('Target.setAutoAttach', autoAttach))
+      } catch {
+        if (!children.has(sessionId)) return
+        const closed = await bounded(closeTarget(targetId)).catch(() => null)
+        detach = (!closed || closed.success === false) && children.has(sessionId)
+        if (detach && page && (type === 'iframe' || type === 'page')) {
+          const affected = pages.get(page)
+          if (affected) await bounded(affected.close()).catch(() => {})
+          else if (type === 'iframe') await bounded(closeTarget(page)).catch(() => {})
+        }
+      } finally {
+        await bounded(child.send('Runtime.runIfWaitingForDebugger')).catch(() => {})
+        if (detach && children.has(sessionId)) {
+          await bounded(parent.send('Target.detachFromTarget', { sessionId })).catch(() => {})
+          children.get(sessionId)?.()
+        }
+      }
+    }
+    parent.on('Target.detachedFromTarget', detached)
+    parent.on('Target.attachedToTarget', attached)
+    return () => {
+      parent.off?.('Target.attachedToTarget', attached)
+      parent.off?.('Target.detachedFromTarget', detached)
+      for (const close of children.values()) close()
+    }
+  }
+  const release = watch(root, pageId)
+  try {
+    await wait(root.send('Target.setAutoAttach', autoAttach))
+  } catch (error) {
+    release()
+    throw error
+  }
+  return release
+}
 
 function isUsableChromeBinary(candidate: string): boolean {
   if (!existsSync(candidate)) return false

@@ -77,7 +77,8 @@ export function openDelegationRunner(
         const goal = Terms.parse(JSON.parse(row.terms)).goal
         const checkedAt = Math.max(chatClock(), refAt)
         db.prepare(
-          "UPDATE delegations SET state='Paused', lastCheckAt=?, lastCheckOutcome='cap_paused' WHERE id=? AND state='Active'",
+          `UPDATE delegations SET state='Paused',preCapCheckAt=lastCheckAt,preCapCheckOutcome=lastCheckOutcome,
+             lastCheckAt=?,lastCheckOutcome='cap_paused' WHERE id=? AND state='Active'`,
         ).run(checkedAt, delegation)
         db.prepare("UPDATE schedules SET status='paused' WHERE delegation=? AND status='active'").run(delegation)
         // Preserve older automatic claims even if recovery has already started them.
@@ -211,11 +212,22 @@ export function openDelegationRunner(
   const firstAttempt = db.prepare<[string], { revision: number; schedule_version: number; schedule_plan: string | null }>(
     'SELECT revision,schedule_version,schedule_plan FROM delegation_attempts WHERE run=? AND attempt=1',
   )
-  // Late successes and terminal failures both yield to a newer settled slot.
-  const recordHealth = db.prepare(
-    `UPDATE delegations SET lastCheckAt=?,lastCheckOutcome=? WHERE id=?
+  // Health, the failure streak and its alert must all belong to the same current, ordered slot.
+  const recordHealth = db.prepare<
+    { at: number; outcome: string; delegation: string; runId: string },
+    { consecutiveReadFailures: number; readFailedAlertEpoch: number; terms: string; origin: string }
+  >(
+    `UPDATE delegations SET lastCheckAt=@at,lastCheckOutcome=@outcome,
+       silentChecksCount=silentChecksCount+(@outcome='no_change'),
+       readFailedAlertEpoch=readFailedAlertEpoch+(consecutiveReadFailures>0 AND @outcome IN ('no_change','delivered')),
+       consecutiveReadFailures=CASE @outcome WHEN 'read_failed' THEN consecutiveReadFailures+1
+         WHEN 'failed' THEN consecutiveReadFailures ELSE 0 END
+     WHERE id=@delegation AND EXISTS (
+       SELECT 1 FROM delegation_attempts a JOIN schedules s ON s.delegation=delegations.id
+       WHERE a.run=@runId AND a.attempt=1 AND a.revision=delegations.revision AND a.schedule_version=s.schedule_version)
      AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
-       AND t.rowid>(SELECT rowid FROM task_runs WHERE id=?) AND t.state IN ('succeeded','failed'))`,
+       AND t.rowid>(SELECT rowid FROM task_runs WHERE id=@runId) AND t.state IN ('succeeded','failed'))
+     RETURNING consecutiveReadFailures,readFailedAlertEpoch,terms,origin`,
   )
 
   async function execute(runId: string, execOptions: {
@@ -256,17 +268,10 @@ export function openDelegationRunner(
     const drafts = options.artifacts && beginArtifactAttempt(options.artifacts)
     activeAttempts.set(runId, attempt)
     try {
-      const row = (
-        execOptions.manual
-          ? db
-              .prepare(
-                "SELECT terms, capResetAt, state FROM delegations WHERE id=? AND state IN ('Active','Paused')",
-              )
-              .get(run.delegation)
-          : db
-              .prepare("SELECT terms, capResetAt, state FROM delegations WHERE id=? AND state='Active'")
-              .get(run.delegation)
-      ) as { terms: string; capResetAt: number | null; state: string } | undefined
+      const row = db.prepare(`SELECT terms,capResetAt,state,revision FROM delegations
+        WHERE id=? AND (state='Active' OR (?=1 AND state='Paused'))`)
+        .get(run.delegation, Number(Boolean(execOptions.manual))) as
+        { terms: string; capResetAt: number | null; state: string; revision: number } | undefined
       if (!row) {
         db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE id=?").run(now, runId)
         return false
@@ -278,10 +283,7 @@ export function openDelegationRunner(
       const claimedAttempt = firstAttempt.get(runId)
       const claimedRevision = claimedAttempt?.revision
       const claimedScheduleVersion = claimedAttempt?.schedule_version ?? 1
-      const activeRevision =
-        claimedRevision ??
-        (db.prepare('SELECT revision FROM delegations WHERE id=?').pluck().get(run.delegation) as number | undefined) ??
-        1
+      const activeRevision = claimedRevision ?? row.revision
       const revRow =
         claimedRevision !== undefined
           ? (db
@@ -475,10 +477,18 @@ export function openDelegationRunner(
           `UPDATE task_runs SET state='succeeded',outcome=?,turn=?,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL
            WHERE id=?`,
         ).run(outcome, outcome === 'delivered' ? turn : null, observed, Number(Boolean(observed) && taskTaint.taintedByExternal), settledAt, runId)
-        if (outcome === 'no_change') {
-          db.prepare('UPDATE delegations SET silentChecksCount=silentChecksCount+1 WHERE id=?').run(run.delegation)
+        const health = recordHealth.get({ at: settledAt, outcome, delegation: run.delegation, runId })
+        let afterCommit: (() => void) | undefined
+        if (outcome === 'read_failed' && health?.consecutiveReadFailures === 3) {
+          const alert = {
+            delegation: run.delegation, kind: 'task', action: health.origin,
+            title: `${Terms.parse(JSON.parse(health.terms)).goal} 连续 3 次读取失败`,
+            body: '连续 3 次未能读取到有效外部内容，请检查目标网页是否变更或受限，或在「委托与产物」中调整或暂停。',
+            dedupeKey: `read_failed_streak:${run.delegation}:${health.readFailedAlertEpoch}`,
+          }
+          options.notify?.(alert)
+          afterCommit = runtime.emitHealthAlertInTx(alert)
         }
-        recordHealth.run(settledAt, outcome, run.delegation, runId)
         if (execOptions.manual) {
           db.prepare('UPDATE schedules SET lastRun=? WHERE delegation=? AND schedule_version=?')
             .run(settledAt, run.delegation, claimedScheduleVersion)
@@ -493,15 +503,17 @@ export function openDelegationRunner(
             pauseForDailyCap(run.delegation, capRefAt)
           }
         }
+        return afterCommit
       }
       if (readFailed || silent) {
         const baselineSnapshot = readFailed ? null : snapshot ?? (previous ? null : privateSnapshot(answer, chosen?.headline, localSnippets))
-        db.transaction(() => {
+        const afterCommit = db.transaction(() => {
           if (!ownsAttempt()) throw Error('委托状态已变化')
           if (readFailed) discardAttemptMemories(db, memory, turn)
           else memory?.settleSilentMemories(turn)
-          recordOutcome(readFailed ? 'read_failed' : 'no_change', baselineSnapshot, chatClock())
+          return recordOutcome(readFailed ? 'read_failed' : 'no_change', baselineSnapshot, chatClock())
         }).immediate()
+        afterCommit?.()
         trace?.end({ output: readFailed ? 'READ_FAILED' : baselineSnapshot ? 'SILENT_BASELINE' : 'NO_REPLY' })
         return true
       }
@@ -606,7 +618,7 @@ export function openDelegationRunner(
     }
     db.transaction(() => {
       db.prepare("UPDATE task_runs SET state='failed',outcome='failed',finished=?,lastError=? WHERE id=?").run(now, error.slice(0, 500), runId)
-      recordHealth.run(now, 'failed', run.delegation, runId)
+      recordHealth.get({ at: now, outcome: 'failed', delegation: run.delegation, runId })
       finalizeOneShotIfSettled(run.delegation)
       const claimedRev = firstAttempt.get(runId)?.revision
       const meta = db.prepare('SELECT terms, origin FROM delegations WHERE id=?').get(run.delegation) as { terms: string; origin: string }
@@ -626,9 +638,9 @@ export function openDelegationRunner(
   ): 202 | 204 | 409 | null {
     const row = db
       .prepare(
-        'SELECT d.state AS state, d.lastCheckOutcome AS lastCheckOutcome, s.plan AS plan, s.status AS status FROM delegations d JOIN schedules s ON s.delegation=d.id WHERE d.id=?',
+        'SELECT d.state,s.plan,s.status FROM delegations d JOIN schedules s ON s.delegation=d.id WHERE d.id=?',
       )
-      .get(delegation) as { state: string; lastCheckOutcome: string | null; plan: string; status: string } | undefined
+      .get(delegation) as { state: string; plan: string; status: string } | undefined
     if (!row) return null
     const plan = SchedulePlan.parse(JSON.parse(row.plan))
     const status = db
@@ -651,20 +663,11 @@ export function openDelegationRunner(
               0,
           )
           const resetAt = Math.max(now, maxScheduled + 1)
-          const restoredOutcome =
-            row.lastCheckOutcome === 'cap_paused'
-              ? ((db
-                  .prepare(
-                    "SELECT outcome FROM task_runs WHERE delegation=? AND outcome IN ('delivered','no_change','read_failed','failed') ORDER BY rowid DESC LIMIT 1",
-                  )
-                  .pluck()
-                  .get(delegation) as string | undefined) ?? null)
-              : row.lastCheckOutcome
-          db.prepare("UPDATE delegations SET state='Active',capResetAt=?,lastCheckOutcome=? WHERE id=?").run(
-            resetAt,
-            restoredOutcome,
-            delegation,
-          )
+          // Only restore the accepted snapshot if a manual check has not replaced the cap marker.
+          db.prepare(`UPDATE delegations SET state='Active',capResetAt=?,
+            lastCheckAt=CASE WHEN lastCheckOutcome='cap_paused' THEN preCapCheckAt ELSE lastCheckAt END,
+            lastCheckOutcome=CASE WHEN lastCheckOutcome='cap_paused' THEN preCapCheckOutcome ELSE lastCheckOutcome END,
+            preCapCheckAt=NULL,preCapCheckOutcome=NULL WHERE id=?`).run(resetAt, delegation)
           if (row.status === 'paused') {
             const hasRuns = Boolean(
               db.prepare('SELECT 1 FROM task_runs WHERE delegation=? LIMIT 1').pluck().get(delegation),

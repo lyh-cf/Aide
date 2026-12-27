@@ -7,6 +7,7 @@ import type { ProxyLookup } from '../sandbox/index.js'
 import { browserNetwork, BrowserGuardError } from './ssrf.js'
 import { siteRegistry } from './auth-detect.js'
 import {
+  bounded,
   forceReapBrowserPid,
   isPidAlive,
   resolvePersistentBrowserPid,
@@ -47,6 +48,7 @@ export type BrowserPoolOptions = {
   takeoverMaxActiveMs?: number
   maxConcurrent?: number
   operationTimeoutMs?: number
+  guardTimeoutMs?: number
   closeTimeoutMs?: number
   allowLoopbackTest?: boolean
   lookup?: ProxyLookup
@@ -79,7 +81,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
 
   let shuttingDown = false
 
-  const network = browserNetwork(allowLoopbackTest, options.lookup)
+  const network = browserNetwork(allowLoopbackTest, options.lookup, options.guardTimeoutMs)
   const { assertAllowedBrowserUrl, assertAllowedWebSocketUrl, installNetworkGuards } = network
   const sites = siteRegistry(db, allowLoopbackTest)
   const { listSites, addSite, removeSite } = sites
@@ -212,7 +214,13 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
         timeout: Math.max(operationTimeoutMs, 25_000),
       })
       headlessPid = resolvePersistentBrowserPid(profileDir)
-      await installNetworkGuards(ctx)
+      try {
+        await installNetworkGuards(ctx)
+      } catch (error) {
+        await closeContext(ctx, headlessPid)
+        headlessPid = null
+        throw error
+      }
       ctx.on('close', () => {
         if (headlessContext === ctx) {
           headlessContext = null
@@ -231,6 +239,12 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     }
   }
 
+  // Installation failures cannot call closeHeadlessContext: it waits for openingContext itself.
+  async function closeContext(ctx: BrowserContext, trackedPid: number | null) {
+    const closed = await bounded(ctx.close(), closeTimeoutMs).then(() => true, () => false)
+    if (!closed || (trackedPid && isPidAlive(trackedPid))) await forceReapBrowserPid(trackedPid, profileDir)
+  }
+
   async function closeHeadlessContext(): Promise<void> {
     clearIdleTimer()
     if (openingContext) await openingContext.catch(() => {})
@@ -241,24 +255,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     headlessContext = null
     headlessPid = null
     disposeTabs()
-    closingContext = (async () => {
-      let closeTimer: ReturnType<typeof setTimeout> | undefined
-      const outcome = await Promise.race([
-        ctx
-          .close()
-          .then(() => 'closed' as const)
-          .catch(() => 'closed' as const),
-        new Promise<'timed_out'>((resolve) => {
-          closeTimer = setTimeout(() => resolve('timed_out'), closeTimeoutMs)
-          closeTimer.unref?.()
-        }),
-      ]).finally(() => {
-        if (closeTimer) clearTimeout(closeTimer)
-      })
-      if (outcome === 'timed_out' || (trackedPid && isPidAlive(trackedPid))) {
-        await forceReapBrowserPid(trackedPid, profileDir)
-      }
-    })().finally(() => {
+    closingContext = closeContext(ctx, trackedPid).finally(() => {
       closingContext = null
     })
     return closingContext
@@ -274,7 +271,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
 
   async function getOrCreateTab(ctx: BrowserContext, key: string) {
     const existing = tabs.get(key)
-    if (existing && !existing.page.isClosed()) return existing
+    if (existing?.healthy) return existing
     if (existing) tabClosed(existing)
     const pending = creating.get(key)
     if (pending) return pending
@@ -291,14 +288,19 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
           return tab.page.close().catch(() => {})
         }))
       }
-      const page = await ctx.newPage().catch(async () => {
+      let context = ctx
+      const page = await context.newPage().catch(async () => {
         await closeHeadlessContext()
-        return (await ensureHeadlessContext()).newPage()
+        context = await ensureHeadlessContext()
+        return context.newPage()
       })
       const tab = new BrowserSession(page, {
         timeout: Math.min(operationTimeoutMs, 15_000), documentStatus,
+        guardPage: page => network.guardPage(context, page),
         validate: assertAllowedBrowserUrl, findSite: sites.findSite, closed: tabClosed,
       })
+      await network.guardPage(context, page)
+      if (!tab.healthy) throw Error('浏览器页面已关闭，请重试。')
       tabs.set(key, tab)
       return tab
     })()
@@ -449,7 +451,7 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
   }
 
   function overview(): BrowserOverview {
-    const sessions = [...tabs.values()].filter((tab) => !tab.page.isClosed()).map((tab) => tab.summary())
+    const sessions = [...tabs.values()].filter((tab) => tab.healthy).map((tab) => tab.summary())
     const handoff = sessions.find((session) => session.controlState !== 'AGENT_CONTROL')
     return BrowserOverview.parse({
       sessions,

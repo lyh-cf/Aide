@@ -1,6 +1,7 @@
 import type { BrowserActivity, BrowserSite } from '@aide/contracts'
 import type { Page } from 'playwright-core'
 import { settlePage } from './chromium.js'
+import { BrowserGuardError } from './ssrf.js'
 import type { BrowserSession } from './session.js'
 import {
   detectIrreversibleAction, wrapUntrustedWebContent,
@@ -138,19 +139,13 @@ export async function performAction(
     }
     const gotoTimeout = Math.min(operationTimeoutMs, 20_000)
     try {
-      await page.goto(targetUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: gotoTimeout,
-      })
+      await tab.goto(targetUrl, gotoTimeout)
     } catch (err) {
-      if (!(err instanceof Error) || !/ERR_ABORTED|frame was detached/i.test(err.message)) throw err
+      if (err instanceof BrowserGuardError || !(err instanceof Error) || !/ERR_ABORTED|frame was detached/i.test(err.message)) throw err
       const fresh = await page.context().newPage()
       await tab.replacePage(fresh)
       page = fresh
-      await page.goto(targetUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: gotoTimeout,
-      })
+      await tab.goto(targetUrl, gotoTimeout)
     }
     summary = '已打开页面并提取紧凑语义快照'
     await settlePage(page)
@@ -185,7 +180,10 @@ export async function performAction(
       const old = previous.get(refId)
       const entry = before.refs.find((item) => item.ref === refId)
       if (input.action === 'press' && !input.ref && key !== 'Enter') {
-        await page.keyboard.press(key)
+        await tab.navigate(page, async () => {
+          await page.keyboard.press(key)
+          await settlePage(page)
+        })
       } else if (
         !entry ||
         !old ||
@@ -205,11 +203,14 @@ export async function performAction(
               `已拦截不可逆外部写操作或密码输入（${irreversible ?? '密码'}）`,
             ),
           }
-        const result = await actOnElement(entry, input, key)
+        const result = await tab.navigate(page, async () => {
+          const result = await actOnElement(entry, input, key)
+          if (!result) await settlePage(page)
+          return result
+        })
         if (result?.staleRef) return staleReference(await tab.snapshot(page, true), refId, result.filled)
         if (result) return result
       }
-      await settlePage(page)
       summary = '动作后最新页面快照'
     }
   }

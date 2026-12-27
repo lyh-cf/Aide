@@ -34,7 +34,7 @@ export function loginHandoff(
   const { assertAllowedBrowserUrl } = network
   function findLive(siteKey: string, target: string, takeover?: boolean) {
     const candidates = [...pool.tabs.values()].filter(tab =>
-      tab.info.siteKey === siteKey && !tab.disposed && !tab.page.isClosed(),
+      tab.info.siteKey === siteKey && tab.healthy,
     ).sort((a, b) => b.lastUsedAt - a.lastUsedAt)
     const gate = gatedPages.get(siteKey)
     const exact = (tab: BrowserSession) => tab.page.url() === target
@@ -57,7 +57,7 @@ export function loginHandoff(
   async function navigate(tab: BrowserSession, target: string, timeout: number) {
     tab.requestedUrl = target
     tab.clearReferences()
-    await tab.page.goto(target, { waitUntil: 'domcontentloaded', timeout })
+    await tab.goto(target, timeout)
     await settlePage(tab.page)
     await assertAllowedBrowserUrl(tab.page.url())
   }

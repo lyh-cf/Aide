@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { MAIN_TOPIC_ID } from '@aide/contracts'
-import { expect, test } from 'vitest'
+import { MAIN_TOPIC_ID, ScheduledDelegation } from '@aide/contracts'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
@@ -13,6 +13,7 @@ import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
+import { agreementStatus, patrolSummary } from '../apps/web/src/agreementStatus.js'
 import { startScriptedSseModel } from './channels-fixture.js'
 import { fixture, terms } from './background-fixture.js'
 
@@ -296,6 +297,193 @@ const daily = {
   purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '08:00', firstBehavior: 'notify',
 } as const
 
+function healthFixture(dailyBgRunCap?: number) {
+  const home = mkdtempSync(join(tmpdir(), 'aide-patrol-health-'))
+  const db = openDatabase(home)
+  const delegations = openDelegations(db)
+  const notifications = openNotifications(db)
+  const origin = randomUUID()
+  db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'关注动态','done')").run(origin)
+  let now = Date.parse('2031-03-04T01:00:00Z')
+  const { id } = delegations.createScheduled(origin, terms('动态巡检', '汇报新增'), daily, now)!
+  const scheduler = openScheduler(db, { clock: () => now })
+  // Keep the real tool loop, settlement transaction and notification queue. Only the transport is synthetic.
+  writeFileSync(join(home, 'model.secret'), JSON.stringify({
+    base: 'https://example.invalid/v1', model: 'patrol', key: 'fixture',
+  }), { mode: 0o600 })
+  let outcome: 'no_change' | 'delivered' | 'read_failed' = 'read_failed'
+  const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+    const { messages } = JSON.parse(String(init?.body))
+    const read = messages.some((m: { role: string }) => m.role === 'tool')
+    const delta = read ? { content: outcome === 'delivered' ? '更新已确认' : 'NO_REPLY' } : {
+      tool_calls: [{ index: 0, id: 'r1', type: 'function', function: {
+        name: 'fetch_page', arguments: JSON.stringify({ url: 'https://example.invalid/news' }),
+      } }],
+    }
+    const event = { choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: read ? 'stop' : 'tool_calls' }] }
+    return new Response('data: ' + JSON.stringify(event) + '\n\ndata: [DONE]\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  })
+  onTestFinished(() => {
+    transport.mockRestore()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const notify = vi.fn((notice: Parameters<typeof notifications.enqueue>[0]) => {
+    expect(db.inTransaction).toBe(true)
+    return notifications.enqueue(notice, now)
+  })
+  const chat = openChat(db, openAccount(home, db).model, delegations, undefined, undefined, {
+    home, clock: () => now, notify, dailyBgRunCap,
+    fetchPage: async url => {
+      if (outcome === 'read_failed') throw Error('HTTP 503')
+      return { url, body: '有效观察', html: false, truncated: false }
+    },
+  })
+  const health = () => db.prepare('SELECT consecutiveReadFailures,readFailedAlertEpoch,lastCheckOutcome FROM delegations').get()
+  const queue = () => db.prepare('SELECT delegation,kind,title,body,dedupeKey,action FROM notification_queue ORDER BY rowid').all()
+  const run = (next: typeof outcome = 'read_failed') => {
+    outcome = next
+    return chat.runDelegation(id, ++now)
+  }
+  const manual = (next: typeof outcome) => {
+    outcome = next
+    return chat.runDelegationNow(id, ++now)
+  }
+  const claim = () => {
+    const at = ++now
+    const token = chat.claimScheduledRun(id, at)
+    expect(token).toBeTruthy()
+    return (next: typeof outcome = 'read_failed') => {
+      outcome = next
+      return chat.runDelegation(id, at, token)
+    }
+  }
+  return { db, id, origin, chat, delegations, scheduler, run, claim, health, queue, notify, manual }
+}
+
+test.each(['no_change', 'delivered'] as const)('巡检健康连续第三次失败仅提醒一次，%s 恢复后可再次提醒', async healthy => {
+  const { db, id, origin, delegations, run, health, queue, notify } = healthFixture()
+  const original = delegations.get(id)!
+  expect(ScheduledDelegation.parse({ ...original, consecutiveReadFailures: undefined }).consecutiveReadFailures).toBe(0)
+  expect(ScheduledDelegation.safeParse({ ...original, consecutiveReadFailures: -1 }).success).toBe(false)
+  expect(delegations.get(randomUUID())).toBeNull()
+  const alert = (epoch: number) => ({
+    delegation: id, kind: 'task', action: origin, title: '动态巡检 连续 3 次读取失败',
+    body: '连续 3 次未能读取到有效外部内容，请检查目标网页是否变更或受限，或在「委托与产物」中调整或暂停。',
+    dedupeKey: `read_failed_streak:${id}:${epoch}`,
+  })
+  for (let n = 1; n <= 4; n++) {
+    expect(await run()).toBe(true)
+    expect(queue()).toEqual(n < 3 ? [] : [alert(0)])
+    expect(notify).toHaveBeenCalledTimes(n < 3 ? 0 : 1)
+    const item = delegations.listScheduled()[0]!
+    expect(item).toMatchObject({ lastCheckOutcome: 'read_failed', consecutiveReadFailures: n, silentChecksCount: 0 })
+    expect(delegations.get(id)).toEqual(item)
+    expect(patrolSummary(item)?.text).toContain('读取受阻')
+    expect(agreementStatus(item).label).toBe(n < 3 ? '约定已生效' : `连续 ${n} 次读取失败`)
+  }
+  expect(db.prepare("SELECT count(*) FROM turns WHERE kind='task'").pluck().get()).toBe(0)
+  for (let i = 0; i < 2; i++) {
+    expect(await run(healthy)).toBe(true)
+    expect(health()).toEqual({ lastCheckOutcome: healthy, consecutiveReadFailures: 0, readFailedAlertEpoch: 1 })
+    expect(agreementStatus(delegations.get(id)!).tone).toBe('badge-ok')
+  }
+  const prior = queue()
+  for (let n = 1; n <= 4; n++) {
+    expect(await run()).toBe(true)
+    expect(queue()).toEqual(n < 3 ? prior : [...prior, alert(1)])
+  }
+})
+
+test('巡检健康暂停恢复保留未修复的计数，改约隔离旧执行，改期后迟到失败不覆盖新健康结果', async () => {
+  const { id, chat, delegations, scheduler, run, claim, health, queue } = healthFixture()
+  for (let n = 0; n < 3; n++) await run()
+  expect(chat.controlTask(id, 'pause')).toBe(202)
+  expect(agreementStatus(delegations.get(id)!).label).toBe('已暂停')
+  expect(chat.controlTask(id, 'resume')).toBe(202)
+  expect(await run()).toBe(true)
+  expect(health()).toMatchObject({ consecutiveReadFailures: 4, readFailedAlertEpoch: 0 })
+  const priorRevision = claim()
+  expect(delegations.reviseTask(id, terms('新来源', '汇报新增'))).toBe(204)
+  expect(await priorRevision()).toBe(true)
+  expect(health()).toMatchObject({ consecutiveReadFailures: 0, readFailedAlertEpoch: 1 })
+  await run()
+  await run()
+  const priorPlan = claim()
+  expect(scheduler.configure(id, { ...daily, timeOfDay: '09:00' })).toBe(true)
+  expect(await run('no_change')).toBe(true)
+  expect(await priorPlan()).toBe(true)
+  expect(health()).toEqual({ lastCheckOutcome: 'no_change', consecutiveReadFailures: 0, readFailedAlertEpoch: 2 })
+  expect(queue()).toHaveLength(1)
+})
+
+test('巡检健康通知入队异常回滚第三次计数，重试只提交一次', async () => {
+  const { db, chat, run, health, queue, notify } = healthFixture()
+  await run()
+  await run()
+  notify.mockImplementationOnce(() => { throw Error('模拟入队失败') })
+  expect(await run()).toBe(false)
+  expect(health()).toMatchObject({ consecutiveReadFailures: 2, readFailedAlertEpoch: 0 })
+  expect(queue()).toEqual([])
+  const retry = db.prepare("SELECT retryAt FROM task_runs WHERE state='retry'").pluck().get() as number
+  await chat.recoverDelegations(retry)
+  expect(health()).toMatchObject({ consecutiveReadFailures: 3, readFailedAlertEpoch: 0 })
+  expect(queue()).toHaveLength(1)
+})
+
+test('巡检健康同版本旧领取晚于暂停期间的健康检查结算，不能重开失败计数', async () => {
+  const { db, id, chat, run, manual, claim, health, queue } = healthFixture()
+  await run()
+  await run()
+  claim()
+  expect(chat.controlTask(id, 'pause')).toBe(202)
+  expect(await manual('no_change')).toBe(200)
+  expect(chat.controlTask(id, 'resume')).toBe(202)
+  expect(await run()).toBe(false) // The paused claim now owns the retry slot.
+  await chat.recoverDelegations()
+  expect(db.prepare('SELECT outcome FROM task_runs ORDER BY rowid').pluck().all())
+    .toEqual(['read_failed', 'read_failed', 'read_failed', 'no_change'])
+  expect(health()).toEqual({ lastCheckOutcome: 'no_change', consecutiveReadFailures: 0, readFailedAlertEpoch: 1 })
+  expect(queue()).toEqual([])
+})
+
+test('巡检健康恢复配额只还原已采纳的结果和时间，排除同版旧计划的迟到成功', async () => {
+  const { id, chat, delegations, scheduler, run, claim, health } = healthFixture(4)
+  for (let i = 0; i < 3; i++) expect(await run()).toBe(true)
+  const accepted = delegations.get(id)!
+  const priorPlan = claim()
+  expect(scheduler.configure(id, { ...daily, timeOfDay: '09:00' })).toBe(true)
+  expect(await priorPlan('no_change')).toBe(true)
+  expect(health()).toMatchObject({ lastCheckOutcome: 'read_failed', consecutiveReadFailures: 3 })
+  expect(await run()).toBe(false)
+  expect(health()).toMatchObject({ lastCheckOutcome: 'cap_paused' })
+  expect(chat.controlTask(id, 'resume')).toBe(202)
+  expect(delegations.get(id)).toMatchObject({
+    lastCheckOutcome: 'read_failed', consecutiveReadFailures: 3, lastCheckAt: accepted.lastCheckAt,
+  })
+})
+
+test('巡检健康配额暂停期间手动复查的健康结果优先于暂停前快照', async () => {
+  const { id, chat, run, manual, health } = healthFixture(1)
+  expect(await run()).toBe(true)
+  expect(await run()).toBe(false)
+  expect(await manual('no_change')).toBe(200)
+  expect(chat.controlTask(id, 'resume')).toBe(202)
+  expect(health()).toEqual({ lastCheckOutcome: 'no_change', consecutiveReadFailures: 0, readFailedAlertEpoch: 1 })
+})
+
+test('巡检健康触发上限后修订内容，恢复不重新显示上一版的来源故障', async () => {
+  const { id, chat, delegations, run, health } = healthFixture(1)
+  expect(await run()).toBe(true)
+  expect(await run()).toBe(false)
+  expect(health()).toMatchObject({ lastCheckOutcome: 'cap_paused', consecutiveReadFailures: 1 })
+  expect(delegations.reviseTask(id, terms('新来源', '检查新目标'))).toBe(204)
+  expect(chat.controlTask(id, 'resume')).toBe(202)
+  expect(health()).toEqual({ lastCheckOutcome: null, consecutiveReadFailures: 0, readFailedAlertEpoch: 1 })
+})
+
 test.each(['NO_REPLY', 'notify_user'])('冷启动 %s 不发布试写草稿、不留消息，下一次使用私有基准', async (mode) => {
   const prompts: string[] = []
   const h = await createPatrolHarness({
@@ -391,8 +579,16 @@ test('已有 v2 库幂等补齐观察列，多次重开保留原条款、执行�
     const oldRow = db.prepare('SELECT delegation,revision,terms,created,tainted FROM delegation_revisions').get() as Record<string, unknown>
     db.exec('ALTER TABLE delegation_revisions DROP COLUMN initialObservation')
     db.exec('ALTER TABLE delegation_revisions DROP COLUMN initialObservationTainted')
+    db.exec('ALTER TABLE delegations DROP COLUMN consecutiveReadFailures')
+    db.exec('ALTER TABLE delegations DROP COLUMN readFailedAlertEpoch')
+    db.exec('ALTER TABLE delegations DROP COLUMN preCapCheckAt')
+    db.exec('ALTER TABLE delegations DROP COLUMN preCapCheckOutcome')
     db.close()
     db = openDatabase(home)
+    expect(openDelegations(db).get(id)?.consecutiveReadFailures).toBe(0)
+    expect(db.prepare('SELECT preCapCheckAt,preCapCheckOutcome FROM delegations').get())
+      .toEqual({ preCapCheckAt: null, preCapCheckOutcome: null })
+    db.exec('UPDATE delegations SET consecutiveReadFailures=2,readFailedAlertEpoch=1')
     expect(db.prepare('SELECT * FROM delegation_revisions').get()).toEqual({
       ...oldRow, initialObservation: null, initialObservationTainted: 0,
     })
@@ -400,6 +596,8 @@ test('已有 v2 库幂等补齐观察列，多次重开保留原条款、执行�
     db.close()
     db = openDatabase(home)
     expect(db.prepare('SELECT schema_version FROM schema_meta').pluck().get()).toBe(2)
+    expect(db.prepare('SELECT consecutiveReadFailures,readFailedAlertEpoch FROM delegations').get())
+      .toEqual({ consecutiveReadFailures: 2, readFailedAlertEpoch: 1 })
     expect(db.prepare('SELECT * FROM delegation_revisions').get()).toEqual({
       ...oldRow, initialObservation: '样例', initialObservationTainted: 1,
     })

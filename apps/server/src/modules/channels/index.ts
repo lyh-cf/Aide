@@ -475,7 +475,12 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
   }
 
   deliveryBindings.get(chat.onMainDeliveryInTx)?.()
-  deliveryBindings.set(chat.onMainDeliveryInTx, chat.onMainDeliveryInTx(queueMainDelivery))
+  const unbindDelivery = chat.onMainDeliveryInTx(queueMainDelivery)
+  const unbindAlert = chat.onHealthAlertInTx(({ dedupeKey, title, body }) => {
+    if (!outbox.enqueueInTx(dedupeKey, `【${title}】\n\n${body}`, [], false)) throw Error('巡检告警入队失败')
+    return () => { void flushDeferred().catch(() => {}) }
+  })
+  deliveryBindings.set(chat.onMainDeliveryInTx, () => { unbindDelivery(); unbindAlert() })
   const unsubscribeMainDelivery = chat.onMainDelivery(async () => { await flushDeferred() })
 
   const deferredTimer = setInterval(() => {

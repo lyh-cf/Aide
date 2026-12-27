@@ -28,6 +28,7 @@ export type ReadSources = { media: Set<string>; artifact(source: ArtifactSource)
 
 export type ArtifactToolContext = {
   sources?: ReadSources
+  canSearchHistory?: boolean
   turnId?: string
   cutoffTurnId?: string
   delegationId?: string

@@ -29,7 +29,7 @@ function historySignature(db: ChatRuntime['db'], refs: HistoryRef[]) {
 function listingSignature(items: Listing) {
   // Pausing a schedule or completing a check can change the listing without a new revision.
   return hash('sha256', JSON.stringify(items.map(d => [
-    d.id, d.revision, d.state, d.terms.goal, d.schedule, d.lastCheckOutcome, d.silentChecksCount,
+    d.id, d.revision, d.state, d.terms.goal, d.schedule, d.lastCheckOutcome, d.silentChecksCount, d.consecutiveReadFailures,
   ])))
 }
 

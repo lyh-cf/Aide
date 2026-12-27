@@ -6,11 +6,15 @@ import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
+import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
 import { createChatRuntime } from '../apps/server/src/modules/chat/runtime.js'
 import { createClarifier } from '../apps/server/src/modules/chat/clarification.js'
 import { openActionTools } from '../apps/server/src/modules/chat/action-tools.js'
+import { openWorkTools } from '../apps/server/src/modules/chat/tools.js'
+import { openResponder } from '../apps/server/src/modules/chat/response.js'
+import { openSearch } from '../apps/server/src/modules/search/index.js'
 import { delegationPermission } from '../apps/server/src/modules/chat/delegation-intent.js'
 import { openChat } from '../apps/server/src/modules/chat/index.js'
 import {
@@ -28,6 +32,96 @@ import {
 } from '../apps/server/src/modules/chat/tool-guardrails.js'
 
 const signal = new AbortController().signal
+
+test('工具纠错提示经真实 Pi 循环返回给模型，校验不回显参数且保留合法参数转换', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-pi-hints-'))
+  const db = openDatabase(home)
+  const attachment_id = randomUUID()
+  const calls = [
+    ['file_read', { attachment_id, limit: 12001 }],
+    ['web_search', { query: '不应回显的查询', max_results: 21 }],
+    ['inspect_media', { attachment_id, start_sec: -1 }],
+    ['control_delegation', { id: '不应回显的编号', action: 'wrong' }],
+    ['remember', { text: '不应回显的事实', quote: '不应回显的原话' }],
+  ] as const
+  const search = vi.fn(async () => [])
+  const receipts: string[] = []
+  let round = 0
+  const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+    const { messages } = JSON.parse(String(init?.body))
+    if (round === 1) for (const message of messages) if (message.role === 'tool') receipts.push(message.content)
+    round++
+    const batch = round === 1 ? calls : round === 2 ? [['web_search', { query: '样例', max_results: '2' }]] : []
+    const delta = batch.length ? {
+      tool_calls: batch.map(([name, args], index) => ({
+        index, id: 'call_' + round + '_' + index, type: 'function', function: { name, arguments: JSON.stringify(args) },
+      })),
+    } : { content: '已核对' }
+    const event = { choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: batch.length ? 'tool_calls' : 'stop' }] }
+    return new Response('data: ' + JSON.stringify(event) + '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })
+  })
+  try {
+    writeFileSync(join(home, 'model.secret'), JSON.stringify({ base: 'https://example.invalid/v1', model: 'sample', key: 'fixture' }))
+    const chat = openChat(db, openAccount(home, db).model, openDelegations(db), openMemory(db), undefined, {
+      home, attachments: openAttachments(db, home), search: { ...openSearch(home), search },
+    })
+    const result = await chat.askAndWait({ id: randomUUID(), question: '核对资料和委托' })
+    expect(result.turn?.answer).toBe('已核对')
+    expect(receipts).toEqual([
+      expect.stringMatching(/file_read 参数无效.*offset.*limit.*12000/),
+      expect.stringMatching(/检索参数无效.*query.*max_results.*20/),
+      expect.stringMatching(/inspect_media 参数无效.*list_library.*start_sec/),
+      expect.stringMatching(/参数无效.*list_delegations.*id.*action/),
+      expect.stringMatching(/参数无效.*text.*quote.*scope.*global.*exchange/),
+    ])
+    expect(receipts.join('')).not.toMatch(/Validation failed|Received arguments|不应回显/)
+    expect(receipts.join('')).not.toContain(attachment_id)
+    expect(db.prepare('SELECT count(*) FROM memories').pluck().get()).toBe(0)
+    expect(search).toHaveBeenCalledExactlyOnceWith('样例', expect.objectContaining({ maxResults: 2 }))
+  } finally {
+    transport.mockRestore()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('工具纠错提示指向可见资料、有效参数和最新委托 id，错误输入不会触发读写', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-tool-hints-'))
+  const db = openDatabase(home)
+  try {
+    const origin = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'检查委托','writing')").run(origin)
+    const fetchPage = vi.fn(async (url: string) => ({ url, body: '样例', html: false, truncated: false }))
+    const search = vi.fn(async () => [])
+    const control = vi.fn(() => 202)
+    const runtime = createChatRuntime(db, openAccount(home, db).model, openDelegations(db), openMemory(db), undefined, {
+      attachments: openAttachments(db, home), fetchPage, search: { ...openSearch(home), search },
+    })
+    const tools = openActionTools(runtime, openWorkTools(runtime, openResponder(runtime))).chatTools(control, origin, false)
+    const invoke = (name: string, args: Record<string, unknown>) => tools.find(t => t.name === name)!.execute(args, signal)
+    await expect(invoke('control_delegation', { id: 'unknown' })).rejects.toThrow(/参数无效.*list_delegations.*id.*action/)
+    expect(await invoke('update_delegation', { id: 'unknown' })).toMatch(/参数无效.*list_delegations.*id/)
+    for (const tool of ['update_delegation', 'control_delegation'])
+      expect(await invoke(tool, { id: randomUUID(), action: 'pause' })).toMatch(/找不到该委托.*list_delegations.*id/)
+    expect(await invoke('create_delegation', { schedule: 'daily' })).toMatch(/参数无效.*title.*instruction/)
+    expect(await invoke('forget_memory', { id: 'unknown' })).toMatch(/记忆 id 无效.*有效的个人记忆/)
+    const correction = await invoke('remember', { text: '不应回显的事实', scope: '不应回显的范围' })
+    expect(correction).toMatch(/参数无效.*text.*quote.*scope.*global.*exchange/)
+    expect(correction).not.toContain('不应回显')
+    for (const tool of ['file_read', 'inspect_media', 'view_media'])
+      expect(await invoke(tool, { attachment_id: randomUUID() })).toMatch(/未找到该.*list_library.*attachment_id/)
+    await expect(invoke('inspect_media', { attachment_id: randomUUID(), start_sec: -1 })).rejects.toThrow(/参数无效.*start_sec/)
+    await expect(invoke('fetch_page', { url: 'https://example.invalid/', offset: -1 })).rejects.toThrow(/网页地址无效.*offset/)
+    await expect(invoke('web_search', { query: '示例', max_results: 0 })).rejects.toThrow(/检索参数无效.*query.*max_results/)
+    expect(fetchPage).not.toHaveBeenCalled()
+    expect(search).not.toHaveBeenCalled()
+    expect(control).not.toHaveBeenCalled()
+    expect(runtime.delegations.listScheduled()).toEqual([])
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 test('委托授权逐段匹配动作和目标，保留引文边界、排除名单与撤回顺序', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-delegation-intent-'))

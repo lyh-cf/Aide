@@ -14,6 +14,7 @@ import type { trackSecrets } from '../../inference-guard.js'
 import type { CheckpointAttempt } from './checkpoint-request.js'
 
 export type ActivityItem = typeof ToolActivity._output & { id: string }
+export type HealthAlert = { dedupeKey: string; title: string; body: string }
 
 export const DEFAULT_DAILY_BG_RUN_CAP = 48
 export const DEFAULT_DAILY_BG_CALL_CAP = 240
@@ -100,6 +101,7 @@ export function createChatRuntime(
   if (home) ensureCanarySecret(home)
   const chatClock = options.clock ?? Date.now
   const transactionalListeners = new Set<(delivery: MainDeliveryEvent) => void>()
+  const healthAlertListeners = new Set<(alert: HealthAlert) => () => void>()
   const mainDeliveryListeners = new Set<(delivery: MainDeliveryEvent) => void | Promise<void>>()
   if (options.onMainDelivery) {
     mainDeliveryListeners.add(options.onMainDelivery)
@@ -114,6 +116,21 @@ export function createChatRuntime(
     if (!db.inTransaction) throw Error('后台交付必须在结算事务内登记')
     // Synchronous writes participate in settlement. A failure must roll back the turn too.
     for (const listener of transactionalListeners) listener(delivery)
+  }
+
+  function onHealthAlertInTx(listener: (alert: HealthAlert) => () => void) {
+    healthAlertListeners.add(listener)
+    return () => { healthAlertListeners.delete(listener) }
+  }
+
+  function emitHealthAlertInTx(alert: HealthAlert) {
+    if (!db.inTransaction) throw Error('巡检告警必须在结算事务内登记')
+    const afterCommit = Array.from(healthAlertListeners, enqueue => enqueue(alert))
+    return () => {
+      for (const wake of afterCommit) {
+        try { wake() } catch { /* The durable outbox will retry on its next tick. */ }
+      }
+    }
   }
 
   function emitMainDelivery(delivery: MainDeliveryEvent) {
@@ -171,6 +188,8 @@ export function createChatRuntime(
     chatClock,
     onMainDeliveryInTx,
     emitMainDeliveryInTx,
+    onHealthAlertInTx,
+    emitHealthAlertInTx,
     mainDeliveryListeners,
     emitMainDelivery,
     answering,

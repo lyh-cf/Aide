@@ -723,6 +723,26 @@ test('同一容器内超时和 stdin EOF 后进程组完全回收，shutdown 不
   expect(execFileSync('docker', ['ps', '-aq', '--filter', `id=${id}`], { encoding: 'utf8' })).toBe('')
 }, 650_000)
 
+function insertSandboxDelegation(db: ReturnType<typeof openDatabase>, id: string) {
+  db.prepare(`INSERT INTO delegations(id,origin,state,terms,revision,lastCheckAt,lastCheckOutcome,silentChecksCount,capResetAt)
+    VALUES('d',?,'Active','{}',1,NULL,NULL,0,NULL)`).run(id)
+}
+
+test('沙盒委托夹具沿用已有字段并采用巡检健康默认值', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-sandbox-delegation-'))
+  const db = openDatabase(home)
+  try {
+    const id = randomUUID()
+    db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'样例','done')").run(id)
+    insertSandboxDelegation(db, id)
+    expect(db.prepare('SELECT consecutiveReadFailures,readFailedAlertEpoch FROM delegations').get())
+      .toEqual({ consecutiveReadFailures: 0, readFailedAlertEpoch: 0 })
+  } finally {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('沙盒后台任务向原独立话题交付文件，周期委托不得将其认领为交付', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-thread-'))
   const db = openDatabase(home)
@@ -758,7 +778,7 @@ test('沙盒后台任务向原独立话题交付文件，周期委托不得将�
     expect(task).toMatchObject({ kind: 'task', state: 'done', answer: '确认完成 42', artifacts: [{ title: 'data.csv' }] })
     expect(deliveries).toHaveLength(0)
     expect(chat.timeline(1)).toHaveLength(0)
-    db.prepare("INSERT INTO delegations VALUES('d',?,'Active','{}',1,NULL,NULL,0,NULL)").run(id)
+    insertSandboxDelegation(db, id)
     expect(() =>
       db.prepare("INSERT INTO task_runs(id,delegation,state,turn,scheduledAt,created) VALUES('r','d','succeeded',?,1,1)").run(task.id),
     ).toThrow(/invalid delegation delivery/)

@@ -29,7 +29,9 @@ const delegationsTable = `CREATE TABLE IF NOT EXISTS delegations(
   CHECK(state IN ('Active','Paused','Completed','Cancelled')), terms TEXT NOT NULL,
   revision INTEGER NOT NULL DEFAULT 1, lastCheckAt INTEGER, lastCheckOutcome TEXT
   CHECK(lastCheckOutcome IN ('delivered','no_change','read_failed','failed','cap_paused')),
-  silentChecksCount INTEGER NOT NULL DEFAULT 0, capResetAt INTEGER
+  silentChecksCount INTEGER NOT NULL DEFAULT 0, capResetAt INTEGER,
+  consecutiveReadFailures INTEGER NOT NULL DEFAULT 0, readFailedAlertEpoch INTEGER NOT NULL DEFAULT 0,
+  preCapCheckAt INTEGER, preCapCheckOutcome TEXT
 );`
 
 const taskRunsTable = `CREATE TABLE IF NOT EXISTS task_runs(
@@ -393,6 +395,10 @@ export function openDatabase(home: string): Database.Database {
         },
         task_runs: {
           ...cacheColumns, claimed_revision: 'INTEGER', claimed_schedule_version: 'INTEGER', claimed_schedule_plan: 'TEXT',
+        },
+        delegations: {
+          consecutiveReadFailures: 'INTEGER NOT NULL DEFAULT 0', readFailedAlertEpoch: 'INTEGER NOT NULL DEFAULT 0',
+          preCapCheckAt: 'INTEGER', preCapCheckOutcome: 'TEXT',
         },
         delegation_attempts: cacheColumns,
         artifact_versions: {

@@ -19,7 +19,7 @@ import { openNotifications } from '../apps/server/src/modules/notifications/inde
 import type { SandboxOutputFile } from '../apps/server/src/modules/sandbox/index.js'
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { openSearch, type SearchHit } from '../apps/server/src/modules/search/index.js'
-import { patrolSummary } from '../apps/web/src/agreementStatus.js'
+import { agreementStatus, patrolSummary } from '../apps/web/src/agreementStatus.js'
 import { terms } from './background-fixture.js'
 import { scriptedTurn } from './channels-fixture.js'
 
@@ -619,6 +619,96 @@ test.each(['pause', 'cancel', 'stop_future'] as const)('领取后尚未启动就
   expect(db.prepare('SELECT id,state,attempts FROM task_runs').all()).toEqual([
     { id: run, state: cancelled ? 'cancelled' : 'succeeded', attempts: cancelled ? 0 : 1 },
   ])
+})
+
+test('巡检告警仅第三次读取失败向 Web、Telegram、飞书各投递一次，恢复后换代，不生成报告轮次', async () => {
+  const app = patrol()
+  const { db, home, chat, id, clock } = app
+  writeFileSync(join(home, 'channels.secret'), JSON.stringify({
+    telegram: { enabled: true, botToken: 'test-token', allowedChatIds: ['owner-t'] },
+    feishu: { enabled: true, appId: 'test-app', appSecret: 'test-secret', allowedOpenIds: ['owner-f'] },
+  }))
+  const sends: { inTx: boolean; body: string }[] = []
+  const channels = openChannels(db, home, chat, {
+    attachments: openAttachments(db, home), clock: () => clock.now,
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/tenant_access_token/internal'))
+        return Response.json({ code: 0, tenant_access_token: 'token' })
+      sends.push({ inTx: db.inTransaction, body: String(init?.body) })
+      return String(url).includes('open-apis')
+        ? Response.json({ code: 0, data: { message_id: 'ack' } })
+        : Response.json({ ok: true, result: { message_id: 1 } })
+    },
+  })
+  const notices = db.prepare('SELECT dedupeKey FROM notification_queue ORDER BY rowid').pluck()
+  const outbox = db.prepare('SELECT deliveryId,channel,recipientId,state,text,onTime,artifactsJson FROM channel_outbox ORDER BY rowid')
+  const keys: string[] = []
+  try {
+    for (let epoch = 0; epoch < 2; epoch++) {
+      if (epoch) await app.tick(page, 'NO_REPLY')
+      for (let n = 1; n <= 4; n++) {
+        if (!epoch && n === 3) {
+          db.exec(`CREATE TEMP TRIGGER refuse_alert BEFORE INSERT ON channel_outbox WHEN NEW.channel='feishu'
+            BEGIN SELECT RAISE(ABORT,'模拟第二个通道入箱失败'); END`)
+          app.fetchPage.mockRejectedValueOnce(Error('HTTP 503'))
+          await app.tick(page, 'NO_REPLY')
+          await channels.waitForIdle()
+          expect(app.delegations.get(id)?.consecutiveReadFailures).toBe(2)
+          expect(notices.all()).toEqual([])
+          expect(outbox.all()).toEqual([])
+          expect(sends).toEqual([])
+          db.exec('DROP TRIGGER refuse_alert')
+          app.fetchPage.mockRejectedValueOnce(Error('HTTP 503'))
+          app.queue(page, 'NO_REPLY')
+          clock.now += 60_000
+          await chat.recoverDelegations()
+        } else {
+          app.fetchPage.mockRejectedValueOnce(Error('HTTP 503'))
+          await app.tick(page, 'NO_REPLY')
+        }
+        await channels.waitForIdle()
+        if (n === 3) keys.push(`read_failed_streak:${id}:${epoch}`)
+        expect(app.delegations.get(id)?.consecutiveReadFailures).toBe(n)
+        expect(notices.all()).toEqual(keys)
+        expect(outbox.all()).toEqual(keys.flatMap(deliveryId => ['telegram', 'feishu'].map(channel => ({
+          deliveryId, channel, recipientId: channel === 'telegram' ? 'owner-t' : 'owner-f',
+          state: 'sent', text: expect.stringMatching(/跟进更新 连续 3 次读取失败[\s\S]*请检查目标网页/), onTime: 0, artifactsJson: '[]',
+        }))))
+        expect(sends).toHaveLength(keys.length * 2)
+      }
+    }
+    expect(await channels.flushDeferred()).toBe(0)
+    expect(sends).toEqual(Array(4).fill({ inTx: false, body: expect.stringContaining('连续 3 次读取失败') }))
+    expect(app.deliveries).toEqual([])
+    expect(db.prepare('SELECT count(*) FROM turns').pluck().get()).toBe(1)
+    expect(db.prepare('SELECT turn FROM task_runs WHERE turn IS NOT NULL').all()).toEqual([])
+  } finally {
+    await channels.shutdown()
+  }
+})
+
+test('巡检告警在普通执行失败后仍显示于 list_delegations，健康恢复后消除', async () => {
+  const app = patrol()
+  for (let n = 0; n < 3; n++) {
+    app.fetchPage.mockRejectedValueOnce(Error('HTTP 503'))
+    await app.tick(page, 'NO_REPLY')
+  }
+  await app.tick({ truncated: '未完成' })
+  for (const delay of [60_000, 120_000]) {
+    app.clock.now += delay
+    app.queue({ truncated: '未完成' })
+    await app.chat.recoverDelegations()
+  }
+  const item = app.delegations.get(app.id)!
+  expect(item.lastCheckOutcome).toBe('failed')
+  expect(agreementStatus(item).label).toBe('连续 3 次读取失败')
+  const list = async () => {
+    await app.ask('列出委托', { tool: 'list_delegations', args: {} }, '已列出')
+    return app.requests.at(-1)!.messages.filter(m => m.role === 'tool').at(-1)!.content
+  }
+  expect(await list()).toContain(agreementStatus(item).label)
+  await app.tick(page, 'NO_REPLY')
+  expect(await list()).not.toContain('读取失败')
 })
 
 test('结算失败同时回滚消息、产物、各收件人发件箱和通知，重试只交付一份', async () => {

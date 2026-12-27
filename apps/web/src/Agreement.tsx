@@ -434,7 +434,7 @@ function workLabel(item: typeof Delegation._output) {
     case 'cancelled':
       return '本次已取消'
     case 'succeeded':
-      return '本次已完成'
+      return item.consecutiveReadFailures >= 3 ? agreementStatus(item).label : '本次已完成'
     case 'failed':
       return '本次未成功'
     default:

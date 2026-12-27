@@ -470,6 +470,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     triggerDelegationNow,
     runDelegationNow,
     onMainDeliveryInTx: runtime.onMainDeliveryInTx,
+    onHealthAlertInTx: runtime.onHealthAlertInTx,
     onMainDelivery(listener: (delivery: MainDeliveryEvent) => void | Promise<void>) {
       mainDeliveryListeners.add(listener)
       return () => {

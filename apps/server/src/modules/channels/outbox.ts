@@ -46,7 +46,7 @@ export function openOutbox(db: Database.Database, pairing: ReturnType<typeof ope
     }
   }
 
-  // deliveryId is the main turn ID. Duplicate deliveries preserve receipts and retry state.
+  // A turn ID or a health alert's dedupe key preserves per-recipient receipts across retries.
   // The caller owns the transaction and must abort settlement if any recipient cannot be queued.
   function enqueueInTx(id: string, text: string, artifacts: ArtifactRef[], onTime: boolean) {
     try {
