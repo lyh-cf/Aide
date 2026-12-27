@@ -74,6 +74,7 @@ npm run formal:scheduler-control:repro
 
 ## 覆盖同步记录
 
+- `2026-12-28` 核对 Phase 3 / Wave 11（ADR 182）工作区。`scheduler/index.ts` 新增同步 `stop()` 停机围栏（清除轮询定时器并在 `tick()` 认领循环内拦截停机后的新增认领），未改变 `tick()` 事务内的 `status` / `nextRun` / `revision` / `schedule_version` / `after_completion` 复查或 `controlTask` 状态转移，TLA+ 模型（691 个生成状态、273 个不同状态、深度 7）、六场景回放（退出码 `1`）及 `/tmp` 破坏守卫变红验证保持 `in sync`。
 - `2026-12-28` 核对 Phase 2 / Wave 9（ADR 180）工作区。`delegation-runner.ts` 仅在 `recordOutcome` 结算内维护 `consecutiveReadFailures` 计数与 3 连败单次告警，未触及 `tick()` 认领条件或 `controlTask` 状态转移，TLA+ 模型与六场景回放保持 `in sync`。
 - `2026-12-28` 核对 Phase 2 / Wave 7（ADR 178）工作区。`delegation-runner.ts` 仅增加尝试级凭据追踪与 `drafts.publish()` 前复查，未触及 `tick()` 认领事务或 `controlTask` 状态转移，TLA+ 模型（691 个生成状态、273 个不同状态、深度 7）与六场景回放保持 `in sync`。
 - `2026-12-28` 核对 Phase 2 / Wave 6（ADR 177）工作区。`openScheduler.tick` 在单个立即事务内复查 `status`、`nextRun`、`revision`、`schedule_version` 与 `after_completion` 手动完成时间，先同步调用 `onClaim` 登记 `task_runs(state='queued')`，确认返回 `runId` 后才执行单次 `UPDATE schedules` 推进时隙；忙碌拒领零次写库。模型新增 `AdvanceMatchesDispatch` 与 `NoDispatchAfterManualCompletion` 不变量及 `ManualFinishes` / `FinishFirstSkipsSecond` 分支（691 个生成状态、273 个不同状态、深度 7），`repro.ts` 覆盖 `pause`、`cancel`、`stop_future`、`reconfigure_future`、`busy` 与 `manual_finished` 六场景（全通过，退出码 `1`）。在 `/tmp` 副本分别破坏 `status`、`slot`、拒领推进与手动完成复查四条守卫，TLC 依次以退出码 `12` 检出对应不变量反例。
@@ -86,7 +87,7 @@ npm run formal:scheduler-control:repro
 - 下列七项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
 
 ```text
-169116ef5f98fa076cc362b0e367ce8cc3ddc057cb542f844dc4d9848b883431  apps/server/src/modules/scheduler/index.ts
+1d513305730257dc6f9e2f4937b8cea0ba2dc10e55ee67c132d82b8132af08f1  apps/server/src/modules/scheduler/index.ts
 116f8be9b33f7c361e65928481b99e85992926040cdfe1c8e339c9163fca2f4e  apps/server/src/modules/chat/delegation-runner.ts
 1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf  formal/scheduler-control/SchedulerControl.tla
 e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f  formal/scheduler-control/SchedulerControl.cfg

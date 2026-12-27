@@ -1,4 +1,6 @@
-import { MediaRef, safeSandboxFileName } from '@aide/contracts'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Ask, MediaRef, safeSandboxFileName, type ModelFailure } from '@aide/contracts'
 import { assertSafeModelText, SECRET_TRIPWIRE, trackSecrets } from '../../inference-guard.js'
 import { type Picture } from '../attachments/index.js'
 import { isVisionUnsupportedError, type ConverseUsage } from '../../adapters/pi/index.js'
@@ -27,6 +29,7 @@ import { type ChatRuntime, LIMITS } from './runtime.js'
 import { historyPermission, type TurnTaint } from './tool-guardrails.js'
 import { delegationUrlProvenance } from './delegation-urls.js'
 import { stripInvisibleUnicode } from '../../untrusted-content.js'
+import type { RunTrace } from '../../adapters/langfuse/index.js'
 import type { Responder } from './response.js'
 import { createObservationLog } from './delegation-baseline.js'
 import type { ActionTools } from './action-tools.js'
@@ -34,7 +37,7 @@ import { createClarifier, expandClarification } from './clarification.js'
 import { supersedeParentCard } from '../clarification/index.js'
 import { clarificationOwnerText } from '../memory/index.js'
 import { replayAssistantText, replayTurns } from '../history/index.js'
-import { redactReplay, redactTopic, type GuardedAsk, type StoredReplay } from './history-secrets.js'
+import { protectQuestion, redactReplay, redactTopic, type StoredReplay } from './history-secrets.js'
 import { redactTurnOutput, turnUsage, WRITING_GENERATION } from './turn-output.js'
 import { activeWindow, ParentSources } from './parent-sources.js'
 
@@ -230,32 +233,104 @@ export function openTurnRunner(
     return lines
   }
 
-  async function produce(input: GuardedAsk, turnOptions?: { channel?: string; unattended?: boolean }) {
-    if (!db.open) return
-    const current = db.prepare(`SELECT topic,memoryDisabled,files,generation FROM turns JOIN turn_output ON turn_id=id
-      WHERE id=? AND state='writing'`).get(input.id) as
-      | { topic: number; memoryDisabled: number; files: string | null; generation: number }
-      | undefined
-    if (!current) return
+  // Commit the claim before the first attachment read, model request or tool call.
+  const claim = db.prepare<[string], {
+    topic: number; memoryDisabled: number; generation: number; question: string; image: string | null; files: string
+    sourceChannel: string; unattended: number; secretBlocked: number
+  }>(`UPDATE turns SET runPhase='running' WHERE id=? AND state='writing' AND runPhase='queued' AND stopped=0
+    RETURNING topic, memoryDisabled, question, image, files, sourceChannel, unattended, secretBlocked,
+      (SELECT generation FROM turn_output WHERE turn_id=turns.id) AS generation`)
+
+  const stillQueued = db.prepare("SELECT 1 FROM turns WHERE id=? AND state='writing' AND runPhase='queued'")
+  const failQueued = db.transaction((id: string, denied: boolean) => {
+    const message = denied ? '通道已停用或收件人未获授权。' : '暂时无法领取对话，请重试。'
+    const result = db.prepare(`UPDATE turns SET state='interrupted',runPhase='settled',failure=?
+      WHERE id=? AND state='writing' AND runPhase='queued'`).run(JSON.stringify({ kind: 'other', message }), id)
+    if (!result.changes) {
+      if (stillQueued.get(id)) throw Error('对话中断未提交')
+      return
+    }
+    updateTurnEstimate(id)
+    if (denied) runtime.inbox?.rejectInTx(id)
+    else runtime.inbox?.snapshotInTx(id)
+  })
+
+  const interrupt = db.transaction((id: string, generation: number, failure: ModelFailure) => {
+    const changed = db.prepare(`UPDATE turns SET state='interrupted',runPhase='settled',failure=?
+      WHERE ${WRITING_GENERATION}`).run(JSON.stringify(failure), id, generation).changes
+    if (!changed) return !db.prepare(`SELECT 1 FROM turns WHERE ${WRITING_GENERATION}`).get(id, generation)
+    supersedeParentCard(db, id, chatClock())
+    updateTurnEstimate(id)
+    runtime.inbox?.snapshotInTx(id)
+    return true
+  })
+
+  async function settleFailure(id: string, generation: number, failure: ModelFailure, signal: AbortSignal) {
+    for (let ms = 25; db.open && !signal.aborted; ms = Math.min(ms * 2, 1000)) {
+      try {
+        if (interrupt.immediate(id, generation, failure)) return
+      } catch {
+        // Keep the slot and the original failure. Only the settlement transaction is retried.
+      }
+      await delay(ms, undefined, { signal }).catch(() => {})
+    }
+  }
+
+  let configuration = new AbortController()
+  function wakeClaims() {
+    configuration.abort()
+    configuration = new AbortController()
+  }
+
+  async function produce(id: string, signal: AbortSignal) {
+    let current: ReturnType<typeof claim.get>
+    let attempt = 0
+    while (db.open && !signal.aborted) {
+      try {
+        const access = runtime.inbox?.access(id)
+        // Credentials can disappear while this slot waits behind an earlier answer.
+        if (access !== 'deny' && (access === 'defer' || !model.info().model)) {
+          await once(configuration.signal, 'abort', { signal }).catch(() => {})
+          continue
+        }
+        if (access === 'deny' || attempt >= 3) {
+          failQueued.immediate(id, access === 'deny')
+          return
+        }
+        current = claim.get(id)
+        if (current) break
+        if (!stillQueued.get(id)) return
+      } catch {
+        // If even interruption cannot be committed, keep this slot until storage recovers or shutdown aborts it.
+      }
+      await delay(Math.min(25 * 2 ** attempt, 1000), undefined, { signal }).catch(() => {})
+      attempt++
+    }
+    if (!current || signal.aborted) return
     const { generation } = current
     const temporary = Boolean(current.memoryDisabled)
-    const turnFiles =
-      input.files ?? (current.files ? (MediaRef.array().safeParse(JSON.parse(current.files)).data ?? []) : [])
     const stop = new AbortController()
     const secrets = trackSecrets(runtime.forbiddenSecrets)
-    answering.set(input.id, { stop, secrets })
-    const trace = options.observer?.start({
-      name: 'answer-chat-message',
-      session: `chat-topic-${current.topic}`,
-      metadata: { feature: 'chat', turn: input.id, temporary },
-      input: input.question,
-    })
+    answering.set(id, { stop, secrets })
+    let trace: RunTrace | undefined
     let error: string | undefined
-    let activeMode: Picture['mode'] | undefined = input.image?.mode
+    let activeMode: Picture['mode'] | undefined
     try {
-      if (input.secretBlocked) throw Error(SECRET_TRIPWIRE)
+      const input = protectQuestion(Ask.parse({
+        id, topic: current.topic, question: current.question, memoryDisabled: temporary,
+        image: current.image ? JSON.parse(current.image) : undefined, files: JSON.parse(current.files),
+      }), secrets.refresh())
+      const turnFiles = input.files ?? []
+      activeMode = input.image?.mode
+      if (current.secretBlocked || input.secretBlocked) throw Error(SECRET_TRIPWIRE)
       if (stop.signal.aborted || !db.open) return
       assertSafeModelText(input.question, secrets.refresh())
+      trace = options.observer?.start({
+        name: 'answer-chat-message',
+        session: `chat-topic-${current.topic}`,
+        metadata: { feature: 'chat', turn: id, temporary },
+        input: input.question,
+      })
 
       const key = currentModelKey()
       const forceText = Boolean(key && nonVisionModels.has(key))
@@ -265,16 +340,7 @@ export function openTurnRunner(
         if (stop.signal.aborted) return
         if (!prepared || typeof prepared === 'string') {
           const message = typeof prepared === 'string' ? prepared : '图片读取失败，请重新选择或重试。'
-          db.transaction(() => {
-            const changed = db.prepare(`UPDATE turns SET state='interrupted',failure=? WHERE ${WRITING_GENERATION}`).run(
-              JSON.stringify({ kind: 'other', message }),
-              input.id, generation,
-            ).changes
-            if (changed) {
-              supersedeParentCard(db, input.id, chatClock())
-              updateTurnEstimate(input.id)
-            }
-          }).immediate()
+          await settleFailure(id, generation, { kind: 'other', message }, stop.signal)
           return
         }
         picture = forceText && prepared.mode === 'vision' ? await extractImageText(input.image.id, stop.signal) : prepared
@@ -318,8 +384,8 @@ export function openTurnRunner(
           ? historyPermission(clarificationOwnerText(db, input.id) ?? input.question) : undefined,
       }
       const turnUnattended = Boolean(
-        turnOptions?.unattended ||
-        (turnOptions?.channel && turnOptions.channel !== 'web') ||
+        current.unattended ||
+        current.sourceChannel !== 'web' ||
         options.unattended ||
         (options.channel && options.channel !== 'web'),
       )
@@ -515,9 +581,9 @@ export function openTurnRunner(
           const invalidatedArchive =
             settled.compacted === 1 || (topicCompactedThrough > 0 && settled.rowid <= topicCompactedThrough)
           const { firstPrompt, lastCompletion } = usage.totals
-          db.prepare(
+          const committed = db.prepare(
             `UPDATE turns
-           SET state = ?, answer = ?, memories = ?,
+           SET state = ?, runPhase='settled', answer = ?, memories = ?,
                compacted = CASE WHEN ? THEN 0 ELSE compacted END
            WHERE ${WRITING_GENERATION}`,
           ).run(
@@ -527,7 +593,9 @@ export function openTurnRunner(
             Number(invalidatedArchive),
             input.id, generation,
           )
+          if (!committed.changes) throw Error('对话结算未提交')
           const replayAnswer = updateTurnEstimate(input.id, effectivePicture?.mode === 'vision')
+          runtime.inbox?.snapshotInTx(input.id)
           if (invalidatedArchive) {
             db.prepare('UPDATE turns SET compacted = 0 WHERE topic = ? AND compacted != 0').run(current.topic)
             db.prepare(
@@ -602,22 +670,13 @@ export function openTurnRunner(
       repairBlockedHistory(current.topic, cause, secrets)
       model.report(failure)
       error = failure.message
-      db.transaction(() => {
-        const changed = db.prepare(`UPDATE turns SET state='interrupted',failure=? WHERE ${WRITING_GENERATION}`).run(
-          JSON.stringify(failure),
-          input.id, generation,
-        ).changes
-        if (changed) {
-          supersedeParentCard(db, input.id, chatClock())
-          updateTurnEstimate(input.id)
-        }
-      }).immediate()
+      await settleFailure(id, generation, failure, stop.signal)
     } finally {
-      if (answering.get(input.id)?.stop === stop) answering.delete(input.id)
+      if (answering.get(id)?.stop === stop) answering.delete(id)
       if (db.open) {
         db.transaction(() => {
           const row = db.prepare(`SELECT t.rowid, compacted FROM turns t JOIN turn_output o ON o.turn_id=t.id
-            WHERE t.id=? AND o.generation=?`).get(input.id, generation) as
+            WHERE t.id=? AND o.generation=?`).get(id, generation) as
             | { rowid: number; compacted: number }
             | undefined
           const compactedThrough = (
@@ -640,7 +699,7 @@ export function openTurnRunner(
         }).immediate()
       }
       if (trace && db.open) {
-        const row = db.prepare('SELECT answer,state,stopped FROM turns WHERE id=?').get(input.id) as
+        const row = db.prepare('SELECT answer,state,stopped FROM turns WHERE id=?').get(id) as
           | { answer: string; state: string; stopped: number }
           | undefined
         trace.end({
@@ -657,5 +716,5 @@ export function openTurnRunner(
     }
   }
 
-  return { produce, triggerTopicCompaction, compactingTopics, updateTurnEstimate }
+  return { produce, wakeClaims, triggerTopicCompaction, compactingTopics, updateTurnEstimate }
 }

@@ -10,7 +10,8 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b && tsc --noEmit -p tools/tsconfig.json && node tools/build-image.mjs && vite build apps/web && node tools/check-architecture.mjs",
+    "typecheck": "tsc -b && tsc --noEmit -p tools/tsconfig.json",
+    "build": "npm run typecheck && node tools/build-image.mjs && vite build apps/web && node tools/check-architecture.mjs",
     "start": "node apps/server/dist/main.js",
     "check": "depcruise --config .dependency-cruiser.cjs apps packages && tsc --noEmit -p experiments/tsconfig.json && node tools/check-architecture.mjs",
     "test": "vitest run && npm run check",

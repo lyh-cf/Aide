@@ -134,6 +134,8 @@ export function openScheduler(
   const clock = options.clock ?? Date.now
   const handlers = new Map<Purpose, ClaimOptions & { handler: Handler }>()
   const inFlight = new Set<string>()
+  let timer: ReturnType<typeof setInterval> | undefined
+  let stopped = false
   // 计划到了结束时间、刚变为已到期时调用一次
   let expired: (delegation: string) => void = () => {}
 
@@ -274,6 +276,8 @@ export function openScheduler(
   })
 
   async function tick(at = clock()) {
+    const triggered: { delegation: string; kind: Purpose }[] = []
+    if (stopped) return { at, triggered }
     syncCompleted(at)
     const due = db
       .prepare(
@@ -283,9 +287,10 @@ export function openScheduler(
            AND s.nextRun IS NOT NULL AND s.nextRun<=?`,
       )
       .all(at) as DueSlot[]
-    const triggered: { delegation: string; kind: Purpose }[] = []
     const claimErrors: unknown[] = []
     for (const row of due) {
+      // An earlier handler may have yielded to shutdown after the due scan.
+      if (stopped) break
       const plan = SchedulePlan.parse(JSON.parse(row.plan))
       const registration = handlers.get(plan.purpose)
       if (!registration || inFlight.has(row.delegation)) continue
@@ -317,11 +322,18 @@ export function openScheduler(
     return { at, triggered }
   }
 
+  function stop() {
+    stopped = true
+    clearInterval(timer)
+    timer = undefined
+  }
+
   async function startup() {
-    const timer = setInterval(() => void tick().catch(() => {}), 1000)
+    if (stopped || timer) return stop
+    timer = setInterval(() => void tick().catch(() => {}), 1000)
     timer.unref()
     await tick()
-    return () => clearInterval(timer)
+    return stop
   }
 
   function state(delegation: string): typeof ScheduleState._output | null {
@@ -336,6 +348,6 @@ export function openScheduler(
     })
   }
 
-  return { configure, register, onExpire, tick, startup, state }
+  return { configure, register, onExpire, tick, startup, stop, state }
 }
 export type SchedulerService = ReturnType<typeof openScheduler>

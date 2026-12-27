@@ -81,14 +81,38 @@ export function startFeishuLongConnection(options: {
     payload: ChannelInboxPayload,
   ) => { status: 'allow'; payload: ChannelInboxPayload } | { status: 'paired_only' | 'reject' }
   onState: (state: ChannelRuntimeState, error: string | null) => void
-  onInbound: (entry: { externalMessageId: string; senderId: string; chatId: string; payload: ChannelInboxPayload }) => void
+  onInbound: (entry: { externalMessageId: string; senderId: string; chatId: string; payload: ChannelInboxPayload }) => void | boolean | Promise<void | boolean>
 }) {
   const controller = new AbortController()
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
   const defaultRetryMs = options.retryDelayMs ?? 1_500
   let activeSocket: WebSocket | null = null
   let nextSeqId = 1n
-  const assemblePayloadJson = createPbbp2Assembler<FeishuMessageEventEnvelope>()
+
+  function admitEvent(envelope: FeishuMessageEventEnvelope) {
+    const eventType = envelope.header?.event_type ?? envelope.event?.type ?? ''
+    if (eventType !== 'im.message.receive_v1') return
+    const evObj = envelope.event
+    if (!evObj || evObj.sender?.sender_type === 'app') return
+    const openId = String(evObj.sender?.sender_id?.open_id ?? '').trim()
+    const msgObj = evObj.message
+    const messageId = String(msgObj?.message_id ?? envelope.header?.event_id ?? '').trim()
+    if (!openId || !messageId) return
+    const chatType = String(msgObj?.chat_type ?? 'p2p').trim()
+    const msgType = String(msgObj?.message_type ?? msgObj?.msg_type ?? 'text')
+    const parsedPayload = extractFeishuMessagePayload(messageId, msgType, String(msgObj?.content ?? '{}'))
+    if (!parsedPayload) return
+
+    const auth = options.authorizeSender(openId, chatType, parsedPayload)
+    if (auth.status !== 'allow') return
+
+    return options.onInbound({
+      externalMessageId: messageId,
+      senderId: openId,
+      chatId: openId,
+      payload: auth.payload,
+    })
+  }
 
   const loopPromise = (async () => {
     options.onState('connecting', null)
@@ -178,84 +202,74 @@ export function startFeishuLongConnection(options: {
             startPingLoop(endpoint.pingIntervalSeconds)
           })
 
-          ws.addEventListener('message', (ev) => {
-            void (async () => {
-              const rawBytes = await toUint8Array(ev.data)
-              if (!rawBytes || controller.signal.aborted) return
-              let frame: Pbbp2Frame
-              try {
-                frame = decodePbbp2Frame(rawBytes)
-              } catch {
-                return
-              }
+          const assemblePayloadJson = createPbbp2Assembler<FeishuMessageEventEnvelope>()
+          let inboundError = false
+          const reportError = (message: string) => {
+            if (settled || controller.signal.aborted) return
+            inboundError = true
+            try { options.onState('error', message) } catch {}
+          }
 
-              if (frame.method === PBBP2_METHOD_CONTROL) {
-                const ctrlType = getPbbp2Header(frame.headers, 'type')?.toLowerCase()
-                if (ctrlType === 'ping' && ws.readyState === WebSocket.OPEN) {
-                  ws.send(
-                    encodePbbp2Frame({
-                      seqId: frame.seqId,
-                      logId: frame.logId,
-                      service: frame.service,
-                      method: PBBP2_METHOD_CONTROL,
-                      headers: [{ key: 'type', value: 'pong' }],
-                      ...(frame.payload ? { payload: frame.payload } : {}),
-                    }),
-                  )
-                } else if (ctrlType === 'pong') {
-                  const cfg = decodePbbp2PayloadJson<{ PingInterval?: number }>(frame)
-                  if (typeof cfg?.PingInterval === 'number' && cfg.PingInterval > 0) {
-                    startPingLoop(cfg.PingInterval)
-                  }
+          const handleMessage = async (data: unknown) => {
+            const rawBytes = await toUint8Array(data)
+            if (!rawBytes || controller.signal.aborted || settled) return
+            let frame: Pbbp2Frame
+            try {
+              frame = decodePbbp2Frame(rawBytes)
+            } catch {
+              return
+            }
+
+            if (frame.method === PBBP2_METHOD_CONTROL) {
+              const ctrlType = getPbbp2Header(frame.headers, 'type')?.toLowerCase()
+              if (ctrlType === 'ping' && ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  encodePbbp2Frame({
+                    seqId: frame.seqId,
+                    logId: frame.logId,
+                    service: frame.service,
+                    method: PBBP2_METHOD_CONTROL,
+                    headers: [{ key: 'type', value: 'pong' }],
+                    ...(frame.payload ? { payload: frame.payload } : {}),
+                  }),
+                )
+              } else if (ctrlType === 'pong') {
+                const cfg = decodePbbp2PayloadJson<{ PingInterval?: number }>(frame)
+                if (typeof cfg?.PingInterval === 'number' && cfg.PingInterval > 0) {
+                  startPingLoop(cfg.PingInterval)
                 }
-                return
               }
+              return
+            }
 
-              if (frame.method === PBBP2_METHOD_DATA) {
-                const receivedAt = Date.now()
-                const ackHeaders = [
-                  ...frame.headers.filter((h) => h.key.toLowerCase() !== 'biz_rt'),
-                  { key: 'biz_rt', value: String(Math.max(0, Date.now() - receivedAt)) },
-                ]
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(
-                    encodePbbp2Frame({
-                      seqId: frame.seqId,
-                      logId: frame.logId,
-                      service: frame.service,
-                      method: PBBP2_METHOD_DATA,
-                      headers: ackHeaders,
-                      payload: textEncoder.encode(JSON.stringify({ code: 200 })),
-                    }),
-                  )
-                }
-
-                const envelope = assemblePayloadJson(frame)
-                if (!envelope) return
-                const eventType = envelope.header?.event_type ?? envelope.event?.type ?? ''
-                if (eventType !== 'im.message.receive_v1') return
-                const evObj = envelope.event
-                if (!evObj || evObj.sender?.sender_type === 'app') return
-                const openId = String(evObj.sender?.sender_id?.open_id ?? '').trim()
-                const msgObj = evObj.message
-                const messageId = String(msgObj?.message_id ?? envelope.header?.event_id ?? '').trim()
-                if (!openId || !messageId) return
-                const chatType = String(msgObj?.chat_type ?? 'p2p').trim()
-                const msgType = String(msgObj?.message_type ?? msgObj?.msg_type ?? 'text')
-                const parsedPayload = extractFeishuMessagePayload(messageId, msgType, String(msgObj?.content ?? '{}'))
-                if (!parsedPayload) return
-
-                const auth = options.authorizeSender(openId, chatType, parsedPayload)
-                if (auth.status !== 'allow') return
-
-                options.onInbound({
-                  externalMessageId: messageId,
-                  senderId: openId,
-                  chatId: openId,
-                  payload: auth.payload,
-                })
-              }
-            })()
+            if (frame.method !== PBBP2_METHOD_DATA) return
+            const receivedAt = Date.now()
+            const envelope = assemblePayloadJson(frame)
+            // A partial payload cannot yet be authorized or durably acknowledged.
+            if (!envelope) return
+            let code = 200
+            try {
+              if (await admitEvent(envelope) === false) code = 500
+            } catch {
+              code = 500
+            }
+            if (code !== 200) reportError('飞书消息未能写入收件箱，等待重投')
+            if (settled || controller.signal.aborted || ws.readyState !== WebSocket.OPEN) return
+            ws.send(encodePbbp2Frame({
+              seqId: frame.seqId, logId: frame.logId, service: frame.service, method: PBBP2_METHOD_DATA,
+              headers: [
+                ...frame.headers.filter(h => h.key.toLowerCase() !== 'biz_rt'),
+                { key: 'biz_rt', value: String(Math.max(0, Date.now() - receivedAt)) },
+              ],
+              payload: textEncoder.encode(JSON.stringify({ code })),
+            }))
+            if (code === 200 && inboundError) {
+              inboundError = false
+              options.onState('online', null)
+            }
+          }
+          ws.addEventListener('message', ev => {
+            void handleMessage(ev.data).catch(() => reportError('飞书消息帧处理或确认失败'))
           })
 
           ws.addEventListener('error', () => {

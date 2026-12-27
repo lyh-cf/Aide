@@ -297,16 +297,20 @@ test('收件箱旧库重复升级保留去重键、历史回信和到期时间',
   let db = openDatabase(home)
   try {
     db.exec(`ALTER TABLE channel_inbound_dedup DROP COLUMN attempts;
+      ALTER TABLE channel_inbound_dedup DROP COLUMN turnGeneration;
       ALTER TABLE channel_inbound_dedup DROP COLUMN retryAt;
       ALTER TABLE channel_inbound_dedup DROP COLUMN lastError;
       ALTER TABLE channel_inbound_dedup DROP COLUMN replyJson;
       ALTER TABLE channel_inbound_dedup DROP COLUMN receiptsJson;
       ALTER TABLE channel_outbox DROP COLUMN onTime;
       ALTER TABLE channel_outbox DROP COLUMN receiptsJson;
+      INSERT INTO turns(id,state,question) VALUES('turn','interrupted','旧问题');
+      INSERT INTO turn_output(turn_id,generation) VALUES('turn',3);
       INSERT INTO channel_inbound_dedup VALUES('old','telegram','m1','owner','owner','{}','queued','turn',1)`)
     db.close()
     db = openDatabase(home)
     expect(db.prepare('SELECT replyJson,receiptsJson FROM channel_inbound_dedup').get()).toEqual({ replyJson: null, receiptsJson: '[]' })
+    expect(db.prepare('SELECT turnGeneration FROM channel_inbound_dedup').pluck().get()).toBe(3)
     expect(db.prepare('SELECT onTime,receiptsJson FROM channel_outbox').all()).toEqual([])
     expect(db.prepare('SELECT attempts,retryAt,lastError,turnId FROM channel_inbound_dedup').get())
       .toEqual({ attempts: 0, retryAt: 0, lastError: null, turnId: 'turn' })

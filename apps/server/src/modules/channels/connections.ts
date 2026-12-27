@@ -130,7 +130,7 @@ export function openConnections(
         if (changed) bumpProgress()
       },
       onInbound: (entry) => {
-        enqueueInbound('telegram', entry)
+        if (!enqueueInbound('telegram', entry)) throw Error('通道已关停')
       },
     })
   }
@@ -184,9 +184,7 @@ export function openConnections(
         }
         if (changed) bumpProgress()
       },
-      onInbound: (entry) => {
-        enqueueInbound('feishu', entry)
-      },
+      onInbound: entry => enqueueInbound('feishu', entry),
     })
   }
 

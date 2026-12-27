@@ -1,6 +1,6 @@
 import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
-import { ArtifactRef, Profile, SchedulePlan, type ToolActivity, TurnSourceChannel } from '@aide/contracts'
+import { ArtifactRef, Profile, SchedulePlan, type ToolActivity, type Turn, TurnSourceChannel } from '@aide/contracts'
 import { type Account, collectForbiddenSecrets, ensureCanarySecret } from '../account/index.js'
 import type { ArtifactService } from '../artifacts/index.js'
 import { type AttachmentService, type SpilloverStore } from '../attachments/index.js'
@@ -11,6 +11,8 @@ import type { SearchService } from '../search/index.js'
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import type { Observer } from '../../adapters/langfuse/index.js'
 import type { trackSecrets } from '../../inference-guard.js'
+import { drainWithin } from '../../drain.js'
+import type { GuardedAsk } from './history-secrets.js'
 import type { CheckpointAttempt } from './checkpoint-request.js'
 
 export type ActivityItem = typeof ToolActivity._output & { id: string }
@@ -38,6 +40,14 @@ export type AskTurnOptions = {
   sourceChannel?: TurnSourceChannel
   unattended?: boolean
   onTurnInserted?: (turnId: string) => void
+}
+
+export type InboundPolicy = {
+  access: (id: string) => 'allow' | 'defer' | 'deny'
+  rejectInTx: (id: string) => void
+  snapshotInTx: (id: string) => void
+  recover: (id: string) => void
+  wake: () => void
 }
 
 export type ChatOptions = {
@@ -141,11 +151,43 @@ export function createChatRuntime(
     }
   }
 
+  // A retry keeps the timeline rowid but takes a fresh position at the back of the queue.
+  const register = db.prepare(`UPDATE turns SET runPhase='queued',
+    admissionSeq=CASE WHEN ? AND admissionSeq IS NOT NULL THEN admissionSeq ELSE
+      (SELECT COALESCE(MAX(admissionSeq),0)+1 FROM turns WHERE admissionSeq IS NOT NULL) END,
+    secretBlocked=?, unattended=? WHERE id=? AND kind='chat' AND state='writing'`)
+  function recordAdmission(input: GuardedAsk, unattended = false, recovering = false) {
+    if (!db.inTransaction || !register.run(Number(recovering), Number(Boolean(input.secretBlocked)), Number(unattended), input.id).changes)
+      throw Error('对话准入未能写入')
+  }
+
+  let closing = false
+  let inbox: InboundPolicy | undefined
+  function beginShutdown() { closing = true }
+
   const answering = new Map<string, { stop: AbortController; secrets: ReturnType<typeof trackSecrets> }>()
   const topicQueues = new Map<number, Promise<void>>()
-  const topicSlotReleases = new Map<string, () => void>()
+  const anonymous = new Map<Promise<void>, () => void>()
+  // A synchronous retry may overwrite a stopped generation before its waiters resume.
+  type StoppedTurn = typeof Turn._output
+  const topicSlotReleases = new Map<string, (snapshot?: StoppedTurn) => void>()
+  const turnCompletions = new Map<string, Promise<StoppedTurn | undefined>>()
 
-  async function enqueueTopicTask<T>(topic: number, turnId: string | null, task: () => Promise<T>): Promise<T | undefined> {
+  async function shutdown(timeoutMs = 3000, interrupt?: () => void) {
+    beginShutdown()
+    if (await drainWithin([...turnCompletions.values(), ...anonymous.keys()], timeoutMs)) return
+    try {
+      interrupt?.()
+    } finally {
+      for (const cancel of topicSlotReleases.values()) cancel()
+      for (const cancel of anonymous.values()) cancel()
+      for (const { stop } of answering.values()) stop.abort()
+    }
+  }
+
+  async function enqueueTopicTask<T>(topic: number, turnId: string | null, task: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+    if (closing) return
+    const controller = new AbortController()
     const previous = topicQueues.get(topic)
     let release!: () => void
     const gate = new Promise<void>((resolve) => {
@@ -155,24 +197,39 @@ export function createChatRuntime(
 
     let started = false
     let cancelled = false
-    const cancel = () => {
-      if (started) releaseSlot()
-      else cancelled = true
-    }
-    const releaseSlot = () => {
+    let complete: ((snapshot?: StoppedTurn) => void) | undefined
+    const finish = (snapshot?: StoppedTurn) => {
       if (turnId && topicSlotReleases.get(turnId) === cancel) {
         topicSlotReleases.delete(turnId)
+        turnCompletions.delete(turnId)
+        complete?.(snapshot)
       }
+    }
+    const cancel = (snapshot?: StoppedTurn) => {
+      cancelled = true
+      controller.abort()
+      finish(snapshot)
+      // A cancelled waiter must still pass its predecessor's gate before waking the next task.
+      if (started) releaseSlot()
+    }
+    const releaseSlot = () => {
+      anonymous.delete(gate)
       release()
       if (topicQueues.get(topic) === gate) topicQueues.delete(topic)
     }
-    if (turnId) topicSlotReleases.set(turnId, cancel)
+    if (turnId) {
+      const done = new Promise<StoppedTurn | undefined>(resolve => { complete = resolve })
+      topicSlotReleases.set(turnId, cancel)
+      turnCompletions.set(turnId, done)
+    }
     try {
       if (previous) await previous
-      if (cancelled) return
+      if (cancelled || (!turnId && closing)) return
       started = true
-      return await task()
+      if (!turnId) anonymous.set(gate, cancel)
+      return await task(controller.signal)
     } finally {
+      finish()
       releaseSlot()
     }
   }
@@ -193,8 +250,15 @@ export function createChatRuntime(
     mainDeliveryListeners,
     emitMainDelivery,
     answering,
-    enqueueTopicTask,
+    get inbox() { return inbox },
+    bindInbox(policy: InboundPolicy) { inbox = policy },
+    recordAdmission,
+    accepting: () => !closing,
+    beginShutdown,
+    shutdown,
     topicSlotReleases,
+    turnCompletions,
+    enqueueTopicTask,
   }
 }
 export type ChatRuntime = ReturnType<typeof createChatRuntime>

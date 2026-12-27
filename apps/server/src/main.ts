@@ -17,6 +17,7 @@ import { memoryRoutes } from './routes/memory.js'
 import { scheduleRoutes } from './routes/schedules.js'
 import { notificationRoutes } from './routes/notifications.js'
 import { diagnosticsRoutes } from './routes/diagnostics.js'
+import { drainWithin } from './drain.js'
 import { openDatabase } from './database.js'
 import { openDelegations } from './modules/delegation/index.js'
 import { openChat } from './modules/chat/index.js'
@@ -41,6 +42,11 @@ useEnvProxy()
 const home = process.env.AIDE_HOME ?? join(homedir(), '.aide')
 const observer = openObserver(home)
 const app = new Hono()
+let closing = false
+app.use('*', async (c, next) => {
+  if (closing) return c.body(null, 503)
+  await next()
+})
 app.get('/api/status', (c) => {
   c.header('Cache-Control', 'no-store')
   return c.json(ServiceStatus.parse({ status: 'online' }))
@@ -50,7 +56,7 @@ const account = openAccount(home, db)
 const memory = openMemory(db, { embedding: account.embedding })
 const delegations = openDelegations(db, memory)
 const scheduler = openScheduler(db)
-app.route('/api', accountRoutes(account))
+app.route('/api', accountRoutes(account, () => chat.resumeQueued()))
 const cursor = db.prepare('SELECT version FROM progress').pluck()
 app.route(
   '/api/private/progress',
@@ -77,16 +83,6 @@ app.route('/api/private/sandbox', sandboxRoutes(sandbox))
 const browser = openBrowserPool(db, home)
 app.route('/api/private/browser', browserRoutes(browser))
 let channelsHandle: ReturnType<typeof openChannels> | null = null
-for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-  process.once(signal, () => {
-    const tasks: Promise<unknown>[] = [sandbox.shutdown(), browser.shutdown()]
-    if (channelsHandle) tasks.push(channelsHandle.shutdown())
-    if (observer.enabled) tasks.push(observer.shutdown())
-    void Promise.race([Promise.allSettled(tasks), new Promise((r) => setTimeout(r, 3000))]).finally(() =>
-      process.kill(process.pid, signal),
-    )
-  })
-}
 app.route('/api/private/memories', memoryRoutes(memory))
 app.route('/api/private/schedules', scheduleRoutes(scheduler))
 app.route('/api/private/diagnostics', diagnosticsRoutes(diagnostics))
@@ -158,3 +154,28 @@ const server = serve(
   ({ address, port }) => console.log(`http://${address}:${port}`),
 )
 attachBrowserLiveWebSocket(server, browser, account)
+
+async function shutdown() {
+  closing = true
+  server.close()
+  chat.beginShutdown()
+  scheduler.stop()
+  clearInterval(notificationTimer)
+  clearInterval(recoveryTimer)
+  const timeoutMs = 3000
+  await Promise.allSettled([channels.shutdown(timeoutMs), chat.shutdown(timeoutMs)])
+  if ('closeAllConnections' in server) server.closeAllConnections()
+  await drainWithin([sandbox.shutdown(), browser.shutdown(), observer.shutdown()], timeoutMs)
+  db.close()
+}
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  const onSignal = () => {
+    if (closing) return
+    void shutdown().catch(() => console.error('服务关停未完成')).finally(() => {
+      process.off(signal, onSignal)
+      process.kill(process.pid, signal)
+    })
+  }
+  process.on(signal, onSignal)
+}

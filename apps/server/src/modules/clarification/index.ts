@@ -37,13 +37,17 @@ export function clarificationFields(questions: { question: string; options: { la
 
 /** A committed ask_user is terminal even if the process stopped before settling its parent. */
 export function recoverUnsettledTurns(db: Database.Database) {
-  const cards = db.prepare(`UPDATE turns SET state='done', compacted=0
-    WHERE state IN ('writing','interrupted') AND stopped=0 AND failure IS NULL
+  const cards = db.prepare(`UPDATE turns SET state='done', runPhase='settled', compacted=0
+    WHERE state IN ('writing','interrupted') AND runPhase!='queued' AND stopped=0 AND failure IS NULL
       AND EXISTS (SELECT 1 FROM turn_clarifications c LEFT JOIN turn_output o ON o.turn_id=c.parent_turn_id
         WHERE c.parent_turn_id=turns.id AND COALESCE(o.generation,0)=c.parent_generation)
     RETURNING id`).pluck().all()
-  const interrupted = db.prepare("UPDATE turns SET state='interrupted', compacted=0 WHERE state='writing' RETURNING id")
+  const interrupted = db.prepare(`UPDATE turns SET state='interrupted', runPhase='settled', compacted=0
+    WHERE state='writing' AND (runPhase!='queued' OR stopped!=0 OR kind!='chat') RETURNING id`)
     .pluck().all()
+  // Older snapshots can lack an output row. The generation fence requires one before execution.
+  db.prepare(`INSERT INTO turn_output(turn_id) SELECT id FROM turns WHERE state='writing' AND runPhase='queued'
+    ON CONFLICT(turn_id) DO NOTHING`).run()
   db.prepare(`UPDATE turn_clarifications SET status='superseded',updated=?
     WHERE status='pending' AND NOT EXISTS (
       SELECT 1 FROM turns t LEFT JOIN turn_output o ON o.turn_id=t.id

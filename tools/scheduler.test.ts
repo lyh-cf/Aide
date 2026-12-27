@@ -388,3 +388,29 @@ test('相同日历计划按时区和星期推算，暂停后跳过旧时刻，�
     close()
   }
 })
+
+test('启动扫描阻塞时同步停止调度，定时器和仍在等待的扫描都不再领取', async () => {
+  const { db, create, close } = fixture()
+  const scheduler = openScheduler(db, { clock: () => start + hour })
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  const claims: string[] = []
+  scheduler.register('agent', async () => { await blocked; return true }, {
+    onClaim(id) { claims.push(id); return randomUUID() },
+  })
+  const tasks = [create({ kind: 'at', at: start + hour })!, create({ kind: 'at', at: start + hour })!]
+  const pending = scheduler.startup()
+  try {
+    expect(claims).toHaveLength(1)
+    scheduler.stop()
+    release()
+    await pending
+    expect((await scheduler.tick()).triggered).toEqual([])
+    expect(claims).toHaveLength(1)
+    expect(scheduler.state(tasks.find(t => !claims.includes(t.id))!.id)?.nextRun).toBe(start + hour)
+  } finally {
+    release()
+    ;(await pending)()
+    close()
+  }
+})

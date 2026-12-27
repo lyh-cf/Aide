@@ -1231,3 +1231,44 @@ test('交互式长耗时 sandbox_exec 转入后台完成后，无 delegationId �
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('关停中止第六次发送时保留部分回执和尝试次数，恢复只补未确认分片', async () => {
+  const app = deliveryFixture()
+  const text = '正文'.repeat(2500)
+  app.send.mockResolvedValueOnce(ack()).mockImplementationOnce(async (_, init) =>
+    new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })))
+  const event = { turnId: randomUUID(), delegationId: randomUUID(), question: '', answer: text, artifacts: [] }
+  app.db.transaction(() => app.hooks.enqueue(event))()
+  app.db.exec("UPDATE channel_outbox SET attempts=5,state='retry'")
+  const sending = app.channels.flushDeferred()
+  await expect.poll(() => app.send.mock.calls.length).toBe(2)
+  const receipts = () => app.db.prepare('SELECT receiptsJson FROM channel_outbox').pluck().get()
+  const partial = receipts()
+  expect(partial).not.toBe('[]')
+  await app.channels.shutdown(10)
+  await sending
+  expect(app.rows()).toMatchObject([{ attempts: 5, state: 'retry' }])
+  expect(receipts()).toBe(partial)
+  await app.restart()
+  expect(app.send).toHaveBeenCalledTimes(3)
+  expect(app.send.mock.calls[2]![1]?.body).toBe(app.send.mock.calls[1]![1]?.body)
+  expect(app.rows()).toMatchObject([{ attempts: 5, state: 'sent' }])
+})
+
+test('中断的 IM 保留已完成产物并明确报告中断', async () => {
+  const app = deliveryFixture()
+  const { ref } = app.artifacts.createText({ title: '已完成附件', content: '结果', kind: 'markdown' })
+  const turnId = randomUUID()
+  vi.spyOn(app.hooks.chat, 'askAndWait').mockImplementationOnce(async (_input, opts) => {
+    app.db.prepare("INSERT INTO turns(id,question,state,artifacts) VALUES(?,'任务','interrupted',?)").run(turnId, JSON.stringify([ref]))
+    opts?.onTurnInserted?.(turnId)
+    return { status: 200, turn: app.hooks.chat.get(turnId) }
+  })
+  app.channels.enqueueInbound('telegram', { externalMessageId: 'partial', senderId: 'owner', chatId: 'owner',
+    payload: { text: '任务', media: [] } })
+  await app.channels.waitForIdle()
+  const text = JSON.parse(String(app.send.mock.calls[0]![1]?.body)).text
+  expect(text).toContain('中断')
+  expect(text).toContain('已完成附件')
+  expect(app.send.mock.calls[1]?.[1]?.body).toBeInstanceOf(FormData)
+})

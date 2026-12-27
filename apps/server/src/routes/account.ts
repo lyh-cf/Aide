@@ -13,7 +13,7 @@ import {
 } from '@aide/contracts'
 import type { Account } from '../modules/account/index.js'
 
-export function accountRoutes(account: Account) {
+export function accountRoutes(account: Account, onModelConfigured?: () => void) {
   const routes = new Hono()
   routes.use('*', async (c, next) => {
     c.header('Cache-Control', 'no-store')
@@ -119,6 +119,7 @@ export function accountRoutes(account: Account) {
     const status = await account.model.verify(data.data, () =>
       account.valid(getCookie(c, 'aide') ?? ''),
     )
+    if (status === 204) onModelConfigured?.()
     return c.body(null, status)
   })
   routes.get('/private/embedding', (c) => c.json(account.embedding.info()))

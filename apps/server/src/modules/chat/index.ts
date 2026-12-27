@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fetchPublicPage } from '../search/index.js'
 import Database from 'better-sqlite3'
 import { z } from 'zod'
@@ -8,7 +9,6 @@ import {
   ChatTopics,
   DeliveryFeedback,
   MAIN_TOPIC_ID,
-  MediaRef,
   Timeline,
   Turn,
   TurnSourceChannel,
@@ -75,7 +75,7 @@ import { openActionTools } from './action-tools.js'
 import { openDelegationRunner } from './delegation-runner.js'
 import { openSandboxRecovery, releaseSandboxOutputs } from './sandbox-settlement.js'
 import { openTurnRunner } from './turn-runner.js'
-import { protectQuestion, type GuardedAsk } from './history-secrets.js'
+import { protectQuestion } from './history-secrets.js'
 import { acceptChatReply, submitCard } from './clarification.js'
 export { formatClarificationForChannel } from './clarification.js'
 import type { NotificationService } from '../notifications/index.js'
@@ -97,9 +97,14 @@ export {
 
 const RATEABLE = `SELECT d.id FROM delegations d JOIN schedules s ON s.delegation=d.id
   WHERE d.state IN ('Active','Paused') AND s.status IN ('active','paused')`
+const pendingReply = `i.state IN ('queued','running') AND i.replyJson IS NULL
+  AND i.turnGeneration=COALESCE((SELECT generation FROM turn_output WHERE turn_id=i.turnId),0)`
+const pendingRecovery = `u.state='interrupted' AND u.stopped=0 AND EXISTS (
+  SELECT 1 FROM channel_inbound_dedup i WHERE i.turnId=u.id AND ${pendingReply})`
 // 每轮对话连同它作为后台交付的评价
 const TURNS = `SELECT u.id, u.topic, u.kind, u.question, u.answer, u.state, u.memoryDisabled, u.created,
-    u.activity, u.stopped, u.failure, u.memories, u.image, u.files, u.artifacts, u.tainted, u.sourceChannel,
+    u.activity, u.stopped, u.failure, u.memories, u.image, u.files, u.artifacts, u.tainted, u.sourceChannel, u.admissionSeq,
+    CASE WHEN ${pendingRecovery} THEN 1 END AS pendingRecovery,
     r.id IS NOT NULL AS rateable, r.rating, r.note,
     o.generation, o.seq, o.progress_json, o.draft_json, o.partial,
     c.id AS clarification_id, c.status AS clarification_status, c.intro, c.questions_json, c.selection_json, c.reply_turn_id,
@@ -124,6 +129,8 @@ interface TurnRow extends Pick<typeof Turn._output, 'id' | 'topic' | 'kind' | 'q
   rating: typeof DeliveryFeedback._output['rating'] | null
   note: string | null
   generation: number | null
+  admissionSeq: number | null
+  pendingRecovery: number | null
   seq: number | null
   progress_json: string | null
   draft_json: string | null
@@ -158,6 +165,8 @@ function parseTurn(row: TurnRow) {
     files: row.files ? JSON.parse(row.files) : [],
     artifacts: row.artifacts ? JSON.parse(row.artifacts) : [],
     generation: row.generation ?? 0,
+    admissionSeq: row.state === 'writing' ? row.admissionSeq ?? undefined : undefined,
+    pendingRecovery: row.pendingRecovery ? true : undefined,
     seq: row.seq ?? 0,
     progress: row.progress_json ?? [],
     draft: row.draft_json ?? null,
@@ -204,17 +213,92 @@ export function openChat(...args: [ChatServices] | Parameters<typeof createChatR
 }
 
 function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
-  const { db, options, model, chatClock, mainDeliveryListeners, answering, enqueueTopicTask, topicSlotReleases } = runtime
+  const { db, options, model, chatClock, mainDeliveryListeners, answering, enqueueTopicTask, topicSlotReleases, turnCompletions } = runtime
   const responder = openResponder(runtime)
   const workTools = openWorkTools(runtime, responder)
   const { chatTools, backgroundMemoryTool } = openActionTools(runtime, workTools)
   const { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, notifyExpired, controlTask } =
     openDelegationRunner(runtime, responder, workTools, backgroundMemoryTool)
-  const { produce, compactingTopics, triggerTopicCompaction, updateTurnEstimate } =
+  const { produce, wakeClaims, compactingTopics, triggerTopicCompaction, updateTurnEstimate } =
     openTurnRunner(runtime, responder, chatTools, controlTask)
-  db.transaction(() => {
+  const recoverRunning = db.transaction(() => {
     for (const id of recoverUnsettledTurns(db)) updateTurnEstimate(id)
-  }).immediate()
+  })
+
+  const deferredTopics = new Set<number>()
+  const deferredTurns = new Set<string>()
+  const awaitingReply = db.prepare(`SELECT 1 FROM channel_inbound_dedup i WHERE i.turnId=? AND ${pendingReply}`)
+
+  // Reserve the FIFO slot first. A failed registration must neither publish the old
+  // interruption nor let a successor read history before the new generation settles.
+  async function recoverInSlot(id: string, signal: AbortSignal) {
+    for (let ms = 25; db.open && !signal.aborted && runtime.accepting(); ms = Math.min(ms * 2, 1000)) {
+      try {
+        if (!awaitingReply.get(id)) return
+        if (restart(id, undefined, true) === 202) return produce(id, signal)
+      } catch {
+        // The whole generation change rolled back. Retry only registration, never inference.
+      }
+      await delay(ms, undefined, { signal }).catch(() => {})
+    }
+  }
+
+  function schedule(topic: number, id: string, recovering = false) {
+    if (turnCompletions.has(id)) return
+    if (deferredTopics.has(topic)) {
+      deferredTurns.add(id)
+      return
+    }
+    void enqueueTopicTask(topic, id, signal => recovering ? recoverInSlot(id, signal) : produce(id, signal)).catch(() => {
+      // A failed database write can leave a durable admission for startup recovery.
+      if (db.open) console.error('对话执行状态写入失败')
+    })
+  }
+
+  function get(id: string) {
+    const row = db.prepare<[string], TurnRow>(`${TURNS} WHERE u.id=?`).get(id)
+    return row ? parseTurn(row) : undefined
+  }
+
+  async function waitForTurn(id: string) {
+    const scheduled = turnCompletions.get(id)
+    if (scheduled) {
+      const stopped = await scheduled
+      if (stopped) return stopped
+    }
+    return db.open ? get(id) : undefined
+  }
+
+  // Merge unfinished IM recoveries with never-started work before registering any successors.
+  // No network or model operation runs in the SQLite scan.
+  const pending = db.prepare<[], { id: string; topic: number; bound: number; state: string }>(`
+    SELECT t.id,t.topic,t.state,i.turnId IS NOT NULL AS bound
+    FROM turns t LEFT JOIN channel_inbound_dedup i ON i.turnId=t.id AND ${pendingReply}
+    WHERE t.kind='chat' AND t.stopped=0 AND
+      ((t.state='writing' AND t.runPhase='queued') OR
+       (t.state='interrupted' AND i.turnId IS NOT NULL))
+    ORDER BY t.admissionSeq,t.rowid`)
+  function resumeQueued() {
+    if (!db.open || !runtime.accepting()) return
+    wakeClaims()
+    const configured = Boolean(model.info().model)
+    deferredTopics.clear()
+    deferredTurns.clear()
+    const inbox = runtime.inbox
+    for (const { id, topic, state, bound } of pending.all()) {
+      if (turnCompletions.has(id)) continue
+      if (deferredTopics.has(topic) || !configured || (bound && (!inbox || inbox.access(id) === 'defer'))) {
+        deferredTopics.add(topic)
+        deferredTurns.add(id)
+        continue
+      }
+      if (state === 'interrupted') inbox?.recover(id)
+      else schedule(topic, id)
+    }
+    inbox?.wake()
+  }
+  recoverRunning.immediate()
+  resumeQueued()
 
   function restartOutput(id: string, preservePartial = false) {
     db.prepare(`UPDATE turns SET prompt_tokens=0,completion_tokens=0,total_tokens=0,
@@ -223,9 +307,10 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       LEFT JOIN turn_output o ON o.turn_id=c.parent_turn_id
       WHERE c.parent_turn_id=? AND c.parent_generation=COALESCE(o.generation,0)`).get(id) as
       { id: string; state: string } | undefined
-    db.prepare(`INSERT INTO turn_output(turn_id,generation) VALUES(?,1)
+    const changed = db.prepare(`INSERT INTO turn_output(turn_id,generation) VALUES(?,1)
       ON CONFLICT(turn_id) DO UPDATE SET generation=generation+1,seq=0,progress_json='[]',draft_json=NULL,
         partial=CASE WHEN ? THEN partial END`).run(id, Number(preservePartial))
+    if (!changed.changes) throw Error('对话代次未更新')
     supersedeParentCard(db, id, chatClock())
     // The reply itself did not change, but its projected question just lost the previous card.
     if (reply && reply.state !== 'writing') {
@@ -294,7 +379,10 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       .get(id)
     if (hasDependentDelegation) return 409
     const writingIds = db.prepare("SELECT id FROM turns WHERE topic=? AND state='writing'").pluck().all(id) as string[]
-    for (const turnId of writingIds) answering.get(turnId)?.stop.abort()
+    for (const turnId of writingIds) {
+      answering.get(turnId)?.stop.abort()
+      topicSlotReleases.get(turnId)?.()
+    }
     const originals = db.transaction(() => {
       const pending = db.prepare(`SELECT DISTINCT f.value->>'attachmentId'
         FROM sandbox_completions c, json_each(c.payload,'$.outputs') f WHERE c.topic=?`).pluck().all(id) as string[]
@@ -335,8 +423,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     if (latest && offset > 0 && ids.length > 0) {
       const pinned = db
         .prepare(
-          `SELECT rowid FROM turns WHERE topic=? AND rowid < ? AND (state='writing' OR
-            id IN (SELECT parent_turn_id FROM turn_clarifications WHERE topic=turns.topic AND status='pending'))
+          `SELECT rowid FROM turns u WHERE topic=? AND rowid < ? AND (state='writing' OR (${pendingRecovery}) OR
+            id IN (SELECT parent_turn_id FROM turn_clarifications WHERE topic=u.topic AND status='pending'))
         UNION SELECT u.rowid FROM delegations d JOIN turns u ON u.id=d.origin WHERE u.topic=? AND u.rowid < ?`,
         )
         .pluck()
@@ -413,40 +501,40 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     return parsed.success ? parsed.data : 'web'
   }
 
-  function admitTurn(
-    input: GuardedAsk,
-    turnOptions?: AskTurnOptions,
-  ): { status: 204 | 404 | 409 | 422 } |
-     { status: 202; input: GuardedAsk; targetTopic: number; sourceChannel: TurnSourceChannel } {
+  function ask(input: typeof Ask._output, turnOptions?: AskTurnOptions): 202 | 204 | 404 | 409 | 422 | 503 {
+    if (!runtime.accepting()) return 503
     // Older clients may have classified SVG uploads as vision inputs.
     const upload = input.image && options.attachments?.find(input.image.id)
     if (upload?.type === 'image/svg+xml') {
       const files = (input.files ?? []).filter(file => file.id !== upload.id)
       files.push({ id: upload.id, name: upload.name, mime: upload.type, size: upload.bytes, sha256: upload.digest })
-      if (!Ask.shape.files.safeParse(files).success) return { status: 422 }
+      if (!Ask.shape.files.safeParse(files).success) return 422
       input = { ...input, image: undefined, files }
     }
-    input = protectQuestion(input, runtime.forbiddenSecrets())
-    const targetTopic = input.topic ?? MAIN_TOPIC_ID
+    const guarded = protectQuestion(input, runtime.forbiddenSecrets())
+    const targetTopic = guarded.topic ?? MAIN_TOPIC_ID
     const sourceChannel = resolveTurnSourceChannel(turnOptions)
-    const image = input.image ? JSON.stringify(input.image) : null
-    const files = JSON.stringify(input.files ?? [])
-    const prior = db.prepare(`SELECT question,memoryDisabled,image,files,topic,
+    const image = guarded.image ? JSON.stringify(guarded.image) : null
+    const files = JSON.stringify(guarded.files ?? [])
+    const prior = db.prepare<[string], Pick<TurnRow, 'question' | 'memoryDisabled' | 'image' | 'files' | 'topic' | 'state'> &
+      { inherited: number; runPhase: string }>(`SELECT question,memoryDisabled,image,files,topic,state,runPhase,
         EXISTS(SELECT 1 FROM turn_clarifications c JOIN turns p ON p.id=c.parent_turn_id
           WHERE c.reply_turn_id=t.id AND p.memoryDisabled=1) AS inherited
-      FROM turns t WHERE id=?`).get(input.id) as
-      | { question: string; memoryDisabled: number; inherited: number; image: string | null; files: string | null; topic: number }
-      | undefined
+      FROM turns t WHERE id=?`).get(guarded.id)
     if (prior) {
       if (
-        prior.question !== input.question ||
+        prior.question !== guarded.question ||
         prior.image !== image ||
         (prior.files ?? '[]') !== files ||
         prior.topic !== targetTopic ||
-        Boolean(prior.memoryDisabled) !== Boolean(input.memoryDisabled || prior.inherited)
+        Boolean(prior.memoryDisabled) !== Boolean(guarded.memoryDisabled || prior.inherited)
       )
-        return { status: 409 }
-      return { status: 204 }
+        return 409
+      if (prior.state === 'writing' && !turnCompletions.has(guarded.id)) {
+        if (prior.runPhase !== 'queued') return 409
+        resumeQueued()
+      }
+      return 204
     }
     const topicRow =
       targetTopic === MAIN_TOPIC_ID
@@ -454,49 +542,112 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
         : (db.prepare("SELECT id,title FROM chat_topics WHERE id=? AND kind='thread'").get(targetTopic) as
             | { id: number; title: string }
             | undefined)
-    if (!topicRow) return { status: 404 }
-    if (!model.info().model) return { status: 422 }
+    if (!topicRow) return 404
+    if (!model.info().model) return 422
+    if (deferredTopics.has(targetTopic)) resumeQueued()
     const now = chatClock()
-    const accepted = db.transaction(() => {
+    db.transaction(() => {
       const hasPriorTurns =
         targetTopic !== MAIN_TOPIC_ID &&
         !topicRow.title &&
         Boolean(db.prepare('SELECT 1 FROM turns WHERE topic=? LIMIT 1').pluck().get(targetTopic))
       db.prepare(
         "INSERT INTO turns(id,question,state,topic,memoryDisabled,created,image,files,sourceChannel) VALUES(?,?,'writing',?,?,?,?,?,?)",
-      ).run(input.id, input.question, targetTopic, input.memoryDisabled ? 1 : 0, now, image, files, sourceChannel)
-      db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(input.id)
-      const turn = acceptChatReply(db, targetTopic, input, now)
+      ).run(guarded.id, guarded.question, targetTopic, guarded.memoryDisabled ? 1 : 0, now, image, files, sourceChannel)
+      db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(guarded.id)
+      const turn = acceptChatReply(db, targetTopic, guarded, now)
       if (targetTopic !== MAIN_TOPIC_ID && !topicRow.title && !hasPriorTurns) {
         const titleSeed =
-          input.files?.[0] && !input.question.trim() ? input.files[0].name.slice(0, 32) : deriveTopicTitle(input.question)
+          guarded.files?.[0] && !guarded.question.trim() ? guarded.files[0].name.slice(0, 32) : deriveTopicTitle(guarded.question)
         db.prepare('UPDATE chat_topics SET title=?,updated=? WHERE id=?').run(titleSeed, now, targetTopic)
       } else {
         db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(now, targetTopic)
       }
+      runtime.recordAdmission(turn, turnOptions?.unattended)
       // Bind the inbox row in the same transaction that consumes a pending clarification.
-      turnOptions?.onTurnInserted?.(input.id)
-      return turn
+      turnOptions?.onTurnInserted?.(guarded.id)
     }).immediate()
-    return { status: 202, targetTopic, sourceChannel, input: accepted }
+    schedule(targetTopic, guarded.id)
+    return 202
+  }
+
+  function restart(id: string, edit?: string, recovering = false): 202 | 400 | 404 | 409 | 422 | 503 {
+    if (!runtime.accepting()) return 503
+    const row = db.prepare<[string], Pick<TurnRow, 'topic' | 'question' | 'state' | 'kind' | 'image' | 'files' | 'memoryDisabled'> &
+      { reply: number; unattended: number }>(`SELECT topic,question,state,kind,image,files,memoryDisabled,unattended,
+        EXISTS(SELECT 1 FROM turn_clarifications WHERE reply_turn_id=t.id) AS reply FROM turns t WHERE id=?`).get(id)
+    if (!row) return edit === undefined ? 422 : 404
+    if (row.kind !== 'chat' || row.state === 'writing') return 409
+    if (!recovering && awaitingReply.get(id)) return 409
+    const input = Ask.safeParse({
+      id, topic: row.topic, memoryDisabled: Boolean(row.memoryDisabled),
+      question: edit === undefined ? row.question : row.reply ? redactClarificationCredentials(edit) : edit,
+      image: row.image ? JSON.parse(row.image) : undefined, files: JSON.parse(row.files),
+    })
+    if (!input.success) return edit === undefined ? 422 : 400
+    if (!model.info().model) return 422
+    const guarded = protectQuestion(input.data, runtime.forbiddenSecrets())
+    const preserve = edit === undefined && row.state === 'interrupted' && row.image !== null
+    const updated = db.transaction(() => {
+      if (recovering) {
+        const linked = db.prepare(`UPDATE channel_inbound_dedup AS i SET turnGeneration=turnGeneration+1
+          WHERE turnId=? AND ${pendingReply}`).run(id)
+        if (!linked.changes) return false
+      }
+      const result = db.prepare(`UPDATE turns SET question=@question, state='writing',
+          answer=CASE WHEN @preserve THEN answer ELSE '' END, activity='[]', artifacts='[]',
+          tainted=CASE WHEN @preserve AND answer!='' THEN tainted ELSE 0 END,
+          history_tainted=CASE WHEN @preserve AND answer!='' THEN history_tainted ELSE 0 END,
+          tool_trace='[]', stopped=0, failure=NULL, memories=NULL
+        WHERE id=@id AND kind='chat' AND state IN ('done','interrupted')`)
+        .run({ question: guarded.question, preserve: Number(preserve), id })
+      if (!result.changes) {
+        if (recovering) throw Error('通道恢复代次未提交')
+        return false
+      }
+      restartOutput(id, preserve)
+      runtime.recordAdmission(guarded, Boolean(row.unattended), recovering)
+      if (edit !== undefined) {
+        // Fence late timeline snapshots carrying the old selection without changing its stored provenance.
+        db.prepare(`UPDATE turn_output SET seq=seq+1 WHERE (turn_id,generation) IN (
+          SELECT parent_turn_id,parent_generation FROM turn_clarifications WHERE reply_turn_id=?)`).run(id)
+      }
+      db.prepare('UPDATE chat_topics SET anchor_turn_id=NULL,anchor_prompt_tokens=0 WHERE anchor_turn_id=?').run(id)
+      const archived = db.prepare(`SELECT 1 FROM turns t JOIN chat_topics c ON c.id=t.topic
+        WHERE t.id=? AND (t.compacted=1 OR t.rowid<=c.compacted_through_rowid)`).get(id)
+      if (archived) {
+        db.prepare('UPDATE turns SET compacted=1 WHERE id=?').run(id)
+        db.prepare('UPDATE turns SET compacted=0 WHERE topic=? AND id!=? AND compacted!=0').run(row.topic, id)
+        db.prepare(`UPDATE chat_topics SET compacted_through_rowid=0,checkpoint_summary='',checkpoint_anchors='[]',
+          anchor_turn_id=NULL,anchor_prompt_tokens=0 WHERE id=?`).run(row.topic)
+      }
+      return true
+    }).immediate()
+    if (!updated) return 409
+    if (!recovering) schedule(row.topic, id)
+    return 202
   }
 
   function stop(id: string) {
     const changed = db
       .transaction(() => {
         const count = db
-          .prepare("UPDATE turns SET state='interrupted',stopped=1,compacted=0 WHERE id=? AND state='writing' AND kind='chat'")
+          .prepare(`UPDATE turns AS u SET state='interrupted',runPhase='settled',stopped=1,compacted=0
+            WHERE id=? AND kind='chat' AND (state='writing' OR (${pendingRecovery}))`)
           .run(id).changes
         if (count) {
           supersedeParentCard(db, id, chatClock())
           updateTurnEstimate(id)
+          runtime.inbox?.snapshotInTx(id)
         }
         return count
       })
       .immediate()
     if (!changed) return 409
-    answering.get(id)?.stop.abort()
-    topicSlotReleases.get(id)?.()
+    const controller = answering.get(id)?.stop
+    topicSlotReleases.get(id)?.(get(id))
+    controller?.abort()
+    if (deferredTurns.has(id)) resumeQueued()
     return 202
   }
 
@@ -518,11 +669,24 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     notifyExpired,
     controlTask,
     stop,
+    get,
+    ask,
+    waitForTurn,
+    resumeQueued,
+    bindInbox: runtime.bindInbox,
+    modelConfigured: () => Boolean(model.info().model),
+    awaitingConfiguration: (id: string) => deferredTurns.has(id),
+    accepting: runtime.accepting,
+    beginShutdown: runtime.beginShutdown,
+    shutdown: (timeoutMs?: number) => runtime.shutdown(timeoutMs, () => {
+      if (db.open) recoverRunning.immediate()
+    }),
     waitForOutput: responder.waitForOutput,
     submitClarification(parentId: string, payload: SubmitClarification) {
+      if (!runtime.accepting()) return 503 as const
       const input = submitCard(runtime, parentId, payload)
       if (typeof input === 'number') return input
-      void enqueueTopicTask(input.topic!, input.id, () => produce(input))
+      schedule(input.topic!, input.id)
       return 202 as const
     },
     timeline,
@@ -547,11 +711,6 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     compactTopic(topic = MAIN_TOPIC_ID) {
       return triggerTopicCompaction(topic)
     },
-    get(id: string) {
-      const row = db.prepare<[string], TurnRow>(`${TURNS} WHERE u.id=?`).get(id)
-      return row ? parseTurn(row) : undefined
-    },
-
     /** 用户评价一次后台交付，null 清除评价；只有还会再执行的委托的成功交付可以评价。 */
     rateDelivery(id: string, feedback: z.infer<typeof DeliveryFeedback> | null) {
       const changed = db
@@ -560,204 +719,28 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       return changed ? 204 : 409
     },
     async retryAndWait(id: string) {
-      const current = this.get(id)
+      const current = get(id)
       if (!current) return { status: 404, turn: undefined }
       if (current.state === 'interrupted') {
-        const status = this.retry(id)
-        if (status !== 202) return { status, turn: undefined }
+        if (!current.stopped && awaitingReply.get(id)) {
+          if (!runtime.accepting()) return { status: 503 as const, turn: undefined }
+          schedule(current.topic, id, true)
+        } else {
+          const status = restart(id)
+          if (status !== 202) return { status, turn: undefined }
+        }
       }
-      // Queue the read behind the retry (or an existing writer) without replacing its stop handle.
-      const turn = await enqueueTopicTask(current.topic, null, async () => this.get(id))
+      const turn = await waitForTurn(id)
       return { status: 200, turn }
     },
-    retry(id: string) {
-      const row = db.prepare('SELECT * FROM turns WHERE id=?').get(id) as
-        | {
-            id: string
-            topic: number
-            sourceChannel?: string
-            question: string
-            state: string
-            memoryDisabled: number
-            kind: string
-            image: string | null
-            files: string | null
-          }
-        | undefined
-      if (row && row.kind !== 'chat') return 409
-      const parsedFiles = row?.files ? (JSON.parse(row.files) as MediaRef[]) : []
-      const input = row
-        ? Ask.safeParse({
-            id: row.id,
-            topic: row.topic,
-            question: row.question,
-            image: row.image ? JSON.parse(row.image) : undefined,
-            ...(parsedFiles.length ? { files: parsedFiles } : {}),
-            memoryDisabled: row.memoryDisabled === 1,
-          })
-        : null
-      if (!input?.success || !model.info().model) return 422
-      const guarded = protectQuestion(input.data, runtime.forbiddenSecrets())
-      const targetTopic = row?.topic ?? MAIN_TOPIC_ID
-      const invalidateCheckpoint = (topicId: number, turnId: string) => {
-        db.prepare('UPDATE chat_topics SET anchor_turn_id = NULL, anchor_prompt_tokens = 0 WHERE anchor_turn_id = ?').run(
-          turnId,
-        )
-        const turnMeta = db.prepare('SELECT rowid, compacted FROM turns WHERE id=?').get(turnId) as
-          | { rowid: number; compacted: number }
-          | undefined
-        const compactedThrough =
-          (db.prepare('SELECT compacted_through_rowid FROM chat_topics WHERE id=?').pluck().get(topicId) as
-            | number
-            | undefined) ?? 0
-        if (turnMeta && (turnMeta.compacted === 1 || (compactedThrough > 0 && turnMeta.rowid <= compactedThrough))) {
-          db.prepare('UPDATE turns SET compacted = 1 WHERE id = ?').run(turnId)
-          db.prepare('UPDATE turns SET compacted = 0 WHERE topic = ? AND id != ? AND compacted != 0').run(topicId, turnId)
-          db.prepare(
-            `UPDATE chat_topics
-             SET compacted_through_rowid = 0,
-                 checkpoint_summary = '',
-                 checkpoint_anchors = '[]',
-                 anchor_turn_id = NULL,
-                 anchor_prompt_tokens = 0
-             WHERE id = ?`,
-          ).run(topicId)
-        }
-      }
-      const updated = db
-        .transaction(() => {
-          const count = db
-            .prepare(
-              "UPDATE turns SET question=?,state='writing',answer=CASE WHEN state='done' OR image IS NULL THEN '' ELSE answer END,activity='[]',artifacts='[]',tainted=CASE WHEN state='done' OR image IS NULL OR answer='' THEN 0 ELSE tainted END,history_tainted=CASE WHEN state='done' OR image IS NULL OR answer='' THEN 0 ELSE history_tainted END,tool_trace='[]',stopped=0,failure=NULL,memories=NULL WHERE id=? AND kind='chat' AND state IN ('done','interrupted')",
-            )
-            .run(guarded.question, id).changes
-          if (count) {
-            restartOutput(id, row?.state === 'interrupted' && row.image !== null)
-            invalidateCheckpoint(targetTopic, id)
-          }
-          return count
-        })
-        .immediate()
-      if (!updated) return 409
-      const src = row?.sourceChannel
-      void enqueueTopicTask(targetTopic, id, () =>
-        produce(guarded, { channel: src, unattended: Boolean(src && src !== 'web') }),
-      )
-      return 202
-    },
-    edit(id: string, question: string) {
-      const row = db.prepare(`SELECT t.*, EXISTS(SELECT 1 FROM turn_clarifications WHERE reply_turn_id=t.id) AS reply
-        FROM turns t WHERE id=?`).get(id) as
-        | {
-            id: string
-            reply: number
-            topic: number
-            sourceChannel?: string
-            memoryDisabled: number
-            kind: string
-            image: string | null
-            files: string | null
-          }
-        | undefined
-      if (!row) return 404
-      if (row.kind !== 'chat') return 409
-      const parsedFiles = row.files ? (JSON.parse(row.files) as MediaRef[]) : []
-      const input = Ask.safeParse({
-        id: row.id,
-        topic: row.topic,
-        question: row.reply ? redactClarificationCredentials(question) : question,
-        image: row.image ? JSON.parse(row.image) : undefined,
-        ...(parsedFiles.length ? { files: parsedFiles } : {}),
-        memoryDisabled: row.memoryDisabled === 1,
-      })
-      if (!input.success) return 400
-      if (!model.info().model) return 422
-      const guarded = protectQuestion(input.data, runtime.forbiddenSecrets())
-      const targetTopic = row.topic ?? MAIN_TOPIC_ID
-      const updated = db
-        .transaction(() => {
-          const count = db
-            .prepare(
-              "UPDATE turns SET question=?,state='writing',answer='',activity='[]',artifacts='[]',tainted=0,history_tainted=0,tool_trace='[]',stopped=0,failure=NULL,memories=NULL WHERE id=? AND kind='chat' AND state IN ('done','interrupted')",
-            )
-            .run(guarded.question, id).changes
-          if (count) {
-            restartOutput(id)
-            // Fence late timeline snapshots carrying the old selection without changing its stored provenance.
-            db.prepare(`UPDATE turn_output SET seq=seq+1 WHERE (turn_id,generation) IN (
-              SELECT parent_turn_id,parent_generation FROM turn_clarifications WHERE reply_turn_id=?)`).run(id)
-            db.prepare(
-              'UPDATE chat_topics SET anchor_turn_id = NULL, anchor_prompt_tokens = 0 WHERE anchor_turn_id = ?',
-            ).run(id)
-            const turnMeta = db.prepare('SELECT rowid, compacted FROM turns WHERE id=?').get(id) as
-              | { rowid: number; compacted: number }
-              | undefined
-            const compactedThrough =
-              (db.prepare('SELECT compacted_through_rowid FROM chat_topics WHERE id=?').pluck().get(targetTopic) as
-                | number
-                | undefined) ?? 0
-            if (turnMeta && (turnMeta.compacted === 1 || (compactedThrough > 0 && turnMeta.rowid <= compactedThrough))) {
-              db.prepare('UPDATE turns SET compacted = 1 WHERE id = ?').run(id)
-              db.prepare('UPDATE turns SET compacted = 0 WHERE topic = ? AND id != ? AND compacted != 0').run(
-                targetTopic,
-                id,
-              )
-              db.prepare(
-                `UPDATE chat_topics
-                 SET compacted_through_rowid = 0,
-                     checkpoint_summary = '',
-                     checkpoint_anchors = '[]',
-                     anchor_turn_id = NULL,
-                     anchor_prompt_tokens = 0
-                 WHERE id = ?`,
-              ).run(targetTopic)
-            }
-          }
-          return count
-        })
-        .immediate()
-      if (!updated) return 409
-      const src = row.sourceChannel
-      void enqueueTopicTask(targetTopic, id, () =>
-        produce(guarded, { channel: src, unattended: Boolean(src && src !== 'web') }),
-      )
-      return 202
-    },
-    ask(input: typeof Ask._output, turnOptions?: AskTurnOptions) {
-      const admitted = admitTurn(input, turnOptions)
-      if (admitted.status !== 202) return admitted.status
-      void enqueueTopicTask(admitted.targetTopic, input.id, () =>
-        produce(admitted.input, {
-          channel: admitted.sourceChannel,
-          unattended: Boolean(turnOptions?.unattended || admitted.sourceChannel !== 'web'),
-        }),
-      )
-      return 202
-    },
-    async askAndWait(
-      input: typeof Ask._output,
-      turnOptions?: AskTurnOptions,
-    ): Promise<{ status: 200 | 204 | 404 | 409 | 422; turn: typeof Turn._output | undefined }> {
-      const targetTopic = input.topic ?? MAIN_TOPIC_ID
-      input = protectQuestion(input, runtime.forbiddenSecrets())
-      const result = await enqueueTopicTask(targetTopic, input.id, async () => {
-        const admitted = admitTurn(input, turnOptions)
-        if (admitted.status !== 202) {
-          return {
-            status: admitted.status,
-            turn: this.get(input.id),
-          }
-        }
-        await produce(admitted.input, {
-          channel: admitted.sourceChannel,
-          unattended: Boolean(turnOptions?.unattended || admitted.sourceChannel !== 'web'),
-        })
-        return {
-          status: 200 as const,
-          turn: this.get(input.id),
-        }
-      })
-      return result ?? { status: 204, turn: this.get(input.id) }
+    retry: (id: string) => restart(id),
+    edit: (id: string, question: string) => restart(id, question),
+    async askAndWait(input: typeof Ask._output, turnOptions?: AskTurnOptions) {
+      const status = ask(input, turnOptions)
+      if (status !== 202 && status !== 204) return { status, turn: undefined }
+      const turn = await waitForTurn(input.id)
+      if (turn?.state === 'writing') return { status: 503 as const, turn: undefined }
+      return { status: status === 202 ? 200 as const : status, turn }
     },
   }
 }

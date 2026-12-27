@@ -4,7 +4,7 @@ import { useArtifacts } from './ArtifactDrawer.js'
 import { ChatTurnView, useTurnActions } from './ChatTurnView.js'
 import { ChatComposer, useComposerUpload, type useDraft } from './ChatComposer.js'
 import { ActionIcon, ICONS } from './ChatIcons.js'
-import { api } from './chatApi.js'
+import { api, streamingTurn } from './chatApi.js'
 import { useAllMemories } from './Memories.js'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
@@ -169,12 +169,9 @@ export function Chat({
   }, [runSignature])
 
   const client = useQueryClient()
-  const writing = data?.find((t) => t.state === 'writing' && t.kind === 'chat')?.id
-  // 对话回答与后台执行可能同时在写，每一轮都单独订阅
-  const streaming = (data ?? [])
-    .filter((t) => t.state === 'writing')
-    .map((t) => `${t.id}:${t.generation}`)
-    .join(',')
+  const active = streamingTurn(data ?? [])
+  const writing = active?.id
+  const generation = active?.generation
   // 首次读取时就已结束的回答也要刷新模型状态和记忆列表。
   const settled = (data ?? [])
     .filter((t) => t.state !== 'writing')
@@ -189,24 +186,20 @@ export function Chat({
   }, [settled, client])
 
   useEffect(() => {
-    if (!streaming) return
-    const sources = streaming.split(',').map((key) => {
-      const [id, generation] = key.split(':')
-      const events = new EventSource(api + '/' + id + '/events')
-      events.onmessage = (event) => {
-        const turn = Turn.parse(JSON.parse(event.data))
-        if (turn.generation < Number(generation)) return
-        if (turn.state !== 'writing') {
-          events.close()
-          void refetch()
-        }
-        update(turn)
+    if (!writing || generation === undefined) return
+    const events = new EventSource(api + '/' + writing + '/events')
+    events.onmessage = (event) => {
+      const turn = Turn.parse(JSON.parse(event.data))
+      if (turn.generation < generation) return
+      if (turn.state !== 'writing') {
+        events.close()
+        void refetch()
       }
-      events.onerror = () => void refetch()
-      return events
-    })
-    return () => sources.forEach((events) => events.close())
-  }, [streaming, refetch, client])
+      update(turn)
+    }
+    events.onerror = () => void refetch()
+    return () => events.close()
+  }, [writing, generation, refetch])
 
   async function refreshAfterSend() {
     if (client.getQueryData(['chat', topic]) === undefined)

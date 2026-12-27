@@ -201,7 +201,8 @@ export function createBackup(db: Database.Database, home: string, target: string
   try {
     snapshot.exec('DELETE FROM media_uploads; DELETE FROM sessions;')
     snapshot.prepare('DELETE FROM sandbox_runs').run()
-    recoverUnsettledTurns(snapshot)
+    // Keep unstarted admissions and their inbox bindings. Verification never opens the chat executor.
+    snapshot.transaction(() => recoverUnsettledTurns(snapshot)).immediate()
     snapshot
       .prepare(
         `UPDATE channel_inbound_dedup

@@ -216,6 +216,15 @@ export function openPairing(
     return feishu.enabled && feishu.appId && feishu.appSecret ? feishu.allowedOpenIds : undefined
   }
 
+  function missingCredentials(channel: 'telegram' | 'feishu') {
+    const { telegram, feishu } = secret
+    const configured = channel === 'telegram' ? telegram.botToken : feishu.appId && feishu.appSecret
+    if (configured) return false
+    // A backup omits the credential file. An explicit removal also clears the paired identities.
+    const key = channel + ':paired'
+    return readCursor(key) === null || readPairedCursor(key).length > 0
+  }
+
   function authorize(
     channel: 'telegram' | 'feishu',
     id: string,
@@ -250,6 +259,7 @@ export function openPairing(
     },
     authorize,
     recipients,
+    missingCredentials,
     bumpProgress,
     readCursor,
     writeCursor,

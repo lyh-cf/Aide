@@ -109,12 +109,15 @@ export function openOutbox(db: Database.Database, pairing: ReturnType<typeof ope
         }
         await options.deliver(row.channel, row.recipientId, {
           text: row.text, artifacts: ArtifactRef.array().parse(JSON.parse(row.artifactsJson)), proactive: true,
-          progress: { receiptsJson: row.receiptsJson, confirm: keys => confirm.run(keys, clock(), row.id) },
+          progress: { receiptsJson: row.receiptsJson, confirm: keys => {
+            if (db.open && activeId === row.id) confirm.run(keys, clock(), row.id)
+          } },
         })
+        if (!db.open || activeId !== row.id) break
         if (!sent.run(clock(), row.id).changes) throw Error('没有收到投递回执')
         delivered.add(row.deliveryId ?? row.id)
       } catch (error) {
-        if (!db.open) break
+        if (!db.open || activeId !== row.id) break
         const { retryable, message } = channelFailure(error)
         const attempts = row.attempts + 1
         const retry = retryable && attempts < 6
@@ -145,6 +148,15 @@ export function openOutbox(db: Database.Database, pairing: ReturnType<typeof ope
     awaitingPairing = migrate.immediate()
   }
 
+  function interrupt() {
+    // The local deadline is not a failed delivery. Fence late callbacks from this transport.
+    if (!activeId || !db.open) return
+    const at = clock()
+    db.prepare("UPDATE channel_outbox SET state='retry',deliverAt=?,updatedAt=? WHERE id=? AND state='sending'")
+      .run(at, at, activeId)
+    activeId = null
+  }
+
   function revoke(channel: Channel) {
     db.prepare(`UPDATE channel_outbox SET state='failed',lastError='已解除配对',updatedAt=?
       WHERE channel=? AND state IN ('pending','retry')`).run(clock(), channel)
@@ -161,5 +173,5 @@ export function openOutbox(db: Database.Database, pairing: ReturnType<typeof ope
     while (flushing) await flushing
   }
 
-  return { enqueueInTx, broadcast, flushDeferred, recover, revoke, waitForIdle }
+  return { enqueueInTx, broadcast, flushDeferred, recover, interrupt, revoke, waitForIdle }
 }

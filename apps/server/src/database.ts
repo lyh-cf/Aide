@@ -390,6 +390,8 @@ export function openDatabase(home: string): Database.Database {
       const cacheColumns = { cacheReadTokens: 'INTEGER NOT NULL DEFAULT 0', cacheWriteTokens: 'INTEGER NOT NULL DEFAULT 0' }
       for (const [table, columns] of Object.entries({
         turns: {
+          runPhase: "TEXT NOT NULL DEFAULT 'settled' CHECK(runPhase IN ('queued','running','settled'))",
+          admissionSeq: 'INTEGER', secretBlocked: 'INTEGER NOT NULL DEFAULT 0', unattended: 'INTEGER NOT NULL DEFAULT 0',
           input_tokens: 'INTEGER NOT NULL DEFAULT 0', output_tokens: 'INTEGER NOT NULL DEFAULT 0',
           cache_read_tokens: 'INTEGER NOT NULL DEFAULT 0', cache_write_tokens: 'INTEGER NOT NULL DEFAULT 0',
         },
@@ -405,6 +407,7 @@ export function openDatabase(home: string): Database.Database {
           title: 'TEXT', turnGeneration: 'INTEGER NOT NULL DEFAULT 0', priorTurnRowid: 'INTEGER NOT NULL DEFAULT 0',
         },
         channel_inbound_dedup: {
+          turnGeneration: 'INTEGER NOT NULL DEFAULT 0',
           attempts: 'INTEGER NOT NULL DEFAULT 0', retryAt: 'INTEGER NOT NULL DEFAULT 0',
           lastError: 'TEXT', replyJson: 'TEXT', receiptsJson: "TEXT NOT NULL DEFAULT '[]'",
         },
@@ -413,6 +416,15 @@ export function openDatabase(home: string): Database.Database {
         const existing = new Set(db.prepare('SELECT name FROM pragma_table_info(?)').pluck().all(table))
         for (const [name, type] of Object.entries(columns)) {
           if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`)
+        }
+        if (table === 'turns' && !existing.has('runPhase')) {
+          // Legacy writers may already have executed tools. Only explicit queued admissions are replayable.
+          db.exec("UPDATE turns SET runPhase='running' WHERE state='writing'")
+        }
+        if (table === 'channel_inbound_dedup' && !existing.has('turnGeneration')) {
+          db.exec(`UPDATE channel_inbound_dedup AS i SET turnGeneration=COALESCE(
+            (SELECT generation FROM turn_output WHERE turn_id=i.turnId),0)
+            WHERE turnId IS NOT NULL AND state IN ('queued','running') AND replyJson IS NULL`)
         }
         if (table === 'artifact_versions' && !existing.has('priorTurnRowid')) {
           // Only legacy workbench revisions lack an exact turn boundary. Keep timestamp ties out of replay.
@@ -432,6 +444,10 @@ export function openDatabase(home: string): Database.Database {
             WHERE version=(SELECT a.currentVersion FROM artifacts a WHERE a.id=v.artifactId);`)
         }
       }
+      db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS turn_admission_order ON turns(admissionSeq)
+        WHERE admissionSeq IS NOT NULL`)
+      db.exec(`CREATE INDEX IF NOT EXISTS channel_bound_turn ON channel_inbound_dedup(turnId)
+        WHERE turnId IS NOT NULL`)
       // Preserve the sole provenance of legacy card-only versions before an edit or deletion
       // removes it. Otherwise they would become globally readable workbench documents.
       for (const [name, event] of [['edit', 'UPDATE OF artifacts'], ['delete', 'DELETE']]) {

@@ -51,7 +51,7 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     return c.json(TimelineMatches.parse(chat.searchTimeline(input.data)))
   })
   routes.get('/memory-times', (c) => c.json(MemoryTurnTimes.parse(chat.memoryTurnTimes())))
-  routes.post('/', async (c) => {
+  routes.on('POST', ['/', '/turns'], async (c) => {
     const input = Ask.strict().safeParse(await c.req.json().catch(() => null))
     if (!input.success) return c.body(null, 400)
     return c.body(null, chat.ask(input.data))

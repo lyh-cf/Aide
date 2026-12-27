@@ -10,8 +10,8 @@ import { estimateTurnTokens } from './compaction.js'
 import type { ChatRuntime } from './runtime.js'
 import type { turnUsage } from './turn-output.js'
 
-// Persist only the reviewed delivery and its private file references. Never replay
-// the script or ask the model to regenerate a summary after a failed settlement.
+// The private fallback and the reviewed summary use the same turn. Recovery
+// always verifies the files and never replays the script or the summarizer.
 export type SandboxCompletion = {
   turnId: string
   topic: number
@@ -38,15 +38,14 @@ export function releaseSandboxOutputs({ options }: ChatRuntime, ids: Set<string>
   }
 }
 
-async function checkOutputs(runtime: ChatRuntime, result: SandboxCompletion, secrets: readonly string[]) {
-  assertSafeModelText(result.answer, secrets)
+export function checkSandboxText(answer: string, secrets: readonly string[]) {
+  assertSafeModelText(answer, secrets)
   // Formatting and download-name normalization can join fragments absent from the raw output.
-  assertSafeModelText(plainMarkdown(result.answer), secrets)
-  for (const part of telegramMessages(result.answer)) {
+  assertSafeModelText(plainMarkdown(answer), secrets)
+  for (const part of telegramMessages(answer)) {
     assertSafeModelText(part.text, secrets)
     assertSafeModelText(part.fallback, secrets)
   }
-  return checkSandboxFiles(runtime, result.outputs, secrets)
 }
 
 export async function checkSandboxFiles(
@@ -86,16 +85,18 @@ export async function checkSandboxFiles(
   return null
 }
 
-async function review(runtime: ChatRuntime, result: SandboxCompletion, tracker: Secrets) {
+async function review(runtime: ChatRuntime, result: SandboxCompletion, tracker: Secrets, signal?: AbortSignal) {
   let failure = result.failure
   if (!failure) {
     try {
       let secrets: readonly string[]
       do {
         secrets = tracker.refresh()
-        failure = await checkOutputs(runtime, result, secrets)
+        checkSandboxText(result.answer, secrets)
+        failure = await checkSandboxFiles(runtime, result.outputs, secrets, signal)
       } while (!failure && tracker.refresh() !== secrets)
     } catch (cause) {
+      if (signal?.aborted) return
       if (!isSecretFailure(cause)) throw cause
       failure = cause.message
     }
@@ -105,6 +106,16 @@ async function review(runtime: ChatRuntime, result: SandboxCompletion, tracker: 
 
 function serialize({ turnId, topic, ...snapshot }: SandboxCompletion) {
   return JSON.stringify(snapshot)
+}
+
+export function saveSandboxCompletion({ db }: ChatRuntime, result: SandboxCompletion) {
+  const payload = serialize(result)
+  const saved = db.prepare(`INSERT INTO sandbox_completions(turnId,topic,payload) VALUES(?,?,?)
+    ON CONFLICT(turnId) DO UPDATE SET payload=excluded.payload
+    WHERE topic=excluded.topic AND payload->>'jobId'=excluded.payload->>'jobId'`)
+    .run(result.turnId, result.topic, payload)
+  if (!saved.changes) throw Error('沙盒后台结果未保存')
+  return payload
 }
 
 function settle(runtime: ChatRuntime, result: SandboxCompletion, payload: string, drafts?: ArtifactAttempt) {
@@ -142,18 +153,16 @@ function settle(runtime: ChatRuntime, result: SandboxCompletion, payload: string
 
 export async function submitSandboxCompletion(
   runtime: ChatRuntime, result: SandboxCompletion, drafts?: ArtifactAttempt, tracker = trackSecrets(runtime.forbiddenSecrets),
+  signal?: AbortSignal,
 ) {
   const { db } = runtime
-  const { turnId, topic } = result
+  const { topic } = result
   const originals = new Set(result.outputs.map(file => file.attachmentId))
   async function stage() {
-    result = await review(runtime, result, tracker)
-    if (!db.open || !db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic)) return
-    const payload = serialize(result)
-    const saved = db.prepare('INSERT INTO sandbox_completions(turnId,topic,payload) VALUES(?,?,?)')
-      .run(turnId, topic, payload)
-    if (!saved.changes) throw Error('沙盒后台结果未保存')
-    return payload
+    const reviewed = await review(runtime, result, tracker, signal)
+    if (!reviewed || signal?.aborted || !db.open || !db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic)) return
+    result = reviewed
+    return saveSandboxCompletion(runtime, result)
   }
   function releaseRejected() {
     if (result.failure) {
@@ -181,7 +190,7 @@ export async function submitSandboxCompletion(
       }
     }
   }
-  if (!payload) return
+  if (!payload || signal?.aborted) return
   releaseRejected()
   try {
     settle(runtime, result, payload, drafts)
@@ -202,14 +211,14 @@ async function recoverSandboxCompletions(runtime: ChatRuntime, rejectedTurns: Se
   ).all()
   // Topic deletion also drops its pending completions.
   for (const id of rejectedTurns) if (!pending.some(row => row.turnId === id)) rejectedTurns.delete(id)
-  const settled = await Promise.allSettled(pending.map(({ turnId, topic }) => enqueueTopicTask(topic, null, async () => {
+  const settled = await Promise.allSettled(pending.map(({ turnId, topic }) => enqueueTopicTask(topic, null, async signal => {
     if (!db.open) return
     let payload = db.prepare('SELECT payload FROM sandbox_completions WHERE turnId=?').pluck().get(turnId) as string | undefined
     if (!payload) return
     const pendingResult: SandboxCompletion = { ...JSON.parse(payload), turnId, topic }
     const result = await review(runtime, rejectedTurns.has(turnId)
-      ? { ...pendingResult, failure: SECRET_TRIPWIRE } : pendingResult, trackSecrets(runtime.forbiddenSecrets))
-    if (!db.open) return
+      ? { ...pendingResult, failure: SECRET_TRIPWIRE } : pendingResult, trackSecrets(runtime.forbiddenSecrets), signal)
+    if (!result || signal.aborted || !db.open) return
     if (result.failure && (pendingResult.answer || pendingResult.outputs.length || !pendingResult.failure)) {
       // Commit rejection independently. An outbox rollback must never restore unsafe output.
       if (result.failure === SECRET_TRIPWIRE) rejectedTurns.add(turnId)

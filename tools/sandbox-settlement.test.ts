@@ -14,7 +14,7 @@ import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { beginArtifactAttempt } from '../apps/server/src/modules/chat/artifact-attempt.js'
 import { openResponder } from '../apps/server/src/modules/chat/response.js'
 import { createChatRuntime } from '../apps/server/src/modules/chat/runtime.js'
-import { checkSandboxFiles, submitSandboxCompletion, type SandboxCompletion } from '../apps/server/src/modules/chat/sandbox-settlement.js'
+import { checkSandboxFiles, openSandboxRecovery, submitSandboxCompletion, type SandboxCompletion } from '../apps/server/src/modules/chat/sandbox-settlement.js'
 import { openSandboxTool } from '../apps/server/src/modules/chat/sandbox-tool.js'
 import { turnUsage } from '../apps/server/src/modules/chat/turn-output.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
@@ -302,4 +302,95 @@ test('删除话题立即回收待交付原件，保护其他待交付引用和�
   expect(f.attachments.find(library.attachmentId)?.inLibrary).toBe(true)
   expect(existsSync(f.path(library))).toBe(true)
   expect(f.db.prepare('SELECT turnId FROM sandbox_completions').all()).toEqual([])
+})
+
+test('关停不启动排队中的匿名话题任务，已落库沙盒结果留给重启', async () => {
+  const f = fixture()
+  const runtime = createChatRuntime(f.db, f.model, f.delegations, undefined, undefined, f.options)
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  const running = runtime.enqueueTopicTask(1, 'active', () => hold)
+  const work = vi.fn(async () => {})
+  const queued = runtime.enqueueTopicTask(1, null, work)
+  f.stage(f.result([]))
+  const recovery = openSandboxRecovery(runtime)()
+  await runtime.shutdown(5)
+  release()
+  await Promise.all([running, queued, recovery, runtime.enqueueTopicTask(1, null, work)])
+  expect(work).not.toHaveBeenCalled()
+  expect(f.pending().answer).toBe('检查已完成')
+  await f.recover()
+  expect(f.sent).toHaveLength(1)
+})
+
+test('匿名沙盒恢复正在读文件时关停，超时后中止读取，迟到结果不能发布或删除原件', async () => {
+  const f = fixture()
+  const file = await f.output('x'.repeat(512 * 1024 + 1))
+  const result = f.result([file])
+  f.stage(result)
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  const download = vi.spyOn(f.attachments, 'download').mockImplementationOnce(async (_, range) => {
+    await blocked
+    range?.signal?.throwIfAborted()
+    return null
+  })
+  const recovery = f.chat.recoverSandboxCompletions()
+  await expect.poll(() => download.mock.calls.length).toBe(1)
+  try {
+    await f.chat.shutdown(5)
+    expect(download.mock.calls[0]![1]?.signal?.aborted).toBe(true)
+  } finally {
+    release()
+    await recovery
+  }
+  expect(f.pending().outputs).toEqual([file])
+  expect(existsSync(f.path(file))).toBe(true)
+  expect(f.chat.get(result.turnId)).toBeUndefined()
+  expect(f.sent).toHaveLength(0)
+  const reopened = openChat(f.db, f.model, f.delegations, undefined, undefined, f.options)
+  await reopened.recoverSandboxCompletions()
+  expect(reopened.get(result.turnId)).toMatchObject({ state: 'done', answer: result.answer })
+})
+
+test('沙盒已完成但首次发布仍在等待队首时关停，原件及待交付记录可恢复一次', async () => {
+  const f = fixture()
+  writeFileSync(join(f.options.home, 'model.secret'), JSON.stringify({
+    base: 'https://example.invalid/v1', model: 'sample', key: 'synthetic-key',
+  }))
+  const runtime = createChatRuntime(f.db, f.model, f.delegations, undefined, undefined, f.options)
+  const file = await f.output('可恢复的文件内容')
+  const completed = { ok: true, timedOut: false, exitCode: 0, stdout: '已生成报告', stderr: '',
+    outputs: [{ id: file.attachmentId, name: file.title, size: 24, mime: 'text/markdown', url: '/file', createdByAttempt: true }] }
+  const responder = openResponder(runtime)
+  const respond = vi.spyOn(responder, 'respond').mockRejectedValue(Error('关停后禁止模型调用'))
+  const tool = openSandboxTool(runtime, responder)({
+    exec: async () => ({ ...completed, degraded: false, backgrounded: true, completion: Promise.resolve(completed) }),
+    status: vi.fn(), reapIdle: vi.fn(), reconcileOrphans: vi.fn(), waitForBackgroundJobs: vi.fn(), shutdown: vi.fn(), stagingRoot: '',
+  }, 1)
+  let release!: () => void
+  const head = runtime.enqueueTopicTask(1, 'active', () => new Promise<void>(resolve => { release = resolve }))
+  await tool.execute({ language: 'sh', code: 'true', background: true }, new AbortController().signal)
+  await new Promise(resolve => setImmediate(resolve))
+  await runtime.shutdown(5)
+  release()
+  await head
+  await new Promise(resolve => setImmediate(resolve))
+  expect(respond).not.toHaveBeenCalled()
+  expect(f.artifacts.list()).toHaveLength(0)
+  expect(existsSync(f.path(file))).toBe(true)
+  expect(f.pending().outputs[0]).toMatchObject({ attachmentId: file.attachmentId })
+  const reopened = openDatabase(f.options.home)
+  try {
+    expect(openAttachments(reopened, f.options.home).verifiedPath(file.attachmentId)).toBeTruthy()
+  } finally {
+    reopened.close()
+  }
+  await f.recover()
+  await f.recover()
+  expect(f.artifacts.list()).toHaveLength(1)
+  expect(f.db.prepare('SELECT COUNT(*) FROM sandbox_completions').pluck().get()).toBe(0)
+  expect(f.db.prepare('SELECT COUNT(*) FROM turns').pluck().get()).toBe(1)
+  expect(f.sent[0]).toContain('已生成报告')
+  expect(f.sent).toHaveLength(2)
 })

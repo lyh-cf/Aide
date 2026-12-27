@@ -164,7 +164,7 @@ export function acceptChatReply(db: Database.Database, topic: number, input: Gua
   return { ...input, memoryDisabled }
 }
 
-export function submitCard({ db, chatClock, model, forbiddenSecrets }: ChatRuntime, parentId: string, payload: SubmitClarification) {
+export function submitCard({ db, chatClock, model, forbiddenSecrets, recordAdmission }: ChatRuntime, parentId: string, payload: SubmitClarification) {
   return db.transaction((): 204 | 400 | 409 | 422 | GuardedAsk => {
     const card = db.prepare(`SELECT c.*, t.memoryDisabled, t.state, COALESCE(o.generation,0) AS generation
       FROM turn_clarifications c JOIN turns t ON t.id=c.parent_turn_id LEFT JOIN turn_output o ON o.turn_id=t.id
@@ -204,6 +204,7 @@ export function submitCard({ db, chatClock, model, forbiddenSecrets }: ChatRunti
       VALUES(?,?,'writing',?,?,?,'web')`).run(payload.id, input.question, card.topic, Number(effectiveMemoryDisabled), now)
     db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(payload.id)
     consume(db, card, payload.id, answers, now)
+    recordAdmission(input)
     db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(now, card.topic)
     return input
   }).immediate()

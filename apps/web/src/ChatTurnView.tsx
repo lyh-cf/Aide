@@ -55,12 +55,12 @@ export function useTurnActions(
   const [editDraft, setEditDraft] = useState('')
   const [editBusy, setEditBusy] = useState(false)
   const retryLock = useRef<string | null>(null)
-  async function regenerate(turnId: string) {
+  async function requestTurnAction(turnId: string, action: 'retry' | 'stop') {
     if (retryLock.current) return
     retryLock.current = turnId
     setRetrying(turnId)
     setNote('')
-    const response = await fetch(api + '/' + turnId + '/retry', {
+    const response = await fetch(api + '/' + turnId + '/' + action, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
@@ -68,6 +68,11 @@ export function useTurnActions(
     retryLock.current = null
     setRetrying(null)
     if (response?.status === 401) return notifyExpiredSession()
+    if (action === 'stop') {
+      if (!response?.ok && response?.status !== 409) setNote('停止恢复失败，请检查连接后重试')
+      await refetch()
+      return
+    }
     if (!response) return setNote('重试失败，请检查连接后重试')
     if (!response.ok) {
       setNote(
@@ -120,7 +125,11 @@ export function useTurnActions(
     await Promise.all([refetch(), agreements.refetch()])
   }
 
-  return { retrying, editingTurn, setEditingTurn, editDraft, setEditDraft, editBusy, regenerate, submitEdit }
+  return {
+    retrying, editingTurn, setEditingTurn, editDraft, setEditDraft, editBusy, submitEdit,
+    regenerate: (id: string) => requestTurnAction(id, 'retry'),
+    stopRecovery: (id: string) => requestTurnAction(id, 'stop'),
+  }
 }
 
 export function ChatTurnView({
@@ -244,7 +253,7 @@ export function ChatTurnView({
               ))}
               <QuestionText text={t.question} />
             </div>
-            {t.kind === 'chat' && t.state !== 'writing' && (
+            {t.kind === 'chat' && t.state !== 'writing' && !t.pendingRecovery && (
               <div className="controls user-actions">
                 <button
                   type="button"
@@ -339,7 +348,7 @@ export function ChatTurnView({
         </div>
       )}
 
-      {t.state !== 'writing' && (t.answer.trim() || t.kind === 'chat') && (
+      {t.state !== 'writing' && !t.pendingRecovery && (t.answer.trim() || t.kind === 'chat') && (
         <div className="turn-footer-actions">
           <div className="controls answer-actions">
             {t.answer.trim() && <CopyAnswer text={t.answer} />}
@@ -370,7 +379,15 @@ export function ChatTurnView({
           <small>这次执行没有交付（已暂停、取消或中断）。可在「委托与产物」中查看状态。</small>
         </div>
       )}
-      {t.state === 'interrupted' && t.kind !== 'task' && (
+      {t.pendingRecovery && (
+        <div className="interrupted-bar">
+          <small role="status">这条消息正在等待恢复。停止恢复后可继续处理后续提问。</small>
+          <button type="button" disabled={!!retrying} onClick={() => void actions.stopRecovery(t.id)}>
+            停止恢复
+          </button>
+        </div>
+      )}
+      {t.state === 'interrupted' && t.kind !== 'task' && !t.pendingRecovery && (
         <div className="interrupted-bar">
           <small role="status">
             {t.stopped

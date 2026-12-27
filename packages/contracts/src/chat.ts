@@ -116,6 +116,8 @@ export type TurnSourceChannel = z.infer<typeof TurnSourceChannel>
 export const Turn = Ask.extend({
   kind: z.enum(['chat', 'proposal', 'task']),
   sourceChannel: TurnSourceChannel.default('web'),
+  admissionSeq: z.number().int().nonnegative().optional(),
+  pendingRecovery: z.boolean().optional(),
   generation: z
     .preprocess((value) => (value === null || value === undefined ? 0 : Number(value)), z.number().int().nonnegative())
     .default(0),

@@ -6,7 +6,9 @@ import { assertSafeModelText, isSecretFailure, trackSecrets } from '../../infere
 import { buildDownloadFilenames } from '../artifacts/index.js'
 import type { SandboxCompletedResult, SandboxService } from '../sandbox/index.js'
 import type { ConverseTool } from '../../adapters/pi/index.js'
-import { checkSandboxFiles, releaseSandboxOutputs, submitSandboxCompletion, type SandboxCompletion } from './sandbox-settlement.js'
+import {
+  checkSandboxFiles, checkSandboxText, releaseSandboxOutputs, saveSandboxCompletion, submitSandboxCompletion, type SandboxCompletion,
+} from './sandbox-settlement.js'
 import { recentContext } from './recent-context.js'
 import { turnUsage } from './turn-output.js'
 
@@ -75,11 +77,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
       }
     }
 
-    function registerOutputs(
-      language: 'python' | 'sh', completed: SandboxCompletedResult, turnId: string | null,
-      secrets: readonly string[], attempt?: ArtifactAttempt,
-    ) {
-      const artifactIds: string[] = []
+    function outputSections(language: 'python' | 'sh', completed: SandboxCompletedResult) {
       const sections: string[] = [
         `沙盒执行结果（language=${language}，退出码=${completed.exitCode ?? '未知'}${completed.timedOut ? '，执行超时已终止' : ''}）：`,
       ]
@@ -88,6 +86,15 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
       if (!completed.stdout.trim() && !completed.stderr.trim() && !completed.outputs.length) {
         sections.push('（无标准输出与标准错误输出）')
       }
+      return sections
+    }
+
+    function registerOutputs(
+      language: 'python' | 'sh', completed: SandboxCompletedResult, turnId: string | null,
+      secrets: readonly string[], attempt?: ArtifactAttempt,
+    ) {
+      const artifactIds: string[] = []
+      const sections = outputSections(language, completed)
       if (completed.outputs.length > 0) {
         const outputLines = completed.outputs.map((f) => {
           const input = {
@@ -127,23 +134,48 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
       let failure: string | null = null
       let log = ''
       let artifactIds: string[] = []
+      const origin = {
+        turnId, topic, jobId, question, memoryDisabled: originMemoryDisabled,
+        originTurnId: artifactContext?.turnId, delegationId: artifactContext?.delegationId,
+      }
+      const topicExists = () => db.open && db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic)
+      let fallback: SandboxCompletion | undefined
       try {
-        // Retain shared blobs while queued, but only register drafts after the in-queue review.
+        // Protect originals before waiting for the topic. A shutdown may skip this slot entirely.
         try {
           completed = await completion
+          if (!topicExists()) return
           for (const file of completed.outputs) drafts?.reserveAttachment(file.id, file.createdByAttempt)
-          secrets.refresh()
+          const known = secrets.refresh()
+          const answer = stripInvisibleUnicode(outputSections(language, completed).join('\n\n'))
+          checkSandboxText(answer, known)
+          for (const file of completed.outputs)
+            for (const text of [file.id, file.name, file.mime, file.url]) assertSafeModelText(text, known)
+          fallback = {
+            ...origin, answer, failure: null, totals: turnUsage().totals,
+            outputs: completed.outputs.map(file => ({
+              attachmentId: file.id, title: file.name, artifactId: randomUUID(), created: file.createdByAttempt,
+            })),
+          }
         } catch (cause) {
           failure = backgroundFailure(cause)
+          fallback = { ...origin, answer: '', failure, totals: turnUsage().totals, outputs: [] }
         }
-        const topicExists = () => db.open && db.prepare('SELECT 1 FROM chat_topics WHERE id=?').get(topic)
-        const submission = await enqueueTopicTask(topic, null, async () => {
+        if (!topicExists()) return
+        try {
+          saveSandboxCompletion(runtime, fallback)
+          fallback = undefined
+        } catch {
+          // Keep the in-memory reservations. The normal submission retries a failed write.
+        }
+        const submission = await enqueueTopicTask(topic, null, async signal => {
           if (!topicExists()) return
           const usage = turnUsage()
           let answer = ''
           if (!failure && completed) {
             try {
-              const receipt = await formatSandboxCompletion(language, completed, secrets, turnId, drafts)
+              const receipt = await formatSandboxCompletion(language, completed, secrets, turnId, drafts, signal)
+              if (signal.aborted) return
               log = receipt.text
               artifactIds = receipt.artifactIds
               const initial = secrets.refresh()
@@ -153,7 +185,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
                 const history = recentContext(db, topic, undefined, initial).map(({ role, content }) => ({ role, content }))
                 const summary = await respond(
                   turnId, prompt, history, null, [],
-                  { maxTurns: 1, softMs: 25_000, hardMs: 30_000 }, AbortSignal.timeout(30_000),
+                  { maxTurns: 1, softMs: 25_000, hardMs: 30_000 }, AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
                   usage.record,
                   undefined, undefined, true, false, undefined, topic, { secrets },
                 ).catch(cause => {
@@ -170,20 +202,20 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
               failure = backgroundFailure(cause)
             }
           }
-          if (!topicExists()) return
+          if (signal.aborted || !topicExists()) return
           const result: SandboxCompletion = {
-            turnId, topic, jobId, question, answer, failure, totals: usage.totals,
-            memoryDisabled: originMemoryDisabled, originTurnId: artifactContext?.turnId,
-            delegationId: artifactContext?.delegationId,
+            ...origin, answer, failure, totals: usage.totals,
             outputs: !completed ? [] : completed.outputs.map((file, i) => ({
               attachmentId: file.id, title: file.name, artifactId: artifactIds[i], created: file.createdByAttempt,
             })),
           }
           // Keep verification and the first settlement ahead of later questions.
-          return { retry: await submitSandboxCompletion(runtime, result, drafts, secrets) }
+          const retry = await submitSandboxCompletion(runtime, result, drafts, secrets, signal)
+          if (!signal.aborted) return { retry }
         })
         await submission?.retry?.()
         submitted = !!submission
+        if (!submitted && fallback && topicExists()) saveSandboxCompletion(runtime, fallback)
       } finally {
         drafts?.discard()
         if (!submitted && db.open && completed)

@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { ArtifactRef, isRasterImage, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
+import { drainWithin } from '../../drain.js'
 import { singleFlight } from '../../single-flight.js'
 import { assertSafeModelText, containsSecret, isSecretFailure, SECRET_TRIPWIRE, sensitiveFileName, trackSecrets } from '../../inference-guard.js'
 import { collectForbiddenSecrets } from '../account/index.js'
@@ -78,8 +79,22 @@ const InboxReply = z.object({
   text: z.string(), plainText: z.boolean().optional(), artifacts: ArtifactRef.array().optional(),
 })
 
+function replyForTurn(turn: NonNullable<ReturnType<Chat['get']>>): z.infer<typeof InboxReply> {
+  if (turn.stopped) return { text: '本轮回答已在工作台手动停止。', artifacts: [] }
+  if (turn.failure?.message === SECRET_TRIPWIRE) return { text: SECRET_TRIPWIRE, plainText: true }
+  if (turn.state === 'done' && turn.clarification?.status === 'pending')
+    return { text: formatClarificationForChannel(turn.clarification), plainText: true }
+  const artifacts = turn.artifacts
+  const titles = artifacts.length ? '已生成产物：' + artifacts.map(a => a.title).join('、') : ''
+  if (turn.state === 'done') return { text: turn.answer.trim() ? turn.answer : titles, artifacts }
+  const notice = turn.failure?.message ? '本轮处理未完成：' + turn.failure.message
+    : '本轮回答因输出过长或连接中断未能完整生成，请缩小范围或重试一次。'
+  return { text: titles ? '本轮回答中断。' + (turn.failure?.message ?? '') + '\n' + titles : notice, artifacts }
+}
+
 type ChannelInboxRow = {
   id: string
+  arrival: number
   channel: 'feishu' | 'telegram'
   externalMessageId: string
   senderId: string
@@ -114,9 +129,21 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
   const downloadTempDir = join(home, 'cache', 'channel-downloads')
   mkdirSync(downloadTempDir, { recursive: true, mode: 0o700 })
 
+  let started = false
+  const lastAdmission = db.prepare('SELECT COALESCE(MAX(rowid),0) FROM channel_inbound_dedup').pluck()
+  let restoredThrough = Number(lastAdmission.get())
   let shuttingDown = false
+  const deadline = new AbortController()
+  const channelFetch: typeof fetch = async (url, init) => {
+    const signal = init?.signal ? AbortSignal.any([init.signal, deadline.signal]) : deadline.signal
+    signal.throwIfAborted()
+    const response = await (options.fetchImpl ?? fetch)(url, { ...init, signal })
+    deadline.signal.throwIfAborted()
+    return response
+  }
   let drainingPromise: Promise<void> | null = null
   let activeInboxId: string | null = null
+  let wakeRequested = false
   let cancelRetry: (() => void) | undefined
 
   const pairing = openPairing(db, home, nowFn, (channel, id) => {
@@ -131,12 +158,13 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     stopFeishuRuntime,
     overview,
     testTelegram,
-    configureTelegram,
+    configureTelegram: saveTelegram,
     removeTelegram,
     testFeishu,
-    configureFeishu,
+    configureFeishu: saveFeishu,
     removeFeishu,
-  } = openConnections(db, pairing, nowFn, () => shuttingDown, options, enqueueInbound)
+  } = openConnections(db, pairing, nowFn, () => shuttingDown, options,
+    (channel, entry) => admitInbound(channel, entry) !== 'closed')
 
   function rotatePairingCode() {
     pairing.rotatePairingCode()
@@ -152,7 +180,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     return payload
   }
 
-  function enqueueInbound(
+  function admitInbound(
     channel: 'telegram' | 'feishu',
     entry: {
       externalMessageId: string
@@ -160,20 +188,30 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       chatId: string
       payload: ChannelInboxPayload
     },
-  ): boolean {
-    if (!db.open || shuttingDown) return false
+  ): 'closed' | 'duplicate' | 'inserted' {
+    if (!db.open || shuttingDown || !chat.accepting()) return 'closed'
     const now = nowFn()
+    const id = randomUUID()
+    const payload = protectInbound(entry.payload)
     const inserted = db
       .prepare(
-        `INSERT OR IGNORE INTO channel_inbound_dedup(
+        `INSERT INTO channel_inbound_dedup(
            id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt
-         ) VALUES(?, ?, ?, ?, ?, ?, 'queued', NULL, ?)`,
+         ) VALUES(?, ?, ?, ?, ?, ?, 'queued', NULL, ?)
+         ON CONFLICT(channel,externalMessageId) DO NOTHING`,
       )
-      .run(randomUUID(), channel, entry.externalMessageId, entry.senderId, entry.chatId, JSON.stringify(protectInbound(entry.payload)), now)
-    if (!inserted.changes) return false
+      .run(id, channel, entry.externalMessageId, entry.senderId, entry.chatId, JSON.stringify(payload), now)
+    if (!inserted.changes) {
+      const state = db.prepare('SELECT state FROM channel_inbound_dedup WHERE channel=? AND externalMessageId=?')
+        .pluck().get(channel, entry.externalMessageId)
+      if (!state) throw Error('通道消息未写入收件箱')
+      if (state === 'queued') wakeInbox(channel)
+      return 'duplicate'
+    }
     runtime[channel].lastMessageAt = now
-    void drainInbox()
-    return true
+    if (drainingPromise && !payload.media.length) promoteReadyText()
+    wakeInbox(channel)
+    return 'inserted'
   }
 
   async function resolvePayloadMedia(id: string, payload: InboxPayload, refresh: () => readonly string[]): Promise<InboxPayload> {
@@ -194,7 +232,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
           botToken: pairing.secret.telegram.botToken,
           fileId: item.fileId,
           tempDir: downloadTempDir,
-          fetchImpl: options.fetchImpl,
+          fetchImpl: channelFetch,
           checkName,
         })
         if (item.asVisionImage || !name) name = file.filePath.split('/').pop() || name
@@ -209,7 +247,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
           resourceKey: item.resourceKey,
           resourceType: item.resourceType,
           tempDir: downloadTempDir,
-          fetchImpl: options.fetchImpl,
+          fetchImpl: channelFetch,
         })
       }
       const saved = await saveStreamedDownloadToAttachments(
@@ -224,7 +262,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
         }))
       }
       payload = protectInbound({ ...payload, resolvedImageId: imageId, resolvedFiles: files, resolvedCount: index + 1 }, refresh())
-      if (!db.open) break
+      if (!db.open || deadline.signal.aborted) break
       db.prepare('UPDATE channel_inbound_dedup SET payload=? WHERE id=?').run(JSON.stringify(payload), id)
       if (payload.secretBlocked) break
     }
@@ -238,7 +276,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
         apiBase: pairing.secret.feishu.apiBase,
         appId: pairing.secret.feishu.appId,
         appSecret: pairing.secret.feishu.appSecret,
-        fetchImpl: options.fetchImpl,
+        fetchImpl: channelFetch,
         clock: nowFn,
       })
     }
@@ -258,7 +296,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     requireRecipient(channel, recipientId)
     const fetchImpl: typeof fetch = async (url, init) => {
       requireRecipient(channel, recipientId)
-      return (options.fetchImpl ?? fetch)(url, init)
+      return channelFetch(url, init)
     }
     const content = { ...reply, artifactService: options.artifacts, fetchImpl }
     if (channel === 'telegram') {
@@ -281,31 +319,70 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     })
   }
 
+  const binding = db.prepare<[string], Pick<ChannelInboxRow, 'channel' | 'senderId' | 'chatId' | 'replyJson'> & { turnGeneration: number }>(
+    `SELECT channel,senderId,chatId,replyJson,turnGeneration FROM channel_inbound_dedup i
+      WHERE turnId=? AND state IN ('queued','running')
+        AND turnGeneration=COALESCE((SELECT generation FROM turn_output WHERE turn_id=i.turnId),0)`)
+  function access(id: string) {
+    const row = binding.get(id)
+    if (!row || row.replyJson !== null) return 'allow' as const
+    if (pairing.missingCredentials(row.channel)) return 'defer' as const
+    const recipient = row.channel === 'telegram' ? row.chatId : row.senderId
+    return pairing.recipients(row.channel)?.includes(recipient) ? 'allow' as const : 'deny' as const
+  }
+
+  chat.bindInbox({
+    access,
+    rejectInTx(id) {
+      db.prepare(`UPDATE channel_inbound_dedup SET state='failed',lastError='通道已停用或收件人未获授权',retryAt=0
+        WHERE turnId=? AND state IN ('queued','running') AND replyJson IS NULL`).run(id)
+    },
+    snapshotInTx(id) {
+      const row = binding.get(id)
+      if (!row || row.replyJson !== null) return
+      const turn = chat.get(id)
+      if (!turn || turn.state === 'writing' || row.turnGeneration !== turn.generation) return
+      const saved = db.prepare(`UPDATE channel_inbound_dedup SET replyJson=? WHERE turnId=? AND replyJson IS NULL
+        AND state IN ('queued','running') AND turnGeneration=?`).run(JSON.stringify(replyForTurn(turn)), id, turn.generation)
+      if (!saved.changes) throw Error('入站回信快照未提交')
+    },
+    recover(id) {
+      if (access(id) !== 'allow' || chat.get(id)?.failure?.message === SECRET_TRIPWIRE) return
+      // retryAndWait reserves the original slot synchronously, even if registration needs backoff.
+      void chat.retryAndWait(id).catch(() => console.error('通道对话恢复失败'))
+    },
+    wake() {
+      if (started && !shuttingDown && !activeInboxId) void drainInbox().catch(() => console.error('收件箱处理失败'))
+    },
+  })
+
   function claimNextQueuedInboxRow(woken?: string): ChannelInboxRow | null {
-    if (!db.open || shuttingDown) return null
+    if (!db.open || deadline.signal.aborted) return null
     return db
       .transaction((): ChannelInboxRow | null => {
         const next = db
-          .prepare("SELECT * FROM channel_inbound_dedup WHERE state='queued' ORDER BY createdAt ASC, rowid ASC LIMIT 1")
+          .prepare("SELECT rowid AS arrival,* FROM channel_inbound_dedup WHERE state='queued' ORDER BY createdAt ASC, rowid ASC LIMIT 1")
           .get() as ChannelInboxRow | undefined
-        if (!next) return null
+        if (!next || pairing.missingCredentials(next.channel)) return null
+        if (!next.turnId && next.arrival <= restoredThrough && !chat.modelConfigured()) return null
+        if (next.turnId && !next.replyJson && chat.awaitingConfiguration(next.turnId)) return null
+        // During the grace period only finish replies to previously admitted turns. Do not start a retry.
+        if ((shuttingDown || !chat.accepting()) && (!next.turnId || next.retryAt > 0)) return null
         if (next.retryAt > nowFn() && next.id !== woken) return next
         const claimed = db
           .prepare("UPDATE channel_inbound_dedup SET state='running' WHERE id=? AND state='queued'")
           .run(next.id)
-        return claimed.changes ? { ...next, state: 'running' } : null
+        if (!claimed.changes) throw Error('收件箱领取未提交')
+        return { ...next, state: 'running' }
       })
       .immediate()
   }
 
-  async function askInbound(row: ChannelInboxRow, payload: ChannelInboxPayload) {
+  function inboundRequest(row: Pick<ChannelInboxRow, 'id' | 'channel'>, payload: ChannelInboxPayload) {
     const { resolvedImageId: imageId, resolvedFiles: files = [] } = payload
     const question = (payload.text.trim() || defaultPromptForInboundMedia(Boolean(imageId), files)).slice(0, 16_000)
-    if (!question) {
-      if (db.open) db.prepare("UPDATE channel_inbound_dedup SET state='done' WHERE id=?").run(row.id)
-      return
-    }
-    return chat.askAndWait(
+    if (!question) return
+    return [
       {
         id: randomUUID(), topic: MAIN_TOPIC_ID, question,
         ...(imageId ? { image: { id: imageId, mode: 'vision' as const } } : {}),
@@ -314,11 +391,33 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       {
         sourceChannel: row.channel,
         unattended: true,
-        onTurnInserted: (insertedId) => {
-          db.prepare('UPDATE channel_inbound_dedup SET turnId=? WHERE id=?').run(insertedId, row.id)
+        onTurnInserted: (insertedId: string) => {
+          const linked = db.prepare(`UPDATE channel_inbound_dedup SET turnId=?,turnGeneration=0
+            WHERE id=? AND state IN ('queued','running') AND turnId IS NULL`).run(insertedId, row.id)
+          if (!linked.changes) throw Error('入站消息未绑定对话')
         },
       },
-    )
+    ] as const
+  }
+
+  // Only a contiguous prefix can join the topic. Stop at the first download or authorization boundary.
+  const firstUnbound = db.prepare<[], ChannelInboxRow>(`SELECT rowid AS arrival,* FROM channel_inbound_dedup
+    WHERE turnId IS NULL AND state IN ('queued','running') ORDER BY createdAt,rowid LIMIT 1`)
+  function promoteReadyText() {
+    if (!chat.accepting() || shuttingDown || !chat.modelConfigured()) return
+    try {
+      for (;;) {
+        const row = firstUnbound.get()
+        if (!row || row.state !== 'queued' || row.retryAt > nowFn()) return
+        const payload = protectInbound(JSON.parse(row.payload))
+        if (payload.secretBlocked || payload.media.length) return
+        requireRecipient(row.channel, row.channel === 'telegram' ? row.chatId : row.senderId)
+        const request = inboundRequest(row, payload)
+        if (!request || chat.ask(...request) !== 202) return
+      }
+    } catch {
+      // The durable row remains unbound. The normal serial worker owns errors and retries.
+    }
   }
 
   async function deliverInboxReply(row: ChannelInboxRow, recipient: string, reply: z.infer<typeof InboxReply>) {
@@ -326,14 +425,17 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       ...reply,
       progress: {
         receiptsJson: row.receiptsJson,
-        confirm: keys => db.prepare('UPDATE channel_inbound_dedup SET receiptsJson=? WHERE id=?').run(keys, row.id),
+        confirm: keys => {
+          deadline.signal.throwIfAborted()
+          db.prepare('UPDATE channel_inbound_dedup SET receiptsJson=? WHERE id=?').run(keys, row.id)
+        },
       },
     })
-    if (db.open) db.prepare(`UPDATE channel_inbound_dedup SET state='done',retryAt=0,lastError=NULL,replyJson=NULL
+    if (db.open && !deadline.signal.aborted) db.prepare(`UPDATE channel_inbound_dedup SET state='done',retryAt=0,lastError=NULL,replyJson=NULL
       WHERE id=?`).run(row.id)
   }
 
-  async function processInboxRow(row: ChannelInboxRow): Promise<void> {
+  async function processInboxRow(row: ChannelInboxRow): Promise<void | 'deferred'> {
     const recipient = row.channel === 'telegram' ? row.chatId : row.senderId
     requireRecipient(row.channel, recipient)
     if (row.replyJson) {
@@ -361,11 +463,39 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       if (!isSecretFailure(cause)) throw cause
       payload = blockedInbox
     }
-    if (!payload.secretBlocked && settledTurn?.state !== 'done' && !settledTurn?.stopped) {
+    // Startup has already registered any recovery attempt. Delivery never starts a second one.
+    if (settledTurn?.state === 'writing' || settledTurn?.state === 'interrupted')
+      settledTurn = await chat.waitForTurn(settledTurn.id)
+    if (!db.open || deadline.signal.aborted) return
+    if (settledTurn?.state === 'writing' || (!row.turnId && shuttingDown)) {
+      if (chat.accepting() && !shuttingDown && row.turnId && !chat.awaitingConfiguration(row.turnId))
+        throw new ChannelUpstreamError('关联对话尚未结算')
+      requeue(row.id)
+      return 'deferred'
+    }
+    if (!payload.secretBlocked && !row.turnId) {
       requireRecipient(row.channel, recipient)
-      const result = settledTurn ? await chat.retryAndWait(settledTurn.id) : await askInbound(row, payload)
-      if (!result) return
+      const request = inboundRequest(row, payload)
+      if (!request) {
+        db.prepare("UPDATE channel_inbound_dedup SET state='done' WHERE id=?").run(row.id)
+        return
+      }
+      // askAndWait commits the binding synchronously. Promote waiting text before yielding to Web.
+      const answer = chat.askAndWait(...request)
+      promoteReadyText()
+      const result = await answer
+      if (!db.open || deadline.signal.aborted) return
+      if (result.status === 503) {
+        if (chat.accepting() && !shuttingDown && !chat.awaitingConfiguration(request[0].id))
+          throw new ChannelUpstreamError('对话暂时不可用')
+        requeue(row.id)
+        return 'deferred'
+      }
       if (result.status === 422) {
+        if (row.arrival <= restoredThrough && !chat.modelConfigured()) {
+          requeue(row.id)
+          return 'deferred'
+        }
         await deliverReplyToChannel(row.channel, recipient, {
           text: 'Aide 尚未连接主对话模型，请先在桌面端「设置 → 模型服务」完成模型配置。',
         }).catch(() => {})
@@ -373,6 +503,14 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       }
 
       settledTurn = result.turn
+    }
+
+    // The chat deadline can expire first. A forced interruption has no committed reply
+    // and must stay bound for startup recovery, even while the transport is still live.
+    if (!chat.accepting() && settledTurn?.state === 'interrupted' && !settledTurn.stopped &&
+        !binding.get(settledTurn.id)?.replyJson) {
+      requeue(row.id)
+      return 'deferred'
     }
 
     if (payload.secretBlocked || settledTurn?.failure?.message === SECRET_TRIPWIRE) {
@@ -384,47 +522,67 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
 
     if (!settledTurn) throw Error('入站消息未完成')
 
-    const card = !settledTurn.stopped && settledTurn.clarification?.status === 'pending' ? settledTurn.clarification : null
-    let answerText =
-      (settledTurn.stopped && '本轮回答已在工作台手动停止。') ||
-      (settledTurn.state === 'done' && settledTurn.answer.trim() && settledTurn.answer) ||
-      (settledTurn.artifacts.length > 0
-        ? `已生成产物：${settledTurn.artifacts.map((a) => a.title).join('、')}`
-        : settledTurn.failure?.message
-          ? `本轮处理未完成：${settledTurn.failure.message}`
-          : '')
-    if (!answerText && settledTurn.state !== 'done')
-      answerText = '本轮回答因输出过长或连接中断未能完整生成，请缩小范围或重试一次。'
+    requireRecipient(row.channel, recipient)
+    const snapshot = db.prepare(`UPDATE channel_inbound_dedup SET replyJson=COALESCE(replyJson,?)
+      WHERE id=? AND state='running' AND turnId=? AND (replyJson IS NOT NULL OR turnGeneration=?) RETURNING replyJson`).pluck()
+      .get(JSON.stringify(replyForTurn(settledTurn)), row.id, settledTurn.id, settledTurn.generation) as string | undefined
+    if (snapshot) await deliverInboxReply(row, recipient, InboxReply.parse(JSON.parse(snapshot)))
+    else if (db.prepare("SELECT 1 FROM channel_inbound_dedup WHERE id=? AND state='running'").get(row.id))
+      throw Error('入站消息关联的对话代次已改变')
+  }
 
-    const reply = card ? { text: formatClarificationForChannel(card), plainText: true }
-      : { text: answerText, artifacts: settledTurn.stopped ? [] : settledTurn.artifacts }
-    db.prepare('UPDATE channel_inbound_dedup SET turnId=?,replyJson=? WHERE id=?')
-      .run(settledTurn.id, JSON.stringify(reply), row.id)
-    await deliverInboxReply(row, recipient, reply)
+  function requeue(id: string) {
+    db.prepare("UPDATE channel_inbound_dedup SET state='queued' WHERE id=? AND state='running'").run(id)
+  }
+
+  function wakeInbox(channel: ChannelInboxRow['channel']) {
+    void drainInbox().catch(() => { runtime[channel].lastError = '收件箱处理失败' })
+  }
+
+  async function waitBeforeRetry(ms: number) {
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ms)
+      cancelRetry = () => { clearTimeout(timer); resolve() }
+    })
+    cancelRetry = undefined
   }
 
   function drainInbox(): Promise<void> {
-    if (drainingPromise) return drainingPromise
-    const job = Promise.resolve().then(async () => {
+    if (drainingPromise) {
+      wakeRequested = true
+      return drainingPromise
+    }
+    if (shuttingDown || !db.open) return Promise.resolve()
+    // Admit ready text before yielding to a subsequent Web request. Media still waits for durable pointers.
+    const job = (async () => {
       let woken: string | undefined
-      while (db.open && !shuttingDown) {
-        const next = claimNextQueuedInboxRow(woken)
+      let claimBackoff = 50
+      while (db.open && !deadline.signal.aborted) {
+        wakeRequested = false
+        let next: ChannelInboxRow | null
+        try {
+          next = claimNextQueuedInboxRow(woken)
+          claimBackoff = 50
+        } catch {
+          if (shuttingDown || !db.open) break
+          await waitBeforeRetry(claimBackoff)
+          if (shuttingDown) break
+          claimBackoff = Math.min(2000, claimBackoff * 2)
+          continue
+        }
         if (!next) break
         if (next.state === 'queued') {
-          await new Promise<void>(resolve => {
-            const timer = setTimeout(resolve, next.retryAt - nowFn())
-            cancelRetry = () => { clearTimeout(timer); resolve() }
-          })
-          cancelRetry = undefined
+          await waitBeforeRetry(next.retryAt - nowFn())
+          if (shuttingDown) break
           woken = next.id
           continue
         }
         woken = undefined
         activeInboxId = next.id
         try {
-          await processInboxRow(next)
+          if (await processInboxRow(next) === 'deferred') break
         } catch (error) {
-          if (!db.open) break
+          if (!db.open || deadline.signal.aborted) break
           const { retryable, message } = channelFailure(error)
           const attempts = next.attempts + 1
           const retry = retryable && attempts < 3
@@ -437,13 +595,11 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
           activeInboxId = null
         }
       }
-    }).finally(() => {
-      if (drainingPromise === job) {
-        drainingPromise = null
-      }
-      if (db.open && !shuttingDown && db.prepare("SELECT 1 FROM channel_inbound_dedup WHERE state='queued' LIMIT 1").get()) {
-        void drainInbox()
-      }
+    })().finally(() => {
+      drainingPromise = null
+      // Close the gap between the last empty claim and cleanup without spinning on database errors.
+      if (wakeRequested && db.open && !shuttingDown && chat.accepting())
+        void drainInbox().catch(() => console.error('收件箱处理失败'))
     })
     drainingPromise = job
     return job
@@ -490,8 +646,11 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
 
   const startup = singleFlight(async () => {
     if (shuttingDown || !db.open) return
+    if (!started) restoredThrough = Number(lastAdmission.get())
     outbox.recover()
     db.prepare("UPDATE channel_inbound_dedup SET state='queued' WHERE state='running' AND id IS NOT ?").run(activeInboxId)
+    chat.resumeQueued()
+    started = true
     await Promise.all([startTelegramRuntimeIfEnabled(), startFeishuRuntimeIfEnabled()])
     await Promise.all([drainInbox(), flushDeferred()])
   })
@@ -501,14 +660,16 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     await outbox.waitForIdle()
   }
 
-  async function shutdown(): Promise<void> {
+  async function shutdown(timeoutMs = 3000): Promise<void> {
     shuttingDown = true
     cancelRetry?.()
     clearInterval(deferredTimer)
     unsubscribeMainDelivery()
-    await Promise.allSettled([stopTelegramRuntime(), stopFeishuRuntime(), outbox.waitForIdle()])
-    if (drainingPromise) {
-      await drainingPromise.catch(() => {})
+    const tasks = [stopTelegramRuntime(), stopFeishuRuntime(), waitForIdle()]
+    if (!await drainWithin(tasks, timeoutMs)) {
+      deadline.abort()
+      outbox.interrupt()
+      if (db.open && activeInboxId) requeue(activeInboxId)
     }
   }
 
@@ -516,18 +677,30 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     overview,
     rotatePairingCode,
     testTelegram,
-    configureTelegram,
+    async configureTelegram(input: Parameters<typeof saveTelegram>[0]) {
+      const result = await saveTelegram(input)
+      if (result.status === 200 && started && !shuttingDown) chat.resumeQueued()
+      return result
+    },
     async removeTelegram() {
       await removeTelegram()
       outbox.revoke('telegram')
+      if (started && !shuttingDown) chat.resumeQueued()
     },
     testFeishu,
-    configureFeishu,
+    async configureFeishu(input: Parameters<typeof saveFeishu>[0]) {
+      const result = await saveFeishu(input)
+      if (result.status === 200 && started && !shuttingDown) chat.resumeQueued()
+      return result
+    },
     async removeFeishu() {
       await removeFeishu()
       outbox.revoke('feishu')
+      if (started && !shuttingDown) chat.resumeQueued()
     },
-    enqueueInbound,
+    enqueueInbound(...args: Parameters<typeof admitInbound>) {
+      return admitInbound(...args) === 'inserted'
+    },
     drainInbox,
     flushDeferred,
     waitForIdle,
