@@ -31,6 +31,7 @@ export function useNotifications() {
 export function NotificationSettingsCard() {
   const client = useQueryClient()
   const data = useNotifications().data
+  const [threshold, setThreshold] = useState<string>()
   const [note, setNote] = useState('')
   if (!data) return <div id="settings-notifications" className="settings-card">正在读取通知设置…</div>
   return (
@@ -47,6 +48,7 @@ export function NotificationSettingsCard() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             timezone: fd.get('timezone'),
+            quietThreshold: Number(fd.get('quietThreshold')),
             dndStart: fd.get('dndStart'),
             dndEnd: fd.get('dndEnd'),
             digestMinutes: Number(fd.get('digestMinutes')),
@@ -60,6 +62,7 @@ export function NotificationSettingsCard() {
               : '通知设置失败',
         )
         await client.invalidateQueries({ queryKey: ['notifications'] })
+        if (response?.ok) setThreshold(undefined)
       }}
     >
       <div className="card-header-row">
@@ -96,6 +99,24 @@ export function NotificationSettingsCard() {
           <input name="dndEnd" type="time" defaultValue={data.preferences.dndEnd} />
         </label>
       </div>
+      <div className="form-grid-2">
+        <label>
+          默认安静门槛
+          <input name="quietThreshold" type="number" min={0} max={1} step={0.05} required
+            value={threshold ?? data.preferences.quietThreshold} onChange={e => setThreshold(e.target.value)} />
+        </label>
+        <div className="filter-pills" role="group" aria-label="默认安静门槛预设" style={{ alignSelf: 'end' }}>
+          {([['宽松', '0.45'], ['平衡', '0.65'], ['严格安静', '0.80']] as const).map(([label, value]) => {
+            const selected = Number(threshold ?? data.preferences.quietThreshold) === Number(value)
+            return (
+              <button key={value} type="button" className={selected ? 'preset-chip active' : 'quiet preset-chip'}
+                aria-pressed={selected}
+                onClick={() => setThreshold(value)}>{label} {value}</button>
+            )
+          })}
+        </div>
+      </div>
+      <small className="card-desc">门槛越高，巡检和跟进核查越少打扰你。定时提醒与连续读取失败告警不受影响。</small>
       {note && (
         <div
           role={note.includes('失败') ? 'alert' : 'status'}

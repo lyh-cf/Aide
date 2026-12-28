@@ -127,7 +127,8 @@ export function channelFetch(fetchImpl: typeof fetch = fetch): typeof fetch {
   }
 }
 
-export type DeliveryProgress = { receiptsJson: string; confirm: (receiptsJson: string) => void }
+export type { DeliveryProgress } from '../outbox/index.js'
+import type { DeliveryProgress } from '../outbox/index.js'
 
 export async function deliverParts<Message>(
   input: { text: string; artifacts?: readonly ArtifactRef[]; artifactService?: ArtifactService; progress?: DeliveryProgress },
@@ -159,12 +160,14 @@ export async function deliverParts<Message>(
   const combined = !receipts.size && warnings.length
     ? render([input.text, ...warnings.map(file => file.notice)].filter(Boolean).join('\n\n')) : []
   if (combined.length === 1) {
+    input.progress?.beforePart?.()
     await send(combined[0]!)
     confirm('text:0', ...warnings.map(file => file.warning))
   } else {
     for (const [index, message] of render(input.text).entries()) {
       const key = 'text:' + index
       if (receipts.has(key)) continue
+      input.progress?.beforePart?.()
       await send(message)
       confirm(key)
     }
@@ -174,11 +177,18 @@ export async function deliverParts<Message>(
     const file = !notice && await input.artifactService?.download(ref.id, ref.version)
     const bytes = file && await readArtifactPayloadBytes(file, limit)
     if (file && bytes) {
+      input.progress?.beforePart?.()
       await upload(ref, file, bytes)
       confirm(artifact)
     } else {
-      for (const message of render(notice ?? unavailable)) await send(message)
-      confirm(warning)
+      const messages = render(notice ?? unavailable)
+      for (const [i, message] of messages.entries()) {
+        const key = i === messages.length - 1 ? warning : warning + ':' + i
+        if (receipts.has(key)) continue
+        input.progress?.beforePart?.()
+        await send(message)
+        confirm(key)
+      }
     }
   }
 }

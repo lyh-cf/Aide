@@ -21,14 +21,14 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
   const readRows = (id?: string) =>
     db
       .prepare(
-        `SELECT d.id,d.origin,d.state,d.revision,json(d.terms) AS terms,
+        `SELECT d.id,d.origin,1 AS topic,COALESCE(o.memoryDisabled,0) AS memoryDisabled,d.state,d.revision,json(d.terms) AS terms,
           d.lastCheckAt,d.lastCheckOutcome,d.silentChecksCount,d.consecutiveReadFailures,
           (SELECT t.state FROM task_runs t WHERE t.delegation=d.id
            ORDER BY t.state IN ('queued','running','retry','paused') DESC, t.rowid DESC LIMIT 1) AS runState,
           CASE WHEN s.status='future_stopped' THEN 1 ELSE 0 END AS futureStopped,
           s.status AS scheduleStatus,s.plan AS schedulePlan,s.nextRun AS scheduleNextRun,
           s.lastRun AS scheduleLastRun,s.missed AS scheduleMissed
-         FROM delegations d JOIN schedules s ON s.delegation=d.id
+         FROM delegations d JOIN schedules s ON s.delegation=d.id LEFT JOIN turns o ON o.id=d.origin
          ${id === undefined ? '' : 'WHERE d.id=?'}
          ORDER BY runState IN ('running','queued') DESC, d.rowid DESC`,
       )
@@ -209,7 +209,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
     const memCount = count("SELECT COUNT(*) FROM memories WHERE scope='delegation' AND scopeRef=?")
     const notices =
       count('SELECT COUNT(*) FROM inbox_notifications WHERE delegation=?') +
-      count('SELECT COUNT(*) FROM notification_queue WHERE delegation=? AND deliveredAt IS NULL')
+      count("SELECT COUNT(*) FROM outbox WHERE delegation_id=? AND surface='web' AND state IN ('pending','retry','sending')")
     return DeletionImpact.parse({
       id,
       runs,
@@ -236,6 +236,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
         db.prepare('UPDATE artifacts SET delegationId=NULL WHERE delegationId=?').run(id)
         db.prepare('UPDATE artifact_versions SET delegationId=NULL WHERE delegationId=?').run(id)
         memory.remove({ scope: 'delegation', scopeRef: id }, true)
+        db.prepare('UPDATE outbox SET claim_token=NULL WHERE delegation_id=? AND claim_token IS NOT NULL').run(id)
         db.prepare('DELETE FROM delegations WHERE id=?').run(id)
         return 204
       })
@@ -262,3 +263,40 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
   }
 }
 export type DelegationService = ReturnType<typeof openDelegations>
+
+export function finalizeOneShotIfSettled(db: Database.Database, delegation: string) {
+  // A manual attempt never consumes a pending automatic slot, even on the same revision.
+  // Bare manual-only `once` plans (no `at` and no `immediate`) stay Active for on-demand runs.
+  db.prepare(`UPDATE delegations SET state='Completed' WHERE id=? AND state='Active'
+    AND EXISTS (SELECT 1 FROM schedules s WHERE s.delegation=delegations.id AND s.nextRun IS NULL
+      AND (s.plan->>'kind'='at' OR (s.plan->>'kind'='once' AND (s.plan->>'immediate'=1 OR s.plan->>'at' IS NOT NULL))))
+    AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
+      AND t.state IN ('queued','running','retry','paused'))`).run(delegation)
+}
+
+export function patrolStatements(db: Database.Database) {
+  const firstAttempt = db.prepare<[string], { revision: number; schedule_version: number; schedule_plan: string | null }>(
+    'SELECT revision,schedule_version,schedule_plan FROM delegation_attempts WHERE run=? AND attempt=1',
+  )
+  // Health, the failure streak and its alert must all belong to the same current, ordered slot.
+  const recordHealth = db.prepare<
+    { at: number; outcome: string; delegation: string; runId: string },
+    { consecutiveReadFailures: number; readFailedAlertEpoch: number; terms: string; origin: string }
+  >(
+    `UPDATE delegations SET lastCheckAt=@at,lastCheckOutcome=@outcome,
+       silentChecksCount=silentChecksCount+(@outcome='no_change'),
+       readFailedAlertEpoch=readFailedAlertEpoch+(consecutiveReadFailures>0 AND @outcome IN ('no_change','delivered')),
+       consecutiveReadFailures=CASE @outcome WHEN 'read_failed' THEN consecutiveReadFailures+1
+         WHEN 'failed' THEN consecutiveReadFailures ELSE 0 END
+     WHERE id=@delegation AND EXISTS (
+       SELECT 1 FROM delegation_attempts a JOIN schedules s ON s.delegation=delegations.id
+       WHERE a.run=@runId AND a.attempt=1 AND a.revision=delegations.revision AND a.schedule_version=s.schedule_version)
+     AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
+       AND t.rowid>(SELECT rowid FROM task_runs WHERE id=@runId) AND t.state IN ('succeeded','failed'))
+     RETURNING consecutiveReadFailures,readFailedAlertEpoch,terms,origin`,
+  )
+  return {
+    firstAttempt: (runId: string) => firstAttempt.get(runId),
+    recordHealth: (input: { at: number; outcome: string; delegation: string; runId: string }) => recordHealth.get(input),
+  }
+}

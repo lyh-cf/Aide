@@ -107,8 +107,12 @@ export const NotificationPreferences = z.strictObject({
   timezone: z.string().trim().min(1).max(80),
   dndStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
   dndEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  quietThreshold: z.number().min(0).max(1).default(0.65),
   digestMinutes: z.number().int().nonnegative().max(1440),
 })
+export const NotificationPreferencesPatch = NotificationPreferences.extend({
+  quietThreshold: NotificationPreferences.shape.quietThreshold.removeDefault(),
+}).partial()
 export const FollowupTimer = z.object({
   id: z.uuid(),
   topic: z.number().int().positive(),
@@ -137,7 +141,10 @@ export const InboxNotification = z.object({
   action: z.string().nullable().default(null),
   created: z.number().int(),
   read: z.coerce.boolean().default(false),
-}).refine(item => (item.delegation != null) !== (item.timerId != null), '通知只能归属一个委托或跟进')
+}).refine(item => !(item.delegation && item.timerId) &&
+  (item.kind !== 'timer' || !!item.timerId) &&
+  (!['task','tracking-impact'].includes(item.kind) || !!item.delegation) &&
+  (!['sandbox','system','deferred'].includes(item.kind) || (!item.timerId && !item.delegation)), '通知只能归属一个委托或跟进')
 export const NotificationOverview = z.object({
   preferences: NotificationPreferences,
   items: z.array(InboxNotification),
@@ -176,6 +183,8 @@ export type DelegationCheckOutcome = z.infer<typeof DelegationCheckOutcome>
 export const Delegation = z.object({
   id: z.uuid(),
   origin: z.uuid(),
+  topic: z.number().int().positive().default(1),
+  memoryDisabled: z.coerce.boolean().default(false),
   revision: z.number().int(),
   state: z.enum(['Active', 'Paused', 'Completed', 'Cancelled']),
   terms: Terms,

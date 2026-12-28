@@ -12,7 +12,10 @@ export const DreamSummary = z.object({
   totalCompleted: count, activeTaskProgress: count, activeReportedItems: count,
   stats: states.optional(), error: z.string().nullable().optional(),
 })
+const deliveries = z.object({ pending: count, sent: count, failed: count })
 export const DiagnosticsOverview = z.object({
+  outboxBySurface: z.object({ web: deliveries, feishu: deliveries, telegram: deliveries }),
+  runOutcomes: z.object({ delivered: count, silent: count, deferred: count, failed: count, cancelled: count }),
   dreaming: DreamSummary.optional(),
   runs: z.array(z.object({
     id: z.string(), delegation: z.string(), state: runState, attempts: count, calls: count,

@@ -255,6 +255,7 @@ export async function deliverFeishuContent(input: {
   const token = await input.getToken(input.signal)
 
   async function sendImMessage(msgType: string, contentObj: Record<string, unknown>) {
+    input.progress?.beforePart?.()
     const timeout = AbortSignal.timeout(20_000)
     const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout
     const response = await fetchFn(`${input.apiBase}/open-apis/im/v1/messages?receive_id_type=open_id`, {

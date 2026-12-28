@@ -1,3 +1,4 @@
+import { enqueueWeb, maskedPreview } from '../outbox/index.js'
 import type { DelegationService } from '../delegation/index.js'
 import Database from 'better-sqlite3'
 import { ArtifactRef, Profile, SchedulePlan, type ToolActivity, type Turn, TurnSourceChannel } from '@aide/contracts'
@@ -16,7 +17,7 @@ import type { GuardedAsk } from './history-secrets.js'
 import type { CheckpointAttempt } from './checkpoint-request.js'
 
 export type ActivityItem = typeof ToolActivity._output & { id: string }
-export type HealthAlert = { dedupeKey: string; title: string; body: string }
+export type HealthAlert = { delegation?: string; dedupeKey: string; title: string; body: string }
 
 export const DEFAULT_DAILY_BG_RUN_CAP = 48
 export const DEFAULT_DAILY_BG_CALL_CAP = 240
@@ -27,6 +28,9 @@ export type MainDeliveryEvent = {
   answer: string
   artifacts: ArtifactRef[]
   delegationId?: string
+  topic?: number
+  memoryDisabled?: boolean
+  significance?: number
   backgroundJobId?: string
   timerId?: string
   sourceChannel?: TurnSourceChannel
@@ -78,6 +82,9 @@ export type ChatOptions = {
     delegation?: string | null
     timerId?: string | null
     topic?: number
+    memoryDisabled?: boolean
+    artifacts?: ArtifactRef[]
+    significance?: number
     kind: string
     title: string
     body: string
@@ -247,7 +254,10 @@ export function createChatRuntime(
     delegations,
     memory,
     getProfile,
-    options: resolvedOptions,
+    options: { ...resolvedOptions, notify(input: Parameters<NonNullable<ChatOptions['notify']>>[0]) {
+      const safe = input.memoryDisabled ? { ...input, ...maskedPreview(input.kind) } : input
+      return options.notify ? options.notify(safe) : enqueueWeb(db, safe, chatClock())
+    } },
     chatClock,
     onMainDeliveryInTx,
     emitMainDeliveryInTx,

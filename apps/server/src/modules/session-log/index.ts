@@ -105,7 +105,7 @@ export function logModelEvents(db: Db, run: Run, clock: () => number, system: st
 }
 
 export function finishRunInTx(db: Db, run: Run, state: Terminal, now: number, options: {
-  turnId?: string; text?: string; reason?: string; tainted?: boolean; secrets?: readonly string[]
+  significance?: number; threshold?: number; turnId?: string; text?: string; reason?: string; tainted?: boolean; secrets?: readonly string[]
 } = {}) {
   const turnId = options.turnId ?? run.turnId
   const error = options.reason ?? null
@@ -115,7 +115,7 @@ export function finishRunInTx(db: Db, run: Run, state: Terminal, now: number, op
   const delivered = state === 'delivered'
   const payload = delivered
     ? { state, round: run.finalRound, text: safeSessionText(options.text ?? '', options.secrets ?? []) }
-    : { state, reason: error }
+    : { state, reason: error, significance: options.significance, threshold: options.threshold }
   append(db, { ...run, turnId }, delivered ? 'assistant_final' : state === 'silent' ? 'system_notice' : 'run_error',
     payload, now, options.tainted)
 }

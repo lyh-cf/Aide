@@ -41,12 +41,12 @@ test('诊断跨七个子系统汇总，交付轮次不重复计费，静默任�
       INSERT INTO sandbox_completions(turnId,topic,payload)
       VALUES ('one',1,'{"answer":"private-content","outputs":[]}'),
              ('two',1,'{"answer":"SANDBOX_SECRET","outputs":[{},{}]}');
-      INSERT INTO channel_outbox(id,channel,recipientId,text,state,deliverAt,createdAt,updatedAt)
-      VALUES ('later','telegram','PRIVATE_RECIPIENT','OUTBOX_SECRET','retry',9999999999999,1,1);
+      INSERT INTO outbox(id,surface,recipient_id,text,state,deliver_at,created_at,updated_at,kind,delivery_id)
+      VALUES ('later','telegram','PRIVATE_RECIPIENT','OUTBOX_SECRET','retry',9999999999999,1,1,'system','later');
     `)
     for (const state of ['pending', 'retry', 'sending', 'failed', 'sent']) {
-      db.prepare(`INSERT INTO channel_outbox(id,channel,recipientId,text,state,deliverAt,createdAt,updatedAt)
-        VALUES (?,'feishu','recipient','private-content',?,1,1,1)`).run(state, state)
+      db.prepare(`INSERT INTO outbox(id,surface,recipient_id,text,state,deliver_at,created_at,updated_at,kind,delivery_id)
+        VALUES (?,'feishu','recipient','private-content',?,1,1,1,'system',?)`).run(state, state, state)
     }
     const response = await diagnosticsRoutes(diagnostics).request('/')
     const result = await response.json()

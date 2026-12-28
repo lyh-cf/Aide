@@ -306,7 +306,7 @@ test('收件箱 v3 多次重开保留去重键、历史回信和到期时间', (
     db = openDatabase(home)
     expect(db.prepare(`SELECT reply_json AS replyJson,receipts_json AS receiptsJson FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ replyJson: null, receiptsJson: '[]' })
     expect(db.prepare(`SELECT turn_generation AS turnGeneration FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe(3)
-    expect(db.prepare('SELECT onTime,receiptsJson FROM channel_outbox').all()).toEqual([])
+    expect(db.prepare("SELECT on_time AS onTime,receipts_json AS receiptsJson FROM outbox WHERE surface!='web'").all()).toEqual([])
     expect(db.prepare(`SELECT attempts,retry_at AS retryAt,last_error AS lastError,turn_id AS turnId FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
       .toEqual({ attempts: 0, retryAt: 0, lastError: null, turnId: 'turn' })
     db.exec("UPDATE event_inbox SET retry_at=999,attempts=2,last_error='temporary'")

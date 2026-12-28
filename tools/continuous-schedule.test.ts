@@ -1,3 +1,4 @@
+import { delegationActivity } from '../apps/web/src/agreementStatus.js'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -46,10 +47,11 @@ test('主对话简报仅列出主话题非无痕的下次跟进，独立话题�
   client.setQueryData(['notifications'], { unread: 1, items: [{
     topic: 2, id: crypto.randomUUID(), title: '私有标题', body: '私有正文', action: crypto.randomUUID(), created: 1,
   }] })
-  const html = render(React.createElement(AwayBrief, { active: [], decisions: [], running: [] }), [
+  const timers = [
     timer('私有话题', { topic: 2 }), timer('私有跟进', { memoryDisabled: true }),
     timer('已取消', { status: 'cancelled' }), timer('主话题提醒', { fireAt: Date.parse('2031-04-24T02:00:00Z') }),
-  ])
+  ]
+  const html = render(React.createElement(AwayBrief, delegationActivity([], timers)), timers)
   expect(html).toContain('下一次：主话题提醒')
   expect(html).toContain('>查看<')
   expect(html).not.toMatch(/私有|已取消/)
@@ -121,13 +123,34 @@ test('计划契约拒绝非法 IANA 时区', () => {
   }
 })
 
-function expiredControls(runState: string, state: 'Active' | 'Paused' | 'Cancelled' = 'Active') {
-  const item = Delegation.parse({
+function expiredItem(runState: string, state: 'Active' | 'Paused' | 'Cancelled' = 'Active') {
+  return Delegation.parse({
     id: crypto.randomUUID(), origin: crypto.randomUUID(), state, runState, revision: 1,
     terms: { goal: '示例', source: '', budget: 0, deliverable: '整理', acceptance: '列出来源', stop: '结束' },
     schedule: { kind: 'fixed_interval', everyMs: 600_000, nextRun: null, lastRun: 100, status: 'expired', missed: 0 },
     futureStopped: false, revisions: [],
   })
+}
+
+test('后台活动共用委托文案，运行中的私密跟进仅计数，简报只显示公开主话题标题', () => {
+  vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) })
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  const { render, timer } = timerView()
+  const item = expiredItem('running')
+  expect(delegationActivity([item]).label).toBe('1 项委托后台执行中')
+  const timers = [timer('私有跟进', { status: 'running', memoryDisabled: true }),
+    timer('私有话题', { status: 'running', topic: 2 }), timer('未运行')]
+  expect(delegationActivity([item], timers).label).toBe('3 项后台执行中')
+  const brief = () => render(React.createElement(AwayBrief, delegationActivity([], timers)), timers)
+  expect(brief()).toContain('2 项后台执行中')
+  expect(brief()).not.toMatch(/私有|未运行/)
+  timers.push(timer('主话题进度', { status: 'running' }))
+  expect(brief()).toContain('正在执行 · 主话题进度')
+  expect(brief()).not.toMatch(/私有|未运行/)
+})
+
+function expiredControls(runState: string, state: 'Active' | 'Paused' | 'Cancelled' = 'Active') {
+  const item = expiredItem(runState, state)
   const client = new QueryClient()
   try {
     return renderToStaticMarkup(React.createElement(QueryClientProvider, { client }, React.createElement(Agreement, { item })))

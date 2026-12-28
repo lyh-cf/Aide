@@ -1,12 +1,13 @@
+import { finalizeOneShotIfSettled, patrolStatements } from '../delegation/index.js'
+import { computeEffectiveThreshold, evaluateQuietGate, notificationDecision, preferencesFor, recentFeedback } from '../outbox/index.js'
 import { openLedgers } from '../memory/index.js'
 import { ledgerRecap, memoryRetrievalTools } from './memory-retrieval-tools.js'
-import { claimAttempt, patrolStatements } from './delegation-helpers.js'
+import { claimAttempt } from './delegation-helpers.js'
 import { finishRunInTx } from '../session-log/index.js'
 import { beginArtifactAttempt } from './artifact-attempt.js'
 import { checkSandboxFiles } from './sandbox-settlement.js'
 import { trackSecrets } from '../../inference-guard.js'
 import { randomUUID } from 'node:crypto'
-import { z } from 'zod'
 import { ArtifactRef, MAIN_TOPIC_ID, SchedulePlan, Terms, shortDateTime } from '@aide/contracts'
 import { singleFlight } from '../../single-flight.js'
 import { describeModelFailure, type ConverseTool } from '../../adapters/pi/index.js'
@@ -31,13 +32,6 @@ import type { Responder } from './response.js'
 import type { WorkTools } from './tools.js'
 import type { ActionTools } from './action-tools.js'
 export { isNoReplyToken }
-const NotifyArgs = z.object({
-  should_notify: z.boolean().optional(),
-  worth_notifying: z.boolean().optional(),
-  headline: z.string().trim().min(1).max(200).optional(),
-}).refine((args) => args.should_notify !== undefined || args.worth_notifying !== undefined)
-  .refine((args) => args.should_notify === undefined || args.worth_notifying === undefined ||
-    args.should_notify === args.worth_notifying)
 const RATINGS = {
   useful: { label: '有用', guide: '这次保持那次的做法' },
   not_useful: { label: '没用', guide: '这次按这个评价调整' },
@@ -49,6 +43,11 @@ export function openDelegationRunner(
   backgroundMemoryTool: ActionTools['backgroundMemoryTool'],
 ) {
   const { db, model, memory, options, chatClock, emitMainDeliveryInTx, emitMainDelivery } = runtime
+  function privacy(delegation: string) {
+    const origin = db.prepare<[string], { memoryDisabled: number }>(
+      'SELECT t.memoryDisabled FROM turns t JOIN delegations d ON d.origin=t.id WHERE d.id=?').get(delegation)
+    return { topic: MAIN_TOPIC_ID, memoryDisabled: Boolean(origin?.memoryDisabled) }
+  }
   const { respond } = responder
   const MAX_ATTEMPTS = 3
   const RECOVERY_CONCURRENCY = 3
@@ -95,7 +94,7 @@ export function openDelegationRunner(
         }
         const notice = `周期委托「${goal}」今日后台调用已达安全上限，已自动暂停以防异常消耗`
         options.notify?.({
-          delegation,
+          delegation, ...privacy(delegation),
           kind: 'task',
           title: notice,
           body: `${notice}。可在「委托与产物」中一键恢复或按需立即执行。`,
@@ -252,6 +251,8 @@ export function openDelegationRunner(
         null
       const plan = rawPlanStr ? SchedulePlan.parse(JSON.parse(rawPlanStr)) : null
       const isRecurring = isRecurringPlan(plan)
+      const onTime = !isRecurring && Boolean(plan && !plan.immediate)
+      const topic = session.topic
       const previous = readPreviousComparisonContext(db, run.delegation, runId, activeRevision)
       const hasBaseline = Boolean(previous)
       const isInitialSilentBaseline =
@@ -273,20 +274,15 @@ export function openDelegationRunner(
         : hasBaseline
           ? '\n静默协议：对关注新变化的周期委托，若相比基准无实质新增，优先只回复 NO_REPLY，不要创建产物。即使旧条款写了“没有新增就写今日无新增”，也仅在用户明确要求每次收到空报告时才发送。达到提醒门槛时直接交付新内容。'
           : '\n首次检查还没有基准。默认交付首期快照并建立基准。若未达到用户指定的触发条件，可只回复 NO_REPLY，系统私下记录本次观察。'
-      const rated = db
-        .prepare(
-          `SELECT scheduledAt AS at, rating, note FROM task_runs
-           WHERE delegation=? AND state='succeeded' AND rating IS NOT NULL AND id<>? ORDER BY rowid DESC LIMIT 1`,
-        )
-        .get(run.delegation, runId) as { at: number; rating: keyof typeof RATINGS; note: string } | undefined
+      const [rated] = recentFeedback(db, run.delegation, activeRevision)
       const note = rated?.note.replace(/[。.!！?？；;\s]+$/u, '')
       const review = rated
         ? `\n用户对 ${when(rated.at)} 那次交付的评价：${RATINGS[rated.rating].label}。${note ? `说明：${note}。` : ''}${RATINGS[rated.rating].guide}；评价与“要完成的工作”冲突时以“要完成的工作”为准。`
         : ''
-      let decision: z.infer<typeof NotifyArgs> | null = null
+      const decision = notificationDecision()
       const notifyTool: ConverseTool = {
         name: 'notify_user',
-        acceptsDelivery: args => NotifyArgs.safeParse(args).success,
+        ...decision,
         label: '判断是否提醒',
         description: isInitialSilentBaseline
           ? '本次是首次静默建基检查，请将 worth_notifying 设为 false，并用 headline 简述已记录的当前基准范围。'
@@ -295,20 +291,6 @@ export function openDelegationRunner(
               (!hasBaseline ? '，或首次需要交付快照' : '') +
               '时值得提醒；与上次相比没有新内容时直接回复 NO_REPLY 即可（或填 worth_notifying=false）。headline 用一句话概括值得提醒的结果。'
             : '本次是一次性委托，请交付结果或说明未完成的原因，用 headline 概括本次交付。',
-        parameters: {
-          type: 'object',
-          properties: {
-            should_notify: { type: 'boolean', description: '周期检查未达到提醒条件时为 false' },
-            worth_notifying: { type: 'boolean', description: '与 should_notify 同义，二选一' },
-            headline: { type: 'string', description: '一句话概括这次结果，60 字以内' },
-          },
-        },
-        async execute(args) {
-          const parsed = NotifyArgs.safeParse(args)
-          if (!parsed.success) throw Error('请用 should_notify 或 worth_notifying 指明是否提醒')
-          decision = parsed.data
-          return (parsed.data.should_notify ?? parsed.data.worth_notifying) ? '已记录：会提醒用户。' : '已记录：本次无值得主动提醒的新变化。'
-        },
       }
       const turnQuestion = `委托「${terms.goal}」${run.attempts > 1 ? `（第 ${run.attempts} 次尝试）` : ''}`
       let bufferedActivity: ActivityItem[] = []
@@ -326,7 +308,7 @@ export function openDelegationRunner(
         .prepare('SELECT tainted, memoryDisabled FROM turns WHERE id=(SELECT origin FROM delegations WHERE id=?)')
         .get(run.delegation) as { tainted: number; memoryDisabled: number } | undefined
       const originTainted = Boolean(originMeta?.tainted)
-      const originMemoryDisabled = Boolean(originMeta?.memoryDisabled)
+      let originMemoryDisabled = Boolean(originMeta?.memoryDisabled)
       const taskTaint = createTurnTaint()
       if(originTainted || revRow?.tainted || previous?.tainted) {
         taskTaint.mark('delegation')
@@ -339,14 +321,14 @@ export function openDelegationRunner(
           )
           .get(runId, run.attempts, row.state, execOptions.manual && row.state === 'Paused' ? 'Active' : row.state)
       const ledger = openLedgers(db, {
-        topic: MAIN_TOPIC_ID, delegation: run.delegation, sourceRun: session.id,
+        topic, delegation: run.delegation, sourceRun: session.id,
         ownsAttempt: () => Boolean(ownsAttempt() && db.prepare('SELECT 1 FROM delegations WHERE id=? AND revision=?').get(run.delegation, activeRevision))
       }, secrets.refresh, chatClock)
       const state = originMemoryDisabled ? '' : ledgerRecap(ledger, taskTaint)
       const observations = createObservationLog()
       const localSnippets: string[] = []
       const tools = workTools(
-        MAIN_TOPIC_ID,
+        topic,
         undefined,
         { turnId: turn, runId, delegationId: run.delegation, unattended: true, attempt: drafts, secrets },
         taskTaint,
@@ -382,7 +364,7 @@ export function openDelegationRunner(
           true,
           false,
           undefined,
-          MAIN_TOPIC_ID,
+          topic,
           {
             secrets,
             onActivity: (items) => {
@@ -409,12 +391,19 @@ export function openDelegationRunner(
       const settledArtifacts: ArtifactRef[] = []
       const hasArtifacts = Boolean(drafts?.size)
       const stillOwned = ownsAttempt()
-      const chosen = decision as z.infer<typeof NotifyArgs> | null
+      const chosen = decision.chosen()
       const noReply = isNoReplyToken(answer)
       const declined = (chosen?.should_notify ?? chosen?.worth_notifying) === false
       const readFailed = observations.readFailed
-      const silent = isRecurring && (isInitialSilentBaseline || noReply || declined)
-      if (!error && !readFailed && !answer && !hasArtifacts && !(isRecurring && declined)) error = '模型没有给出结果'
+      const gate = evaluateQuietGate({
+        runKind: isRecurring ? 'patrol' : execOptions.manual ? 'manual' : 'oneshot',
+        manual: Boolean(execOptions.manual), onTime,
+        isInitialBaseline: isInitialSilentBaseline, initialSnapshot: !hasBaseline && plan?.firstBehavior === 'notify',
+        noReply, explicitDeclined: declined, explicitNotify: !!chosen, significance: chosen?.significance,
+        effectiveThreshold: computeEffectiveThreshold(db, preferencesFor(db).quietThreshold, run.delegation, activeRevision),
+      })
+      const silent = !gate.deliver
+      if (!error && !readFailed && !answer && !hasArtifacts && !silent) error = '模型没有给出结果'
       if (!stillOwned || error) {
         discardAttemptMemories(db, memory, turn)
         trace?.end({
@@ -433,6 +422,7 @@ export function openDelegationRunner(
       }
       const snapshot = observations.snapshot(previous?.observation?.snapshot)
       const recordOutcome = (outcome: 'no_change' | 'delivered' | 'read_failed', observed: string | null, settledAt: number) => {
+        originMemoryDisabled ||= privacy(run.delegation).memoryDisabled
         const settled = db.prepare(
           `UPDATE task_runs SET state='succeeded',outcome=?,turn=?,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL
            WHERE id=?`,
@@ -441,26 +431,27 @@ export function openDelegationRunner(
         finishRunInTx(db, session, outcome === 'delivered' ? 'delivered' : outcome === 'no_change' ? 'silent' : 'failed',
           settledAt, {
             turnId: outcome === 'delivered' ? turn : undefined, text: outcome === 'delivered' ? finalAnswer : undefined,
-            reason: outcome === 'read_failed' ? outcome : undefined, tainted: taskTaint.taintedByExternal,
+            reason: outcome === 'read_failed' ? outcome : outcome === 'no_change' ? gate.reason : undefined,
+            significance: gate.significance, threshold: gate.threshold, tainted: taskTaint.taintedByExternal,
             secrets: secrets.forSettlement(),
           })
         const health = recordHealth({ at: settledAt, outcome, delegation: run.delegation, runId })
         let afterCommit: (() => void) | undefined
         if (outcome === 'read_failed' && health?.consecutiveReadFailures === 3) {
           const alert = {
-            delegation: run.delegation, kind: 'task', action: health.origin,
+            delegation: run.delegation, kind: 'task', action: health.origin, topic, memoryDisabled: originMemoryDisabled,
             title: `${Terms.parse(JSON.parse(health.terms)).goal} 连续 3 次读取失败`,
             body: '连续 3 次未能读取到有效外部内容，请检查目标网页是否变更或受限，或在「委托与产物」中调整或暂停。',
             dedupeKey: `read_failed_streak:${run.delegation}:${health.readFailedAlertEpoch}`,
           }
           options.notify?.(alert)
-          afterCommit = runtime.emitHealthAlertInTx(alert)
+          if (!originMemoryDisabled && topic === MAIN_TOPIC_ID) afterCommit = runtime.emitHealthAlertInTx(alert)
         }
         if (execOptions.manual) {
           db.prepare('UPDATE schedules SET lastRun=? WHERE delegation=? AND schedule_version=?')
             .run(settledAt, run.delegation, claimedScheduleVersion)
         }
-        finalizeOneShotIfSettled(run.delegation)
+        finalizeOneShotIfSettled(db, run.delegation)
         if (!execOptions.manual && isRecurring) {
           const capRefAt = Math.max(settledAt, run.scheduledAt)
           const { callCap, runCap } = resolveDailyCaps(options)
@@ -503,12 +494,14 @@ export function openDelegationRunner(
       const settledAt = chatClock()
       const delivery = db.transaction(() => {
         if (!ownsAttempt()) throw Error('委托状态已变化')
+        originMemoryDisabled ||= privacy(run.delegation).memoryDisabled
         if (!originMemoryDisabled && !execOptions.manual && (ledger.stagedCount || isRecurring)) {
           const headline = chosen?.headline?.trim()
           const url = finalAnswer.match(/https?:\/\/[^\s)）]+/)?.[0]
           const key = url || headline
           const inserted = ledger.claim(settledAt, taskTaint.taintedByExternal, key ? { key, title: (headline || key).slice(0, 70) } : undefined)
-          if (isRecurring && ledger.stagedCount && !inserted) {
+          if (isRecurring && (ledger.stagedCount || key) && !inserted) {
+            gate.reason = 'duplicate_reported'
             memory?.settleSilentMemories(turn)
             return { silent: true, after: recordOutcome('no_change', snapshot, settledAt) }
           }
@@ -523,7 +516,7 @@ export function openDelegationRunner(
           turn,
           turnQuestion,
           finalAnswer,
-          MAIN_TOPIC_ID,
+          topic,
           now,
           JSON.stringify(bufferedActivity.map(({ id, ...item }) => item)),
           JSON.stringify(settledArtifacts),
@@ -533,7 +526,7 @@ export function openDelegationRunner(
           input, output, cacheRead, cacheWrite,
         )
         if (drafts) settledArtifacts.push(...drafts.publish(reviewed))
-        db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(settledAt, MAIN_TOPIC_ID)
+        db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(settledAt, topic)
         const event = {
           turnId: turn,
           question: turnQuestion,
@@ -541,11 +534,11 @@ export function openDelegationRunner(
           artifacts: settledArtifacts,
           delegationId: run.delegation,
           recurring: isRecurring,
-          onTime: !isRecurring && !!plan && !plan.immediate,
+          topic, memoryDisabled: originMemoryDisabled, significance: gate.significance, onTime,
           manual: Boolean(execOptions.manual),
           at: settledAt,
         }
-        emitMainDeliveryInTx(event)
+        if (!originMemoryDisabled && topic === MAIN_TOPIC_ID) emitMainDeliveryInTx(event)
         recordOutcome('delivered', snapshot, settledAt)
         options.notify?.({
           delegation: run.delegation,
@@ -554,12 +547,12 @@ export function openDelegationRunner(
           body: noReply ? finalAnswer : chosen?.headline ?? finalAnswer.replace(/\s+/g, ' ').trim().slice(0, 160),
           dedupeKey: `task:${runId}`,
           action: turn,
-          onTime: !!plan && !plan.immediate,
+          topic, memoryDisabled: originMemoryDisabled, significance: gate.significance, onTime, artifacts: settledArtifacts,
         })
         return event
       }).immediate()
       if ('silent' in delivery) { delivery.after?.(); trace?.end({ output: 'NO_REPLY' }); return true }
-      emitMainDelivery(delivery)
+      if (!originMemoryDisabled && topic === MAIN_TOPIC_ID) emitMainDelivery(delivery)
       trace?.end({ output: finalAnswer })
       return true
     } catch (err) {
@@ -575,16 +568,6 @@ export function openDelegationRunner(
     }
   }
 
-  function finalizeOneShotIfSettled(delegation: string) {
-    // A manual attempt never consumes a pending automatic slot, even on the same revision.
-    // Bare manual-only `once` plans (no `at` and no `immediate`) stay Active for on-demand runs.
-    db.prepare(`UPDATE delegations SET state='Completed' WHERE id=? AND state='Active'
-      AND EXISTS (SELECT 1 FROM schedules s WHERE s.delegation=delegations.id AND s.nextRun IS NULL
-        AND (s.plan->>'kind'='at' OR (s.plan->>'kind'='once' AND (s.plan->>'immediate'=1 OR s.plan->>'at' IS NOT NULL))))
-      AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
-        AND t.state IN ('queued','running','retry','paused'))`).run(delegation)
-  }
-
   function settleFailure(runId: string, run: { delegation: string; attempts: number }, error: string) {
     const now = chatClock()
     if (run.attempts < MAX_ATTEMPTS) {
@@ -594,14 +577,14 @@ export function openDelegationRunner(
     db.transaction(() => {
       db.prepare("UPDATE task_runs SET state='failed',outcome='failed',finished=?,lastError=? WHERE id=?").run(now, error.slice(0, 500), runId)
       recordHealth({ at: now, outcome: 'failed', delegation: run.delegation, runId })
-      finalizeOneShotIfSettled(run.delegation)
+      finalizeOneShotIfSettled(db, run.delegation)
       const claimedRev = firstAttempt(runId)?.revision
       const meta = db.prepare('SELECT terms, origin FROM delegations WHERE id=?').get(run.delegation) as { terms: string; origin: string }
       const claimedTerms = claimedRev !== undefined
         ? (db.prepare('SELECT terms FROM delegation_revisions WHERE delegation=? AND revision=?').pluck().get(run.delegation, claimedRev) as string | undefined)
         : undefined
       const goal = Terms.parse(JSON.parse(claimedTerms ?? meta.terms)).goal
-      options.notify?.({ delegation: run.delegation, kind: 'task', title: `${goal} 执行失败`, body: `已尝试 ${run.attempts} 次：${error.slice(0, 120)}`, dedupeKey: `task:${runId}`, action: meta.origin })
+      options.notify?.({ ...privacy(run.delegation), delegation: run.delegation, kind: 'task', title: `${goal} 执行失败`, body: `已尝试 ${run.attempts} 次：${error.slice(0, 120)}`, dedupeKey: `task:${runId}`, action: meta.origin })
     }).immediate()
     return false
   }
@@ -741,7 +724,7 @@ export function openDelegationRunner(
     const plan = SchedulePlan.parse(JSON.parse(row.plan))
     if (!plan.expiresAt) return
     options.notify?.({
-      delegation,
+      delegation, ...privacy(delegation),
       kind: 'task',
       title: `${Terms.parse(JSON.parse(row.terms)).goal} 已结束`,
       body: `已到结束时间 ${shortDateTime(plan.expiresAt, plan.timezone)}，之后不再执行。还需要的话，在对话里说一声，或在「委托与产物」里改计划。`,

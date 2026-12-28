@@ -1,3 +1,4 @@
+import { outboxSchema } from './database-outbox.js'
 import { memoryStateSchema } from './database-memory-state.js'
 import { awaitingImReply, isHumanIm } from './modules/inbox/index.js'
 import Database from 'better-sqlite3'
@@ -15,8 +16,8 @@ const progressTables = {
   delegations: ['delegations', 'delegation_revisions', 'schedules', 'task_runs', 'delegation_attempts', 'timers'],
   artifacts: ['artifacts', 'artifact_versions', 'artifact_followups', 'attachments'],
   memories: ['memories'],
-  notifications: ['inbox_notifications', 'notification_queue', 'notification_preferences'],
-  channels: ['channel_outbox', 'event_inbox', 'channel_cursors'],
+  notifications: ['inbox_notifications', 'notification_preferences'],
+  channels: ['event_inbox', 'channel_cursors'],
   browser: ['browser_sites'],
 } satisfies Record<ProgressDomain, string[]>
 
@@ -408,27 +409,7 @@ CREATE TRIGGER keep_timer_on_topic BEFORE UPDATE OF topic,kind ON turns
 WHEN EXISTS(SELECT 1 FROM timers WHERE result_turn_id=OLD.id AND (topic!=NEW.topic OR NEW.kind!='task'))
 BEGIN SELECT RAISE(ABORT,'invalid timer topic'); END;
 
-CREATE TABLE notification_preferences(
-  id INTEGER PRIMARY KEY CHECK(id=1), timezone TEXT NOT NULL, dndStart TEXT NOT NULL,
-  dndEnd TEXT NOT NULL, digestMinutes INTEGER NOT NULL
-);
-INSERT INTO notification_preferences VALUES(1,'Asia/Shanghai','22:00','07:00',0);
-CREATE TABLE notification_queue(
-  id TEXT PRIMARY KEY, delegation TEXT REFERENCES delegations(id) ON DELETE CASCADE,
-  timer_id TEXT REFERENCES timers(id) ON DELETE CASCADE, topic INTEGER NOT NULL DEFAULT 1,
-  kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, dedupeKey TEXT NOT NULL UNIQUE,
-  digestGroup TEXT, created INTEGER NOT NULL, visibleAt INTEGER NOT NULL, deliveredAt INTEGER, action TEXT,
-  CHECK((delegation IS NOT NULL) <> (timer_id IS NOT NULL))
-);
-CREATE INDEX queue_due ON notification_queue(visibleAt) WHERE deliveredAt IS NULL;
-CREATE TABLE inbox_notifications(
-  id TEXT PRIMARY KEY, delegation TEXT REFERENCES delegations(id) ON DELETE CASCADE,
-  timer_id TEXT REFERENCES timers(id) ON DELETE CASCADE, topic INTEGER NOT NULL DEFAULT 1,
-  kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, dedupeKey TEXT NOT NULL UNIQUE,
-  created INTEGER NOT NULL, action TEXT, readAt INTEGER,
-  CHECK((delegation IS NOT NULL) <> (timer_id IS NOT NULL))
-);
-CREATE INDEX inbox_created ON inbox_notifications(created DESC);
+${outboxSchema}
 CREATE TABLE artifacts(
   id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('markdown','image','data','file')),
   title TEXT NOT NULL, currentVersion INTEGER NOT NULL, turnId TEXT, delegationId TEXT,
@@ -595,24 +576,14 @@ WHEN OLD.status='running' AND NEW.status IN ('cancelled','retry','failed')
 END;
 ${memoryStateSchema}
 CREATE TABLE channel_cursors(channel TEXT PRIMARY KEY, cursor TEXT NOT NULL, updatedAt INTEGER NOT NULL);
-CREATE TABLE channel_outbox(
-  id TEXT PRIMARY KEY, channel TEXT NOT NULL CHECK(channel IN ('telegram','feishu')),
-  recipientId TEXT NOT NULL, text TEXT NOT NULL, artifactsJson TEXT NOT NULL DEFAULT '[]',
-  state TEXT NOT NULL CHECK(state IN ('pending','sending','retry','sent','failed')),
-  deliverAt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, lastError TEXT,
-  createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL,
-  deliveryId TEXT, onTime INTEGER NOT NULL DEFAULT 0, receiptsJson TEXT NOT NULL DEFAULT '[]',
-  UNIQUE(deliveryId,channel,recipientId)
-);
-CREATE INDEX channel_outbox_due ON channel_outbox(state,deliverAt);
-CREATE INDEX channel_outbox_lane ON channel_outbox(channel,recipientId)
-  WHERE state IN ('pending','retry','sending');
 ${deferredSchema}
 ${businessTriggers()}
 `
 const progressSchema = progressTriggers()
 
 const RETIRED_V1_TABLES = new Set([
+  'notification_queue',
+  'channel_outbox',
   'sources',
   'grants',
   'run_events',

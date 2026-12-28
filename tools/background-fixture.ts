@@ -145,4 +145,4 @@ export const oneShot = (app: Awaited<ReturnType<typeof fixture>>, goal: string) 
 export const taskRuns = (app: Awaited<ReturnType<typeof fixture>>) =>
   app.db.prepare('SELECT state,attempts,lastError FROM task_runs').all()
 export const taskNotices = (app: Awaited<ReturnType<typeof fixture>>) =>
-  app.db.prepare("SELECT title FROM notification_queue WHERE kind='task'").pluck().all()
+  app.db.prepare("SELECT title FROM outbox WHERE surface='web' AND kind='task'").pluck().all()

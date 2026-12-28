@@ -92,7 +92,7 @@ export function openLedgers(db: Database.Database, binding: Binding, refresh: ()
     claim(at: number, tainted: boolean, fallback?: Report) {
       if (!db.inTransaction) throw Error('需在结算事务内登记')
       let inserted = 0
-      for (const item of staged.size ? staged.values() : fallback ? [fallback] : []) {
+      for (const item of fallback ? [...staged.values(), fallback] : staged.values()) {
         const { key, source_url } = validate(item)
         const hash = fingerprint(key)
         db.prepare('DELETE FROM reported_items WHERE scope=? AND scope_ref=? AND dedupe_fingerprint=? AND expires_at<=?')

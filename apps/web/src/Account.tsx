@@ -7,6 +7,7 @@ import { useRightWorkspace } from './RightWorkspaceDrawer.js'
 import { LiveBrowserSessions, OpenBrowserSession } from './BrowserCard.js'
 import { Chat } from './Chat.js'
 import { ActivityPulse, ChatToolbar } from './ChatToolbar.js'
+import { useTimers } from './useDelegations.js'
 import { delegationActivity } from './agreementStatus.js'
 import { flash } from './locate.js'
 import { useChatTopics } from './useTimeline.js'
@@ -178,6 +179,7 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   }, [client])
 
   const draft = useDraft(signedIn)
+  const timers = useTimers(signedIn)
   const delegationsSummary = useDelegations(signedIn)
   const browserSummary = useBrowserOverview(signedIn, true)
   const { drawer, openBrowserId } = useRightWorkspace(signedIn, browserSummary.data)
@@ -197,8 +199,8 @@ export function Account({ statusBadge }: { statusBadge: React.ReactNode }) {
   if (!data) return null
   const profile = data.profile
   const browserPendingCount = browserSummary.data?.sites.filter((s) => s.pendingReminder).length ?? 0
-  const activity = delegationActivity(delegationsSummary.data)
-  const activeOrPendingCount = activity.running.length + activity.decisions.length
+  const activity = delegationActivity(delegationsSummary.data, timers.data)
+  const activeOrPendingCount = activity.total + activity.decisions.length
 
   function selectTopic(topicId: number) {
     setOrigin(null)

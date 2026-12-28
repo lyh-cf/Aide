@@ -5,6 +5,7 @@ import { formatTime } from './time.js'
 
 function HealthSummary({ data }: { data: DiagnosticsOverview }) {
   const { promptCache, channels, compaction, storage, security } = data
+  const { runOutcomes: outcomes, outboxBySurface } = data
   const inbox = channels.inboundByState
   return (
     <>
@@ -16,6 +17,17 @@ function HealthSummary({ data }: { data: DiagnosticsOverview }) {
       <div className="diagnostic-row">
         <div>收件箱 · 待处理 {(inbox.queued ?? 0) + (inbox.running ?? 0)} · 失败 {inbox.failed ?? 0}</div>
         <div>发件箱 · 待送达 {channels.pendingOutbox}（含重试积压 {channels.outboxRetryBacklog}）· 失败 {channels.failedOutbox}</div>
+      </div>
+      <div className="diagnostic-row">
+        <strong>运行结果</strong>
+        <div>已交付 {outcomes.delivered} · 静默 {outcomes.silent} · 待确认 {outcomes.deferred} · 失败 {outcomes.failed} · 已取消 {outcomes.cancelled}</div>
+      </div>
+      <div className="diagnostic-row">
+        <strong>分渠道投递</strong>
+        {(['web', 'feishu', 'telegram'] as const).map(key => {
+          const counts = outboxBySurface[key]
+          return <div key={key}>{{ web: '网页', feishu: '飞书', telegram: 'Telegram' }[key]} · 待送达 {counts.pending} · 已送达 {counts.sent} · 失败 {counts.failed}</div>
+        })}
       </div>
       <div className="diagnostic-row">
         <div>话题 {compaction.topicCount} · 已压缩 {compaction.checkpointCount} 次</div>

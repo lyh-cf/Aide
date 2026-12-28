@@ -237,7 +237,7 @@ test.each(['领取后', '交付后'] as const)('%s切断处理器，重开库只
   expect(scheduler.state(task.id)?.nextRun).toBeNull()
   const before = db.prepare<[], { id: string; state: string; attempts: number }>('SELECT id,state,attempts FROM task_runs').get()!
   expect(before).toMatchObject(cut === '领取后' ? { state: 'queued', attempts: 0 } : { state: 'succeeded', attempts: 1 })
-  expect(db.prepare('SELECT state FROM channel_outbox').all()).toEqual(cut === '领取后' ? [] : [{ state: 'pending' }])
+  expect(db.prepare("SELECT state FROM outbox WHERE surface!='web'").all()).toEqual(cut === '领取后' ? [] : [{ state: 'pending' }])
   expect(sends).toEqual([])
   await app.channels.shutdown()
   db.close()
@@ -246,8 +246,8 @@ test.each(['领取后', '交付后'] as const)('%s切断处理器，重开库只
   await Promise.all([app.chat.recoverDelegations(at), app.chat.recoverDelegations(at)])
   await app.chat.recoverDelegations(at)
   await Promise.all([app.channels.flushDeferred(), app.channels.flushDeferred()])
-  expect(db.prepare(`SELECT r.id,r.attempts,r.outcome,o.state,o.onTime FROM task_runs r
-    JOIN turns t ON t.id=r.turn JOIN channel_outbox o ON o.deliveryId=t.id`).all())
+  expect(db.prepare(`SELECT r.id,r.attempts,r.outcome,o.state,o.on_time AS onTime FROM task_runs r
+    JOIN turns t ON t.id=r.turn JOIN outbox o ON o.delivery_id=t.id AND o.surface!='web'`).all())
     .toEqual([{ id: before.id, attempts: 1, outcome: 'delivered', state: 'sent', onTime: 1 }])
   expect(model).toHaveBeenCalledOnce()
   expect(sends).toEqual([expect.stringContaining('到时提醒')])
@@ -257,6 +257,7 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
   const home = tempHome()
   let db = openDatabase(home)
   const interrupt = target.startsWith('第二人')
+  db.exec("UPDATE notification_preferences SET dndEnd=dndStart")
   const rotate = target === '暂存失败后换钥'
   const summary = rotate ? 'synthetic-rotation-sample' : '文件已完成'
   const recipients = interrupt ? ['owner', 'second'] : ['owner']
@@ -298,7 +299,7 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
   function observe(instance: typeof chat) {
     instance.onMainDeliveryInTx(delivery => {
       stages.push([db.inTransaction, delivery.backgroundJobId, db.prepare(`SELECT count(*) FROM turns t
-        JOIN channel_outbox o ON o.deliveryId=t.id WHERE t.id=? AND o.artifactsJson=t.artifacts AND o.state='pending'`)
+        JOIN outbox o ON o.delivery_id=t.id AND o.surface!='web' WHERE t.id=? AND o.artifacts_json=t.artifacts AND o.state='pending'`)
         .pluck().get(delivery.turnId)])
     })
     instance.onMainDelivery(delivery => { stages.push([db.inTransaction, delivery.artifacts.length]) })
@@ -309,9 +310,9 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
   const failedTurns: string[] = []
   if (interrupt) {
     db.function('record_refusal', (id) => { failedTurns.push(String(id)); return 1 })
-    db.exec(`CREATE TEMP TRIGGER refuse_second BEFORE INSERT ON channel_outbox
-      WHEN NEW.recipientId='second' AND EXISTS(SELECT 1 FROM channel_outbox WHERE deliveryId=NEW.deliveryId)
-      BEGIN SELECT record_refusal(NEW.deliveryId); SELECT RAISE(ABORT,'模拟第二人入箱失败'); END`)
+    db.exec(`CREATE TEMP TRIGGER refuse_second BEFORE INSERT ON outbox
+      WHEN NEW.recipient_id='second' AND EXISTS(SELECT 1 FROM outbox WHERE surface!='web' AND delivery_id=NEW.delivery_id)
+      BEGIN SELECT record_refusal(NEW.delivery_id); SELECT RAISE(ABORT,'模拟第二人入箱失败'); END`)
   }
   if (rotate) db.exec(`CREATE TEMP TRIGGER refuse_stage BEFORE INSERT ON sandbox_completions
     BEGIN SELECT RAISE(ABORT,'private-detail'); END`)
@@ -333,7 +334,7 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
     await channels.waitForIdle()
     expect(db.prepare("SELECT answer,artifacts FROM turns WHERE kind='task'").all())
       .toEqual([{ answer: SECRET_TRIPWIRE, artifacts: '[]' }])
-    expect(db.prepare('SELECT text FROM channel_outbox').pluck().all()).toEqual([expect.stringContaining(SECRET_TRIPWIRE)])
+    expect(db.prepare("SELECT text FROM outbox WHERE surface!='web'").pluck().all()).toEqual([expect.stringContaining(SECRET_TRIPWIRE)])
     expect(db.prepare('SELECT turnId FROM sandbox_completions').all()).toEqual([])
     expect(openDiagnostics(db).overview().storage.pendingSandboxSettlements).toBe(0)
     expect(attachments.find(file.id)).toBeNull()
@@ -344,7 +345,7 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
   if (interrupt) {
     await expect.poll(() => failedTurns.length).toBeGreaterThan(0)
     expect(db.prepare("SELECT id FROM turns WHERE kind='task'").all()).toEqual([])
-    expect(db.prepare('SELECT id FROM channel_outbox').all()).toEqual([])
+    expect(db.prepare("SELECT id FROM outbox WHERE surface!='web'").all()).toEqual([])
     expect(artifacts.list()).toEqual([])
     expect(attachments.list()).toEqual([])
     expect(attachments.remove(file.id)).toBe(false)
@@ -355,7 +356,7 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
     await expect(chat.recoverSandboxCompletions()).rejects.toThrow('通道消息入队失败')
     expect(failedTurns).toEqual([failedTurns[0], failedTurns[0]])
     expect(db.prepare('SELECT turnId FROM sandbox_completions').pluck().all()).toEqual([failedTurns[0]])
-    expect(db.prepare('SELECT id FROM channel_outbox').all()).toEqual([])
+    expect(db.prepare("SELECT id FROM outbox WHERE surface!='web'").all()).toEqual([])
     expect(attachments.verifiedPath(file.id)).toBeTruthy()
     let producer = chat
     if (target.endsWith('重启')) {
@@ -384,7 +385,7 @@ test.each(['主对话', '独立话题', '第二人入箱失败后重试', '第�
   expect(db.prepare('SELECT version,attachmentId FROM artifact_versions').all()).toEqual([{ version: 1, attachmentId: file.id }])
   expect(stages).toEqual(main ? [[true, 'sample', recipients.length], [false, 1]] : [])
   expect(sends).toEqual(main ? Array(2 * recipients.length).fill(false) : [])
-  expect(db.prepare('SELECT state,recipientId FROM channel_outbox ORDER BY rowid').all())
+  expect(db.prepare("SELECT state,recipient_id AS recipientId FROM outbox WHERE surface!='web' ORDER BY rowid").all())
     .toEqual(main ? recipients.map(recipientId => ({ state: 'sent', recipientId })) : [])
 })
 
@@ -417,7 +418,7 @@ test('免打扰后第二片收到 502，重试途中进程退出，重开数据�
       ...reply, fetchImpl, apiBase: 'https://telegram.invalid', botToken: 'fixture-token', chatId,
     }),
   })
-  const state = () => db.prepare('SELECT state,attempts,deliverAt,receiptsJson FROM channel_outbox').get()
+  const state = () => db.prepare("SELECT state,attempts,deliver_at AS deliverAt,receipts_json AS receiptsJson FROM outbox WHERE surface!='web'").get()
   const text = '甲'.repeat(4000) + '乙'.repeat(4000) + '尾段'
   let outbox = open()
   expect(outbox.enqueueInTx('event', text, [], false)).toBe(false)
@@ -451,7 +452,7 @@ test('免打扰后第二片收到 502，重试途中进程退出，重开数据�
   expect(attempts.map(t => t[0])).toEqual(['甲', '乙', '乙', '乙', '尾'])
   expect(state()).toMatchObject({ state: 'sent', receiptsJson: '["text:0","text:1","text:2"]' })
   expect(openDiagnostics(db).overview().channels.outboxRetryBacklog).toBe(0)
-  expect(db.prepare('SELECT COUNT(*) FROM channel_outbox').pluck().get()).toBe(1)
+  expect(db.prepare("SELECT COUNT(*) FROM outbox WHERE surface!='web'").pluck().get()).toBe(1)
 })
 
 function conversation() {

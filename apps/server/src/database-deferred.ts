@@ -42,6 +42,7 @@ CREATE TRIGGER bump_deferred_turn_output_${event} AFTER ${event.toUpperCase()} O
   UPDATE turn_output SET seq=seq+1 WHERE turn_id=NEW.turn_id AND generation=NEW.generation;
 END;`).join('\n')}
 CREATE TRIGGER cancel_deferred_inbox_on_delete BEFORE DELETE ON deferred_calls BEGIN
+  UPDATE outbox SET state='cancelled',claim_token=NULL WHERE delivery_id='defer_prompt:'||OLD.id AND state IN ('pending','retry','sending');
   UPDATE event_inbox SET state='cancelled' WHERE dedupe_key='defer:'||OLD.id AND state IN ('pending','claimed');
 END;
 `

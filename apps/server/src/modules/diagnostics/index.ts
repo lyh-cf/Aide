@@ -21,10 +21,10 @@ function redact(value: unknown) {
 }
 
 export function openDiagnostics(db: Database.Database) {
-  function channelCounts(table: 'event_inbox' | 'channel_outbox'): Record<string, number> {
+  function channelCounts(table: 'event_inbox' | 'outbox'): Record<string, number> {
     const rows = db.prepare<[], { state: string; count: number }>(
       `SELECT state, COUNT(*) AS count FROM ${table}
-       ${table === 'event_inbox' ? "WHERE source IN ('feishu','telegram') AND source_class='human'" : ''} GROUP BY state`,
+       ${table === 'event_inbox' ? "WHERE source IN ('feishu','telegram') AND source_class='human'" : "WHERE surface IN ('feishu','telegram')"} GROUP BY state`,
     ).all()
     return Object.fromEntries(rows.map(row => {
       const state = table !== 'event_inbox' ? row.state
@@ -70,7 +70,7 @@ export function openDiagnostics(db: Database.Database) {
       FROM timers`).get()
     const hitRate = usage.cacheReadTokens / Math.max(1, usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens)
     const inboundByState = channelCounts('event_inbox')
-    const outboxByState = channelCounts('channel_outbox')
+    const outboxByState = channelCounts('outbox')
     const pendingOutbox = ['pending', 'retry', 'sending'].reduce((sum, state) => sum + (outboxByState[state] ?? 0), 0)
     const compaction = db.prepare(`
       SELECT (SELECT COUNT(DISTINCT topic) FROM turns) AS topicCount,
@@ -99,6 +99,13 @@ export function openDiagnostics(db: Database.Database) {
     }
     return DiagnosticsOverview.parse({
       dreaming: dreamSummary(db),
+      outboxBySurface: Object.fromEntries(['web','feishu','telegram'].map(surface => [surface,
+        db.prepare(`SELECT COUNT(*) FILTER (WHERE state IN ('pending','retry','sending')) AS pending,
+          COUNT(*) FILTER (WHERE state='sent') AS sent, COUNT(*) FILTER (WHERE state='failed') AS failed
+          FROM outbox WHERE surface=?`).get(surface)])),
+      runOutcomes: db.prepare(`SELECT COUNT(*) FILTER (WHERE state='delivered') AS delivered,
+        COUNT(*) FILTER (WHERE state='silent') AS silent, COUNT(*) FILTER (WHERE state='deferred') AS deferred,
+        COUNT(*) FILTER (WHERE state='failed') AS failed, COUNT(*) FILTER (WHERE state='cancelled') AS cancelled FROM runs`).get(),
       runs,
       attempts,
       eventCounts,

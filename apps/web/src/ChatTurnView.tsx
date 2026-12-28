@@ -166,6 +166,10 @@ export function ChatTurnView({
   const preview = live?.phase === 'undecided' && live.text && (
     <TurnMarkdown text={live.text} preview={hasTrajectory ? 'trajectory' : 'standalone'} />
   )
+  const trajectory = <>
+    {hasTrajectory && <CognitiveTrajectory key={t.generation} turn={t}>{preview}</CognitiveTrajectory>}
+    {t.activity.length > 0 && <BrowserCards turn={t} />}
+  </>
   return (
     <>
       <div className="turn-user-row">
@@ -281,8 +285,7 @@ export function ChatTurnView({
             {profile?.avatar ?? '🌿'}
           </span>
           <div className="assistant-bubble">
-            {hasTrajectory && <CognitiveTrajectory key={t.generation} turn={t}>{preview}</CognitiveTrajectory>}
-            {t.activity.length > 0 && <BrowserCards turn={t} />}
+            {t.kind !== 'task' && trajectory}
             {prose ? <TurnMarkdown text={prose} /> : !hasTrajectory && preview}
             {t.deferred && <DeferredCallCard key={t.deferred.id} card={t.deferred}
               activity={t.activity.findLast(a=>a.browser?.sessionId===t.deferred?.uiPayload.sessionId)?.browser} refresh={onSubmitted} />}
@@ -336,6 +339,7 @@ export function ChatTurnView({
                 })}
               </div>
             )}
+            {t.kind === 'task' && trajectory}
             {t.state === 'writing' && (
               <small className="writing-pill">{t.image && !prose && !preview ? '正在处理图片并回答…' : '正在思考与撰写…'}</small>
             )}

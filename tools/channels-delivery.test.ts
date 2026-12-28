@@ -78,10 +78,14 @@ function deliveryHooks(db: ReturnType<typeof openDatabase>, chat: Chat) {
       onMainDeliveryInTx(fn) { enqueue = fn; return () => {} },
       onMainDelivery(fn) { wake = fn; return () => {} },
     } satisfies Chat,
-    enqueue: (event: MainDeliveryEvent) => enqueue(event),
+    enqueue: (event: MainDeliveryEvent) => {
+      if (event.delegationId) db.prepare("INSERT OR IGNORE INTO delegations(id,origin,state,terms) VALUES(?,?,'Active','{}')")
+        .run(event.delegationId, event.delegationId)
+      enqueue(event)
+    },
     wake: (event: MainDeliveryEvent) => wake(event),
     deliver(event: MainDeliveryEvent) {
-      db.transaction(() => enqueue(event)).immediate()
+      db.transaction(() => this.enqueue(event)).immediate()
       return wake(event)
     },
   }
@@ -120,7 +124,7 @@ function deliveryFixture(telegram = ['owner'], feishu: string[] = []) {
     turnId: randomUUID(), delegationId: randomUUID(), recurring: true, at: clock.now,
     question: '巡检', answer: '发现更新', artifacts: [], ...event,
   })
-  const rows = () => db.prepare('SELECT channel,recipientId,state,attempts,deliverAt,lastError FROM channel_outbox ORDER BY rowid').all()
+  const rows = () => db.prepare("SELECT surface AS channel,recipient_id AS recipientId,state,attempts,deliver_at AS deliverAt,last_error AS lastError FROM outbox WHERE surface!='web' ORDER BY rowid").all()
   async function restart() {
     await channels.shutdown()
     channels = open()
@@ -155,7 +159,7 @@ test('发件箱在事务内按轮次和收件人去重，提交后的回调只�
 
 test('发件箱第二位收件人写入失败时撤销整批，恢复后可安全补交', async () => {
   const { db, deliver, rows, send } = deliveryFixture(['a', 'b'])
-  db.exec(`CREATE TRIGGER refuse_b BEFORE INSERT ON channel_outbox WHEN NEW.recipientId='b'
+  db.exec(`CREATE TRIGGER refuse_b BEFORE INSERT ON outbox WHEN NEW.recipient_id='b'
     BEGIN SELECT RAISE(ABORT,'模拟磁盘写入失败'); END`)
   const turnId = randomUUID()
   expect(() => deliver({ turnId })).toThrow('通道消息入队失败')
@@ -364,7 +368,7 @@ test('多收件人附件同时中止保留各自回执和次数，重启后只�
     return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true }))
   })
   const sending = app.deliver({ artifacts: [ref] })
-  const receipts = () => app.db.prepare('SELECT receiptsJson FROM channel_outbox').pluck().all()
+  const receipts = () => app.db.prepare("SELECT receipts_json AS receiptsJson FROM outbox WHERE surface!='web'").pluck().all()
   try {
     await expect.poll(() => app.send.mock.calls.length).toBe(4)
     expect(receipts()).toEqual(['["text:0"]', '["text:0"]'])
@@ -384,7 +388,7 @@ test('等待空闲包含后来独立唤醒的收件人，启动恢复不抢占�
   const app = deliveryFixture(['a', 'b'])
   const event = { turnId: randomUUID(), delegationId: randomUUID(), question: '', answer: '提醒', artifacts: [], onTime: true }
   app.db.transaction(() => app.hooks.enqueue(event))()
-  app.db.exec("UPDATE channel_outbox SET deliverAt=deliverAt+100 WHERE recipientId='b'")
+  app.db.exec("UPDATE outbox SET deliver_at=deliver_at+100 WHERE recipient_id='b'")
   let finishA!: (response: Response) => void
   let finishB!: (response: Response) => void
   app.send.mockReturnValueOnce(new Promise(resolve => { finishA = resolve }))
@@ -422,7 +426,9 @@ test('解除免打扰后重算未尝试的普通消息，按时提醒不再等�
   app.db.exec('UPDATE notification_preferences SET dndEnd=dndStart')
   await app.deliver({ recurring: false, answer: '到点' })
   expect(app.send.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).text.slice(-2))).toEqual(['普通', '到点'])
-  expect(app.rows()).toMatchObject([{ state: 'sent', deliverAt: app.clock.now }, { state: 'sent' }])
+  expect(app.rows()).toMatchObject([{ state: 'sent', deliverAt: morning - 8 * 3_600_000 }, { state: 'sent' }])
+  expect(app.db.prepare("SELECT sent_at FROM outbox WHERE surface='telegram' ORDER BY rowid").pluck().all())
+    .toEqual([app.clock.now, app.clock.now])
   app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
   await app.deliver({ answer: '重试' })
   await app.deliver({ recurring: false, answer: '后来' })
@@ -439,12 +445,12 @@ test.each([
 ])('结算 %s 暂时写入失败（%s），下次唤醒补写且不重发已确认分片', async (state, failure) => {
   const app = deliveryFixture()
   const { ref } = app.artifacts.createText({ title: '速递', content: '新内容', kind: 'markdown' })
-  app.db.exec(`CREATE TRIGGER busy_outbox BEFORE UPDATE OF state ON channel_outbox
+  app.db.exec(`CREATE TRIGGER busy_outbox BEFORE UPDATE OF state ON outbox
     WHEN OLD.state='sending' AND NEW.state='${state}' BEGIN SELECT ${failure}; END`)
   if (state === 'retry') app.send.mockResolvedValueOnce(ack()).mockResolvedValueOnce(new Response('', { status: 503 }))
   await app.deliver({ artifacts: [ref] })
   expect(app.rows()).toMatchObject([{ state: 'sending' }])
-  expect(app.db.prepare('SELECT receiptsJson FROM channel_outbox').pluck().get()).toContain('text:0')
+  expect(app.db.prepare("SELECT receipts_json AS receiptsJson FROM outbox WHERE surface!='web'").pluck().get()).toContain('text:0')
   app.db.exec('DROP TRIGGER busy_outbox')
   await app.deliver({ answer: '后续' })
   if (state === 'retry') {
@@ -466,7 +472,7 @@ test('同收件人等待队首退避或遗留领取恢复，其他收件人照�
   expect(app.rows()).toMatchObject([
     { state: 'retry' }, { state: 'sent' }, { state: 'pending' }, { state: 'sent' },
   ])
-  app.db.exec("UPDATE channel_outbox SET state='sending' WHERE state='retry'")
+  app.db.exec("UPDATE outbox SET state='sending',claim_token='crash' WHERE state='retry' AND surface!='web'")
   app.clock.now += 30_000
   expect(await app.channels.flushDeferred()).toBe(0)
   await app.restart()
@@ -528,7 +534,7 @@ test('发件箱幂等迁移旧游标，启动恢复中断领取，失败重试�
   await app.restart()
   expect(app.db.prepare("SELECT 1 FROM channel_cursors WHERE channel='outbox:deferred'").get()).toBeUndefined()
   expect(app.rows()).toMatchObject([{ recipientId: 'owner', state: 'pending' }])
-  app.db.exec("UPDATE channel_outbox SET state='sending'")
+  app.db.exec("UPDATE outbox SET state='sending',claim_token='crash' WHERE surface!='web'")
   await app.restart()
   expect(app.send).not.toHaveBeenCalled()
   expect(app.rows()).toMatchObject([{ state: 'retry', deliverAt: app.clock.now }])
@@ -587,8 +593,8 @@ test('发件箱重启接着发未确认附件，解除配对后不再向旧收�
   const { ref } = app.artifacts.createText({ title: '速递', content: '新内容', kind: 'markdown' })
   app.send.mockResolvedValueOnce(ack()).mockResolvedValueOnce(new Response('', { status: 503 }))
   await app.deliver({ artifacts: [ref] })
-  expect(JSON.parse(String(app.db.prepare('SELECT receiptsJson FROM channel_outbox').pluck().get()))).toEqual(['text:0'])
-  app.db.exec("UPDATE channel_outbox SET state='sending'")
+  expect(JSON.parse(String(app.db.prepare("SELECT receipts_json AS receiptsJson FROM outbox WHERE surface!='web'").pluck().get()))).toEqual(['text:0'])
+  app.db.exec("UPDATE outbox SET state='sending',claim_token='crash' WHERE surface!='web'")
   await app.restart()
   expect(app.send.mock.calls.map(([url]) => String(url).split('/').pop()))
     .toEqual(['sendMessage', 'sendDocument', 'sendDocument'])
@@ -1426,10 +1432,10 @@ test('关停中止第六次发送时保留部分回执和尝试次数，恢复�
     new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })))
   const event = { turnId: randomUUID(), delegationId: randomUUID(), question: '', answer: text, artifacts: [] }
   app.db.transaction(() => app.hooks.enqueue(event))()
-  app.db.exec("UPDATE channel_outbox SET attempts=5,state='retry'")
+  app.db.exec("UPDATE outbox SET attempts=5,state='retry' WHERE surface!='web'")
   const sending = app.channels.flushDeferred()
   await expect.poll(() => app.send.mock.calls.length).toBe(2)
-  const receipts = () => app.db.prepare('SELECT receiptsJson FROM channel_outbox').pluck().get()
+  const receipts = () => app.db.prepare("SELECT receipts_json AS receiptsJson FROM outbox WHERE surface!='web'").pluck().get()
   const partial = receipts()
   expect(partial).not.toBe('[]')
   await app.channels.shutdown(10)

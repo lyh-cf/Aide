@@ -246,6 +246,7 @@ export async function deliverTelegramContent(input: {
       await send(entities.length > 0)
     } catch (error) {
       if (!entities.length || !(error instanceof ChannelFormatError)) throw error
+      input.progress?.beforePart?.()
       await send(false)
     }
   }, async (ref, payload, bytes) => {

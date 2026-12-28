@@ -1,3 +1,4 @@
+import { cancelPendingByDelivery } from '../outbox/index.js'
 import { createHash, randomUUID, randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -53,7 +54,7 @@ export function verifyDeferred(db: Database, home: string) {
 }
 
 export type Wait = {
-  id: string; topic: number; turn_id: string; generation: number; run_id: string; status: string; kind: string
+  expires_at: number | null; id: string; topic: number; turn_id: string; generation: number; run_id: string; status: string; kind: string
   command_json: string; ui_payload_json: string; decision_json: string | null; effect_result_json: string | null
   loop_state_json: string; model_binding_json: string; sources_json: string; channel_origin_json: string | null
   memory_disabled: number; canonical_key: string; tainted: number; claim_attempt: number; frozen_messages_json: string; frozen_tools_json: string
@@ -79,6 +80,10 @@ export function event(db: Database, row: Wait, kind: string, payload: object, no
 export function resolveInTx(db: Database, id: string, decision: ResolveDeferredCall, now: number, secrets: readonly string[], resolvedBy: string, effect?: string) {
   const row = waitForId(db, id)
   if (!row) return
+  if (row.status === 'pending' && row.expires_at != null && row.expires_at <= now) {
+    cancelInTx(db, row.turn_id, now)
+    return
+  }
   const status = decision.action === 'approve' ? 'approved' : 'rejected'
   const json = JSON.stringify(decision)
   if (row.status !== 'pending') return row.status === status && row.decision_json === json ? row : undefined
@@ -92,6 +97,7 @@ export function resolveInTx(db: Database, id: string, decision: ResolveDeferredC
   }
   if (!db.prepare(`UPDATE deferred_calls SET status=?,decision_json=?,resolved_at=?,effect_result_json=?
     WHERE id=? AND status='pending'`).run(status, json, now, effect ? JSON.stringify({ text: effect, applied: status === 'approved' }) : null, id).changes) return
+  cancelPendingByDelivery(db, 'defer_prompt:' + id, now)
   event(db, row, 'deferred_resolved', { action: decision.action, resolvedBy }, now)
   if (!db.prepare(`INSERT INTO event_inbox(id,topic,source,source_class,external_id,dedupe_key,payload_json,state,available_at,created_at)
     VALUES(?,?,'deferred_resume','human',?,?,?,'pending',?,?) RETURNING id`)
@@ -128,8 +134,17 @@ export function finishInTx(db: Database, row: Wait, now: number) {
 export function cancelInTx(db: Database, turn: string, now: number) {
   for (const row of db.prepare<[string], Wait>(`UPDATE deferred_calls SET status='cancelled'
     WHERE turn_id=? AND status IN ('pending','approved','rejected') RETURNING *`).all(turn)) {
+    cancelPendingByDelivery(db, 'defer_prompt:' + row.id, now)
     db.prepare("UPDATE event_inbox SET state='cancelled',finished_at=? WHERE dedupe_key=?").run(now, 'defer:' + row.id)
     if (db.prepare("UPDATE runs SET state='cancelled',finished_at=? WHERE id=? AND state IN ('running','deferred')").run(now, row.run_id).changes)
       event(db, row, 'run_error', { state: 'cancelled' }, now)
   }
+}
+
+export function expireDeferred(db: Database, now: number) {
+  db.transaction(() => {
+    const rows = db.prepare<[number], { turn_id: string }>(
+      "SELECT turn_id FROM deferred_calls WHERE status='pending' AND expires_at<=?").all(now)
+    for (const row of rows) cancelInTx(db, row.turn_id, now)
+  }).immediate()
 }

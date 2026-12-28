@@ -214,7 +214,7 @@ test('准时提醒无需模型，免打扰期间同事务交付时间线、日�
   expect(f.notifications.dispatch(due)).toBe(1)
   expect(f.notifications.overview().items).toMatchObject([{ timerId: id, delegation: null, topic: 1, action: timer.resultTurnId }])
   expect(f.deliveries).toMatchObject([{ timerId: id, onTime: true }])
-  expect(f.db.prepare('SELECT deliveryId,onTime FROM channel_outbox').all()).toEqual([{ deliveryId: timer.resultTurnId, onTime: 1 }])
+  expect(f.db.prepare("SELECT delivery_id AS deliveryId,on_time AS onTime FROM outbox WHERE surface!='web'").all()).toEqual([{ deliveryId: timer.resultTurnId, onTime: 1 }])
 })
 
 test.each(['NO_REPLY', 'notify_user'])('只读检查 %s：静默结算，没有时间线或任何渠道发送', async mode => {
@@ -227,7 +227,7 @@ test.each(['NO_REPLY', 'notify_user'])('只读检查 %s：静默结算，没有�
   expect(f.requests[0]!.tools.map(t => t.function.name).sort()).toEqual(['fetch_page', 'memory_search', 'notify_user', 'reported_check', 'session_search', 'task_progress_read', 'web_search'])
   expect(f.scalar('SELECT state FROM runs')).toBe('silent')
   expect(f.scalar('SELECT kind FROM session_events ORDER BY seq DESC')).toBe('system_notice')
-  for (const table of ['turns', 'notification_queue', 'channel_outbox']) expect(f.scalar('SELECT COUNT(*) FROM ' + table)).toBe(0)
+  for (const table of ['turns', 'outbox']) expect(f.scalar('SELECT COUNT(*) FROM ' + table)).toBe(0)
   expect(f.deliveries).toEqual([])
 })
 
@@ -274,7 +274,7 @@ test.each([false, true])('无痕跟进不读记忆或历史，独立话题=%s，
   const items = f.notifications.overview().items
   expect(items).toMatchObject([{ timerId: id, topic, body: '无痕跟进已完成，点击查看' }])
   expect(JSON.stringify(items)).not.toContain('保密')
-  expect(f.scalar('SELECT COUNT(*) FROM channel_outbox')).toBe(0)
+  expect(f.scalar("SELECT COUNT(*) FROM outbox WHERE surface!='web'")).toBe(0)
   expect(f.deliveries).toEqual([])
 })
 
@@ -286,12 +286,11 @@ test('独立话题正常提醒留在原话题，删除后级联清除结果、�
   expect(f.chat.timeline(1)).toEqual([])
   expect(f.chat.timeline(topic)).toMatchObject([{ topic, answer: '核对合成数据' }])
   expect(f.deliveries).toEqual([])
-  expect(f.scalar('SELECT COUNT(*) FROM channel_outbox')).toBe(0)
+  expect(f.scalar("SELECT COUNT(*) FROM outbox WHERE surface!='web'")).toBe(0)
   f.notifications.dispatch(due)
   expect(f.notifications.overview().items).toMatchObject([{ topic, timerId: id }])
   expect(f.chat.deleteTopic(topic)).toBe(204)
-  for (const table of ['timers', 'turns', 'runs', 'session_events', 'event_inbox', 'notification_queue', 'inbox_notifications'])
-    expect(f.scalar('SELECT COUNT(*) FROM ' + table)).toBe(0)
+  for (const table of ['timers', 'turns', 'runs', 'session_events', 'event_inbox', 'outbox', 'inbox_notifications']) expect(f.scalar('SELECT COUNT(*) FROM ' + table)).toBe(0)
 })
 
 test.each(['pause', 'cancel', 'stop_future', 'reconfigure', 'reviseTask', 'manualFinished', 'delete'] as const)(
@@ -448,7 +447,7 @@ test('失败按一分钟、两分钟退避，第三次后终止且只发一次�
   expect(f.requests).toHaveLength(3)
   expect(f.scalar("SELECT COUNT(*) FROM runs WHERE state='failed'")).toBe(3)
   expect(f.scalar("SELECT COUNT(*) FROM session_events WHERE kind='run_error'")).toBe(3)
-  expect(f.scalar('SELECT COUNT(*) FROM notification_queue')).toBe(1)
+  expect(f.scalar("SELECT COUNT(*) FROM outbox WHERE surface='web'")).toBe(1)
   expect(f.scalar('SELECT COUNT(*) FROM event_inbox')).toBe(1)
 })
 
@@ -531,7 +530,7 @@ test.each(['cancel', 'delete', 'shutdown'] as const)('进行中的模型遇到 %
   await running
   expect(aborted).toBe(action === 'cancel' ? 'cancelled' : action === 'delete' ? 'deleted' : 'retry')
   expect(f.scalar('SELECT COUNT(*) FROM turns')).toBe(0)
-  expect(f.scalar('SELECT COUNT(*) FROM notification_queue')).toBe(0)
+  expect(f.scalar("SELECT COUNT(*) FROM outbox WHERE surface='web'")).toBe(0)
   expect(f.deliveries).toEqual([])
   if (action !== 'delete') {
     expect(f.scalar('SELECT state FROM runs')).toBe(action === 'cancel' ? 'cancelled' : 'failed')
@@ -539,15 +538,16 @@ test.each(['cancel', 'delete', 'shutdown'] as const)('进行中的模型遇到 %
   }
 })
 
-test.each(['notification_queue', 'channel_outbox', 'session_events', 'turns'])('忽略写入 %s 不得造成半份后台交付', async table => {
+test.each(['web', 'telegram', 'session_events', 'turns'])('忽略写入 %s 不得造成半份后台交付', async table => {
   const f = fixture()
   const id = f.seed()
-  const condition = table === 'session_events' ? "WHEN NEW.kind='assistant_final'" : ''
-  f.db.exec(`CREATE TRIGGER ignore_delivery BEFORE INSERT ON ${table} ${condition} BEGIN SELECT RAISE(IGNORE); END`)
+  const target = ['web','telegram'].includes(table) ? `outbox WHEN NEW.surface='${table}'`
+    : table === 'session_events' ? "session_events WHEN NEW.kind='assistant_final'" : table
+  f.db.exec(`CREATE TRIGGER ignore_delivery BEFORE INSERT ON ${target} BEGIN SELECT RAISE(IGNORE); END`)
   await f.tick()
   expect(f.timer(id)).toMatchObject({ status: 'retry', attempts: 1, resultTurnId: null })
   expect(f.deliveries).toHaveLength(0)
-  for (const name of ['turns', 'notification_queue', 'channel_outbox']) expect(f.scalar('SELECT COUNT(*) FROM ' + name)).toBe(0)
+  for (const name of ['turns', 'outbox']) expect(f.scalar('SELECT COUNT(*) FROM ' + name)).toBe(0)
   f.db.exec('DROP TRIGGER ignore_delivery')
   await f.chat.recoverTimers(due + minute)
   expect(f.deliveries).toHaveLength(1)
@@ -583,24 +583,23 @@ test.each(['dispatch', 'summary'] as const)('%s 只合并同归属通知，忽�
   const row = { title: '通知', body: '正文', kind: 'timer', action: null, dedupeKey: 'notice' }
   expect(() => n.enqueue(row)).toThrow(/归属/)
   expect(() => n.enqueue({ ...row, delegation: owner, timerId: a })).toThrow(/归属/)
-  const invalid = f.db.prepare(`INSERT INTO notification_queue(id,delegation,timer_id,kind,title,body,dedupeKey,created,visibleAt)
-    VALUES('bad',?,?,'test','标题','正文','test',1,1)`)
+  const invalid = f.db.prepare(`INSERT INTO outbox(id,delegation_id,timer_id,kind,title,text,delivery_id,created_at,deliver_at,updated_at,surface,recipient_id) VALUES('bad',?,?,'timer','标题','正文','test',1,1,1,'web','web')`)
   expect(() => invalid.run(null, null)).toThrow(/CHECK/)
   expect(() => invalid.run(owner, a)).toThrow(/CHECK/)
   const notice = { ...row, id: randomUUID(), created: start, delegation: null }
   expect(InboxNotification.safeParse(notice).success).toBe(false)
   expect(InboxNotification.safeParse({ ...notice, delegation: owner, timerId: a }).success).toBe(false)
-  expect(InboxNotification.parse({ ...notice, delegation: owner })).toMatchObject({ timerId: null, topic: 1 })
+  expect(InboxNotification.parse({ ...notice, kind: 'task', delegation: owner })).toMatchObject({ timerId: null, topic: 1 })
   for (const [i, timerId] of [a, b, a].entries())
     n.enqueue({ ...row, timerId, digestGroup: 'same', dedupeKey: 'n' + i }, start)
-  n.enqueue({ ...row, delegation: owner, digestGroup: 'same' }, start)
+  n.enqueue({ ...row, kind: 'task', delegation: owner, digestGroup: 'same' }, start)
   f.db.exec("CREATE TRIGGER silent_drop BEFORE INSERT ON inbox_notifications WHEN NEW.timer_id IS NOT NULL BEGIN SELECT RAISE(IGNORE); END")
   expect(() => n[method](due)).toThrow(/未送达/)
   expect(n.overview()).toMatchObject({ pending: 4, unread: 0 })
   f.db.exec('DROP TRIGGER silent_drop')
   expect(n[method](due)).toBe(3)
   expect(n.overview().items.map(item => item.timerId)).toEqual([null, b, a])
-  f.db.exec('UPDATE notification_queue SET deliveredAt=NULL')
+  f.db.exec("UPDATE outbox SET sent_at=NULL,state='pending' WHERE surface='web'")
   expect(n[method](due)).toBe(0)
   expect(n.overview()).toMatchObject({ pending: 0, unread: 3 })
 })
@@ -715,7 +714,7 @@ test('第三次在途备份与关停均直接终止，拒绝第四次，并在�
     for (const db of [copy, f.db]) {
       expect(db.prepare('SELECT status,attempts FROM timers').get()).toEqual({ status: 'failed', attempts: 3 })
       expect(db.prepare("SELECT COUNT(*) FROM runs WHERE state='failed'").pluck().get()).toBe(3)
-      expect(db.prepare('SELECT COUNT(*) FROM notification_queue').pluck().get()).toBe(1)
+      expect(db.prepare("SELECT COUNT(*) FROM outbox WHERE surface='web'").pluck().get()).toBe(1)
     }
   } finally {
     copy.close()
@@ -733,6 +732,7 @@ test.each([
   const f = fixture()
   f.seed()
   await f.tick()
+  await f.channels.waitForIdle()
   expect(verifyHome(f.home)).toMatchObject({ timers: 1, pendingTimers: 0 })
   f.db.exec(sql)
   expect(() => verifyHome(f.home)).toThrow(/跟进/)

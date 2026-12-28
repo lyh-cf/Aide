@@ -20,16 +20,16 @@ function searchSnippet(text: string, term: string) {
   )
 }
 
-export function ActivityPulse({ running, decisions }: Activity) {
+export function ActivityPulse({ total, label: runningLabel, decisions }: Activity) {
   const unread = useNotifications().data?.unread ?? 0
-  if (!running.length && !decisions.length && !unread) return null
+  if (!total && !decisions.length && !unread) return null
 
   const tone = unread ? 'delivered' : decisions.length ? 'decision' : 'running'
   const label = unread
     ? `${unread} 条新结果`
     : decisions.length
       ? `${decisions.length} 项待你决定`
-      : `${running.length} 项委托后台执行中`
+      : runningLabel
 
   return (
     <button

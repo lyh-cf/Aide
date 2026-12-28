@@ -1,13 +1,13 @@
 import { emptyCommand, readJsonBody } from './json-body.js'
 import { Hono } from 'hono'
-import { MarkNotificationsRead, NotificationOverview, NotificationPreferences } from '@aide/contracts'
+import { MarkNotificationsRead, NotificationOverview, NotificationPreferencesPatch } from '@aide/contracts'
 import type { NotificationService } from '../modules/notifications/index.js'
 
 export function notificationRoutes(notifications: NotificationService) {
   const api = new Hono()
   api.get('/', (c) => c.json(NotificationOverview.parse(notifications.overview())))
   api.put('/preferences', async (c) => {
-    const body = NotificationPreferences.safeParse(await readJsonBody(c.req.raw))
+    const body = NotificationPreferencesPatch.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     return c.body(null, notifications.configure(body.data) ? 204 : 422)
   })

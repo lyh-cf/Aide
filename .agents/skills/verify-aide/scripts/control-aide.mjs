@@ -2878,11 +2878,39 @@ async function driveContinuousAndResponsive(page, meta) {
   await notifForm.waitFor({ state: 'visible' })
   await notifForm.getByLabel('免打扰开始时间', { exact: true }).fill('00:00')
   await notifForm.getByLabel('免打扰结束时间', { exact: true }).fill('00:00')
+  const strictQuietBtn = notifForm.getByRole('button', { exact: true, name: '严格安静 0.80' })
+  await strictQuietBtn.click()
+  if ((await strictQuietBtn.getAttribute('aria-pressed')) !== 'true') {
+    throw new Error('Expected 严格安静 0.80 preset button to have aria-pressed=true')
+  }
   await notifForm.getByRole('button', { exact: true, name: '保存免打扰设置' }).click()
   await assertInViewport(
     notifForm.getByText('通知设置已保存'),
     viewport,
     'notification-dnd-saved-feedback',
+  )
+  const prefsAfterStrict = (await (await page.request.get(meta.url + '/api/private/notifications')).json()).preferences
+  if (prefsAfterStrict.quietThreshold !== 0.8) {
+    throw new Error(`Expected persisted quietThreshold=0.8, got ${JSON.stringify(prefsAfterStrict)}`)
+  }
+  const partialRes = await page.request.put(meta.url + '/api/private/notifications/preferences', {
+    headers: { origin: meta.url },
+    data: { dndStart: '00:00', dndEnd: '00:00' },
+  })
+  if (partialRes.status() !== 204) {
+    throw new Error(`Partial notification preference PUT expected 204, got ${partialRes.status()}`)
+  }
+  const prefsAfterPartial = (await (await page.request.get(meta.url + '/api/private/notifications')).json()).preferences
+  if (prefsAfterPartial.quietThreshold !== 0.8) {
+    throw new Error(`Partial PUT clobbered quietThreshold: ${JSON.stringify(prefsAfterPartial)}`)
+  }
+  const balancedQuietBtn = notifForm.getByRole('button', { exact: true, name: '平衡 0.65' })
+  await balancedQuietBtn.click()
+  await notifForm.getByRole('button', { exact: true, name: '保存免打扰设置' }).click()
+  await assertInViewport(
+    notifForm.getByText('通知设置已保存'),
+    viewport,
+    'notification-dnd-balanced-feedback',
   )
 
   // 2. 在主对话建立「开源版本巡检」，在「委托与产物」配置固定间隔 60 分钟持续运行计划
@@ -2993,10 +3021,21 @@ async function driveContinuousAndResponsive(page, meta) {
     .first()
   await patrolNotice.waitFor()
   await patrolNotice.getByRole('button', { exact: true, name: '查看结果' }).click()
-  await page
+  const patrolDeliveryTurn = page
     .getByRole('article')
     .filter({ hasText: '检测到 v2.0 正式发布，已生成巡检简报。' })
-    .waitFor()
+  await patrolDeliveryTurn.waitFor()
+  const outcomeFirstOrder = await patrolDeliveryTurn.evaluate((el) => {
+    const prose = el.querySelector('.answer-markdown')
+    const traj = el.querySelector('.cognitive-trajectory')
+    if (!prose) return { ok: false, reason: 'missing .answer-markdown' }
+    if (!traj) return { ok: true, hasTrajectory: false }
+    const proseFirst = Boolean(prose.compareDocumentPosition(traj) & Node.DOCUMENT_POSITION_FOLLOWING)
+    return { ok: proseFirst && !traj.hasAttribute('open'), hasTrajectory: true, proseFirst, open: traj.hasAttribute('open') }
+  })
+  if (!outcomeFirstOrder.ok) {
+    throw new Error('Outcome-first DOM order violated on background task turn: ' + JSON.stringify(outcomeFirstOrder))
+  }
 
   // 6. 外观循环切换（auto -> light -> dark -> auto）与桌面侧边栏折叠/展开
   const themeButton = page.getByRole('button', { name: '外观：自动', exact: true })
@@ -3050,6 +3089,16 @@ async function driveContinuousAndResponsive(page, meta) {
   await assertNoHorizontalOverflow(page, 'artifact-drawer-closed-390')
   await page.setViewportSize(viewport)
 
+  const diagBeforeDelete = await (await page.request.get(meta.url + '/api/private/diagnostics')).json()
+  if (
+    typeof diagBeforeDelete.runOutcomes?.silent !== 'number' ||
+    diagBeforeDelete.runOutcomes.silent < 1 ||
+    typeof diagBeforeDelete.outboxBySurface?.web?.sent !== 'number' ||
+    diagBeforeDelete.outboxBySurface.web.sent < 1
+  ) {
+    throw new Error(`Expected silent run & sent web outbox before patrol delete: ${JSON.stringify(diagBeforeDelete)}`)
+  }
+
   // 清理巡检委托（产物库仍保留简报）
   await patrolCard.getByRole('button', { exact: true, name: '删除委托' }).click()
   await page
@@ -3067,6 +3116,10 @@ async function driveContinuousAndResponsive(page, meta) {
   const diagnostics = page.locator('#settings-diagnostics details')
   await diagnostics.getByText('运行记录').waitFor()
   await diagnostics.getByText('运行概况').waitFor()
+  await diagnostics.getByText('运行结果').waitFor()
+  await diagnostics.getByText(/已交付 \d+ · 静默 \d+ · 待确认 \d+ · 失败 \d+ · 已取消 \d+/).waitFor()
+  await diagnostics.getByText('分渠道投递').waitFor()
+  await diagnostics.getByText(/网页 · 待送达 \d+ · 已送达 \d+ · 失败 \d+/).waitFor()
   await diagnostics.getByText(/提示缓存命中率/).waitFor()
   await diagnostics.getByText(/记忆整理已完成 \d+ 次 · 活跃任务 \d+ · 有效报告 \d+/).waitFor()
   await diagnostics.getByText(/含重试积压/).waitFor()
@@ -3088,7 +3141,11 @@ async function driveContinuousAndResponsive(page, meta) {
     typeof diagJson.storage?.pendingSandboxSettlements !== 'number' ||
     typeof diagJson.dreaming?.totalCompleted !== 'number' ||
     typeof diagJson.dreaming?.activeTaskProgress !== 'number' ||
-    typeof diagJson.dreaming?.activeReportedItems !== 'number'
+    typeof diagJson.dreaming?.activeReportedItems !== 'number' ||
+    typeof diagJson.runOutcomes?.delivered !== 'number' ||
+    typeof diagJson.runOutcomes?.silent !== 'number' ||
+    diagJson.runOutcomes.delivered < 1 ||
+    typeof diagJson.outboxBySurface?.web?.sent !== 'number'
   ) {
     throw new Error(`Unexpected diagnostics payload: ${JSON.stringify(diagJson)}`)
   }

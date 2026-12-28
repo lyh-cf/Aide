@@ -1,4 +1,4 @@
-import type { Delegation } from '@aide/contracts'
+import { MAIN_TOPIC_ID, type Delegation, type FollowupTimer } from '@aide/contracts'
 import { formatTime } from './time.js'
 
 type Item = typeof Delegation._output
@@ -7,11 +7,22 @@ export function isRunning(item: Item) {
   return !!item.runState && ['running', 'queued', 'retry', 'retry_scheduled'].includes(item.runState)
 }
 
-export function delegationActivity(items: Item[] = []) {
+export function delegationActivity(items: Item[] = [], timers: FollowupTimer[] = []) {
   const active = items.filter((item) => item.state === 'Active' && !hasEnded(item))
   const running = active.filter(isRunning)
   const decisions = active.filter((item) => item.runState === 'waiting_for_input')
-  return { active, running, decisions }
+  const visible = (item: Item | FollowupTimer) => item.topic === MAIN_TOPIC_ID && !item.memoryDisabled
+  const runningTimers = timers.filter(t => t.status === 'running')
+  const total = running.length + runningTimers.length
+  const task = running.find(visible)
+  const timer = runningTimers.find(visible)
+  const progress = task ? { title: task.terms.goal, delegation: task.id }
+    : timer ? { title: timer.title, delegation: null } : null
+  return {
+    active: active.filter(visible), decisions, running, total, progress,
+    pendingTimers: timers.filter(t => t.status === 'pending' && visible(t)),
+    label: runningTimers.length ? `${total} 项后台执行中` : `${total} 项委托后台执行中`,
+  }
 }
 
 export type Activity = ReturnType<typeof delegationActivity>

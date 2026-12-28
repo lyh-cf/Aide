@@ -69,9 +69,9 @@ export function subscribeProgress(client: QueryClient) {
   }
 }
 
-export function useTimers() {
+export function useTimers(enabled = true) {
   return useQuery({
-    queryKey: ['timers'],
+    queryKey: ['timers'], enabled,
     gcTime: 0,
     queryFn: async () => FollowupTimers.parse(await (await fetch('/api/private/timers')).json()),
   })

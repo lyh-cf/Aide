@@ -145,7 +145,7 @@ test.each(['NO_REPLY', '暂时无法访问，无新变化', ''])('来源全部�
   expect(patrolSummary(app.delegations.listScheduled()[0]!)).toMatchObject({
     tone: 'badge-warn', text: expect.stringContaining('读取受阻'),
   })
-  for (const table of ['artifacts', 'memories', 'memories_fts', 'notification_queue'])
+  for (const table of ['artifacts', 'memories', 'memories_fts', 'outbox'])
     expect(app.db.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0)
   expect(app.db.prepare("SELECT count(*) FROM turns WHERE kind='task'").pluck().get()).toBe(0)
   await app.tick(page, '健康首轮')
@@ -470,7 +470,7 @@ test.each([{ kind: 'once' }, { kind: 'at' }, { kind: 'once', immediate: false }]
     expect(delegations.listScheduled().find(d => d.id === task.id)).toMatchObject({ state: 'Completed', silentChecksCount: 0 })
     expect(scheduler.state(task.id)).toMatchObject({ nextRun: null, lastRun: task.nextRun })
     expect(chat.timeline().at(-1)?.answer).toContain('没有收到模型的有效回复')
-    expect(db.prepare("SELECT title FROM notification_queue WHERE kind='task'").all()).toHaveLength(1)
+    expect(db.prepare("SELECT title FROM outbox WHERE surface='web' AND kind='task'").all()).toHaveLength(1)
     expect((await scheduler.tick(task.nextRun + 1)).triggered).toEqual([])
   },
 )
@@ -577,7 +577,7 @@ test.each(['已交付', '未到期'])('旧领取耗尽重试时，新版一次�
     await chat.recoverDelegations(clock.now)
   }
   expect(db.prepare('SELECT state,attempts FROM task_runs WHERE id=?').get(old)).toEqual({ state: 'failed', attempts: 3 })
-  expect(db.prepare('SELECT title FROM notification_queue WHERE dedupeKey=?').pluck().get('task:' + old))
+  expect(db.prepare("SELECT title FROM outbox WHERE surface='web' AND delivery_id=?").pluck().get('task:' + old))
     .toBe('跟进更新 执行失败')
   if (state === '未到期') {
     expect(scheduler.state(id)?.nextRun).toBe(at)
@@ -600,7 +600,7 @@ test('领取时达到每日上限只暂停，不消耗下一时隙或再次请�
   expect(app.delegations.listScheduled()[0]).toMatchObject({ state: 'Paused', lastCheckOutcome: 'cap_paused' })
   expect(app.requests).toHaveLength(1)
   expect(app.db.prepare('SELECT count(*) FROM task_runs').pluck().get()).toBe(1)
-  expect(app.db.prepare('SELECT count(*) FROM notification_queue').pluck().get()).toBe(1)
+  expect(app.db.prepare("SELECT count(*) FROM outbox WHERE surface='web'").pluck().get()).toBe(1)
 })
 
 test.each(['pause', 'cancel', 'stop_future'] as const)('领取后尚未启动就 %s，恢复扫描遵守最新控制状态', async action => {
@@ -643,15 +643,15 @@ test('巡检告警仅第三次读取失败向 Web、Telegram、飞书各投递�
         : Response.json({ ok: true, result: { message_id: 1 } })
     },
   })
-  const notices = db.prepare('SELECT dedupeKey FROM notification_queue ORDER BY rowid').pluck()
-  const outbox = db.prepare('SELECT deliveryId,channel,recipientId,state,text,onTime,artifactsJson FROM channel_outbox ORDER BY rowid')
+  const notices = db.prepare("SELECT delivery_id AS dedupeKey FROM outbox WHERE surface='web' ORDER BY rowid").pluck()
+  const outbox = db.prepare("SELECT delivery_id AS deliveryId,surface AS channel,recipient_id AS recipientId,state,text,on_time AS onTime,artifacts_json AS artifactsJson FROM outbox WHERE surface!='web' ORDER BY rowid")
   const keys: string[] = []
   try {
     for (let epoch = 0; epoch < 2; epoch++) {
       if (epoch) await app.tick(page, 'NO_REPLY')
       for (let n = 1; n <= 4; n++) {
         if (!epoch && n === 3) {
-          db.exec(`CREATE TEMP TRIGGER refuse_alert BEFORE INSERT ON channel_outbox WHEN NEW.channel='feishu'
+          db.exec(`CREATE TEMP TRIGGER refuse_alert BEFORE INSERT ON outbox WHEN NEW.surface='feishu'
             BEGIN SELECT RAISE(ABORT,'模拟第二个通道入箱失败'); END`)
           app.fetchPage.mockRejectedValueOnce(Error('HTTP 503'))
           await app.tick(page, 'NO_REPLY')
@@ -728,20 +728,20 @@ test('结算失败同时回滚消息、产物、各收件人发件箱和通知�
   const unsubscribe = chat.onMainDeliveryInTx(event => {
     stages.push([
       db.inTransaction, db.prepare('SELECT state FROM task_runs').pluck().get(),
-      db.prepare('SELECT count(*) FROM channel_outbox WHERE deliveryId=? AND artifactsJson=?').pluck()
+      db.prepare("SELECT count(*) FROM outbox WHERE surface!='web' AND delivery_id=? AND artifacts_json=?").pluck()
         .get(event.turnId, JSON.stringify(event.artifacts)),
       db.prepare('SELECT count(*) FROM artifacts WHERE turnId=?').pluck().get(event.turnId), send.mock.calls.length,
     ])
   })
   chat.onMainDelivery(() => { stages.push([db.inTransaction, db.prepare('SELECT outcome FROM task_runs').pluck().get()]) })
   try {
-    db.exec(`CREATE TRIGGER interrupt_settlement BEFORE INSERT ON notification_queue
+    db.exec(`CREATE TRIGGER interrupt_settlement BEFORE INSERT ON outbox WHEN NEW.surface='web'
       BEGIN SELECT RAISE(ABORT,'模拟通知入库失败'); END`)
     await app.tick(report, '第一版')
     expect(stages).toEqual([[true, 'running', 2, 1, 0]])
     expect(app.deliveries).toEqual([])
     expect(db.prepare("SELECT id FROM turns WHERE kind='task'").all()).toEqual([])
-    for (const table of ['artifacts', 'artifact_versions', 'channel_outbox', 'notification_queue'])
+    for (const table of ['artifacts', 'artifact_versions', 'outbox'])
       expect(db.prepare(`SELECT count(*) FROM ${table}`).pluck().get(), table).toBe(0)
     expect(db.prepare('SELECT state,turn,outcome FROM task_runs').get()).toEqual({ state: 'retry', turn: null, outcome: null })
     expect(send).not.toHaveBeenCalled()
@@ -754,7 +754,7 @@ test('结算失败同时回滚消息、产物、各收件人发件箱和通知�
     await channels.waitForIdle()
     expect(stages).toEqual([[true, 'running', 2, 1, 0], [true, 'running', 2, 1, 0], [false, 'delivered']])
     expect(app.deliveries).toMatchObject([{ answer: '重新交付', artifacts: [{ title: '跟进报告' }] }])
-    expect(db.prepare("SELECT count(*) FROM channel_outbox WHERE state='sent'").pluck().get()).toBe(2)
+    expect(db.prepare("SELECT count(*) FROM outbox WHERE surface!='web' AND state='sent'").pluck().get()).toBe(2)
     expect(send).toHaveBeenCalledTimes(4)
     unsubscribe()
     await app.tick('NO_REPLY')
@@ -788,7 +788,7 @@ test('通道停机时在途提醒仍入箱，重开后补发一次并按新配�
     release()
     await first
     expect(db.prepare('SELECT outcome FROM task_runs').pluck().get()).toBe('delivered')
-    const deliveries = db.prepare('SELECT o.state,o.recipientId FROM channel_outbox o JOIN task_runs r ON r.turn=o.deliveryId ORDER BY r.rowid')
+    const deliveries = db.prepare("SELECT o.state,o.recipient_id AS recipientId FROM outbox o JOIN task_runs r ON r.turn=o.delivery_id WHERE o.surface!='web' ORDER BY r.rowid")
     expect(deliveries.all()).toEqual([{ state: 'pending', recipientId: 'a' }])
     expect(await channels.flushDeferred()).toBe(0)
     expect(send).not.toHaveBeenCalled()
@@ -1039,7 +1039,7 @@ test.each(['NO_REPLY', '交付结果'])('%s 多次调用超过上限时本轮结
   })
   await app.scheduler.tick(app.clock.now + 600_000)
   expect(app.requests).toHaveLength(2)
-  expect(app.db.prepare("SELECT count(*) FROM notification_queue WHERE title LIKE '%安全上限%'").pluck().get()).toBe(1)
+  expect(app.db.prepare("SELECT count(*) FROM outbox WHERE surface='web' AND title LIKE '%安全上限%'").pluck().get()).toBe(1)
   expect(app.db.prepare('SELECT outcome FROM task_runs').pluck().all()).toEqual([answer === 'NO_REPLY' ? 'no_change' : 'delivered'])
 })
 
@@ -1263,7 +1263,7 @@ test.each(['原件', '被覆盖的原件', '摘要', '版本下载名', '上次�
   expect(state).toEqual({ state: 'retry', lastError: SECRET_TRIPWIRE })
   expect(app.requests).toHaveLength(old ? 2 : 3)
   expect(app.deliveries).toEqual([])
-  for (const table of ['artifacts', 'artifact_versions', 'attachments', 'notification_queue'])
+  for (const table of ['artifacts', 'artifact_versions', 'attachments', 'outbox'])
     expect(app.db.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0)
   expect(readdirSync(join(app.home, 'attachments'))).toEqual([])
 })

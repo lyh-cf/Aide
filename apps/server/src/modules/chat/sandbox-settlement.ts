@@ -135,6 +135,7 @@ function settle(runtime: ChatRuntime, result: SandboxCompletion, payload: string
     const currentOriginDisabled = originTurnId
       ? Number(Boolean(db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(originTurnId)))
       : 0
+    const memoryDisabled = Boolean(result.memoryDisabled || currentOriginDisabled)
     const { lastPrompt, input, output, cacheRead, cacheWrite, total } = result.totals
     db.prepare(
       `INSERT INTO turns(id,question,topic,created,answer,prompt_tokens,completion_tokens,total_tokens,
@@ -143,15 +144,20 @@ function settle(runtime: ChatRuntime, result: SandboxCompletion, payload: string
        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'done','task',1,?,?)`,
     ).run(
       turnId, question, topic, at, answer, lastPrompt, output, total, input, output, cacheRead, cacheWrite,
-      estimateTurnTokens({ question, answer }), Math.max(result.memoryDisabled, currentOriginDisabled),
+      estimateTurnTokens({ question, answer }), Number(memoryDisabled),
       failure ? JSON.stringify({ kind: 'other', message: failure }) : null,
     )
     finishSandboxInTx(db, turnId, topic, at)
     logSandboxInTx(db, turnId, topic, at, answer, Boolean(failure))
     db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(at, topic)
     const artifacts = !failure && drafts ? drafts.publish() : []
-    if (topic !== MAIN_TOPIC_ID) return null
-    const event = { turnId, question, answer, artifacts, backgroundJobId: jobId, at }
+    runtime.options.notify?.({
+      kind: 'sandbox', topic, memoryDisabled, title: failure ? '后台任务未完成' : '后台任务已完成',
+      body: [answer.slice(0, 160), ...artifacts.map(a => a.title)].join(' · '), artifacts,
+      dedupeKey: 'sandbox:' + turnId, action: turnId, onTime: false,
+    })
+    if (topic !== MAIN_TOPIC_ID || memoryDisabled) return null
+    const event = { topic, memoryDisabled, turnId, question, answer, artifacts, backgroundJobId: jobId, at }
     emitMainDeliveryInTx(event)
     return event
   }).immediate()

@@ -200,6 +200,11 @@ function bypassesJsonBoundary(file, content) {
 
 const BANNED_SERVER_PATTERNS = [
   {
+    id: 'legacy-outbox',
+    regex: /CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\x60"'\[]?(?:notification_queue|channel_outbox)\b/i,
+    message: 'Use the canonical outbox schema',
+  },
+  {
     id: 'fail-open-json-body',
     matches: bypassesJsonBoundary,
     message: 'Use readJsonBody for route JSON input and propagate parsing failures without a fallback',

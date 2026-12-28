@@ -91,7 +91,7 @@ test('每天执行的委托：到点触发一次，结果写入时间线并只�
       expect(system).not.toContain(absent)
     expect(system).toContain('后台执行')
     expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_library', 'file_read', 'inspect_media', 'view_media', 'remember', 'memory_search', 'task_progress_read', 'reported_check', 'memory_read', 'task_progress_update', 'mark_reported', 'notify_user'])
-    expect(app.db.prepare("SELECT title,action FROM notification_queue WHERE kind='task'").all()).toEqual([
+    expect(app.db.prepare("SELECT title,action FROM outbox WHERE surface='web' AND kind='task'").all()).toEqual([
       { title: 'AI 圈早报 已完成', action: turn.id },
     ])
     expect(app.db.prepare('SELECT nextRun FROM schedules WHERE delegation=?').pluck().get(created.id)).toBe(Date.parse('2026-12-18T01:00:00Z'))
@@ -165,7 +165,7 @@ test('周期委托由模型判断是否值得提醒：没有新内容的执行�
     expect(app.chat.timeline().filter((t) => t.kind === 'task').map((t) => t.answer)).toEqual([
       '今日要点：A 发布 1.0，B 修复安全问题。',
     ])
-    expect(app.db.prepare("SELECT title,body FROM notification_queue WHERE kind='task'").all()).toEqual([
+    expect(app.db.prepare("SELECT title,text AS body FROM outbox WHERE surface='web' AND kind='task'").all()).toEqual([
       { title: 'A 与 B 每日动态 已完成', body: 'A 发布 1.0，B 修复安全问题' },
     ])
     const second = app.db
@@ -472,7 +472,7 @@ test('工具调用前的过渡说明不混入后台正式交付正文；通知�
     await app.scheduler.tick()
     const turn = app.chat.timeline().find((t) => t.kind === 'task')!
     expect(turn.answer).toBe('最终报告正文')
-    expect(app.db.prepare("SELECT body FROM notification_queue WHERE kind='task'").pluck().get()).toBe('最终报告正文')
+    expect(app.db.prepare("SELECT text AS body FROM outbox WHERE surface='web' AND kind='task'").pluck().get()).toBe('最终报告正文')
   } finally {
     app.close()
   }

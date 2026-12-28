@@ -311,6 +311,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     if (!reply.text.trim() && !reply.artifacts?.length) return
     requireRecipient(channel, recipientId)
     const fetchImpl: typeof fetch = async (url, init) => {
+      reply.progress?.beforePart?.()
       requireRecipient(channel, recipientId)
       return channelFetch(url, init)
     }
@@ -647,7 +648,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
   const { flushDeferred } = outbox
 
   function queueMainDelivery(delivery: MainDeliveryEvent) {
-    if (!db.open) return
+    if (!db.open || delivery.memoryDisabled || (delivery.topic ?? MAIN_TOPIC_ID) !== MAIN_TOPIC_ID) return
     if (!delivery.backgroundJobId && (delivery.sourceChannel === 'telegram' || delivery.sourceChannel === 'feishu')) {
       return
     }
@@ -658,14 +659,18 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     const combinedText = `${heading}${bodyText || `已生成产物：${delivery.artifacts.map((a) => a.title).join('、')}`}`
 
     const onTime = !delivery.recurring && (delivery.onTime ?? delivery.recurring === false)
-    if (!outbox.enqueueInTx(delivery.turnId, combinedText, delivery.artifacts, onTime))
+    if (!outbox.enqueueInTx(delivery.turnId, combinedText, delivery.artifacts, onTime, {
+      kind: delivery.backgroundJobId ? 'sandbox' : delivery.timerId ? 'timer' : 'task',
+      delegation: delivery.backgroundJobId ? null : delivery.delegationId, timerId: delivery.timerId,
+      topic: delivery.topic, memoryDisabled: delivery.memoryDisabled, significance: delivery.significance,
+    }))
       throw Error('通道消息入队失败')
   }
 
   deliveryBindings.get(chat.onMainDeliveryInTx)?.()
   const unbindDelivery = chat.onMainDeliveryInTx(queueMainDelivery)
-  const unbindAlert = chat.onHealthAlertInTx(({ dedupeKey, title, body }) => {
-    if (!outbox.enqueueInTx(dedupeKey, `【${title}】\n\n${body}`, [], false)) throw Error('巡检告警入队失败')
+  const unbindAlert = chat.onHealthAlertInTx(({ dedupeKey, title, body, delegation }) => {
+    if (!outbox.enqueueInTx(dedupeKey, `【${title}】\n\n${body}`, [], false, { kind: 'alert', delegation })) throw Error('巡检告警入队失败')
     return () => { void flushDeferred().catch(() => {}) }
   })
   deliveryBindings.set(chat.onMainDeliveryInTx, () => { unbindDelivery(); unbindAlert() })
@@ -704,10 +709,10 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     const tasks = [stopTelegramRuntime(), stopFeishuRuntime(), waitForIdle()]
     if (!await drainWithin(tasks, timeoutMs)) {
       deadline.abort()
-      outbox.interrupt()
       if (db.open && inbox.active) inbox.finish(inbox.active, nowFn(), 'release')
       inbox.activate()
     }
+    outbox.interrupt()
   }
 
   return {
@@ -716,10 +721,13 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     testTelegram,
     async configureTelegram(input: Parameters<typeof saveTelegram>[0]) {
       const result = await saveTelegram(input)
+      if (result.status === 200 && input.allowedChatIds !== undefined)
+        outbox.revoke('telegram', pairing.secret.telegram.allowedChatIds)
       if (result.status === 200 && started && !shuttingDown) chat.resumeQueued()
       return result
     },
     async removeTelegram() {
+      outbox.revoke('telegram')
       await removeTelegram()
       outbox.revoke('telegram')
       if (started && !shuttingDown) chat.resumeQueued()
@@ -727,10 +735,13 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     testFeishu,
     async configureFeishu(input: Parameters<typeof saveFeishu>[0]) {
       const result = await saveFeishu(input)
+      if (result.status === 200 && input.allowedOpenIds !== undefined)
+        outbox.revoke('feishu', pairing.secret.feishu.allowedOpenIds)
       if (result.status === 200 && started && !shuttingDown) chat.resumeQueued()
       return result
     },
     async removeFeishu() {
+      outbox.revoke('feishu')
       await removeFeishu()
       outbox.revoke('feishu')
       if (started && !shuttingDown) chat.resumeQueued()

@@ -1,13 +1,12 @@
+import { evaluateQuietGate, notificationDecision } from '../outbox/index.js'
 import { openLedgers } from '../memory/index.js'
 import { memoryRetrievalTools } from './memory-retrieval-tools.js'
 import { createTurnTaint } from './taint-lock.js'
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
-import { z } from 'zod'
 import { trackSecrets } from '../../inference-guard.js'
 import { openNotifications } from '../notifications/index.js'
 import { finishRunInTx, startTimerInTx, type SessionRun } from '../session-log/index.js'
-import type { ConverseTool } from '../../adapters/pi/index.js'
 import { estimateTurnTokens } from './compaction.js'
 import { isNoReplyToken } from './delegation-baseline.js'
 import type { Responder } from './response.js'
@@ -25,40 +24,11 @@ type Timer = {
   on_time: number; fire_at: number; status: string; retry_at: number
 }
 
-const decision = z.object({
-  should_notify: z.boolean().optional(),
-  worth_notifying: z.boolean().optional(),
-  headline: z.string().max(200).optional(),
-}).refine(d => (d.should_notify ?? d.worth_notifying) != null &&
-  (d.should_notify == null || d.worth_notifying == null || d.should_notify === d.worth_notifying))
-
-function notificationDecision() {
-  let declined = false
-  const tool: ConverseTool = {
-    name: 'notify_user', label: '判断是否提醒',
-    description: '跟进未达到通知条件时传 should_notify=false 或直接答 NO_REPLY。需要提醒时请在最终答复中写明结果。',
-    acceptsDelivery: args => decision.safeParse(args).success,
-    parameters: {
-      type: 'object',
-      properties: {
-        should_notify: { type: 'boolean' }, worth_notifying: { type: 'boolean' }, headline: { type: 'string' },
-      },
-    },
-    async execute(args) {
-      const choice = decision.parse(args)
-      declined ||= (choice.should_notify ?? choice.worth_notifying) === false
-      return declined ? '本次保持静默。' : '已记录提醒决定。'
-    },
-  }
-  return { tool, declined: () => declined }
-}
-
 export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { active }: TimerActions) {
   const { db, options, chatClock, model } = runtime
   const get = db.prepare<[string], Timer>('SELECT * FROM timers WHERE id=?')
   const cap = options.dailyTimerRunCap ?? DEFAULT_DAILY_TIMER_RUN_CAP
   const notifications = openNotifications(db)
-  const notify = options.notify ?? ((input: Parameters<typeof notifications.enqueue>[0]) => notifications.enqueue(input, chatClock()))
   const owns = db.prepare(`SELECT 1 FROM timers t JOIN runs r ON r.timer_id=t.id AND r.attempt=t.attempts
     WHERE t.id=? AND t.status='running' AND t.attempts=? AND r.id=? AND r.state='running'`)
 
@@ -83,10 +53,10 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
     return claim(id, at, 'pending')
   }
 
-  function enqueue(timer: Timer, text: string, action: string | null, failed = false) {
+  function enqueue(timer: Timer, text: string, action: string | null, failed = false, significance?: number) {
     const privateMode = Boolean(timer.memory_disabled)
-    notify({
-      timerId: timer.id, topic: timer.topic, kind: 'timer',
+    options.notify({
+      timerId: timer.id, topic: timer.topic, significance: privateMode ? undefined : significance, kind: 'timer',
       title: privateMode ? '无痕跟进' : timer.title,
       body: privateMode && !failed ? '无痕跟进已完成，点击查看' : text.slice(0, 240),
       action, dedupeKey: 'timer:' + timer.id + (failed ? ':failed' : ':done'),
@@ -121,14 +91,16 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
     try {
       let text = timer.prompt
       const ledger = openLedgers(db, { topic: timer.topic, timer: id, sourceRun: session.id }, secrets.refresh, chatClock)
-      let silent = false
+      const outcome = notificationDecision()
       if (timer.mode === 'check') {
-        const outcome = notificationDecision()
         const tools = timerReadTools(options, taint)
         if (!timer.memory_disabled) tools.push(sessionSearchTool(runtime, turnId, timer.topic, taint, undefined, 'timer'))
         if (!timer.memory_disabled && runtime.memory) tools.push(...memoryRetrievalTools(runtime.memory, ledger,
           { exchange: timer.origin_turn_id ?? turnId }, taint, chatClock, 'timer'))
-        tools.push(outcome.tool)
+        tools.push({
+          name: 'notify_user', label: '判断是否提醒', ...outcome,
+          description: '未达到条件时传 should_notify=false 或答 NO_REPLY。用 significance 表示重要性，并在最终答复中写明结果。',
+        })
         const result = await responder.respond(
           turnId, `现在执行一次跟进「${timer.title}」。用户不在场，只读核查，不要提问。未达到通知条件时只回复 NO_REPLY。\n${timer.prompt}`,
           [], timer.memory_disabled ? null : { exchange: timer.origin_turn_id ?? turnId },
@@ -145,9 +117,14 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
         )
         if (result.stopReason !== 'stop') throw Error('模型没有完成跟进')
         text = result.text
-        silent = outcome.declined() || isNoReplyToken(text)
-        if (!silent && !text.trim()) throw Error('模型没有给出跟进结果')
       }
+      const gate = evaluateQuietGate({
+        runKind: timer.mode, onTime: Boolean(timer.on_time), noReply: isNoReplyToken(text),
+        explicitDeclined: outcome.declined(), explicitNotify: !!outcome.chosen(), significance: outcome.chosen()?.significance,
+        effectiveThreshold: notifications.preferences().quietThreshold,
+      })
+      const silent = !gate.deliver
+      if (!silent && !text.trim()) throw Error('模型没有给出跟进结果')
       if (!valid()) return false
       const now = Math.max(chatClock(), at)
       const known = secrets.forSettlement()
@@ -172,11 +149,12 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
           WHERE id=? AND status='running' AND attempts=?`).run(now, silent ? null : turnId, id, timer.attempts).changes)
           throw Error('跟进终态未提交')
         finishRunInTx(db, session, silent ? 'silent' : 'delivered', now,
-          { turnId: silent ? undefined : turnId, text: answer, tainted, secrets: known })
+          { turnId: silent ? undefined : turnId, text: answer, tainted, secrets: known,
+            ...(silent ? { reason: gate.reason, significance: gate.significance, threshold: gate.threshold } : {}) })
         if (silent) return null
-        enqueue(timer, answer, turnId)
+        enqueue(timer, answer, turnId, false, gate.significance)
         if (timer.topic !== MAIN_TOPIC_ID || timer.memory_disabled) return null
-        const event = { timerId: id, turnId, question, answer, artifacts: [], at: now, onTime: Boolean(timer.on_time) }
+        const event = { topic: timer.topic, significance: gate.significance, timerId: id, turnId, question, answer, artifacts: [], at: now, onTime: Boolean(timer.on_time) }
         runtime.emitMainDeliveryInTx(event)
         return event
       }).immediate()

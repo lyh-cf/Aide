@@ -57,7 +57,7 @@ test('领域进度与业务写入原子提交，通知、聊天等七个领域�
   )
   changes('notifications',
     "UPDATE notification_preferences SET digestMinutes=5",
-    "INSERT INTO notification_queue(id,delegation,timer_id,topic,kind,title,body,dedupeKey,created,visibleAt) VALUES('n','d',NULL,1,'alert','提示','摘要','n',1,1)",
+    "INSERT INTO outbox(id,delegation_id,timer_id,topic,kind,title,text,delivery_id,created_at,deliver_at,updated_at,surface,recipient_id) VALUES('n','d',NULL,1,'alert','提示','摘要','n',1,1,1,'web','web')",
     "INSERT INTO inbox_notifications(id,delegation,timer_id,topic,kind,title,body,dedupeKey,created) VALUES('n',NULL,'t',1,'alert','提示','摘要','n',1)",
     'UPDATE inbox_notifications SET readAt=2', 'DELETE FROM inbox_notifications',
   )
@@ -75,8 +75,8 @@ test('领域进度与业务写入原子提交，通知、聊天等七个领域�
     `INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,created_at,
       source_class,dedupe_key,available_at,batch_id,batch_owner)
     VALUES('i','telegram','m','s','s','{}',1,'human','telegram:m',0,'telegram:m',1)`,
-    "INSERT INTO channel_outbox(id,channel,recipientId,text,state,deliverAt,createdAt,updatedAt) VALUES('o','feishu','s','答','pending',1,1,1)",
-    "UPDATE channel_outbox SET state='sending'",
+    "INSERT INTO outbox(id,surface,recipient_id,text,state,deliver_at,created_at,updated_at,kind,delivery_id) VALUES('o','feishu','s','答','pending',1,1,1,'system','o')",
+    "UPDATE outbox SET state='sending',claim_token='crash' WHERE surface!='web'",
   )
   const pairing = openPairing(db, home, Date.now, () => {})
   const before = snapshot()

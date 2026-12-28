@@ -234,7 +234,7 @@ test('IM 双卡歧义不操作，带码与 Web 分别恢复并仅发原收件人
     send('同意 #' + first!.confirm_code)
     expect(rows()).toHaveLength(1)
     expect(f.chat.resolveDeferredCall(second!.id, { action: 'reject' })).toBe(204)
-    await vi.waitFor(() => expect(f.db.prepare("SELECT recipientId,text FROM channel_outbox WHERE deliveryId LIKE 'defer_final:%' ORDER BY rowid").all())
+    await vi.waitFor(() => expect(f.db.prepare("SELECT recipient_id AS recipientId,text FROM outbox WHERE surface!='web' AND delivery_id LIKE 'defer_final:%' ORDER BY rowid").all())
       .toEqual([{ recipientId: 'sample', text: '第一条' }, { recipientId: 'sample', text: '第二条' }]))
   } finally { await channels.shutdown(0) }
 })

@@ -1,3 +1,4 @@
+import { enqueueDirectedInTx } from '../outbox/index.js'
 import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
 import { shortDateTime, type ResolveDeferredCall } from '@aide/contracts'
@@ -73,9 +74,10 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     return resolve(rows[0]!.id, { action: match[1] === '拒绝' ? 'reject' : 'approve', answer: match[3] }, origin.channel) === 204
   }
   function deliver(origin: Origin, key: string, text: string) {
-    db.prepare(`INSERT INTO channel_outbox(id,channel,recipientId,text,state,deliverAt,createdAt,updatedAt,deliveryId)
-      VALUES(?,?,?,?,'pending',?,?,?,?) ON CONFLICT(deliveryId,channel,recipientId) DO NOTHING`)
-      .run(randomUUID(), origin.channel, origin.channel === 'telegram' ? origin.chatId : origin.senderId, text, clock(), clock(), clock(), key)
+    const { channel, chatId, senderId } = origin
+    if (channel !== 'telegram' && channel !== 'feishu') throw Error('待确认来源无效')
+    db.transaction(() => enqueueDirectedInTx(db, channel, channel === 'telegram' ? chatId : senderId,
+      { kind: 'deferred', dedupeKey: key, body: text, onTime: true }, clock())).immediate()
   }
   function settle(wait: Wait, text?: string) {
     finishInTx(db, wait, clock())

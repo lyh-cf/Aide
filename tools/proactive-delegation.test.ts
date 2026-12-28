@@ -243,7 +243,7 @@ test(
       })
 
       const noticesAfterRun1 = db
-        .prepare("SELECT title, body FROM notification_queue WHERE delegation=?")
+        .prepare("SELECT title, text AS body FROM outbox WHERE surface='web' AND delegation_id=?")
         .all(subscription.id)
       expect(noticesAfterRun1).toEqual([
         {
@@ -284,7 +284,7 @@ test(
       ).toBe(false)
 
       const noticesAfterRun2 = db
-        .prepare("SELECT title, body FROM notification_queue WHERE delegation=?")
+        .prepare("SELECT title, text AS body FROM outbox WHERE surface='web' AND delegation_id=?")
         .all(subscription.id)
       expect(noticesAfterRun2).toHaveLength(1)
       expect(mainDeliveries).toHaveLength(1)
@@ -406,7 +406,7 @@ test(
       expect(model.requests).toHaveLength(2)
 
       const capNotices = db
-        .prepare("SELECT title FROM notification_queue WHERE delegation=? AND title LIKE '%安全上限%'")
+        .prepare("SELECT title FROM outbox WHERE surface='web' AND delegation_id=? AND title LIKE '%安全上限%'")
         .pluck()
         .all(created.id) as string[]
       expect(capNotices).toEqual([

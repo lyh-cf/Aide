@@ -9,6 +9,7 @@ import { openBrowserPool } from './modules/browser/index.js'
 import { attachBrowserLiveWebSocket, browserRoutes } from './routes/browser.js'
 import { openMemory, recoverInterruptedDreams } from './modules/memory/index.js'
 import { openScheduler } from './modules/scheduler/index.js'
+import { expireDeferred } from './modules/deferred/index.js'
 import { openNotifications } from './modules/notifications/index.js'
 import { openDiagnostics } from './modules/diagnostics/index.js'
 import { openSearch, fetchPublicPage } from './modules/search/index.js'
@@ -77,6 +78,7 @@ app.route(
 const notifications = openNotifications(db)
 const notificationTimer = setInterval(() => {
   try {
+    expireDeferred(db, Date.now())
     notifications.dispatch()
   } catch {}
 }, 1000)
@@ -149,6 +151,7 @@ const channels = openChannels(db, home, chat, {
 })
 channelsHandle = channels
 app.route('/api/private/channels', channelRoutes(channels))
+expireDeferred(db, Date.now())
 void channels.startup().catch(() => console.error('消息通道启动失败'))
 // 所有处理器注册完成后再启动调度，避免首轮扫描时处理器尚未就绪
 void scheduler.startup().catch(() => console.error('调度启动失败'))

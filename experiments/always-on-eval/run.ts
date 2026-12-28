@@ -664,6 +664,7 @@ export async function evaluateSlice3(trials = 5) {
   }
 }
 
+import { evaluateSlice5 } from './slice5.js'
 import { measureSlice4 } from './slice4.js'
 
 export async function evaluateSlice4(trials = 5) {
@@ -706,12 +707,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const slice2 = await evaluateSlice2(trials)
   const slice3 = await evaluateSlice3(Math.min(trials, 5))
   const slice4 = await evaluateSlice4(trials)
-  const report = { slice1, slice2, slice3, slice4 }
+  const slice5 = await evaluateSlice5(trials)
+  const report = { slice1, slice2, slice3, slice4, slice5 }
   console.log(JSON.stringify(report, null, 2))
   if (
     slice1.errors > 0 || slice1.im_burst_3msg.cross_class_mixed > 0 || slice1.session_log_immutability_failures > 0 ||
     slice2.errors > 0 || slice2.premature_schedule_advances > 0 || slice2.paused_schedule_leaks > 0 ||
-    slice3.errors > 0 || slice4.errors > 0
+    slice3.errors > 0 || slice4.errors > 0 || slice5.errors > 0
   ) {
     process.exitCode = 1
   }

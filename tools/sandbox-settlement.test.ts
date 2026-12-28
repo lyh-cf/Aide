@@ -25,6 +25,7 @@ type Output = SandboxCompletion['outputs'][number]
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'aide-sandbox-settlement-'))
   const db = openDatabase(home)
+  db.exec("UPDATE notification_preferences SET dndEnd=dndStart")
   const attachments = openAttachments(db, home)
   const artifacts = openArtifacts(db, home, { attachments })
   const options = { home, attachments, artifacts }
@@ -251,7 +252,7 @@ test.each(['首次暂存', '恢复正文', '恢复原件'])('沙盒%s熔断后�
     }
   } else {
     f.stage(result)
-    f.db.exec("CREATE TEMP TRIGGER block_send BEFORE INSERT ON channel_outbox BEGIN SELECT RAISE(ABORT,'模拟入箱失败'); END")
+    f.db.exec("CREATE TEMP TRIGGER block_send BEFORE INSERT ON outbox WHEN NEW.surface!='web' BEGIN SELECT RAISE(ABORT,'模拟入箱失败'); END")
     await expect(f.recover()).rejects.toThrow('通道消息入队失败')
     f.db.exec('DROP TRIGGER block_send')
   }

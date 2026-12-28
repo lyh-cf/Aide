@@ -3,7 +3,6 @@ import { useQueryClient } from '@tanstack/react-query'
 import type { Activity } from './agreementStatus.js'
 import { openDelegation } from './locate.js'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
-import { useTimers } from './useDelegations.js'
 import { useNotifications } from './Notifications.js'
 import { formatTime } from './time.js'
 
@@ -23,23 +22,22 @@ function useShortScreen() {
 }
 
 /** 顶栏与简报共用未读、待决定和后台执行状态。 */
-export function AwayBrief({ active, decisions, running }: Activity) {
+export function AwayBrief({ active, decisions, total, label, progress: visible, pendingTimers }: Activity) {
   const client = useQueryClient()
   const data = useNotifications().data
-  const { data: timers = [] } = useTimers()
   const short = useShortScreen()
   const [expanded, setExpanded] = useState(false)
   const shown = (data?.items.filter((item) => !item.read) ?? []).slice(0, SHOWN)
   const more = (data?.unread ?? 0) - shown.length
-  const progress = !shown.length && !decisions.length ? running[0] : undefined
-  if (!shown.length && !decisions.length && !progress) return null
+  const progress = !shown.length && !decisions.length ? visible : undefined
+  if (!shown.length && !decisions.length && !total) return null
   const next = active
     .flatMap((d) =>
       d.schedule?.status === 'active' && d.schedule.nextRun
         ? [{ goal: d.terms.goal, at: d.schedule.nextRun, zone: d.schedule.timezone }]
         : [],
     )
-    .concat(timers.filter(timer => timer.topic === MAIN_TOPIC_ID && !timer.memoryDisabled && timer.status === 'pending')
+    .concat(pendingTimers
       .map(timer => ({ goal: timer.title, at: timer.fireAt, zone: timer.timezone })))
     .sort((a, b) => a.at - b.at)[0]
 
@@ -121,12 +119,13 @@ export function AwayBrief({ active, decisions, running }: Activity) {
           </button>
         </div>
       )}
+      {!!total && !progress && !shown.length && !decisions.length && <strong>{label}</strong>}
       {progress && (
         <div className="brief-decision">
-          <strong>正在执行 · {progress.terms.goal}</strong>
-          <button type="button" className="quiet btn-sm" onClick={() => openDelegation(progress.id)}>
+          <strong>正在执行 · {progress.title}</strong>
+          {progress.delegation && <button type="button" className="quiet btn-sm" onClick={() => openDelegation(progress.delegation!)}>
             查看进度
-          </button>
+          </button>}
         </div>
       )}
     </section>

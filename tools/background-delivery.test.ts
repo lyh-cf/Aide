@@ -365,7 +365,10 @@ const deliveries = (app: Awaited<ReturnType<typeof fixture>>) => app.chat.timeli
 
 test('后台交付可以评价：下一次执行在上次交付之后带上最近一次评价与说明，较早交付的评价在有更新的评价前一直有效；约定不变，对话历史里没有评价', async () => {
   let count = 0
-  const app = await fixture(() => [{ answer: () => `第 ${++count} 次简报：一、二、三、四、五。` }])
+  const app = await fixture(prompt => [
+    ...(prompt.includes('现在执行委托') ? [{ tool: 'notify_user', args: { should_notify: true, significance: 0.9 } }] : []),
+    { answer: () => `第 ${++count} 次简报：一、二、三、四、五。` },
+  ])
   try {
     const created = daily(app, '开源模型简报', '列出过去一天开源大模型的重要动态，每条一句话')
     const first = await runAt(app, '2026-12-17T01:00:01Z')
@@ -508,7 +511,7 @@ test('周期委托可以带结束时间：到点后计划变为已到期、不�
     expect(listed.answer).toContain('搬家倒计时｜后台委托｜已结束（到了结束时间，不再执行）')
     // 到期时告诉用户一次，「查看」跳到最后一次交付
     const lastTurn = app.db.prepare('SELECT turn FROM task_runs WHERE delegation=? ORDER BY rowid DESC LIMIT 1').pluck().get(task.id)
-    expect(app.db.prepare("SELECT title,body,action FROM notification_queue WHERE kind='task' AND title LIKE '%已结束'").all()).toEqual([
+    expect(app.db.prepare("SELECT title,text AS body,action FROM outbox WHERE surface='web' AND kind='task' AND title LIKE '%已结束'").all()).toEqual([
       { title: '搬家倒计时 已结束', body: '已到结束时间 12月26日 23:59，之后不再执行。还需要的话，在对话里说一声，或在「委托与产物」里改计划。', action: lastTurn },
     ])
   } finally {

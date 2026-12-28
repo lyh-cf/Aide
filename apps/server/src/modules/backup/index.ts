@@ -1,3 +1,5 @@
+import { verifyOutboxInBackup } from '../outbox/index.js'
+import { finalizeOneShotIfSettled, patrolStatements } from '../delegation/index.js'
 import { recoverInterruptedDreams } from '../memory/index.js'
 import type Database from 'better-sqlite3'
 import { Attachment } from '@aide/contracts'
@@ -211,8 +213,24 @@ export function createBackup(db: Database.Database, home: string, target: string
             AND s.revision=(i.payload_json->>'revision') AND s.schedule_version=(i.payload_json->>'scheduleVersion'))`).run(now)
       interruptRunsInTx(snapshot, now, true)
       requeueClaimedInTx(snapshot, null, true)
+      const terminal = snapshot.prepare<[number], { id: string; delegation: string }>(
+        `UPDATE task_runs SET state='failed',outcome='failed',finished=?,lastError='备份时执行多次中断，已停止自动重试'
+         WHERE state='running' AND attempts>=3 RETURNING id,delegation`).all(now)
+      const { recordHealth } = patrolStatements(snapshot)
+      for (const { id, delegation } of terminal) {
+        recordHealth({ at: now, delegation, runId: id, outcome: 'failed' })
+        finalizeOneShotIfSettled(snapshot, delegation)
+        const origin = snapshot.prepare<[string], { origin: string; memoryDisabled: number }>(
+          `SELECT d.origin,COALESCE(t.memoryDisabled,0) AS memoryDisabled FROM delegations d
+           LEFT JOIN turns t ON t.id=d.origin WHERE d.id=?`).get(delegation)!
+        notifications.enqueue({
+          delegation, topic: 1, memoryDisabled: Boolean(origin.memoryDisabled), kind: 'task',
+          title: '委托执行失败', body: '备份时执行多次中断，已停止自动重试', action: origin.origin, dedupeKey: 'task:' + id,
+        }, now)
+      }
+      snapshot.exec("UPDATE outbox SET state='retry',claim_token=NULL WHERE state='sending'")
       snapshot.prepare(`UPDATE task_runs SET state='retry',retryAt=COALESCE(retryAt,created),
-        lastError=COALESCE(lastError,'备份快照恢复待重试') WHERE state='running'`).run()
+        lastError=COALESCE(lastError,'备份快照恢复待重试') WHERE state='running' AND attempts<3`).run()
       snapshot.prepare("UPDATE browser_sites SET status='needs_login', cookieCount=0 WHERE status='logged_in'").run()
       files.push(...verifyJournal(snapshot,home))
     }).immediate()
@@ -341,16 +359,13 @@ function verifyTimers(db: Database.Database) {
           WHEN t.status='cancelled' THEN 'cancelled'
           WHEN t.result_turn_id IS NULL THEN 'silent' ELSE 'delivered' END)) LIMIT 1`).get())
     throw Error('跟进状态、尝试或交付记录不完整')
-  for (const table of ['notification_queue', 'inbox_notifications']) {
-    if (db.prepare(`SELECT 1 FROM ${table} n JOIN timers t ON t.id=n.timer_id WHERE n.topic!=t.topic LIMIT 1`).get())
-      throw Error('跟进通知话题不一致')
-  }
 }
 
 function verifyJournal(db: Database.Database,home:string) {
   if (db.prepare("SELECT 1 FROM runs WHERE state='running'").get()) throw Error('快照存在未结算运行')
   if (db.prepare("SELECT 1 FROM dream_runs WHERE status='running'").get()) throw Error('快照存在未结算记忆整理')
   verifyTimers(db)
+  verifyOutboxInBackup(db)
   if (db.prepare(`SELECT 1 FROM sandbox_completions c WHERE NOT EXISTS (
           SELECT 1 FROM event_inbox i WHERE i.dedupe_key='sandbox:'||c.turnId AND i.topic=c.topic
             AND i.source='sandbox' AND i.state='pending')
@@ -427,6 +442,8 @@ export function verifyHome(home: string) {
         "SELECT COUNT(*) FROM task_runs WHERE state IN ('queued','running','paused','retry')",
       ),
       memorySuppressions: count('SELECT COUNT(*) FROM memory_suppressions'),
+      outbox: count('SELECT COUNT(*) FROM outbox'),
+      pendingOutbox: count("SELECT COUNT(*) FROM outbox WHERE state IN ('pending','retry')"),
       inboxNotifications: count('SELECT COUNT(*) FROM inbox_notifications'),
       topics: count('SELECT COUNT(*) FROM chat_topics'),
       turns: count('SELECT COUNT(*) FROM turns'),

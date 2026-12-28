@@ -39,7 +39,7 @@ test('删除委托清理尝试、计划与通知，保留资料、交付和其�
     expect(tasks.remove(target, true)).toBe(204)
     expect(tasks.remove(target, true)).toBe(404)
     expect(tasks.listScheduled().map(item => item.id)).toEqual([neighbor])
-    for (const table of ['delegation_attempts', 'task_runs', 'notification_queue', 'inbox_notifications'])
+    for (const table of ['delegation_attempts', 'task_runs', 'outbox', 'inbox_notifications'])
       expect(db.prepare(`SELECT COUNT(*) FROM ${table}`).pluck().get(), table).toBe(0)
     expect(db.pragma('foreign_key_check')).toEqual([])
     expect(db.prepare('SELECT COUNT(*) FROM turns').pluck().get()).toBe(3)

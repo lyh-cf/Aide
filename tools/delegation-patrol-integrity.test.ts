@@ -346,7 +346,7 @@ function healthFixture(dailyBgRunCap?: number, report = false) {
     },
   })
   const health = () => db.prepare('SELECT consecutiveReadFailures,readFailedAlertEpoch,lastCheckOutcome FROM delegations').get()
-  const queue = () => db.prepare('SELECT delegation,kind,title,body,dedupeKey,action FROM notification_queue ORDER BY rowid').all()
+  const queue = () => db.prepare("SELECT delegation_id AS delegation,kind,title,text AS body,delivery_id AS dedupeKey,action FROM outbox WHERE surface='web' ORDER BY rowid").all()
   const run = (next: typeof outcome = 'read_failed') => {
     outcome = next
     return chat.runDelegation(id, ++now)
@@ -518,7 +518,7 @@ test.each(['NO_REPLY', 'notify_user'])('冷启动 %s 不发布试写草稿、不
           snapshot: expect.stringContaining('已有两项') })
       expect(h.db.prepare("SELECT COUNT(*) FROM delegation_attempts WHERE tool_trace LIKE '%create_artifact%'").pluck().get()).toBe(i + 1)
       expect(h.db.prepare('SELECT COUNT(*) FROM turns').pluck().get()).toBe(1)
-      expect(h.db.prepare('SELECT COUNT(*) FROM notification_queue').pluck().get()).toBe(0)
+      expect(h.db.prepare("SELECT COUNT(*) FROM outbox WHERE surface='web'").pluck().get()).toBe(0)
       expect(h.db.prepare('SELECT COUNT(*) FROM artifacts').pluck().get()).toBe(0)
       expect(h.deliveries).toHaveLength(0)
     }
@@ -546,7 +546,7 @@ test('空 stop 只继承紧邻汇报轮的正文，不能继承前一轮的探�
     await h.scheduler.tick()
     expect(h.deliveries.map((d) => d.answer)).toEqual(['新增一条。'])
     expect(h.db.prepare("SELECT answer FROM turns WHERE kind='task'").pluck().get()).toBe('新增一条。')
-    expect(h.db.prepare('SELECT body FROM notification_queue').pluck().get()).toBe('新增一条。')
+    expect(h.db.prepare("SELECT text AS body FROM outbox WHERE surface='web'").pluck().get()).toBe('新增一条。')
   } finally {
     await h.close()
   }
@@ -566,7 +566,7 @@ test.each(['manual', 'tick'])('同一委托手动与定时并发，%s 先认领�
     release()
     await pending
     expect(app.db.prepare('SELECT outcome,manual FROM task_runs').all()).toEqual([{ outcome: 'delivered', manual: Number(first === 'manual') }])
-    expect(app.db.prepare('SELECT COUNT(*) FROM notification_queue').pluck().get()).toBe(1)
+    expect(app.db.prepare("SELECT COUNT(*) FROM outbox WHERE surface='web'").pluck().get()).toBe(1)
   } finally {
     release()
     app.close()
