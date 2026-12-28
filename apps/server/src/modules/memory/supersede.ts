@@ -258,24 +258,43 @@ export function inferCoreTopicKey(text: string): string | null {
   return verify(candidate.value) ? candidate.key : null
 }
 
-export function factGroundedInQuote(text: string, quote: string) {
+const clauseSplit = /[，,；;。！？!?\n]+/u
+
+export function factGroundedInQuote(text: string, quote: string, context?: string) {
   const evidence = normalizeFactText(quote)
   const fact = normalizeFactText(text)
-  if (!fact || !evidence || (negative(text) && !negative(quote))) return false
+  if (!fact || !evidence) return false
+  const negText = negative(text)
+  const clauses = (context ?? quote).split(clauseSplit).map(c => c.trim()).filter(Boolean)
+  const quoteClauses = quote.split(clauseSplit).map(c => c.trim()).filter(Boolean)
+  const matched = clauses.filter(c => {
+    const nc = normalizeFactText(c)
+    return nc && (nc.includes(evidence) || quoteClauses.some(qc => {
+      const nqc = normalizeFactText(qc)
+      return nqc && (nc.includes(nqc) || nqc.includes(nc))
+    }))
+  })
+  const pool = matched.length ? matched : [quote]
   const slot = inferCoreTopicKey(text)
-  if (slot === 'slot:residence_city') {
-    const [entity] = slotEmbeddingInputs(text)
-    return !!entity && evidence.includes(normalizeFactText(entity)) &&
-      (inferCoreTopicKey(quote) === slot || factTokens(quote).has('常驻') || /定居|长期生活/u.test(quote))
-  }
-  if (slot === 'slot:preferred_name') {
-    const [entity] = slotEmbeddingInputs(text)
-    return !!entity && evidence.includes(normalizeFactText(entity)) &&
-      (inferCoreTopicKey(quote) === slot || /名字|叫我|称呼|称为|\bname\b/iu.test(quote))
-  }
-  if (evidence.includes(fact)) return true
   const tokens = substantiveFactTokens(text)
-  return tokens.filter(token => evidence.includes(token)).length >= Math.max(1, Math.ceil(tokens.length / 2))
+  const supports = (clause: string) => {
+    if (negative(clause) !== negText) return false
+    const norm = normalizeFactText(clause)
+    if (slot === 'slot:residence_city') {
+      const [entity] = slotEmbeddingInputs(text)
+      return !!entity && norm.includes(normalizeFactText(entity)) &&
+        (inferCoreTopicKey(clause) === slot || factTokens(clause).has('常驻') || /定居|长期生活/u.test(clause))
+    }
+    if (slot === 'slot:preferred_name') {
+      const [entity] = slotEmbeddingInputs(text)
+      return !!entity && norm.includes(normalizeFactText(entity)) &&
+        (inferCoreTopicKey(clause) === slot || /名字|叫我|称呼|称为|\bname\b/iu.test(clause))
+    }
+    if (norm.includes(fact)) return true
+    return tokens.filter(token => norm.includes(token)).length >= Math.max(1, Math.ceil(tokens.length / 2))
+  }
+  if (pool.some(supports)) return true
+  return pool.length > 1 && pool.every(c => negative(c) === negText) && supports(pool.join(''))
 }
 
 export function openSupersession(

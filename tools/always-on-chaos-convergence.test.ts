@@ -134,12 +134,16 @@ test('干净原话仍需事实、槽值和否定一致，不能凭真实引文�
   for (const [fact, quote] of [['我常住杭州', '我常住上海'], ['我常住杭州', '请总结上页内容'],
     ['我常住杭州', '帮我查一下杭州明天天气'], ['My name is Alice', 'My name is Bob'],
     ['My name is Alice', 'Ask Alice about the schedule'],
-    ['我不喜欢面食', '我喜欢面食'], ['我喜欢游泳', '我喜欢音乐']] as const) {
+    ['我不喜欢面食', '我喜欢面食'], ['我喜欢面食', '我不喜欢面食'], ['我喜欢游泳', '我喜欢音乐']] as const) {
     expect(factGroundedInQuote(fact, quote)).toBe(false)
     const t = await f.ask(quote, [[remember(fact, quote)], '结束'])
     expect(t.deferred).toBeNull()
     expect(f.wire.at(-1)).toContain('记忆内容必须与引用的用户原话事实一致')
   }
+  expect(factGroundedInQuote('我喜欢面食', '喜欢面食', '我不喜欢面食')).toBe(false)
+  const truncated = await f.ask('我不喜欢面食', [[remember('我喜欢面食', '喜欢面食')], '结束'])
+  expect(truncated.deferred).toBeNull()
+  expect(f.wire.at(-1)).toContain('记忆内容必须与引用的用户原话事实一致')
   expect(f.memory.list()).toEqual([])
 })
 

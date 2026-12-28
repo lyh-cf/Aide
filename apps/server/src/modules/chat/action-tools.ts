@@ -402,7 +402,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         importance: input.importance ?? undefined,
       }
       const superseding = store.previewSupersession(candidate)
-      const grounded = verifiedDirect && factGroundedInQuote(input.text, quote)
+      const grounded = verifiedDirect && factGroundedInQuote(input.text, quote, directContext)
       const additiveAttachment = !turnTaint.taintedByExternal && !turnTaint.externalHistoryTainted &&
         turnTaint.hasAttachment && !input.replaces && !superseding.length && grounded
       const locked = turnTaint.isPrivilegedLocked() && !additiveAttachment
