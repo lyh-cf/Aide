@@ -337,8 +337,19 @@ test('免配置联网搜索、受控浏览器登录态管理接管与跨动态�
       .getByLabel('输入消息', { exact: true })
       .fill('记住，我平时喜欢人少安静的竹林徒步与精品手冲咖啡')
     await page.getByRole('button', { name: '发送', exact: true }).click()
+    const rememberTurn = page
+      .locator('.chat-turn')
+      .filter({ hasText: '记住，我平时喜欢人少安静的竹林徒步与精品手冲咖啡' })
+      .last()
+    const rememberCard = rememberTurn.getByRole('region', { exact: true, name: '待确认操作' })
     await expect(
-      page.getByText(/已记住（长期）：平时喜欢人少安静的竹林徒步与精品手冲咖啡/),
+      rememberCard.getByText('记住 平时喜欢人少安静的竹林徒步与精品手冲咖啡', { exact: true }),
+    ).toBeVisible()
+    await rememberCard.getByRole('button', { exact: true, name: '批准并执行' }).click()
+    await expect(rememberTurn.getByText('已记住。', { exact: true })).toBeVisible()
+    await rememberTurn.locator('summary').filter({ hasText: '记忆：新增 1' }).click()
+    await expect(
+      rememberTurn.getByText('平时喜欢人少安静的竹林徒步与精品手冲咖啡', { exact: true }),
     ).toBeVisible()
 
     await page.getByLabel('输入消息', { exact: true }).fill('去小红书帮我看看这周末杭州周边去哪玩')

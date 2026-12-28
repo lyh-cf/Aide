@@ -2657,7 +2657,7 @@ async function driveMaterialsAndMemory(page, meta) {
   await composer.press('Enter')
   const vimTurn = page.getByRole('article').filter({ hasText: vimQuestion }).last()
   const vimGroup = vimTurn.getByRole('group', { exact: true, name: '这一轮的记忆' })
-  await vimGroup.locator('summary').waitFor({ timeout: 10000 })
+  await approveIfDeferred(page, vimTurn, vimGroup.locator('summary'), viewport, meta, null)
   if ((await vimGroup.locator('summary').innerText()).trim() !== '记忆：新增 1') {
     throw new Error(
       'Remember turn summary: ' + (await vimGroup.locator('summary').innerText()),

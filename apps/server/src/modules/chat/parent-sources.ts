@@ -10,6 +10,12 @@ type Revision = { id: string; generation: number | null }
 type HistoryRef = { turnId: string; topicId: number }
 type Listing = ReturnType<ChatRuntime['delegations']['listScheduled']>
 
+export type ParentSnapshot = {
+  searches: { refs: HistoryRef[]; signature?: string }[]
+  media: string[]
+  artifacts: ArtifactSource[]
+}
+
 export function activeWindow(turns: readonly Revision[], epoch: number) {
   return JSON.stringify([epoch, turns.map(t => [t.id, t.generation])])
 }
@@ -38,7 +44,7 @@ function listingSignature(items: Listing) {
 export class ParentSources implements ReadSources {
   readonly media = new Set<string>()
   readonly artifacts = new Map<string, ArtifactSource>()
-  private readonly searches: { refs: HistoryRef[]; signature?: string }[] = []
+  private readonly searches: ParentSnapshot['searches'] = []
   private readonly listings: string[] = []
   memories: readonly Entry[] = []
 
@@ -52,30 +58,26 @@ export class ParentSources implements ReadSources {
     this.listings.push(listingSignature(items))
   }
 
-  artifact({ id, currentVersion, attachmentId }: ArtifactSource) {
+  artifact({ id, head, currentVersion, attachmentId }: ArtifactSource) {
     // Replayed tools can report v1 after v2 has already been restored.
     if ((this.artifacts.get(id)?.currentVersion ?? 0) > currentVersion) return
-    this.artifacts.set(id, { id, currentVersion, attachmentId })
+    this.artifacts.set(id, { id, head: head ?? currentVersion, currentVersion, attachmentId })
   }
 
-  available({ db, memory, delegations }: ChatRuntime, topic: number, origin: string, now: number) {
-    for (const { refs, signature } of this.searches) {
-      if (!signature || historySignature(db, refs) !== signature) return false
+  snapshot(previous?: ParentSnapshot): ParentSnapshot {
+    return {
+      searches: [...(previous?.searches ?? []), ...this.searches],
+      media: [...new Set([...(previous?.media ?? []), ...this.media])],
+      artifacts: [...(previous?.artifacts ?? []), ...this.artifacts.values()],
     }
+  }
+
+  available(runtime: ChatRuntime, topic: number, origin: string, now: number) {
+    const { memory, delegations } = runtime
+    if (!isSnapshotAvailable(this.snapshot(), runtime, topic, origin)) return false
     if (this.listings.length) {
       const current = listingSignature(delegations.listScheduled())
       if (this.listings.some(signature => signature !== current)) return false
-    }
-    if (this.media.size) {
-      const reader = mediaReader(db, topic, { turnId: origin })
-      for (const id of this.media) if (!reader.canReadMedia(id)) return false
-    }
-    for (const source of this.artifacts.values()) {
-      const pointer = visibleArtifact(db, source.id, topic, origin)
-      if (!pointer || pointer.currentVersion !== source.currentVersion || pointer.attachmentId !== source.attachmentId)
-        return false
-      if (source.attachmentId && !db.prepare('SELECT 1 FROM attachments WHERE id=?').get(source.attachmentId))
-        return false
     }
     if (this.memories.length) {
       const pending = new Map(this.memories.map(e => [e.id, e.line]))
@@ -91,6 +93,26 @@ export class ParentSources implements ReadSources {
     }
     return true
   }
+}
+
+// Listings may change as a direct consequence of approving the pending command.
+export function isSnapshotAvailable(snapshot: ParentSnapshot, { db }: ChatRuntime, topic: number, origin: string) {
+  for (const { refs, signature } of snapshot.searches) {
+    if (!signature || historySignature(db, refs) !== signature) return false
+  }
+  if (snapshot.media.length) {
+    const reader = mediaReader(db, topic, { turnId: origin })
+    for (const id of snapshot.media) if (!reader.canReadMedia(id)) return false
+  }
+  for (const source of snapshot.artifacts) {
+    const pointer = visibleArtifact(db, source.id, topic, origin)
+    if (!pointer || pointer.currentVersion !== source.currentVersion || pointer.attachmentId !== source.attachmentId ||
+      pointer.head !== source.head)
+      return false
+    if (source.attachmentId && !db.prepare('SELECT 1 FROM attachments WHERE id=?').get(source.attachmentId))
+      return false
+  }
+  return true
 }
 
 // Limit the check to the pinned prefix so appends during the flush remain valid.

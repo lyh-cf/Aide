@@ -367,6 +367,7 @@ CREATE TABLE timers(
   id TEXT PRIMARY KEY,
   topic INTEGER NOT NULL REFERENCES chat_topics(id) ON DELETE CASCADE,
   origin_turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+  origin_generation INTEGER NOT NULL DEFAULT 0,
   effect_index INTEGER NOT NULL DEFAULT 0 CHECK(effect_index>=0),
   title TEXT NOT NULL,
   prompt TEXT NOT NULL,
@@ -394,7 +395,7 @@ CREATE TABLE timers(
 CREATE INDEX timers_due ON timers(status,fire_at) WHERE status='pending';
 CREATE INDEX timers_retry ON timers(status,retry_at) WHERE status='retry';
 CREATE INDEX timers_topic ON timers(topic,status,fire_at);
-CREATE UNIQUE INDEX timers_turn_effect ON timers(origin_turn_id,effect_index) WHERE origin_turn_id IS NOT NULL AND status!='cancelled';
+CREATE UNIQUE INDEX timers_turn_effect ON timers(origin_turn_id,origin_generation,effect_index) WHERE origin_turn_id IS NOT NULL AND status!='cancelled';
 CREATE UNIQUE INDEX timers_result_turn ON timers(result_turn_id) WHERE result_turn_id IS NOT NULL;
 
 CREATE TRIGGER timer_delivery_insert BEFORE INSERT ON timers

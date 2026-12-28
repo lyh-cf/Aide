@@ -142,13 +142,13 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
       if (!inserted.changes) return null
       const initial = plan.kind === 'once' || plan.kind === 'at' ? null : options?.initialObservation || null
       const tainted = Boolean(initial || options?.tainted || db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(origin))
-      db.prepare(
+      if (db.prepare(
         `INSERT INTO delegation_revisions(delegation,revision,terms,created,tainted,initialObservation,initialObservationTainted)
          VALUES(?,1,?,?,?,?,?)`,
-      ).run(id, body, at, Number(tainted), initial, Number(Boolean(initial)))
-      db.prepare(
+      ).run(id, body, at, Number(tainted), initial, Number(Boolean(initial))).changes !== 1) throw Error('委托版本未提交')
+      if (db.prepare(
         "INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed) VALUES(?,1,'active',?,?,NULL,0)",
-      ).run(id, JSON.stringify(plan), nextRun)
+      ).run(id, JSON.stringify(plan), nextRun).changes !== 1) throw Error('委托计划未提交')
       return { id, nextRun }
     },
   )
@@ -180,19 +180,20 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
       )
       const nextTainted = Number(Boolean(priorTainted || options?.tainted))
       const revision = task.revision + 1
-      db.prepare('INSERT INTO delegation_revisions(delegation,revision,terms,created,tainted) VALUES(?,?,?,?,?)').run(
+      if (db.prepare('INSERT INTO delegation_revisions(delegation,revision,terms,created,tainted) VALUES(?,?,?,?,?)').run(
         id,
         revision,
         updated,
         options?.at ?? Date.now(),
         nextTainted,
-      )
-      db.prepare(`UPDATE delegations SET revision=?,terms=?,
+      ).changes !== 1) throw Error('委托版本未提交')
+      if (db.prepare(`UPDATE delegations SET revision=?,terms=?,
         preCapCheckAt=NULL,preCapCheckOutcome=NULL,
         readFailedAlertEpoch=readFailedAlertEpoch+(consecutiveReadFailures>0),consecutiveReadFailures=0,
         lastCheckAt=CASE WHEN lastCheckOutcome='read_failed' THEN NULL ELSE lastCheckAt END,
-        lastCheckOutcome=NULLIF(lastCheckOutcome,'read_failed') WHERE id=?`).run(revision, updated, id)
-      db.prepare('UPDATE schedules SET revision=? WHERE delegation=?').run(revision, id)
+        lastCheckOutcome=NULLIF(lastCheckOutcome,'read_failed') WHERE id=?`).run(revision, updated, id).changes !== 1) throw Error('委托修改未提交')
+      if (db.prepare('UPDATE schedules SET revision=? WHERE delegation=?').run(revision, id).changes !== 1)
+        throw Error('委托计划版本未提交')
       return 204
     },
   )

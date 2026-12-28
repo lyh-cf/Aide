@@ -190,17 +190,18 @@ export function createBackup(db: Database.Database, home: string, target: string
   try {
     snapshot.transaction(() => {
       snapshot.exec('DELETE FROM media_uploads; DELETE FROM sessions; DELETE FROM sandbox_runs;')
+      snapshot.exec("DELETE FROM channel_cursors WHERE channel='pairing:code' OR channel GLOB 'pairing:failures:*';")
       const now = Date.now()
       recoverForegroundInTx(snapshot, now)
       recoverInterruptedDreams(snapshot, now)
       // Let the timer transition close its own attempt and append the terminal event first.
       const exhausted = snapshot.prepare<[number], {
-        id: string; topic: number; title: string; memory_disabled: number; origin_turn_id: string | null
+        id: string; topic: number; memory_disabled: number; origin_turn_id: string | null
       }>(`UPDATE timers SET status='failed',finished_at=?,last_error='备份时跟进执行中断'
-        WHERE status='running' AND attempts>=3 RETURNING id,topic,title,memory_disabled,origin_turn_id`).all(now)
+        WHERE status='running' AND attempts>=3 RETURNING id,topic,memory_disabled,origin_turn_id`).all(now)
       const notifications = openNotifications(snapshot)
       for (const timer of exhausted) notifications.enqueue({
-        timerId: timer.id, topic: timer.topic, kind: 'timer', title: timer.memory_disabled ? '无痕跟进' : timer.title,
+        timerId: timer.id, topic: timer.topic, kind: 'timer', title: timer.memory_disabled ? '无痕跟进' : '跟进执行失败',
         body: '跟进连续三次未完成，请检查模型连接或重新安排。', action: timer.origin_turn_id,
         dedupeKey: 'timer:' + timer.id + ':failed',
       }, now)

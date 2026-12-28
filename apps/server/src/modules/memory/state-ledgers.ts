@@ -78,10 +78,11 @@ export function openLedgers(db: Database.Database, binding: Binding, refresh: ()
       const row = [randomUUID(), scope, ref, input.task_key, input.title, input.status ?? 'active', input.summary,
       JSON.stringify(input.state ?? {}), tainted, tainted ? 'external_untrusted' : old?.origin ?? 'assistant_inferred', sourceRun ?? null, now, now]
       assertSafeLedgerPayload([input, row], refresh())
-      db.prepare(`INSERT INTO task_progress(id,scope,scope_ref,task_key,title,status,summary,state_json,tainted,origin,source_run_id,created_at,updated_at)
+      if (db.prepare(`INSERT INTO task_progress(id,scope,scope_ref,task_key,title,status,summary,state_json,tainted,origin,source_run_id,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,scope_ref,task_key) DO UPDATE SET
         title=excluded.title,status=excluded.status,summary=excluded.summary,state_json=excluded.state_json,
-        tainted=excluded.tainted,origin=excluded.origin,source_run_id=excluded.source_run_id,updated_at=excluded.updated_at,revision=revision+1`).run(...row)
+        tainted=excluded.tainted,origin=excluded.origin,source_run_id=excluded.source_run_id,updated_at=excluded.updated_at,revision=revision+1`).run(...row).changes !== 1)
+        throw Error('任务进度未提交')
       return { revision: (old?.revision ?? 0) + 1 }
     }).immediate,
     stage(item: Report) {
@@ -92,7 +93,8 @@ export function openLedgers(db: Database.Database, binding: Binding, refresh: ()
     claim(at: number, tainted: boolean, fallback?: Report) {
       if (!db.inTransaction) throw Error('需在结算事务内登记')
       let inserted = 0
-      for (const item of fallback ? [...staged.values(), fallback] : staged.values()) {
+      const items = staged.size ? [...staged.values()] : fallback ? [fallback] : []
+      for (const item of items) {
         const { key, source_url } = validate(item)
         const hash = fingerprint(key)
         db.prepare('DELETE FROM reported_items WHERE scope=? AND scope_ref=? AND dedupe_fingerprint=? AND expires_at<=?')

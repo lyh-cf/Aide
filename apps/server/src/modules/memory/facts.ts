@@ -3,6 +3,8 @@ export function normalizeFactText(text: string) {
   return text.normalize('NFKC').toLowerCase().replace(/(?![#%&@/-]|\.(?=[\p{L}\p{N}]))[\s\p{P}]/gu, '')
 }
 
+export const negative = (text: string) => /不|没|别|非|无|勿|禁止|拒绝|\b(?:not|never|no|cannot)\b|n['’]t\b/iu.test(text)
+
 const words = new Intl.Segmenter('zh', { granularity: 'word' })
 export const ownerWords =
   /^(?:用户|我|我的|本人|的|请|记住|把|是|为|在|了|更新|目前|现在|已经|特别|确实|真的|my|i|user|the|please|remember|really|very)$/iu

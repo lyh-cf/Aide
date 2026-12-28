@@ -235,11 +235,16 @@ test(
         .filter({ hasText: '刚才那张图右上角的编号' })
         .first()
         .waitFor({ state: 'visible', timeout: 6_000 })
-      await sendWebTurn(
-        page,
-        '更正一下，我现在搬到杭州常驻了',
-        '用户常驻城市为杭州',
-      )
+      // Main session has prior web_search taint (history_tainted=1), so updating core residence_city escalates to non-blocking Deferred approval.
+      await page.getByLabel('输入消息', { exact: true }).fill('更正一下，我现在搬到杭州常驻了')
+      await page.getByRole('button', { exact: true, name: '发送' }).click()
+      const moveTurn = page.locator('.chat-turn').filter({ hasText: '更正一下，我现在搬到杭州常驻了' }).last()
+      const moveCard = moveTurn.getByRole('region', { exact: true, name: '待确认操作' })
+      await moveCard.getByText('记住 用户常驻城市为杭州', { exact: true }).waitFor({ state: 'visible', timeout: 8_000 })
+      await moveCard.getByRole('button', { exact: true, name: '批准并执行' }).click()
+      await moveTurn.getByRole('button', { exact: true, name: '复制回答' }).waitFor({ state: 'visible', timeout: 10_000 })
+      await expect.poll(async () => (await moveTurn.textContent()) ?? '', { timeout: 6_000 })
+        .toContain('核心画像已原位更新：已记住')
 
       const beforeRecall = capturedCalls.length
       await sendWebTurn(

@@ -11,6 +11,7 @@ import { isRecurringPlan } from './delegation-baseline.js'
 import type { ChatRuntime } from './runtime.js'
 import type { ActionTools } from './action-tools.js'
 import type { DeferredCommand, TurnTaint } from './taint-lock.js'
+import { isSnapshotAvailable, type ParentSources } from './parent-sources.js'
 import { WRITING_GENERATION } from './turn-output.js'
 
 type Control = Parameters<ActionTools['chatTools']>[0]
@@ -84,11 +85,14 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     if (text && wait.channel_origin_json) deliver(JSON.parse(wait.channel_origin_json), 'defer_final:' + wait.id, text)
   }
   function suspend(capture: CapturedDefer, turn: string, run: string, generation: number, topic: number, disabled: boolean,
-    lock: TurnTaint, usage: object, revisions: Revision[], epoch: number, memoryRevisions: { id: string; contentRevision: number }[], previous?: Wait) {
+    lock: TurnTaint, usage: object, revisions: Revision[], epoch: number, memoryRevisions: { id: string; contentRevision: number }[],
+    sources: ParentSources, previous?: Wait) {
     const { defer, frozenMessages, frozenSystem, frozenTools, cancelledSiblings, sessionId, ...loop } = capture
     // A second suspension can still contain results retrieved before the first one.
-    if (previous && lock.resumeFrom) {
-      const prior: typeof memoryRevisions = JSON.parse(previous.sources_json).memoryRevisions ?? []
+    const prefix = previous && lock.resumeFrom ? JSON.parse(previous.sources_json) : undefined
+    const parentSources = sources.snapshot(prefix?.parentSources)
+    if (prefix) {
+      const prior: typeof memoryRevisions = prefix.memoryRevisions ?? []
       memoryRevisions = [...prior, ...memoryRevisions.filter(item => !prior.some(old => old.id === item.id))]
     }
     const config = model.connection()!
@@ -101,7 +105,8 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
         JSON.parse(prior.activity), (key, value) => key === 'thumbnailDataUrl' ? undefined : value),
       repetitions: [...lock.repetitions],
       rejectedCanonicalKeys: [...lock.rejectedCanonicalKeys], timerEffectIndex: lock.timerEffectIndex, savedMemoryKeys: [...lock.savedMemoryKeys],
-      sources: [...lock.sources], historyTainted: lock.historyTainted, clarification: lock.clarification
+      sources: [...lock.sources], historyTainted: lock.historyTainted,
+      externalHistoryTainted: lock.externalHistoryTainted, clarification: lock.clarification
     }
     const binding = { base: config.base, model: config.model, adapterVersion: 'pi-v3', sessionId }
     assertSafeModelText(json([frozenSystem, frozenTools, JSON.parse(messages), defer, state, binding]), runtime.forbiddenSecrets())
@@ -118,7 +123,7 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)`).run(
         id, topic, run, turn, generation, loop.round, loop.ordinal, defer.kind, loop.toolCallId, loop.toolName, defer.canonicalKey,
         json(defer.command), defer.summary, json(defer.uiPayload), frozenSystem, json(frozenTools), messages, json(cancelledSiblings),
-        json(state), json(binding), json({ memoryIds: memoryRevisions.map(r => r.id), memoryRevisions, topicCompactionCount: epoch, turnRevisions: revisions }), hash,
+        json(state), json(binding), json({ parentSources, memoryIds: memoryRevisions.map(r => r.id), memoryRevisions, topicCompactionCount: epoch, turnRevisions: revisions }), hash,
         Number(lock.isPrivilegedLocked()), Number(disabled), origin ? json(origin) : null, code, now)
       if (!db.prepare("UPDATE runs SET state='deferred',frozen_prefix_hash=? WHERE id=? AND state='running'").run(hash, run).changes)
         throw Error('挂起运行失败')
@@ -180,10 +185,13 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
         after.push(() => timers.active.get(command.id)?.controller.abort())
         return '已取消跟进。'
       case 'set_followup_timer':
-        if (command.fireAt <= now || command.index >= 3 || db.prepare("SELECT 1 FROM timers WHERE status IN ('pending','running','retry') LIMIT 1 OFFSET 19").get()) return changed
-        db.prepare(`INSERT INTO timers(id,topic,origin_turn_id,effect_index,title,prompt,mode,fire_at,timezone,tainted,memory_disabled,on_time,created_at)
-          VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?)`).run(randomUUID(), row.topic, turn, command.index, command.title, command.prompt,
-          command.mode, command.fireAt, command.timezone, row.memory_disabled, Number(command.mode === 'remind'), now)
+        if (timers.existingEffect(turn, row.generation, command.index)) return '已登记跟进。'
+        if (command.fireAt <= now || timers.atTurnLimit(turn, row.generation, command.index) ||
+          db.prepare("SELECT 1 FROM timers WHERE status IN ('pending','running','retry') LIMIT 1 OFFSET 19").get()) return changed
+        if (db.prepare(`INSERT INTO timers(id,topic,origin_turn_id,origin_generation,effect_index,title,prompt,mode,fire_at,timezone,tainted,memory_disabled,on_time,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?)`).run(randomUUID(), row.topic, turn, row.generation, command.index, command.title,
+          command.prompt, command.mode, command.fireAt, command.timezone, row.memory_disabled, Number(command.mode === 'remind'), now)
+          .changes !== 1) throw Error('跟进登记未提交')
         return '已登记跟进。'
     }
   }
@@ -196,6 +204,7 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     lock.timerEffectIndex = state.timerEffectIndex
     lock.clarification = state.clarification || row.kind === 'clarification'
     lock.historyTainted ||= state.historyTainted
+    lock.externalHistoryTainted ||= state.externalHistoryTainted ?? state.historyTainted
     for (const source of state.sources) lock.mark(source)
     const command: DeferredCommand = JSON.parse(row.command_json)
     const approved = row.status === 'approved'
@@ -225,13 +234,19 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     if (result.applied && command.name === 'set_followup_timer') lock.timerEffectIndex++
     const binding = JSON.parse(row.model_binding_json), config = model.connection()!
     const sources = JSON.parse(row.sources_json)
+    const ownSuperseded = new Set(command.name === 'remember' && result.applied
+      ? (command.targets as { id?: string }[]).flatMap(t => typeof t.id === 'string' ? [t.id] : []) : [])
     const visible = memory?.visibleByIds(sources.memoryIds, { exchange: row.turn_id, at: clock() }) ?? []
-    const revoked = sources.memoryIds.some((id: string) => !visible.some(m => m.id === id &&
-      sources.memoryRevisions?.some((r: { id: string; contentRevision: number }) => r.id === id && r.contentRevision === m.contentRevision)))
+    const revoked = sources.memoryIds.some((id: string) =>
+      !(ownSuperseded.has(id) && db.prepare("SELECT 1 FROM memories WHERE id=? AND status='superseded'").get(id)) &&
+      !visible.some(m => m.id === id &&
+        sources.memoryRevisions?.some((r: { id: string; contentRevision: number }) => r.id === id && r.contentRevision === m.contentRevision)))
     const stale = sources.turnRevisions.some((r: Revision) => r.generation !== null &&
       db.prepare('SELECT generation FROM turn_output WHERE turn_id=?').pluck().get(r.id) !== r.generation)
     const compacted = db.prepare('SELECT compaction_count FROM chat_topics WHERE id=?').pluck().get(row.topic) !== sources.topicCompactionCount
-    const invalid = sources.invalidated || revoked || stale || compacted || binding.adapterVersion !== 'pi-v3' || binding.base !== config.base || binding.model !== config.model ||
+    const invalid = sources.invalidated || !sources.parentSources ||
+      !isSnapshotAvailable(sources.parentSources, runtime, row.topic, row.turn_id) ||
+      revoked || stale || compacted || binding.adapterVersion !== 'pi-v3' || binding.base !== config.base || binding.model !== config.model ||
       containsSecret(json(row), runtime.forbiddenSecrets()) || command.name === 'forget_memory' && result.applied
     if (!db.prepare(`SELECT 1 FROM session_events WHERE run_id=? AND kind='tool_result' AND payload_json->>'deferredId'=?`).get(row.run_id, row.id))
       event(db, row, 'tool_result', {

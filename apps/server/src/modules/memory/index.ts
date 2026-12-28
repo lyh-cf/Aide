@@ -118,6 +118,7 @@ export function clarificationOwnerText(db: Database.Database, turnId: string) {
   return resolveClarificationReply(db, turnId)?.ownerText
 }
 export { memoryOptOut, stopRememberingPattern } from './consent.js'
+export { factGroundedInQuote } from './supersede.js'
 export { factTokens, normalizeFactText, ownerWords, substantiveFactTokens } from './facts.js'
 const sentenceBreak = /(?<=[。！？；!?;])|(?<=\.)(?![\p{L}\p{N}_])|\n/u
 export function verifyOwnerQuote(question: string, quote: string): boolean {
@@ -203,12 +204,12 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         .run(reason, at, key).changes
     )
       return
-    db.prepare('INSERT INTO memory_suppressions(id,fingerprint,reason,createdAt) VALUES(?,?,?,?)').run(
+    if (db.prepare('INSERT INTO memory_suppressions(id,fingerprint,reason,createdAt) VALUES(?,?,?,?)').run(
       randomUUID(),
       key,
       reason,
       at,
-    )
+    ).changes !== 1) throw Error('记忆抑制记录未提交')
   }
   function suppressEntry(item: { text: string; quote?: string | null }, reason: string, at: number) {
     suppress(item.text, reason, at)
@@ -438,9 +439,20 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     }
     return { origin, scope, scopeRef, tier, effectiveTopicKey, spokenAt, fpText, fpQuote, replacements }
   }
-  function canConsider(input: MemoryInputValue, callOptions: ConsiderOptions = {}) {
-    const plan = planWrite(input, callOptions)
-    return !('status' in plan) && plan.replacements(clock()) !== null
+  function canConsider(input: MemoryInputValue, callOptions: ConsiderOptions & { preview?: boolean } = {}) {
+    const plan = planWrite(input, callOptions, callOptions.preview)
+    if ('status' in plan) return false
+    const now = clock()
+    const targets = plan.replacements(now)
+    if (!targets) return false
+    if (callOptions.preview && !input.supersedes && targets.toSupersede.every(row => row.text === input.text)) {
+      const duplicate = db.prepare(`SELECT 1 FROM memories WHERE status='active' AND text=? AND origin=?
+        AND scope=? AND scopeRef IS ? AND tier=? AND validFrom<=? AND (validUntil IS NULL OR validUntil>?)
+        AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`)
+        .get(input.text, plan.origin, plan.scope, plan.scopeRef, plan.tier, now, now, now)
+      if (duplicate) return false
+    }
+    return true
   }
   function consider(input: MemoryInputValue, callOptions: ConsiderOptions = {}) {
     const plan = planWrite(input, callOptions)
@@ -458,11 +470,11 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         if (!targets) return null
         const { explicitOld, toSupersede } = targets
         for (const oldItem of toSupersede) {
-          db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(
+          if (db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(
             now,
             id,
             oldItem.id,
-          )
+          ).changes !== 1) throw Error('记忆取代未提交')
           invalidateDocument(oldItem.id)
           if (oldItem.text.trim().toLowerCase() !== input.text.trim().toLowerCase()) {
             suppress(oldItem.text, 'superseded', spokenAt ?? now)
@@ -479,7 +491,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           explicitOld?.expiresAt == null
             ? (input.validUntil ?? null)
             : Math.min(explicitOld.expiresAt, input.validUntil ?? explicitOld.expiresAt)
-        db.prepare(
+        if (db.prepare(
           `INSERT INTO memories(
           id,scope,scopeRef,tier,origin,topicKey,supersededBy,importance,triggers,
           text,quote,source,sourceTurn,status,supersedes,validFrom,validUntil,expiresAt,
@@ -507,7 +519,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           now,
           immediateEmb.blob,
           immediateEmb.modelKey,
-        )
+        ).changes !== 1) throw Error('记忆写入未提交')
         syncMemoryFts(id)
         return { replacedCore: toSupersede.some(isCore) }
       })
@@ -532,9 +544,9 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         const item = from(id)
         if (!item || item.status === 'forgotten') return null
         const now = clock()
-        db.prepare(
+        if (db.prepare(
           "UPDATE memories SET status='forgotten',validUntil=?,forgottenTurn=COALESCE(?,forgottenTurn) WHERE id=? AND status!='forgotten'",
-        ).run(Math.min(item.validUntil ?? now, now), turn ?? null, id)
+        ).run(Math.min(item.validUntil ?? now, now), turn ?? null, id).changes !== 1) throw Error('记忆遗忘未提交')
         suppress(item.text, 'forgotten', now)
         return item
       })

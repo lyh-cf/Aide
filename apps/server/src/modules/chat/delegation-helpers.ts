@@ -9,7 +9,7 @@ export function claimAttempt(db: Database.Database, runId: string, now: number, 
     const claimed = db
       .prepare(
         `UPDATE task_runs SET state='running',attempts=attempts+1,retryAt=NULL,lastError=NULL
-         WHERE id=@id AND state IN ('queued','retry') AND (retryAt IS NULL OR retryAt<=@now)
+         WHERE id=@id AND attempts < 3 AND state IN ('queued','retry') AND (retryAt IS NULL OR retryAt<=@now)
            AND (@delegation IS NULL OR
              (delegation=@delegation AND scheduledAt=@scheduledAt AND state='queued' AND manual=0))
            AND NOT EXISTS (

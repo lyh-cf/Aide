@@ -52,9 +52,21 @@ export function openTimerActions(runtime: ChatRuntime) {
   }
 
   function cancelEditedTimersInTx(origin: string) {
-    const pending = db.prepare<[string], { id: string }>(
-      "SELECT id FROM timers WHERE origin_turn_id=? AND status='pending'").all(origin)
-    for (const { id } of pending) cancelInTx(id, chatClock())
+    const ids = db.prepare(`SELECT id FROM timers WHERE origin_turn_id=? AND ${live}`).pluck().all(origin) as string[]
+    for (const id of ids) cancelInTx(id, chatClock())
+    return ids
+  }
+
+  function abortTimers(ids: string[]) {
+    for (const id of ids) active.get(id)?.controller.abort()
+  }
+
+  const byGeneration = "origin_turn_id=? AND origin_generation=? AND status!='cancelled'"
+  function existingEffect(origin: string, generation: number, index: number) {
+    return db.prepare(`SELECT ${fields} FROM timers WHERE ${byGeneration} AND effect_index=?`).get(origin, generation, index)
+  }
+  function atTurnLimit(origin: string, generation: number, index: number) {
+    return index >= 3 || !!db.prepare(`SELECT 1 FROM timers WHERE ${byGeneration} LIMIT 1 OFFSET 2`).get(origin, generation)
   }
 
   function abortTopicTimers(topic: number) {
@@ -74,24 +86,22 @@ export function openTimerActions(runtime: ChatRuntime) {
       const parsed = TimerArgs.safeParse(args)
       if (!parsed.success) return '请核对标题、内容和时间，仅提供带时区的 fire_at 或相对分钟数 delay_minutes。'
       const { title, prompt, mode, timezone, fire_at, delay_minutes } = parsed.data
-      const existing = db.prepare(`SELECT ${fields} FROM timers
-        WHERE origin_turn_id=? AND effect_index=? AND status!='cancelled'`).get(origin, taint.timerEffectIndex)
+      const existing = existingEffect(origin, generation, taint.timerEffectIndex)
       if (existing) return FollowupTimer.parse(existing)
       const now = chatClock()
       const fireAt = fire_at ?? now + Math.round(delay_minutes! * 60_000)
       const min = options.minTimerDelayMs ?? 60_000
       if (!Number.isSafeInteger(fireAt) || fireAt - now < min || fireAt - now > 365 * 86_400_000)
         return `请将跟进时间设在 ${min / 1000} 秒后至 365 天内。`
-      if (taint.timerEffectIndex >= 3 || db.prepare(`SELECT 1 FROM timers WHERE origin_turn_id=? AND status!='cancelled'
-          LIMIT 1 OFFSET 2`).get(origin)) return '每条消息最多安排 3 个跟进。'
+      if (atTurnLimit(origin, generation, taint.timerEffectIndex)) return '每条消息最多安排 3 个跟进。'
       if (db.prepare(`SELECT 1 FROM timers WHERE ${live} LIMIT 1 OFFSET 19`).get())
         return '已有 20 个跟进正在等待或执行，请先取消不需要的跟进。'
       assertSafeModelText(title + '\n' + prompt, runtime.forbiddenSecrets())
       if(taint.isPrivilegedLocked()) return approval(taint,{name:'set_followup_timer',title,prompt,mode,timezone,fireAt,
         index:taint.timerEffectIndex},'安排跟进 '+title,args)
-      const value = db.prepare(`INSERT INTO timers(id,topic,origin_turn_id,effect_index,title,prompt,mode,
-        fire_at,timezone,tainted,memory_disabled,on_time,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-        RETURNING ${fields}`).get(randomUUID(), row.topic, origin, taint.timerEffectIndex, title, prompt, mode,
+      const value = db.prepare(`INSERT INTO timers(id,topic,origin_turn_id,origin_generation,effect_index,title,prompt,mode,
+        fire_at,timezone,tainted,memory_disabled,on_time,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        RETURNING ${fields}`).get(randomUUID(), row.topic, origin, generation, taint.timerEffectIndex, title, prompt, mode,
           fireAt, timezone, row.tainted, row.memoryDisabled, Number(mode === 'remind'), now)
       return FollowupTimer.parse(value)
     })
@@ -160,7 +170,7 @@ export function openTimerActions(runtime: ChatRuntime) {
       },
     ]
   }
-  return { cancelInTx, timerTools, listTimers, cancelTimer, cancelEditedTimersInTx, abortTopicTimers, active }
+  return { abortTimers, existingEffect, atTurnLimit, cancelInTx, timerTools, listTimers, cancelTimer, cancelEditedTimersInTx, abortTopicTimers, active }
 }
 
 export type TimerActions = ReturnType<typeof openTimerActions>

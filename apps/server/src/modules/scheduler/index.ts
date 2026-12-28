@@ -210,15 +210,16 @@ export function openScheduler(
     const status = state === 'Paused' ? 'paused' : 'active'
     db.transaction(() => {
       if (state === 'Completed') {
-        db.prepare("UPDATE delegations SET state='Active' WHERE id=? AND state='Completed'").run(delegation)
+        if (db.prepare("UPDATE delegations SET state='Active' WHERE id=? AND state='Completed'").run(delegation).changes !== 1)
+          throw Error('委托重新激活未提交')
       }
-      db.prepare(
+      if (db.prepare(
         `INSERT INTO schedules(delegation,revision,status,plan,nextRun,lastRun,missed,schedule_version)
          VALUES(?,COALESCE((SELECT revision FROM delegations WHERE id=?),0),?,?,?,NULL,0,1)
          ON CONFLICT(delegation) DO UPDATE SET
            status=excluded.status,plan=excluded.plan,nextRun=excluded.nextRun,missed=0,
            schedule_version=schedules.schedule_version+1`,
-      ).run(delegation, delegation, status, JSON.stringify(plan), nextRun)
+      ).run(delegation, delegation, status, JSON.stringify(plan), nextRun).changes !== 1) throw Error('委托改期未提交')
     }).immediate()
     return true
   }

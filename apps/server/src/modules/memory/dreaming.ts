@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { completeTextViaPi } from '../../adapters/pi/index.js'
 import { directUserSentences } from '../../external-source.js'
 import { assertSafeModelText, isSecretFailure, trackSecrets } from '../../inference-guard.js'
-import { normalizeFactText } from './facts.js'
+import { negative, normalizeFactText, substantiveFactTokens } from './facts.js'
 import { memoryOptOut } from './consent.js'
 import { canonicalSlotKey, inferCoreTopicKey, isTemporaryStayText, slotEmbeddingInputs } from './supersede.js'
 import { normalizeTriggers } from './recall.js'
@@ -28,7 +28,13 @@ const proposal = z.object({
   })).max(32).default([]),
   coreUpdates: z.array(z.object({ text: fact, quote: fact, sourceTurnId: z.string(), topicKey: z.string().optional() })).max(32).default([]),
 })
-const negative = (text: string) => /不|没|别|非|无|勿|禁止|拒绝|\b(?:not|never|no|cannot)\b|n['’]t\b/iu.test(text)
+function sharesFact(a: string, b: string) {
+  const left = normalizeFactText(a), right = normalizeFactText(b)
+  if (!left || !right) return false
+  if (left.includes(right) || right.includes(left)) return true
+  const tokens = new Set(substantiveFactTokens(a))
+  return substantiveFactTokens(b).some(t => tokens.has(t))
+}
 export function recoverInterruptedDreams(db: Database.Database, now = Date.now()) {
   return db.prepare("UPDATE dream_runs SET status='failed',finished_at=?,error='interrupted' WHERE status='running'").run(now).changes
 }
@@ -78,12 +84,16 @@ export function createDreamRunner(db: Database.Database, memory: {
       const until = deadlines.length ? Math.min(...deadlines) : null
       const triggers = JSON.stringify(normalizeTriggers([...rows.flatMap(r => JSON.parse(r.triggers) as string[]), ...extra]))
       const changed = text !== keep.text || triggers !== keep.triggers
-      db.prepare(`UPDATE memories SET text=?,triggers=?,expiresAt=?,validUntil=?,contentRevision=contentRevision+?,
+      if (db.prepare(`UPDATE memories SET text=?,triggers=?,expiresAt=?,validUntil=?,contentRevision=contentRevision+?,
         embedding=CASE WHEN ? THEN NULL ELSE embedding END,embeddingModel=CASE WHEN ? THEN NULL ELSE embeddingModel END WHERE id=?`)
-        .run(text, triggers, until, until, +changed, +changed, +changed, keep.id)
+        .run(text, triggers, until, until, +changed, +changed, +changed, keep.id).changes !== 1)
+        throw Error('情景记忆保留行未提交')
       if (changed) reindex(keep.id)
-      for (const row of others) stats.merged += db.prepare("UPDATE memories SET status='superseded',supersededBy=?,validUntil=? WHERE id=?")
-        .run(keep.id, clock(), row.id).changes
+      for (const row of others) {
+        if (db.prepare("UPDATE memories SET status='superseded',supersededBy=?,validUntil=? WHERE id=?")
+          .run(keep.id, clock(), row.id).changes !== 1) throw Error('情景记忆取代未提交')
+        stats.merged++
+      }
     }
     function promote(t: Turn, text: string, quote: string, snapshot: Map<string, Row>) {
       const slot = inferCoreTopicKey(text)
@@ -100,7 +110,8 @@ export function createDreamRunner(db: Database.Database, memory: {
       if (result.status === 'stored') stats.coreUpdates++
       return result.status === 'stored'
     }
-    let failure: 'invalid_output' | 'model_failed' = 'model_failed'
+    let failure: 'invalid_output' | 'model_failed' | 'interrupted' = 'interrupted'
+    const committed = { ...stats }
     try {
       const stopped = db.transaction(() => {
         const stop = guard()
@@ -125,6 +136,8 @@ export function createDreamRunner(db: Database.Database, memory: {
         }
       }).immediate()
       if (stopped) return stopped
+      Object.assign(committed, stats)
+      failure = 'model_failed'
       const current = () => typeof model === 'function' ? model() : model
       const config = current()
       const turns = db.prepare(clean + ` AND NOT EXISTS(SELECT 1 FROM dream_processed_turns d WHERE d.turn_id=t.id
@@ -158,6 +171,7 @@ export function createDreamRunner(db: Database.Database, memory: {
         return finish('failed', 'invalid_output')
       const output = proposal.parse(parsed)
       assertSafeModelText(JSON.stringify(output), secrets.refresh())
+      failure = 'interrupted'
       return db.transaction(() => {
         const stop = guard()
         if (stop) return stop
@@ -174,18 +188,26 @@ export function createDreamRunner(db: Database.Database, memory: {
             live.some(l => l.id === r.id && l.contentRevision === r.contentRevision && l.validUntil === r.validUntil && l.topicKey === r.topicKey &&
               l.scope === r.scope && l.scopeRef === r.scopeRef && l.origin === r.origin && l.expiresAt === r.expiresAt && l.tier === 'episodic'))
           const keep = candidates.find(r => r.id === m.keepId)
-          if (!keep || candidates.length !== ids.length || candidates.some(r => r.origin !== keep.origin ||
-            negative(r.text) !== negative(m.mergedText ?? keep.text)) || (m.mergedText && memory.suppressed(m.mergedText))) {
+          const proposed = m.mergedText === undefined ? undefined : normalizeFactText(m.mergedText)
+          const extracted = proposed === undefined ? keep : candidates.find(r => normalizeFactText(r.text) === proposed)
+          if (!keep || !extracted || candidates.length !== ids.length ||
+            candidates.some(r => r !== keep && !sharesFact(keep.text, r.text)) ||
+            candidates.some(r => r.origin !== keep.origin || negative(r.text) !== negative(extracted.text)) ||
+            (m.mergedText && memory.suppressed(extracted.text))) {
             stats.rejectedUnproven++
             continue
           }
-          merge(keep, candidates.filter(r => r !== keep), m.mergedText, m.triggers)
+          merge(keep, candidates.filter(r => r !== keep), extracted.text, m.triggers)
         }
-        for (const t of valid) stats.processed += db.prepare('INSERT OR REPLACE INTO dream_processed_turns VALUES(?,?,?,?)')
-          .run(t.id, t.generation, id, clock()).changes
+        for (const t of valid) {
+          if (db.prepare('INSERT OR REPLACE INTO dream_processed_turns VALUES(?,?,?,?)')
+            .run(t.id, t.generation, id, clock()).changes !== 1) throw Error('记忆整理水位未提交')
+          stats.processed++
+        }
         return finish('completed')
       }).immediate()
     } catch (error) {
+      Object.assign(stats, committed)
       return finish('failed', isSecretFailure(error) ? 'secret_blocked' : failure)
     }
   }

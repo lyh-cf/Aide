@@ -526,13 +526,11 @@ test('发件箱恢复后未配置凭据时保留待发与重试，重新配置�
   expect(app.send.mock.calls.slice(2).map(([, init]) => JSON.parse(String(init?.body)).chat_id)).toEqual(['owner', 'owner'])
 })
 
-test('发件箱幂等迁移旧游标，启动恢复中断领取，失败重试仍遵守免打扰', async () => {
+test('v3 发件箱启动恢复中断领取，失败重试仍遵守免打扰', async () => {
   const app = deliveryFixture()
   app.clock.now = morning - 3_600_000
-  const old = [{ id: randomUUID(), deliverAt: morning, text: '待发', artifacts: [] }]
-  app.db.prepare("INSERT INTO channel_cursors VALUES('outbox:deferred',?,?)").run(JSON.stringify(old), app.clock.now)
-  await app.restart()
-  expect(app.db.prepare("SELECT 1 FROM channel_cursors WHERE channel='outbox:deferred'").get()).toBeUndefined()
+  await app.deliver({ answer: '待发' })
+  expect(app.send).not.toHaveBeenCalled()
   expect(app.rows()).toMatchObject([{ recipientId: 'owner', state: 'pending' }])
   app.db.exec("UPDATE outbox SET state='sending',claim_token='crash' WHERE surface!='web'")
   await app.restart()

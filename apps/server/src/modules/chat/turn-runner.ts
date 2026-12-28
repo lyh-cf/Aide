@@ -387,16 +387,17 @@ export function openTurnRunner(
 
       const memoryScope = temporary ? null : { exchange: input.id }
       if (stop.signal.aborted || !db.open) return
-      const taintedHistory = db
-        .prepare(
-          "SELECT 1 FROM turns WHERE topic=? AND compacted=0 AND rowid<(SELECT rowid FROM turns WHERE id=?) AND (tainted=1 OR history_tainted=1 OR image IS NOT NULL OR files!='[]') AND state!='writing' AND kind IN ('chat','task') LIMIT 1",
-        )
-        .get(current.topic, input.id)
+      const taintedHistory = db.prepare<[number, string], { locked: number | null; external: number | null }>(`
+        SELECT max(tainted=1 OR history_tainted=1 OR image IS NOT NULL OR files!='[]') AS locked,
+          max(tainted=1 OR (history_tainted=1 AND image IS NULL AND files='[]')) AS external
+        FROM turns WHERE topic=? AND compacted=0 AND rowid<(SELECT rowid FROM turns WHERE id=?)
+          AND state!='writing' AND kind IN ('chat','task')`).get(current.topic, input.id)!
       const hasAttachmentInput = Boolean(input.image || picture || turnFiles.length > 0)
-      const turnTaint = createTurnTaint(Boolean(taintedHistory || hasAttachmentInput), () => {
+      const turnTaint = createTurnTaint(Boolean(taintedHistory.locked || hasAttachmentInput), () => {
         db.prepare(`UPDATE turns SET tainted=1 WHERE ${WRITING_GENERATION}`).run(id,generation)
       })
       turnTaint.hasAttachment = hasAttachmentInput
+      turnTaint.externalHistoryTainted = Boolean(taintedHistory.external)
       if(wait) {
         await deferred.resume(wait,turnTaint,stop.signal)
         if(turnTaint.freshReceipt) responder.evictTopicPrefix(current.topic)
@@ -497,8 +498,10 @@ export function openTurnRunner(
         history.messages = history.messages.slice(history.messages.length - messages.length)
         expandedPrompt = promptForHistory()
       }
-      if (history.messages.some(message => message.taintedArtifact))
+      if (history.messages.some(message => message.taintedArtifact)) {
         turnTaint.historyTainted = true
+        turnTaint.externalHistoryTainted = true
+      }
       if (input.image) sources.media.add(input.image.id)
       for (const file of turnFiles) sources.media.add(file.id)
       // Pin the revisions read in the same transaction as the rendered messages, before inference.
@@ -551,7 +554,7 @@ export function openTurnRunner(
       if(result.deferred) {
         try {
           deferred.suspend(result.deferred,id,run.id,generation,current.topic,temporary,turnTaint,usage.totals,
-            revisions, history.epoch, result.memoryRevisions ?? [], wait)
+            revisions, history.epoch, result.memoryRevisions ?? [], sources, wait)
         } catch (error) {
           result.deferred.defer.bind?.(()=>{})()
           deferred.collect()

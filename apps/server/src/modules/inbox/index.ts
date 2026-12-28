@@ -111,6 +111,18 @@ export function snapshotInTx(db: Db, owner: ImRow, reply: unknown) {
   updateBatch(db, owner, 'reply_json=CASE WHEN batch_owner=1 THEN ? END', JSON.stringify(reply))
 }
 
+export function replacePendingReplyInTx(db: Db, turnId: string, reply: { text: string; plainText: boolean } | null) {
+  const filter = `turn_id=? AND ${imOwner('i')} AND state IN ('pending','claimed')
+    AND receipts_json='[]' AND reply_json IS NOT NULL`
+  const ids = db.prepare(`SELECT id FROM event_inbox i WHERE ${filter}`).pluck().all(turnId) as string[]
+  if (ids.length) checked(db, ids, `UPDATE event_inbox AS i SET reply_json=? WHERE ${filter}`,
+    reply === null ? null : JSON.stringify(reply), turnId)
+}
+
+export function clearPendingReplyInTx(db: Db, turnId: string) {
+  replacePendingReplyInTx(db, turnId, null)
+}
+
 export function rejectInTx(db: Db, turnId: string, now: number) {
   const owner = pendingOwner(db, turnId)
   if (owner) updateBatch(db, owner, `state='failed',finished_at=?,retry_at=0,

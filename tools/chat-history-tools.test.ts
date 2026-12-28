@@ -215,7 +215,7 @@ test('澄清跨题伪造、重复选择与禁填项不消耗卡片，自填脱�
   }
 })
 
-test('澄清续答改成简码或自由文本后，旧自填内容不能再授权记忆写入或删除', async () => {
+test('澄清简码不能删记忆，改成自由文本后按当前原话核验记忆写入', async () => {
   let memoryId = ''
   const app = await fixture(q => {
     if (q === '规划活动') return [{ tool: 'ask_user', args: { questions: [
@@ -241,7 +241,7 @@ test('澄清续答改成简码或自由文本后，旧自填内容不能再授�
     for (const question of ['1B', '我不喜欢安静，记住我喜欢热闹']) {
       expect(app.chat.edit(id, question)).toBe(202)
       await expect.poll(() => app.chat.get(id)?.state).toBe('done')
-      expect(app.memory.list().find(m => m.id === memoryId)?.status).toBe('active')
+      expect(app.memory.list().find(m => m.id === memoryId)?.status).toBe(question === '1B' ? 'active' : 'forgotten')
       expect(app.memory.list().filter(m => m.sourceTurn === id && m.origin === 'owner').map(m => m.quote))
         .toEqual(question === '1B' ? [] : ['我喜欢热闹'])
       expect(app.memory.consider({ text: '我喜欢安静', quote: '我喜欢安静', source: 'user', sourceTurn: id }).status)
@@ -1111,7 +1111,7 @@ test('对话中明确要求记住：写入个人记忆，原话必须能在本�
     expect(stored[0]).toMatchObject({ scope: 'global', text: '以后只看上海或远程的岗位', quote: '我以后只看上海或远程的岗位，不考虑北京', source: 'user', sourceTurn: turn.id, status: 'active' })
 
     const fake = await app.say('编造一条记忆试试')
-    expect(fake.answer).toContain('逐字核验')
+    expect(fake.answer).toContain('记忆内容必须与引用的用户原话事实一致')
     expect(app.memory.list()).toHaveLength(1)
 
     await app.say('推荐岗位时注意什么')
@@ -1223,7 +1223,7 @@ test('对话中更正已有记忆：remember 带 replaces 时旧记忆标为已�
     const again = await app.say('再更正：我搬到广州了')
     const [stale, unverified] = again.answer.split('§')
     expect(stale).toContain('没有记住')
-    expect(unverified).toContain('逐字核验')
+    expect(unverified).toContain('记忆内容必须与引用的用户原话事实一致')
     expect(app.memory.list().filter((m) => m.status === 'active').map((m) => m.text)).toEqual(['我住在北京'])
   } finally {
     app.close()

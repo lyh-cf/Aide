@@ -19,7 +19,7 @@ export type DeferredCommand =
 
 export function createTurnTaint(historyTainted = false, persist?: () => void) {
   return {
-    historyTainted, hasAttachment: false, sources: new Set<string>(),
+    historyTainted, externalHistoryTainted: false, hasAttachment: false, sources: new Set<string>(),
     get taintedByExternal() { return this.sources.size > 0 },
     rejectedCanonicalKeys: new Set<string>(), savedMemoryKeys: new Set<string>(), timerEffectIndex: 0,
     freshReceipt: '', priorActivityJson: '', priorLoop: undefined as ConverseTask['priorLoop'],
@@ -29,7 +29,7 @@ export function createTurnTaint(historyTainted = false, persist?: () => void) {
       this.sources.add(source)
       persist?.()
     },
-    isPrivilegedLocked() { return this.taintedByExternal || this.historyTainted },
+    isPrivilegedLocked() { return this.taintedByExternal || this.historyTainted || this.externalHistoryTainted },
   }
 }
 export type TurnTaint = ReturnType<typeof createTurnTaint>

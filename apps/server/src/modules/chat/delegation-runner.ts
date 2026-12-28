@@ -6,7 +6,7 @@ import { claimAttempt } from './delegation-helpers.js'
 import { finishRunInTx } from '../session-log/index.js'
 import { beginArtifactAttempt } from './artifact-attempt.js'
 import { checkSandboxFiles } from './sandbox-settlement.js'
-import { trackSecrets } from '../../inference-guard.js'
+import { redactSecrets, trackSecrets } from '../../inference-guard.js'
 import { randomUUID } from 'node:crypto'
 import { ArtifactRef, MAIN_TOPIC_ID, SchedulePlan, Terms, shortDateTime } from '@aide/contracts'
 import { singleFlight } from '../../single-flight.js'
@@ -212,6 +212,8 @@ export function openDelegationRunner(
     recoveryAt?: number
   } = {}) {
     if (!runtime.accepting()) return false
+    const connection = model.connection()
+    if (!connection) return false
     const now = chatClock()
     const claimed = claimAttempt(db, runId, now, execOptions)
     if (!claimed) return false
@@ -230,8 +232,6 @@ export function openDelegationRunner(
         db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE id=?").run(now, runId)
         return false
       }
-      const connection = model.connection()
-      if (!connection) return settleFailure(runId, run, '模型未配置')
       const secrets = trackSecrets(runtime.forbiddenSecrets, connection.key)
       secrets.refresh()
       const claimedAttempt = firstAttempt(runId)
@@ -584,7 +584,7 @@ export function openDelegationRunner(
         ? (db.prepare('SELECT terms FROM delegation_revisions WHERE delegation=? AND revision=?').pluck().get(run.delegation, claimedRev) as string | undefined)
         : undefined
       const goal = Terms.parse(JSON.parse(claimedTerms ?? meta.terms)).goal
-      options.notify?.({ ...privacy(run.delegation), delegation: run.delegation, kind: 'task', title: `${goal} 执行失败`, body: `已尝试 ${run.attempts} 次：${error.slice(0, 120)}`, dedupeKey: `task:${runId}`, action: meta.origin })
+      options.notify?.({ ...privacy(run.delegation), delegation: run.delegation, kind: 'task', title: redactSecrets(`${goal} 执行失败`, runtime.forbiddenSecrets()), body: `已尝试 ${run.attempts} 次：${error.slice(0, 120)}`, dedupeKey: `task:${runId}`, action: meta.origin })
     }).immediate()
     return false
   }
@@ -601,16 +601,24 @@ export function openDelegationRunner(
       .get(delegation) as { state: string; plan: string; status: string } | undefined
     if (!row) return null
     const plan = SchedulePlan.parse(JSON.parse(row.plan))
+    function checked(result: { changes: number }) {
+      if (result.changes !== 1) throw Error('委托控制未提交')
+    }
+    function assertNoRuns(filter: string) {
+      if (db.prepare('SELECT 1 FROM task_runs WHERE delegation=? AND ' + filter).get(delegation))
+        throw Error('委托运行状态未完整提交')
+    }
     const status = db
       .transaction((): 202 | 204 | 409 => {
         if (action === 'pause') {
           if (row.state === 'Paused') return 204
           if (row.state !== 'Active') return 409
-          db.prepare("UPDATE delegations SET state='Paused' WHERE id=?").run(delegation)
-          db.prepare("UPDATE schedules SET status='paused' WHERE delegation=? AND status='active'").run(delegation)
+          checked(db.prepare("UPDATE delegations SET state='Paused' WHERE id=?").run(delegation))
+          if (row.status === 'active') checked(db.prepare("UPDATE schedules SET status='paused' WHERE delegation=? AND status='active'").run(delegation))
           db.prepare(
             "UPDATE task_runs SET state='paused',retryAt=NULL WHERE delegation=? AND state IN ('queued','running','retry')",
           ).run(delegation)
+          assertNoRuns("state IN ('queued','running','retry')")
           return 202
         }
         if (action === 'resume') {
@@ -622,49 +630,52 @@ export function openDelegationRunner(
           )
           const resetAt = Math.max(now, maxScheduled + 1)
           // Only restore the accepted snapshot if a manual check has not replaced the cap marker.
-          db.prepare(`UPDATE delegations SET state='Active',capResetAt=?,
+          checked(db.prepare(`UPDATE delegations SET state='Active',capResetAt=?,
             lastCheckAt=CASE WHEN lastCheckOutcome='cap_paused' THEN preCapCheckAt ELSE lastCheckAt END,
             lastCheckOutcome=CASE WHEN lastCheckOutcome='cap_paused' THEN preCapCheckOutcome ELSE lastCheckOutcome END,
-            preCapCheckAt=NULL,preCapCheckOutcome=NULL WHERE id=?`).run(resetAt, delegation)
+            preCapCheckAt=NULL,preCapCheckOutcome=NULL WHERE id=?`).run(resetAt, delegation))
           if (row.status === 'paused') {
             const hasRuns = Boolean(
               db.prepare('SELECT 1 FROM task_runs WHERE delegation=? LIMIT 1').pluck().get(delegation),
             )
             if (plan.kind === 'at') {
-              db.prepare("UPDATE schedules SET status='active' WHERE delegation=?").run(delegation)
+              checked(db.prepare("UPDATE schedules SET status='active' WHERE delegation=?").run(delegation))
             } else if (plan.kind === 'once') {
-              db.prepare(
+              checked(db.prepare(
                 "UPDATE schedules SET status='active',nextRun=CASE WHEN ?=1 AND ?=0 THEN COALESCE(nextRun,?) ELSE nextRun END WHERE delegation=?",
-              ).run(Number(Boolean(plan.immediate)), Number(hasRuns), now, delegation)
+              ).run(Number(Boolean(plan.immediate)), Number(hasRuns), now, delegation))
             } else if (plan.kind === 'after_completion' && !hasRuns) {
-              db.prepare("UPDATE schedules SET status='active',nextRun=COALESCE(nextRun,?) WHERE delegation=?").run(
+              checked(db.prepare("UPDATE schedules SET status='active',nextRun=COALESCE(nextRun,?) WHERE delegation=?").run(
                 now,
                 delegation,
-              )
+              ))
             } else {
-              db.prepare("UPDATE schedules SET status='active',nextRun=? WHERE delegation=?").run(
+              checked(db.prepare("UPDATE schedules SET status='active',nextRun=? WHERE delegation=?").run(
                 nextRunFor(plan, now, false),
                 delegation,
-              )
+              ))
             }
           }
-          db.prepare("UPDATE task_runs SET state='retry',retryAt=? WHERE delegation=? AND state='paused'").run(
-            now,
-            delegation,
-          )
+          db.prepare("UPDATE task_runs SET state='retry',retryAt=? WHERE delegation=? AND state='paused' AND attempts < 3")
+            .run(now, delegation)
+          const exhausted = db.prepare<[string], { id: string; attempts: number }>(
+            "SELECT id,attempts FROM task_runs WHERE delegation=? AND state='paused' AND attempts >= 3").all(delegation)
+          for (const run of exhausted) settleFailure(run.id, { delegation, attempts: run.attempts }, '执行多次中断，已停止自动重试')
+          assertNoRuns("state='paused'")
           return 202
         }
         if (row.state === 'Cancelled') return action === 'cancel' ? 204 : 409
         if (action === 'cancel') {
-          db.prepare("UPDATE delegations SET state='Cancelled' WHERE id=?").run(delegation)
-          db.prepare("UPDATE schedules SET status='cancelled' WHERE delegation=?").run(delegation)
+          checked(db.prepare("UPDATE delegations SET state='Cancelled' WHERE id=?").run(delegation))
+          checked(db.prepare("UPDATE schedules SET status='cancelled' WHERE delegation=?").run(delegation))
           db.prepare(
             "UPDATE task_runs SET state='cancelled',finished=? WHERE delegation=? AND state IN ('queued','running','retry','paused')",
           ).run(now, delegation)
+          assertNoRuns("state IN ('queued','running','retry','paused')")
           return 202
         }
         if (row.status === 'future_stopped') return 204
-        db.prepare("UPDATE schedules SET status='future_stopped' WHERE delegation=?").run(delegation)
+        checked(db.prepare("UPDATE schedules SET status='future_stopped' WHERE delegation=?").run(delegation))
         return 202
       })
       .immediate()
@@ -696,6 +707,7 @@ export function openDelegationRunner(
   const recoverDelegations = singleFlight(async (at: number = chatClock()) => {
     const orphaned = db.prepare("SELECT id FROM task_runs WHERE state='running'").pluck().all() as string[]
     for (const id of orphaned) if (!activeAttempts.has(id)) recoverAttempt(id, at)
+    if (!model.connection()) return
     const due = db
       .prepare("SELECT id FROM task_runs WHERE state='queued' OR (state='retry' AND retryAt<=?) ORDER BY rowid")
       .pluck()
@@ -726,7 +738,7 @@ export function openDelegationRunner(
     options.notify?.({
       delegation, ...privacy(delegation),
       kind: 'task',
-      title: `${Terms.parse(JSON.parse(row.terms)).goal} 已结束`,
+      title: redactSecrets(`${Terms.parse(JSON.parse(row.terms)).goal} 已结束`, runtime.forbiddenSecrets()),
       body: `已到结束时间 ${shortDateTime(plan.expiresAt, plan.timezone)}，之后不再执行。还需要的话，在对话里说一声，或在「委托与产物」里改计划。`,
       dedupeKey: `expired:${delegation}:${plan.expiresAt}`,
       action: row.lastTurn ?? row.origin,

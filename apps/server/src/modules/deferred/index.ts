@@ -1,3 +1,4 @@
+import { clearPendingReplyInTx, replacePendingReplyInTx } from '../inbox/index.js'
 import { cancelPendingByDelivery } from '../outbox/index.js'
 import { createHash, randomUUID, randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -81,7 +82,7 @@ export function resolveInTx(db: Database, id: string, decision: ResolveDeferredC
   const row = waitForId(db, id)
   if (!row) return
   if (row.status === 'pending' && row.expires_at != null && row.expires_at <= now) {
-    cancelInTx(db, row.turn_id, now)
+    cancelInTx(db, row.turn_id, now, true)
     return
   }
   const status = decision.action === 'approve' ? 'approved' : 'rejected'
@@ -131,10 +132,12 @@ export function finishInTx(db: Database, row: Wait, now: number) {
   if (!db.prepare("UPDATE event_inbox SET state='done',finished_at=? WHERE dedupe_key=? AND state='claimed'").run(now, 'defer:' + row.id).changes)
     throw Error('恢复指针未结算')
 }
-export function cancelInTx(db: Database, turn: string, now: number) {
+export function cancelInTx(db: Database, turn: string, now: number, expired = false) {
   for (const row of db.prepare<[string], Wait>(`UPDATE deferred_calls SET status='cancelled'
     WHERE turn_id=? AND status IN ('pending','approved','rejected') RETURNING *`).all(turn)) {
     cancelPendingByDelivery(db, 'defer_prompt:' + row.id, now)
+    if (expired) replacePendingReplyInTx(db, turn, { text: '待确认操作已过期并取消。', plainText: true })
+    else clearPendingReplyInTx(db, turn)
     db.prepare("UPDATE event_inbox SET state='cancelled',finished_at=? WHERE dedupe_key=?").run(now, 'defer:' + row.id)
     if (db.prepare("UPDATE runs SET state='cancelled',finished_at=? WHERE id=? AND state IN ('running','deferred')").run(now, row.run_id).changes)
       event(db, row, 'run_error', { state: 'cancelled' }, now)
@@ -145,6 +148,6 @@ export function expireDeferred(db: Database, now: number) {
   db.transaction(() => {
     const rows = db.prepare<[number], { turn_id: string }>(
       "SELECT turn_id FROM deferred_calls WHERE status='pending' AND expires_at<=?").all(now)
-    for (const row of rows) cancelInTx(db, row.turn_id, now)
+    for (const row of rows) cancelInTx(db, row.turn_id, now, true)
   }).immediate()
 }

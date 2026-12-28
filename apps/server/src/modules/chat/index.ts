@@ -523,6 +523,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     if (!model.info().model) return 422
     const guarded = protectQuestion(input.data, runtime.forbiddenSecrets())
     const preserve = edit === undefined && row.state === 'interrupted' && row.image !== null
+    let cancelledIds: string[] = []
     const updated = db.transaction(() => {
       if (recovering && !advanceGenerationInTx(db, id)) return false
       const result = db.prepare(`UPDATE turns SET question=@question, state='writing',
@@ -537,10 +538,16 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
         return false
       }
       deferred.cancel(id)
+      // An edited IM prompt cleared its unsent approval. Bind the batch to the new answer.
+      if (edit !== undefined && !recovering) advanceGenerationInTx(db, id)
       restartOutput(id, preserve)
       runtime.recordAdmission(guarded, Boolean(row.unattended), recovering)
-      if (edit !== undefined) {
-        timers.cancelEditedTimersInTx(id)
+      if (edit === undefined) {
+        // A replay of unchanged input inherits its committed effects, including absolute fire times.
+        db.prepare(`UPDATE timers SET origin_generation=origin_generation+1 WHERE origin_turn_id=?
+          AND origin_generation=(SELECT generation-1 FROM turn_output WHERE turn_id=?) AND status!='cancelled'`).run(id, id)
+      } else {
+        cancelledIds = timers.cancelEditedTimersInTx(id)
         db.prepare('DELETE FROM turn_effect_receipts WHERE turnId=?').run(id)
         // Fence late timeline snapshots carrying the old selection without changing its stored provenance.
         db.prepare(`UPDATE turn_output SET seq=seq+1 WHERE (turn_id,generation) IN (
@@ -558,6 +565,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       return true
     }).immediate()
     if (!updated) return 409
+    timers.abortTimers(cancelledIds)
     if(resuming) answering.get(id)?.stop.abort()
     deferred.release(id)
     if (!recovering) schedule(row.topic, id)

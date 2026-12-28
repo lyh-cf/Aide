@@ -4,7 +4,7 @@ import { memoryRetrievalTools } from './memory-retrieval-tools.js'
 import { createTurnTaint } from './taint-lock.js'
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
-import { trackSecrets } from '../../inference-guard.js'
+import { redactSecrets, trackSecrets } from '../../inference-guard.js'
 import { openNotifications } from '../notifications/index.js'
 import { finishRunInTx, startTimerInTx, type SessionRun } from '../session-log/index.js'
 import { estimateTurnTokens } from './compaction.js'
@@ -53,11 +53,11 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
     return claim(id, at, 'pending')
   }
 
-  function enqueue(timer: Timer, text: string, action: string | null, failed = false, significance?: number) {
+  function enqueue(timer: Timer, title: string, text: string, action: string | null, failed = false, significance?: number) {
     const privateMode = Boolean(timer.memory_disabled)
     options.notify({
       timerId: timer.id, topic: timer.topic, significance: privateMode ? undefined : significance, kind: 'timer',
-      title: privateMode ? '无痕跟进' : timer.title,
+      title: privateMode ? '无痕跟进' : title,
       body: privateMode && !failed ? '无痕跟进已完成，点击查看' : text.slice(0, 240),
       action, dedupeKey: 'timer:' + timer.id + (failed ? ':failed' : ':done'),
       onTime: !failed && Boolean(timer.on_time),
@@ -71,7 +71,7 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
       WHERE id=? AND attempts=? AND status='running'`).run(exhausted ? 'failed' : 'retry',
         retryAt, exhausted ? now : null, interrupted ? '跟进执行中断' : '跟进执行失败', timer.id, timer.attempts)
     if (changed.changes !== 1) throw Error('跟进中断状态未提交')
-    if (exhausted) enqueue(timer, '跟进连续三次未完成，请检查模型连接或重新安排。', timer.origin_turn_id, true)
+    if (exhausted) enqueue(timer, redactSecrets(timer.title, runtime.forbiddenSecrets()), '跟进连续三次未完成，请检查模型连接或重新安排。', timer.origin_turn_id, true)
   }
 
   async function runTimer(id: string, at: number, runId: string) {
@@ -152,7 +152,7 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
           { turnId: silent ? undefined : turnId, text: answer, tainted, secrets: known,
             ...(silent ? { reason: gate.reason, significance: gate.significance, threshold: gate.threshold } : {}) })
         if (silent) return null
-        enqueue(timer, answer, turnId, false, gate.significance)
+        enqueue(timer, question, answer, turnId, false, gate.significance)
         if (timer.topic !== MAIN_TOPIC_ID || timer.memory_disabled) return null
         const event = { topic: timer.topic, significance: gate.significance, timerId: id, turnId, question, answer, artifacts: [], at: now, onTime: Boolean(timer.on_time) }
         runtime.emitMainDeliveryInTx(event)

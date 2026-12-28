@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { MemoryRecord, type MemoryInlineUpdate, type MemoryTier } from '@aide/contracts'
 import { embedLocalBatchSync, type ParsedTokenVector } from './embedder.js'
-import { normalizeFactText } from './facts.js'
+import { factTokens, negative, normalizeFactText, substantiveFactTokens } from './facts.js'
 import { composeEmbeddingText, normalizeTriggers, type openRecall } from './recall.js'
 
 // Only intrinsic single-valued owner identity attributes auto-infer a canonical slot without an explicit topicKey.
@@ -256,6 +256,26 @@ export function inferCoreTopicKey(text: string): string | null {
   const verify = candidate.kind === 'city' ? isVerifiedGeographicCity
     : candidate.kind === 'zhName' ? isStructuredChinesePersonalName : isStructuredLatinPersonalName
   return verify(candidate.value) ? candidate.key : null
+}
+
+export function factGroundedInQuote(text: string, quote: string) {
+  const evidence = normalizeFactText(quote)
+  const fact = normalizeFactText(text)
+  if (!fact || !evidence || (negative(text) && !negative(quote))) return false
+  const slot = inferCoreTopicKey(text)
+  if (slot === 'slot:residence_city') {
+    const [entity] = slotEmbeddingInputs(text)
+    return !!entity && evidence.includes(normalizeFactText(entity)) &&
+      (inferCoreTopicKey(quote) === slot || factTokens(quote).has('常驻') || /定居|长期生活/u.test(quote))
+  }
+  if (slot === 'slot:preferred_name') {
+    const [entity] = slotEmbeddingInputs(text)
+    return !!entity && evidence.includes(normalizeFactText(entity)) &&
+      (inferCoreTopicKey(quote) === slot || /名字|叫我|称呼|称为|\bname\b/iu.test(quote))
+  }
+  if (evidence.includes(fact)) return true
+  const tokens = substantiveFactTokens(text)
+  return tokens.filter(token => evidence.includes(token)).length >= Math.max(1, Math.ceil(tokens.length / 2))
 }
 
 export function openSupersession(

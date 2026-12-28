@@ -4,7 +4,7 @@ import { MAIN_TOPIC_ID, MediaRef, SchedulePlan, Terms, describeCadence, shortDat
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import { sessionSearchTool } from './session-search-tool.js'
 import { resolveClarificationReply } from '../clarification/index.js'
-import { memoryOptOut, verifyOwnerQuote, type MemoryInputValue } from '../memory/index.js'
+import { factGroundedInQuote, memoryOptOut, verifyOwnerQuote, type MemoryInputValue } from '../memory/index.js'
 import { directUserSentences } from '../../external-source.js'
 import { stripInvisibleUnicode } from '../../untrusted-content.js'
 import { approval, createTurnTaint, type TurnTaint, backgroundBlocked } from './taint-lock.js'
@@ -390,26 +390,33 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       if(optOut(quote,input.text,input.topic_key ?? undefined)) return '已拦截：用户本轮明确表示不要记录，没有记住。'
       const directContext = context ? directUserSentences(context).join('\n') : ''
       const verifiedDirect = Boolean(directContext && quote && verifyOwnerQuote(directContext, quote))
-      const quarantine = turnTaint.isPrivilegedLocked() && input.tier==='episodic' && !input.replaces && !input.topic_key &&
-        (turnTaint.taintedByExternal || !verifiedDirect)
-      const locked = turnTaint.taintedByExternal || (turnTaint.hasAttachment && Boolean(input.replaces)) || quarantine
-      if(!locked && !verifiedDirect)
-        return '已拦截：记住用户本人陈述时必须提供可在本轮原话中逐字核验的 quote，没有记住。'
-      const key = JSON.stringify([input.scope,input.text,input.topic_key])
-      if(turnTaint.savedMemoryKeys.has(key)) return '本轮同一记忆已记录，无需重复写入。'
-      if(quarantine && [...turnTaint.savedMemoryKeys].filter(k=>k.startsWith('external:')).length>=3)
-        return '已拦截：本轮外部线索已达三条。'
-      const memory: MemoryInputValue = {
-        text:input.text, quote:locked && !quarantine && !reply && !verifyOwnerQuote(context ?? '', quote)
-          ? input.text : quote || input.text, sourceTurn:turn, scope:input.scope,
-        exchange:input.scope==='exchange'?turn:undefined,
-        validUntil:input.ttl_days?chatClock()+input.ttl_days*86400000:undefined,
-        triggers:input.triggers ?? undefined, tier:input.tier ?? undefined,
-        topicKey:input.topic_key ?? undefined, supersedes:input.replaces ?? undefined,
-        importance:quarantine?Math.min(input.importance??4,6):input.importance??undefined,
-        source:quarantine?'model':'user', origin:quarantine?'external_untrusted':undefined,
+      const key = JSON.stringify([input.scope, input.text, input.topic_key])
+      if (turnTaint.savedMemoryKeys.has(key)) return '本轮同一记忆已记录，无需重复写入。'
+      const candidate: MemoryInputValue = {
+        text: input.text, quote: verifiedDirect || reply ? quote : input.text,
+        source: 'user', sourceTurn: turn, scope: input.scope,
+        exchange: input.scope === 'exchange' ? turn : undefined,
+        validUntil: input.ttl_days ? chatClock() + input.ttl_days * 86400000 : undefined,
+        triggers: input.triggers ?? undefined, tier: input.tier ?? undefined,
+        topicKey: input.topic_key ?? undefined, supersedes: input.replaces ?? undefined,
+        importance: input.importance ?? undefined,
       }
-      return {key,memory,approve:locked&&!quarantine}
+      const superseding = store.previewSupersession(candidate)
+      const grounded = verifiedDirect && factGroundedInQuote(input.text, quote)
+      const additiveAttachment = !turnTaint.taintedByExternal && !turnTaint.externalHistoryTainted &&
+        turnTaint.hasAttachment && !input.replaces && !superseding.length && grounded
+      const locked = turnTaint.isPrivilegedLocked() && !additiveAttachment
+      if (!locked && !grounded) return '已拦截：记忆内容必须与引用的用户原话事实一致，没有记住。'
+      if (!input.replaces && !store.canConsider(candidate, { preview: true }))
+        return '已有相同记忆或该事实已被抑制，没有重复写入。'
+      if (locked && input.tier === 'episodic' && !input.replaces && !input.topic_key) {
+        if ([...turnTaint.savedMemoryKeys].filter(k => k.startsWith('external:')).length >= 3)
+          return '已拦截：本轮外部线索已达三条。'
+        const memory: MemoryInputValue = { ...candidate, quote: quote || input.text,
+          source: 'model', origin: 'external_untrusted', importance: Math.min(input.importance ?? 4, 6) }
+        return { key, memory, approve: false, superseding }
+      }
+      return { key, memory: candidate, approve: locked, superseding }
     }
     return [
       {
@@ -469,7 +476,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           const decision = assess(parsed.data)
           if (typeof decision === 'string') return decision
           if(decision.approve) return approval(turnTaint,{name:'remember',input:decision.memory,
-            targets:store.previewSupersession(decision.memory)},'记住 '+decision.memory.text,parsed.data)
+            targets:decision.superseding},'记住 '+decision.memory.text,parsed.data)
           const result = store.consider(decision.memory)
           if(result.status==='stored') {
             turnTaint.savedMemoryKeys.add(decision.key)
@@ -508,9 +515,8 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           const item = items.find((m) => m.id === parsed.data.id)
           if (!item) return '找不到这条记忆。' + memoryIdHint
           if(turnTaint.isPrivilegedLocked()) return approval(turnTaint,{name:'forget_memory',id:item.id,target:item},'忘记 '+item.text)
-          const forgetSource = directUserSentences(reply ? reply.ownerText : (turnQuestion ?? '')).join('\n')
-          if (!/忘|删|移除|清除|去掉|不再记|别再记|算了吧|forget|delete|remove|erase|clear/iu.test(forgetSource))
-            return '已拦截：用户本轮未明确要求删除或遗忘该记忆。'
+          if (reply && !reply.ownerText.trim())
+            return '已拦截：澄清卡片中的预设选项仅用于本次任务，不能授权删除个人记忆。'
           return store.forget(parsed.data.id, turn)
             ? `已忘记：${item.text}。之后不会再使用，也不会被自动重新写入。`
             : '这条记忆已经忘记过了。'
