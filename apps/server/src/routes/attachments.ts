@@ -1,9 +1,10 @@
+import { emptyCommand, readJsonBody } from './json-body.js'
 import { isMarkedAsUntransferable } from 'node:worker_threads'
 import { stream } from 'hono/streaming'
 import type { HttpBindings } from '@hono/node-server'
 import { Hono } from 'hono'
 import { getCookie } from 'hono/cookie'
-import { AttachmentInput, ImageText, LibraryNoteInput, LibraryPatchInput, inferAttachmentType } from '@aide/contracts'
+import { MAX_LIBRARY_NOTE_CHARS, AttachmentInput, ImageText, LibraryNoteInput, LibraryPatchInput, inferAttachmentType } from '@aide/contracts'
 import type { AttachmentService } from '../modules/attachments/index.js'
 
 // This route is the sole consumer of the HTTP body. The store finishes hashing
@@ -41,7 +42,8 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
   const api = new Hono<{ Bindings: HttpBindings }>()
   api.get('/', (c) => c.json(c.req.query('library') === '1' ? store.listLibrary() : store.list()))
   api.post('/note', async (c) => {
-    const input = LibraryNoteInput.safeParse(await c.req.json().catch(() => null))
+    // A JSON escape can occupy six bytes per UTF-16 code unit, plus title, note and object syntax.
+    const input = LibraryNoteInput.safeParse(await readJsonBody(c.req.raw, 6 * MAX_LIBRARY_NOTE_CHARS + 4096))
     if (!input.success) return c.body(null, 400)
     const token = getCookie(c, 'aide') ?? ''
     const result = await store.createNote(input.data, () => valid(token))
@@ -51,7 +53,7 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
     return c.json(result, 201)
   })
   api.patch('/:id', async (c) => {
-    const input = LibraryPatchInput.safeParse(await c.req.json().catch(() => null))
+    const input = LibraryPatchInput.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     const file = store.updateLibraryMeta(c.req.param('id'), input.data, { publicOnly: true })
     if (file === 'full') return c.body(null, 413)
@@ -97,7 +99,7 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
     c.header('X-Content-Type-Options', 'nosniff')
     return c.body(Buffer.from(picture.jpeg, 'base64'))
   })
-  api.post('/:id/text', async (c) => {
+  api.post('/:id/text', emptyCommand, async (c) => {
     const picture = await store.picture(c.req.param('id'), 'text', c.req.raw.signal)
     if (!valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
     if (typeof picture === 'string') return c.json({ message: picture }, 422)
@@ -171,7 +173,7 @@ export function attachmentRoutes(store: AttachmentService, valid: (token: string
       }
     })
   })
-  api.post('/:id/delete', (c) => {
+  api.post('/:id/delete', emptyCommand, (c) => {
     const result = store.remove(c.req.param('id'))
     return c.body(null, result === 'in-use' ? 409 : result ? 204 : 404)
   })

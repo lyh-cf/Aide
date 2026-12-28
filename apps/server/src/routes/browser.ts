@@ -1,3 +1,4 @@
+import { emptyCommand, readJsonBody } from './json-body.js'
 import { Hono } from 'hono'
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
@@ -40,9 +41,7 @@ export function browserRoutes(browser: BrowserService) {
   })
 
   routes.post('/sites', async (c) => {
-    const input = BrowserAddSiteInput.safeParse(
-      await c.req.json().catch(() => null),
-    )
+    const input = BrowserAddSiteInput.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     try {
       const site = browser.addSite(input.data)
@@ -55,15 +54,13 @@ export function browserRoutes(browser: BrowserService) {
     }
   })
 
-  routes.post('/refresh', async (c) => {
+  routes.post('/refresh', emptyCommand, async (c) => {
     const updated = await browser.refreshSites()
     return c.json(BrowserOverview.parse(updated))
   })
 
   routes.post('/handoff', async (c) => {
-    const input = BrowserHandoffInput.safeParse(
-      await c.req.json().catch(() => null),
-    )
+    const input = BrowserHandoffInput.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     try {
       const result = await browser.handoff(input.data)
@@ -80,9 +77,7 @@ export function browserRoutes(browser: BrowserService) {
   })
 
   routes.post('/verify-site', async (c) => {
-    const input = BrowserVerifySiteInput.safeParse(
-      await c.req.json().catch(() => null),
-    )
+    const input = BrowserVerifySiteInput.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     const updated = await browser.verifySite(
       input.data.siteKey,
@@ -92,13 +87,13 @@ export function browserRoutes(browser: BrowserService) {
     return c.json(BrowserSite.parse(updated))
   })
 
-  routes.post('/sites/:key/clear', async (c) => {
+  routes.post('/sites/:key/clear', emptyCommand, async (c) => {
     const cleared = await browser.clearSiteCookies(c.req.param('key'))
     if (!cleared) return c.body(null, 404)
     return c.json(BrowserSite.parse(cleared))
   })
 
-  routes.delete('/sites/:key', (c) => {
+  routes.delete('/sites/:key', emptyCommand, (c) => {
     const ok = browser.removeSite(c.req.param('key'))
     return c.body(null, ok ? 204 : 404)
   })

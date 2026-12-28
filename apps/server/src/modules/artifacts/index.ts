@@ -19,6 +19,7 @@ import type { Observer } from '../../adapters/langfuse/index.js'
 import { fenceExternal, stripInvisibleUnicode } from '../../untrusted-content.js'
 
 import type { ArtifactRow, ArtifactVersionRow, ArtifactFollowupRow } from './rows.js'
+import { describeCreation, turnEffects } from './turn-effects.js'
 import { readVersionBytes, versionFileSize, versionReader } from './version-file.js'
 
 import {
@@ -78,9 +79,13 @@ export function openArtifacts(
       if (parsed.success) current = parsed.data
     }
     const existingIdx = current.findIndex((item) => item.id === ref.id)
+    // Retry clears the generation's cards. Replaying an earlier receipt later
+    // must not replace a newer card already restored in this generation.
+    if (existingIdx >= 0 && current[existingIdx]!.version > ref.version) return
     if (existingIdx >= 0) current[existingIdx] = ref
     else current.push(ref)
-    db.prepare('UPDATE turns SET artifacts=? WHERE id=?').run(JSON.stringify(current), turnId)
+    if (!db.prepare('UPDATE turns SET artifacts=? WHERE id=?').run(JSON.stringify(current), turnId).changes)
+      throw Error('产物卡片未关联到对话')
   }
 
   function toRef(artifact: Pick<ArtifactRow, 'id' | 'kind' | 'title'>, ver: ArtifactVersionRow): ArtifactRef {
@@ -187,13 +192,10 @@ export function openArtifacts(
     },
     reservedId?: string,
   ) {
-    const title = input.title.trim().slice(0, 200)
-    const mimeType = input.mimeType?.trim() || (input.kind === 'data' ? 'text/csv' : 'text/markdown')
-    const kind = input.kind ?? inferArtifactKind(mimeType, title)
+    const { title, mimeType, kind, summary } = describeCreation(input)
     const buf = Buffer.from(input.content, 'utf8')
     const digest = sha256Buffer(buf)
     const size = buf.byteLength
-    const summary = (input.summary?.trim() || deriveTextSummary(input.content, title)).slice(0, 1000)
     const artifactId = reservedId ?? randomUUID()
     const versionId = randomUUID()
     const now = Date.now()
@@ -284,9 +286,10 @@ export function openArtifacts(
       const ref = toRef({ id: existing.id, kind: existing.kind, title: nextTitle }, versionRow)
       db.transaction(() => {
         insertVersion.run({ ...versionRow, title: ref.title })
-        db.prepare(
+        const changed = db.prepare(
           'UPDATE artifacts SET title=?, currentVersion=?, delegationId=COALESCE(delegationId, ?), updatedAt=? WHERE id=?',
-        ).run(nextTitle, nextVersion, delegationId, now, existing.id)
+        ).run(nextTitle, nextVersion, delegationId, now, existing.id).changes
+        if (!changed) throw Error('未能更新产物当前版本')
         linkTurnArtifact(turnId, ref)
       }).immediate()
       const updated = get(existing.id)!
@@ -685,14 +688,22 @@ export function openArtifacts(
     return true
   }
 
+  function discardVersion(id: string) {
+    if (!db.prepare('SELECT 1 FROM artifact_versions WHERE id=?').get(id))
+      rmSync(join(root, ArtifactVersion.shape.id.parse(id)), { force: true })
+  }
+
   return {
+    forTurn(turnId: string, claimed: number | undefined, topic: number, onTainted: () => void) {
+      const generation = claimed ?? db.prepare('SELECT generation FROM turn_output WHERE turn_id=?').pluck().get(turnId)
+      if (typeof generation !== 'number') return
+      return turnEffects(db, { get, createText, updateText, linkTurnArtifact, discardVersion }, turnId, generation, topic, onTainted)
+    },
     retainPendingBlob: attachments.retainPendingBlob,
     releasePendingBlob: attachments.releasePendingBlob,
     discardUnpublished(versionIds: string[], outputs: Set<string>) {
       if (!db.open) return
-      for (const id of versionIds)
-        if (!db.prepare('SELECT 1 FROM artifact_versions WHERE id=?').get(id))
-          rmSync(join(root, ArtifactVersion.shape.id.parse(id)), { force: true })
+      for (const id of versionIds) discardVersion(id)
       for (const id of outputs) {
         const path = attachments.releaseArtifactBlob(id)
         if (path) rmSync(path, { force: true })

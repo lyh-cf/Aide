@@ -210,7 +210,7 @@ export function safeSandboxFileName(name: string, used?: Set<string>): string {
   }
 }
 
-export const MediaRef = z.object({
+export const MediaRef = z.strictObject({
   id: z.uuid(),
   name: z.string().min(1).max(255).regex(/^[^/\\\x00-\x1f\x7f]+$/),
   mime: AttachmentType,
@@ -309,14 +309,14 @@ export const Artifact = z.object({
 })
 export type Artifact = z.infer<typeof Artifact>
 
-export const ArtifactAskInput = z.object({
+export const ArtifactAskInput = z.strictObject({
   version: z.number().int().positive().optional(),
   selection: z.string().trim().max(8000).optional(),
   question: z.string().trim().min(1).max(8000),
 })
 export type ArtifactAskInput = z.infer<typeof ArtifactAskInput>
 
-export const ArtifactReviseInput = z.object({
+export const ArtifactReviseInput = z.strictObject({
   version: z.number().int().positive().optional(),
   selection: z.string().trim().max(8000).optional(),
   instruction: z.string().trim().min(1).max(8000),
@@ -329,12 +329,12 @@ export const ArtifactReviseResult = z.object({
 })
 export type ArtifactReviseResult = z.infer<typeof ArtifactReviseResult>
 
-export const AttachmentInput = z.object({
+export const AttachmentInput = z.strictObject({
   name: z.string().min(1).max(255).regex(/^[^/\\\x00-\x1f\x7f]+$/),
   type: AttachmentType,
   bytes: z.number().int().positive().max(MAX_ATTACHMENT_BYTES),
 })
-export const Attachment = AttachmentInput.extend({
+export const Attachment = AttachmentInput.strip().extend({
   id: z.uuid(),
   digest: z.string().length(64),
   created: z.number().int(),
@@ -342,12 +342,13 @@ export const Attachment = AttachmentInput.extend({
   title: z.string().default(''),
   note: z.string().default(''),
 })
-export const LibraryNoteInput = z.object({
+export const MAX_LIBRARY_NOTE_CHARS = 2 * 1024 * 1024
+export const LibraryNoteInput = z.strictObject({
   title: z.string().trim().min(1).max(160),
-  content: z.string().min(1).max(2 * 1024 * 1024),
+  content: z.string().min(1).max(MAX_LIBRARY_NOTE_CHARS),
   note: z.string().trim().max(500).default(''),
 })
-export const LibraryPatchInput = z.object({
+export const LibraryPatchInput = z.strictObject({
   inLibrary: z.boolean().optional(),
   title: z.string().trim().max(160).optional(),
   note: z.string().trim().max(500).optional(),

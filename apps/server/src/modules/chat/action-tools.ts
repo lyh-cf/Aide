@@ -269,7 +269,8 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           const expiresAt = Date.parse(input.until)
           if (!(Number.isFinite(expiresAt) && expiresAt > chatClock()))
             return '计划无效：until 必须是未来的 ISO 8601 时间，并带时区偏移'
-          const checked = SchedulePlan.safeParse({ ...target.schedule, expiresAt })
+          const { status, nextRun, lastRun, missed, ...currentPlan } = target.schedule
+          const checked = SchedulePlan.safeParse({ ...currentPlan, expiresAt })
           if (!checked.success) return '计划无效：' + checked.error.issues.map((i) => i.message).join('；')
           plan = checked.data
         }
@@ -602,11 +603,12 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     unattended = false,
     observations?: ObservationLog,
     sources?: ParentSources,
+    generation?: number,
   ): ConverseTool[] {
     turnTaint.urls ??= delegationUrlProvenance(db, origin)
     const urls = turnTaint.urls
     const tools: ConverseTool[] = [
-      ...workTools(topic, inputFiles, { turnId: origin, unattended, sources, canSearchHistory: !memoryDisabled }, turnTaint, observations),
+      ...workTools(topic, inputFiles, { turnId: origin, generation, unattended, sources, canSearchHistory: !memoryDisabled }, turnTaint, observations),
       ...delegationTools(controlTask, origin, turnTaint, sources),
       updateTool(origin, turnTaint, urls),
     ]

@@ -3,7 +3,7 @@ import { BrowserActivity } from './browser.js'
 import { ModelConfig, ModelFailure } from './common.js'
 import { ArtifactRef, MediaRef } from './media.js'
 
-export const ChatImage = z.object({
+export const ChatImage = z.strictObject({
   id: z.uuid(),
   mode: z.enum(['text', 'vision']).default('vision'),
   model: ModelConfig.shape.model.optional(),
@@ -20,13 +20,13 @@ export const ChatTopic = z.object({
   turns: z.number().int().nonnegative(),
 })
 export const ChatTopics = z.array(ChatTopic)
-export const CreateTopicInput = z.object({
+export const CreateTopicInput = z.strictObject({
   title: z.string().trim().max(80).optional(),
 })
-export const RenameTopicInput = z.object({
+export const RenameTopicInput = z.strictObject({
   title: z.string().trim().min(1).max(80),
 })
-export const Ask = z.object({
+export const Ask = z.strictObject({
   id: z.uuid(),
   topic: z.number().int().positive().optional(),
   image: ChatImage.optional(),
@@ -34,7 +34,7 @@ export const Ask = z.object({
   question: z.string().trim().min(1).max(16000),
   memoryDisabled: z.boolean().optional(),
 })
-export const EditTurn = z.object({
+export const EditTurn = z.strictObject({
   question: Ask.shape.question,
 })
 export const FeedbackRating = z.enum(['useful', 'not_useful'])
@@ -43,7 +43,7 @@ export const DeliveryFeedback = z.object({
   note: z.string().trim().max(200),
 })
 // 评价一次后台交付；rating 为 null 时清除评价
-export const RateDelivery = z.object({
+export const RateDelivery = z.strictObject({
   rating: FeedbackRating.nullable(),
   note: z.string().trim().max(200).default(''),
 })
@@ -68,7 +68,7 @@ export const ClarificationQuestion = z.object({
   allowCustom: z.boolean().default(true),
 })
 export type ClarificationQuestion = z.infer<typeof ClarificationQuestion>
-export const ClarificationAnswerItem = z.object({
+export const ClarificationAnswerItem = z.strictObject({
   questionId: z.string().min(1).max(40),
   optionIds: z.array(z.string().min(1).max(40)).max(6).default([]),
   custom: z.string().trim().max(400).optional(),
@@ -85,7 +85,7 @@ export const ClarificationState = z.object({
   replyTurnId: z.uuid().nullable().default(null),
 })
 export type ClarificationState = z.infer<typeof ClarificationState>
-export const SubmitClarification = z.object({
+export const SubmitClarification = z.strictObject({
   id: z.uuid(),
   cardId: z.uuid(),
   memoryDisabled: z.boolean().optional(),
@@ -113,7 +113,7 @@ export type LiveDraft = z.infer<typeof LiveDraft>
 export const TurnSourceChannel = z.enum(['web', 'feishu', 'telegram'])
 export type TurnSourceChannel = z.infer<typeof TurnSourceChannel>
 
-export const Turn = Ask.extend({
+export const Turn = Ask.strip().extend({
   kind: z.enum(['chat', 'proposal', 'task']),
   sourceChannel: TurnSourceChannel.default('web'),
   admissionSeq: z.number().int().nonnegative().optional(),
@@ -192,7 +192,7 @@ export const Turn = Ask.extend({
 })
 export const Timeline = z.array(Turn)
 export const timelinePageSize = 60
-export const TimelineQuery = z.object({
+export const TimelineQuery = z.strictObject({
   topic: z.coerce.number().int().positive().optional(),
   start: z.coerce.number().int().nonnegative().optional(),
   limit: z.coerce.number().int().min(1).max(timelinePageSize).optional(),
@@ -203,7 +203,7 @@ export const TimelinePage = z.object({
   total: z.number().int().nonnegative(),
   entries: z.array(z.object({ index: z.number().int().nonnegative(), topicStart: z.boolean(), turn: Turn })),
 })
-export const TimelineSearch = z.object({
+export const TimelineSearch = z.strictObject({
   term: z.string().trim().min(1).max(16000),
   skip: z.number().int().nonnegative().default(0),
 })

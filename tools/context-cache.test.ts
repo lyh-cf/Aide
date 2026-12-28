@@ -436,9 +436,12 @@ test('中途网关故障保留已完成调用的用量，同一轮重新生成�
   const { db, ask, chat, transport } = session()
   transport.mockResolvedValueOnce(reply({ name: 'session_search', args: { query: '旧记录' } }, {
     prompt_tokens: 500, completion_tokens: 30, cache_read_input_tokens: 200, cache_creation_input_tokens: 50,
-  })).mockResolvedValueOnce(new Response('unavailable', { status: 503 }))
+  }))
+  for (let i = 0; i < 3; i++)
+    transport.mockResolvedValueOnce(new Response('unavailable', { status: 503, headers: { 'retry-after': '0' } }))
   const { turn } = await ask('核对旧记录')
-  expect(turn?.state).toBe('interrupted')
+  expect(transport).toHaveBeenCalledTimes(4)
+  expect(turn).toMatchObject({ state: 'interrupted', failure: { kind: 'server' } })
   const read = () => db.prepare('SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens FROM turns').get()
   expect(read()).toEqual({ input_tokens: 250, output_tokens: 30, cache_read_tokens: 200, cache_write_tokens: 50 })
   transport.mockResolvedValueOnce(reply('重试成功'))

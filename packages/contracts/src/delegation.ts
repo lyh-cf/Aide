@@ -11,7 +11,7 @@ function validTimeZone(value: string) {
 }
 
 export const SchedulePlan = z
-  .object({
+  .strictObject({
     purpose: z.literal('agent').default('agent'),
     kind: z.enum(['once', 'at', 'calendar', 'fixed_interval', 'after_completion']),
     timezone: z.string().trim().min(1).max(80).default('Asia/Shanghai'),
@@ -57,7 +57,7 @@ export const ScheduleState = SchedulePlan.extend({
   lastRun: z.number().int().nullable(),
   missed: z.number().int(),
 })
-export const ConfigureSchedule = z.object({ plan: SchedulePlan })
+export const ConfigureSchedule = z.strictObject({ plan: SchedulePlan })
 
 const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
 
@@ -103,7 +103,7 @@ function cadence(plan: Parameters<typeof describeCadence>[0]) {
   return '执行一次'
 }
 
-export const NotificationPreferences = z.object({
+export const NotificationPreferences = z.strictObject({
   timezone: z.string().trim().min(1).max(80),
   dndStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
   dndEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
@@ -128,9 +128,9 @@ export const NotificationOverview = z.object({
   nextAt: z.number().int().nullable().default(null),
 })
 // 标为已读：带编号时只标这几条，不带时标全部
-export const MarkNotificationsRead = z.object({ ids: z.array(z.uuid()).min(1).max(100).optional() })
+export const MarkNotificationsRead = z.strictObject({ ids: z.array(z.uuid()).min(1).max(100).optional() })
 const clause = z.string().trim().min(1).max(16000)
-export const Terms = z.object({
+export const Terms = z.strictObject({
   goal: clause,
   source: z.string().trim().max(512),
   budget: z.number().int().nonnegative().max(1000000),
@@ -139,7 +139,7 @@ export const Terms = z.object({
   stop: clause,
 })
 // 后台委托在「委托与产物」里能改的部分
-export const TaskTermsInput = z.object({ goal: clause, deliverable: clause, acceptance: clause })
+export const TaskTermsInput = z.strictObject({ goal: clause, deliverable: clause, acceptance: clause })
 export const AgreementVersion = z.object({
   revision: z.number().int(),
   terms: Terms,
@@ -181,7 +181,7 @@ export const Delegation = z.object({
   consecutiveReadFailures: z.number().int().nonnegative().default(0),
   latestArtifact: ArtifactRef.nullable().default(null),
 })
-export const DelegationControl = z.object({
+export const DelegationControl = z.strictObject({
   action: z.enum(['pause', 'resume', 'cancel', 'stop_future']),
 })
 export const DeletionImpact = z.object({
@@ -194,6 +194,6 @@ export const DeletionImpact = z.object({
   notices: z.number().int(),
   effects: z.array(z.string()),
 })
-export const DeleteDelegation = z.object({ confirm: z.literal(true) })
+export const DeleteDelegation = z.strictObject({ confirm: z.literal(true) })
 export const ScheduledDelegation = Delegation
 export const Delegations = ScheduledDelegation.array()

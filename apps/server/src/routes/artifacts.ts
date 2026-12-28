@@ -1,3 +1,4 @@
+import { emptyCommand, readJsonBody } from './json-body.js'
 import { Hono } from 'hono'
 import { getCookie } from 'hono/cookie'
 import { stream } from 'hono/streaming'
@@ -28,7 +29,7 @@ export function artifactRoutes(artifacts: ArtifactService, valid: (token: string
     return found ? c.json(Artifact.parse(found)) : c.body(null, 404)
   })
 
-  routes.delete('/:id', (c) => {
+  routes.delete('/:id', emptyCommand, (c) => {
     if (!valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
     return c.body(null, artifacts.remove(c.req.param('id')) ? 204 : 404)
   })
@@ -87,7 +88,7 @@ export function artifactRoutes(artifacts: ArtifactService, valid: (token: string
   })
 
   routes.post('/:id/ask', async (c) => {
-    const input = ArtifactAskInput.safeParse(await c.req.json().catch(() => null))
+    const input = ArtifactAskInput.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     const result = await artifacts.ask(c.req.param('id'), input.data)
     if (result.status !== 200) return c.json({ message: result.message }, result.status)
@@ -95,7 +96,7 @@ export function artifactRoutes(artifacts: ArtifactService, valid: (token: string
   })
 
   routes.post('/:id/revise', async (c) => {
-    const input = ArtifactReviseInput.safeParse(await c.req.json().catch(() => null))
+    const input = ArtifactReviseInput.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     const result = await artifacts.revise(c.req.param('id'), input.data)
     if (result.status !== 200) return c.json({ message: result.message }, result.status)

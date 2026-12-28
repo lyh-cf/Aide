@@ -160,7 +160,10 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
 
   const reviseTask = db.transaction(
     (id: string, input: typeof TaskTermsInput._input, options?: RevisionOptions) => {
-      const changes = TaskTermsInput.safeParse(input)
+      // Internal callers can pass full terms. Only the same three fields as the Web editor may change.
+      const changes = TaskTermsInput.safeParse({
+        goal: input?.goal, deliverable: input?.deliverable, acceptance: input?.acceptance,
+      })
       if (!changes.success) return 400
       const task = findTask.get(id)
       if (!task) return 404

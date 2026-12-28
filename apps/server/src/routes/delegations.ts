@@ -1,3 +1,4 @@
+import { emptyCommand, readJsonBody } from './json-body.js'
 import { Hono } from 'hono'
 import {
   DelegationControl,
@@ -17,13 +18,13 @@ export function delegationRoutes(
   routes.get('/', (c) => c.json(delegations.listScheduled()))
 
   routes.post('/:id/task-terms', async (c) => {
-    const body = TaskTermsInput.safeParse(await c.req.json().catch(() => null))
+    const body = TaskTermsInput.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     return c.body(null, delegations.reviseTask(c.req.param('id'), body.data))
   })
 
   routes.post('/:id/control', async (c) => {
-    const body = DelegationControl.safeParse(await c.req.json().catch(() => null))
+    const body = DelegationControl.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     const id = c.req.param('id')
     return c.body(
@@ -32,7 +33,7 @@ export function delegationRoutes(
     )
   })
 
-  routes.post('/:id/run-now', async (c) => {
+  routes.post('/:id/run-now', emptyCommand, async (c) => {
     const triggered = chat.triggerDelegationNow(c.req.param('id'))
     if (triggered.status !== 202) return c.body(null, triggered.status)
     const waitQuery = c.req.query('wait')
@@ -49,7 +50,7 @@ export function delegationRoutes(
   })
 
   routes.post('/:id/delete', async (c) => {
-    const body = DeleteDelegation.safeParse(await c.req.json().catch(() => null))
+    const body = DeleteDelegation.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     return c.body(null, delegations.remove(c.req.param('id'), body.data.confirm))
   })

@@ -1,3 +1,4 @@
+import { emptyCommand, readJsonBody } from './json-body.js'
 import { getCookie } from 'hono/cookie'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
@@ -21,20 +22,19 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
   })
   routes.get('/topics', (c) => c.json(ChatTopics.parse(chat.listTopics())))
   routes.post('/topics', async (c) => {
-    const raw = await c.req.json().catch(() => ({}))
-    const input = CreateTopicInput.safeParse(raw ?? {})
+    const input = CreateTopicInput.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     return c.json(ChatTopic.parse(chat.createTopic(input.data)), 201)
   })
   routes.patch('/topics/:topic', async (c) => {
     const id = TopicParam.safeParse(c.req.param('topic'))
-    const input = RenameTopicInput.safeParse(await c.req.json().catch(() => null))
+    const input = RenameTopicInput.safeParse(await readJsonBody(c.req.raw))
     if (!id.success || !input.success) return c.body(null, 400)
     const updated = chat.renameTopic(id.data, input.data.title)
     if (updated === 'forbidden') return c.body(null, 409)
     return updated ? c.json(ChatTopic.parse(updated)) : c.body(null, 404)
   })
-  routes.delete('/topics/:topic', (c) => {
+  routes.delete('/topics/:topic', emptyCommand, (c) => {
     const id = TopicParam.safeParse(c.req.param('topic'))
     if (!id.success) return c.body(null, 400)
     return c.body(null, chat.deleteTopic(id.data))
@@ -46,30 +46,30 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     return page ? c.json(TimelinePage.parse(page)) : c.body(null, 404)
   })
   routes.post('/search', async (c) => {
-    const input = TimelineSearch.safeParse(await c.req.json().catch(() => null))
+    const input = TimelineSearch.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     return c.json(TimelineMatches.parse(chat.searchTimeline(input.data)))
   })
   routes.get('/memory-times', (c) => c.json(MemoryTurnTimes.parse(chat.memoryTurnTimes())))
   routes.on('POST', ['/', '/turns'], async (c) => {
-    const input = Ask.strict().safeParse(await c.req.json().catch(() => null))
+    const input = Ask.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     return c.body(null, chat.ask(input.data))
   })
-  routes.post('/:id/retry', (c) => c.body(null, chat.retry(c.req.param('id'))))
+  routes.post('/:id/retry', emptyCommand, (c) => c.body(null, chat.retry(c.req.param('id'))))
   routes.post('/:id/clarification', async (c) => {
-    const input = SubmitClarification.safeParse(await c.req.json().catch(() => null))
+    const input = SubmitClarification.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     return c.body(null, chat.submitClarification(c.req.param('id'), input.data))
   })
   routes.post('/:id/edit', async (c) => {
-    const input = EditTurn.safeParse(await c.req.json().catch(() => null))
+    const input = EditTurn.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     return c.body(null, chat.edit(c.req.param('id'), input.data.question))
   })
-  routes.post('/:id/stop', (c) => c.body(null, chat.stop(c.req.param('id'))))
+  routes.post('/:id/stop', emptyCommand, (c) => c.body(null, chat.stop(c.req.param('id'))))
   routes.post('/:id/feedback', async (c) => {
-    const input = RateDelivery.safeParse(await c.req.json().catch(() => null))
+    const input = RateDelivery.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     const { rating, note } = input.data
     return c.body(null, chat.rateDelivery(c.req.param('id'), rating ? { rating, note } : null))

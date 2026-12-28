@@ -40,7 +40,7 @@ export const ChannelRuntimeState = z.enum([
 ])
 export type ChannelRuntimeState = z.infer<typeof ChannelRuntimeState>
 
-export const TelegramChannelInput = z.object({
+export const TelegramChannelInput = z.strictObject({
   enabled: z.boolean().default(true),
   botToken: z
     .string()
@@ -53,7 +53,7 @@ export const TelegramChannelInput = z.object({
 })
 export type TelegramChannelInput = z.infer<typeof TelegramChannelInput>
 
-export const FeishuChannelInput = z.object({
+export const FeishuChannelInput = z.strictObject({
   enabled: z.boolean().default(true),
   appId: z
     .string()

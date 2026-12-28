@@ -128,7 +128,76 @@ function assignsOwnerOrigin(file, content) {
   return visit(source) === true
 }
 
+// Route commands must propagate decoding errors. Hono's response c.json(value) takes an argument.
+function bypassesJsonBoundary(file, content) {
+  if (!file.startsWith('apps/server/src/routes/')) return false
+  // Bind just this route. Names like "pending" are often reused by unrelated handlers.
+  const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true)
+  const options = { noResolve: true, noLib: true, types: [] }
+  const host = ts.createCompilerHost(options)
+  host.getSourceFile = name => name === file ? source : undefined
+  const checker = ts.createProgram([file], options, host).getTypeChecker()
+  const symbol = node => checker.getSymbolAtLocation(node)
+  const readers = new Set()
+  const promises = new Set()
+  const assignments = []
+  function collect(node) {
+    if (ts.isImportSpecifier(node) && (node.propertyName ?? node.name).text === 'readJsonBody')
+      readers.add(symbol(node.name))
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer)
+      assignments.push([symbol(node.name), ts.skipOuterExpressions(node.initializer)])
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left))
+      assignments.push([symbol(node.left), ts.skipOuterExpressions(node.right)])
+    ts.forEachChild(node, collect)
+  }
+  collect(source)
+  function nameOf(callee) {
+    callee = ts.skipOuterExpressions(callee)
+    if (ts.isIdentifier(callee)) return callee.text
+    if (ts.isPropertyAccessExpression(callee)) return callee.name.text
+    if (ts.isElementAccessExpression(callee)) return literalText(callee.argumentExpression)
+  }
+  function isReader(node) {
+    node = ts.skipOuterExpressions(node)
+    return nameOf(node) === 'readJsonBody' || (ts.isIdentifier(node) && readers.has(symbol(node)))
+  }
+  function readsBody(node, pendingOnly = false) {
+    if (pendingOnly && (ts.isAwaitExpression(node) || ts.isFunctionLike(node))) return false
+    if (ts.isCallExpression(node) && isReader(node.expression)) return true
+    if (ts.isIdentifier(node) && promises.has(symbol(node))) return true
+    return ts.forEachChild(node, child => readsBody(child, pendingOnly))
+  }
+  // Follow local aliases to a fixed point, stopping at an awaited, decoded value.
+  let before
+  do {
+    before = readers.size + promises.size
+    for (const [target, value] of assignments) {
+      if (!target) continue
+      if (isReader(value)) readers.add(target)
+      if (readsBody(value, true)) promises.add(target)
+    }
+  } while (readers.size + promises.size !== before)
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const name = nameOf(node.expression)
+      if (name === 'json' && node.arguments.length === 0) return true
+      if ((name === 'catch' || (name === 'then' && node.arguments.length > 1)) && readsBody(node.expression)) return true
+    }
+    if (ts.isTryStatement(node) && node.catchClause && readsBody(node.tryBlock)) return true
+    if (ts.isBinaryExpression(node) &&
+        [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(node.operatorToken.kind) &&
+        readsBody(node.left)) return true
+    return ts.forEachChild(node, visit)
+  }
+  return visit(source) === true
+}
+
 const BANNED_SERVER_PATTERNS = [
+  {
+    id: 'fail-open-json-body',
+    matches: bypassesJsonBoundary,
+    message: 'Use readJsonBody for route JSON input and propagate parsing failures without a fallback',
+  },
   {
     id: 'unguarded-model-tools',
     matches: bypassesToolGuard,

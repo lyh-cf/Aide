@@ -287,7 +287,7 @@ export function openResponder(runtime: ChatRuntime) {
     picture?: Picture,
     reportFailure = true,
     disableVision = false,
-    onVisionToolResult?: () => void,
+    onVisionDowngraded?: () => void,
     topic = MAIN_TOPIC_ID,
     streamSink?: {
       secrets?: ReturnType<typeof trackSecrets>
@@ -438,8 +438,8 @@ export function openResponder(runtime: ChatRuntime) {
       quarantineMedia: id => quarantineMedia(db, topic, id),
       onVisionDowngraded: () => {
         nonVisionModels.add(config.base + '|' + config.model)
+        onVisionDowngraded?.()
       },
-      onVisionToolResult,
       tools: guardTools(activeTools, spilloverStore, (text, source) => {
         assertSafeModelText(text, secrets.refresh())
         if (source) turnTaint?.urls?.observe(text)

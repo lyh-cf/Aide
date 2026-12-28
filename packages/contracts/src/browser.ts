@@ -113,14 +113,14 @@ export const BrowserOverview = z.object({
 })
 export type BrowserOverview = z.infer<typeof BrowserOverview>
 
-export const BrowserAddSiteInput = z.object({
+export const BrowserAddSiteInput = z.strictObject({
   domainOrUrl: z.string().trim().min(1).max(2000),
   label: z.string().trim().max(120).optional(),
 })
 export type BrowserAddSiteInput = z.infer<typeof BrowserAddSiteInput>
 
 export const BrowserHandoffInput = z
-  .object({
+  .strictObject({
     takeover: z.boolean().optional(),
     siteKey: z.string().trim().min(1).max(120).optional(),
     url: z.string().trim().url().max(2000).optional(),
@@ -138,7 +138,7 @@ export const BrowserHandoffResult = z.object({
 })
 export type BrowserHandoffResult = z.infer<typeof BrowserHandoffResult>
 
-export const BrowserVerifySiteInput = z.object({
+export const BrowserVerifySiteInput = z.strictObject({
   siteKey: z.string().trim().min(1).max(120),
   checkLive: z.boolean().optional(),
 })

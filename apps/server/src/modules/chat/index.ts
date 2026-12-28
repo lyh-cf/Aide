@@ -608,6 +608,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       restartOutput(id, preserve)
       runtime.recordAdmission(guarded, Boolean(row.unattended), recovering)
       if (edit !== undefined) {
+        db.prepare('DELETE FROM turn_effect_receipts WHERE turnId=?').run(id)
         // Fence late timeline snapshots carrying the old selection without changing its stored provenance.
         db.prepare(`UPDATE turn_output SET seq=seq+1 WHERE (turn_id,generation) IN (
           SELECT parent_turn_id,parent_generation FROM turn_clarifications WHERE reply_turn_id=?)`).run(id)

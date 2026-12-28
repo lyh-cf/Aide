@@ -6,6 +6,7 @@ import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { assertSafeModelText, containsSecret, SECRET_TRIPWIRE, SECRET_UNAVAILABLE } from '../../inference-guard.js'
 import { fenceExternal, truncateToolText } from '../../untrusted-content.js'
 import { recognizeImagePart } from '../../modules/attachments/index.js'
+import { providerRound } from './provider-retry.js'
 import { isVisionUnsupportedError } from './failure.js'
 import { markHistoryBoundary, requestUsage, type ConverseUsage } from './prompt-cache.js'
 import { MAX_OUTPUT_TOKENS, piModel, PiCacheFork } from './text-completion.js'
@@ -177,7 +178,6 @@ export type ConverseTask = {
   jpeg?: string
   image?: ConverseImage
   disableVision?: boolean
-  onVisionToolResult?: () => void
   onVisionDowngraded?: () => void
   quarantineMedia?: (id: string) => void
   downgradeImagePart?: (imagePart: ImageContent) => Promise<string>
@@ -284,18 +284,19 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   const model = piModel(task.config, allowImages)
   let textOnly = Boolean(task.disableVision)
   const recognized = new Map<string, string>()
-  async function downgrade(context: Context) {
+  async function downgrade(context: Context, signal = task.signal) {
     for (const message of context.messages) {
       if (message.role !== 'user' && message.role !== 'toolResult') continue
       if (typeof message.content === 'string') continue
       for (const [index, part] of message.content.entries()) {
         if (part.type !== 'image') continue
-        task.signal.throwIfAborted()
+        signal.throwIfAborted()
         let text = recognized.get(part.data)
         if (text === undefined) {
           text = task.downgradeImagePart
             ? await task.downgradeImagePart(part)
-            : await recognizeImagePart(part.data, task.signal)
+            : await recognizeImagePart(part.data, signal)
+          signal.throwIfAborted()
           recognized.set(part.data, text)
         }
         message.content[index] = { type: 'text', text: fenceExternal('ocr', `[图片本地识字回退]\n${text}`) }
@@ -327,7 +328,6 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         const terminate = Boolean(result.terminate)
         if (terminate) terminated = true
         if (result.image) {
-          task.onVisionToolResult?.()
           return {
             content: [
               { type: 'text' as const, text: result.text },
@@ -612,7 +612,12 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       async (_model, context, options) => {
         // A rejected image request and its text-only retry produce one assistant turn.
         if (++requests > limits.maxTurns + 2) throw Error('模型请求次数已达上限。')
-        const generate = (onStatus?: (status: number) => void) => {
+        if (textOnly) await downgrade(context)
+        const hasVision = !textOnly && context.messages.some(m =>
+          (m.role === 'user' || m.role === 'toolResult') && Array.isArray(m.content) &&
+          m.content.some(part => part.type === 'image'))
+        // Background delegations already retry at the durable attempt boundary.
+        return providerRound(task.signal, !task.reportTools?.length, attempt => {
           const secrets = credentials()
           let blockedMedia = false
           for (const { media, image } of task.history) {
@@ -629,7 +634,11 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           meter = requestUsage()
           return streamSimple(model, context, {
             ...options,
-            onProviderStreamEvent: meter.observe,
+            signal: attempt.signal,
+            onProviderStreamEvent(event) {
+              meter.observe(event)
+              attempt.observe(event)
+            },
             ...(model.compat?.cacheControlFormat === 'anthropic' && history.length ? { onPayload: markHistoryBoundary } : {}),
             ...(task.sessionId ? { sessionId: task.sessionId } : {}),
             apiKey: task.config.key,
@@ -638,58 +647,28 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
             ...(phase === 'final' ? { toolChoice: 'none' as const } : {}),
             fetch: async (url, init) => {
               const capturedAt = task.clock?.() ?? Date.now()
-              const response = await fetch(url, { ...init, redirect: 'error' })
+              const response = await attempt.fetch(url, init)
               if (response.ok && task.sessionId && task.onCacheFork && typeof init?.body === 'string') {
                 task.onCacheFork(new PiCacheFork(task.config, task.sessionId, init.body, capturedAt))
               }
-              onStatus?.(response.status)
               return response
             },
           })
-        }
-        if (textOnly) {
-          await downgrade(context)
-          return generate()
-        }
-        if (
-          !context.messages.some(
-            (m) =>
-              (m.role === 'user' || m.role === 'toolResult') &&
-              Array.isArray(m.content) &&
-              m.content.some((part) => part.type === 'image'),
-          )
-        )
-          return generate()
-
-        // Only gate the response headers. Successful streams keep their normal first-token latency.
-        let report!: (status: number) => void
-        const headers = new Promise<number>((resolve) => {
-          report = resolve
+        }, message => traced.on({ type: 'message_end', message }), !hasVision ? undefined : async (status, detail, signal) => {
+          if (!isVisionUnsupportedError(`${status} ${detail}`) &&
+              !/only (?:accepts?|supports?) (?:plain )?text\b|(?:does not|doesn't|cannot) accept (?:images?|multimodal)\b/i.test(detail))
+            return false
+          textOnly = true
+          task.onVisionDowngraded?.()
+          await downgrade(context, signal)
+          return true
         })
-        const response = generate(report)
-        const status = await Promise.race([headers, response.result().then(() => 0)])
-        if (![400, 415, 422].includes(status) || task.signal.aborted) return response
-        const rejected = await response.result()
-        const detail = rejected.errorMessage ?? ''
-        const unsupported =
-          isVisionUnsupportedError(`${status} ${detail}`) ||
-          /only (?:accepts?|supports?) (?:plain )?text\b|(?:does not|doesn't|cannot) accept (?:images?|multimodal)\b/i.test(
-            detail,
-          )
-        if (rejected.stopReason !== 'error' || !unsupported) return response
-        traced.on({ type: 'message_end', message: rejected })
-        textOnly = true
-        task.onVisionDowngraded?.()
-        await downgrade(context)
-        task.signal.throwIfAborted()
-        return generate()
       },
     )
   } finally {
     traced.close()
   }
   if (failure) {
-    // An outer image retry would replay already committed tool effects.
     if ((textOnly || workRounds > 0) && isVisionUnsupportedError(failure))
       throw Error('模型拒绝了当前请求，已保留执行过的工具结果。', { cause: failure })
     throw Error(failure)

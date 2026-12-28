@@ -368,12 +368,15 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     }
   }
 
-  function artifactTools(store: ArtifactService, read: ReturnType<typeof artifactAccess>, context: ArtifactToolContext = {}): ConverseTool[] {
+  function artifactTools(store: ArtifactService, read: ReturnType<typeof artifactAccess>, topic: number,
+    turnTaint?: TurnTaint, context: ArtifactToolContext = {}): ConverseTool[] {
     const target = context.attempt ?? store
-    function revision(args: Record<string, unknown>) {
-      const parsed = UpdateArtifactArgs.safeParse(args)
-      if (!parsed.success) return updateArgsHint
-      const data = parsed.data
+    const effects = !context.attempt && context.turnId
+      ? store.forTurn(context.turnId, context.generation, topic, () => {
+          if (turnTaint) turnTaint.taintedByExternal = true
+        })
+      : undefined
+    function revision(data: z.infer<typeof UpdateArtifactArgs>) {
       const base = read(data.id, true)
       if (!base) return '找不到该 artifact_id 对应的产物或原件不可用。' + artifactIdHint(context)
       if ('content' in data) return data
@@ -419,12 +422,8 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
             const field = String(parsed.error.issues[0]?.path[0] ?? 'title')
             throw Error(`create_artifact 参数无效：请核对 ${field}。先传非空 title（最多 200 字）和 content（最多 524288 字），可省略可选字段。`)
           }
-          const created = (context.attempt ?? store).createText({
-            title: parsed.data.title,
-            content: parsed.data.content,
-            kind: parsed.data.kind,
-            mimeType: parsed.data.mimeType,
-            summary: parsed.data.summary,
+          const created = effects ? effects.createText(parsed.data) : target.createText({
+            ...parsed.data,
             turnId: context.turnId ?? null,
             delegationId: context.delegationId ?? null,
           })
@@ -435,7 +434,10 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       {
         name: 'update_artifact',
         invalidArgsHint: updateArgsHint,
-        acceptsDelivery: args => typeof revision(args) !== 'string',
+        acceptsDelivery(args) {
+          const parsed = UpdateArtifactArgs.safeParse(args)
+          return parsed.success && (effects?.hasUpdate(parsed.data) || typeof revision(parsed.data) !== 'string')
+        },
         label: '更新产物',
         description:
           '修订已有产物并保留旧版。先用 file_read 读取最新正文，再传入 id 和唯一匹配的 old_text、new_text 做局部替换，或用 content 完整替换。',
@@ -452,10 +454,15 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
           required: ['id'],
         },
         async execute(args) {
-          const input = revision(args)
-          if (typeof input === 'string') throw Error(input)
-          const updated = target.updateText({
-            ...input,
+          const parsed = UpdateArtifactArgs.safeParse(args)
+          if (!parsed.success) throw Error(updateArgsHint)
+          const resolve = () => {
+            const input = revision(parsed.data)
+            if (typeof input === 'string') throw Error(input)
+            return input
+          }
+          const updated = effects ? effects.updateText(parsed.data, resolve) : target.updateText({
+            ...resolve(),
             turnId: context.turnId ?? null,
             delegationId: context.delegationId ?? null,
           })
@@ -609,7 +616,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       )
     } else if (options.artifacts || options.spillover) tools.push(fileReadTool(readArtifact, artifactContext))
     if (options.sandbox) tools.push(sandboxTool(options.sandbox, topic, inputFiles, artifactContext))
-    if (options.artifacts) tools.push(...artifactTools(options.artifacts, readArtifact, artifactContext))
+    if (options.artifacts) tools.push(...artifactTools(options.artifacts, readArtifact, topic, turnTaint, artifactContext))
     if (options.extraTools) {
       tools.push(...options.extraTools.filter(tool => tool.name !== 'ask_user'))
     }

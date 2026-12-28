@@ -30,6 +30,7 @@ export type ArtifactToolContext = {
   sources?: ReadSources
   canSearchHistory?: boolean
   turnId?: string
+  generation?: number
   cutoffTurnId?: string
   delegationId?: string
   runId?: string

@@ -227,6 +227,17 @@ CREATE TABLE IF NOT EXISTS artifact_versions(
   turnId TEXT, delegationId TEXT, createdAt INTEGER NOT NULL, title TEXT,
   turnGeneration INTEGER NOT NULL DEFAULT 0, priorTurnRowid INTEGER NOT NULL DEFAULT 0, UNIQUE(artifactId,version)
 );
+CREATE TABLE IF NOT EXISTS turn_effect_receipts(
+  turnId TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+  effectKey TEXT NOT NULL, occurrence INTEGER NOT NULL CHECK(occurrence>=0),
+  kind TEXT NOT NULL CHECK(kind IN ('create_artifact','update_artifact')),
+  generation INTEGER NOT NULL, artifactId TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+  versionId TEXT NOT NULL REFERENCES artifact_versions(id) ON DELETE CASCADE,
+  digest TEXT NOT NULL, tainted INTEGER NOT NULL,
+  PRIMARY KEY(turnId,effectKey,occurrence)
+);
+CREATE INDEX IF NOT EXISTS turn_effect_artifact ON turn_effect_receipts(artifactId);
+CREATE INDEX IF NOT EXISTS turn_effect_version ON turn_effect_receipts(versionId);
 CREATE TABLE IF NOT EXISTS artifact_followups(
   id TEXT PRIMARY KEY, artifactId TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
   version INTEGER NOT NULL, selection TEXT NOT NULL DEFAULT '', question TEXT NOT NULL,

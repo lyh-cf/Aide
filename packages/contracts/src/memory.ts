@@ -6,7 +6,7 @@ export type MemoryTier = z.infer<typeof MemoryTier>
 export const MemoryOrigin = z.enum(['owner', 'assistant_inferred', 'external_untrusted'])
 export type MemoryOrigin = z.infer<typeof MemoryOrigin>
 
-export const MemoryInput = z.object({
+export const MemoryInput = z.strictObject({
   text: z.string().trim().min(1).max(2000),
   quote: z.string().trim().min(1).max(4000),
   scope: MemoryScope.optional(),
@@ -58,25 +58,25 @@ export const MemoryConsiderResult = z.object({
   memory: MemoryRecord.nullable(),
   reason: z.string().nullable(),
 })
-export const MemorySupersede = z.object({
+export const MemorySupersede = z.strictObject({
   text: z.string().trim().min(1).max(2000),
   quote: z.string().trim().min(1).max(4000),
   topicKey: z.string().trim().min(1).max(120).optional(),
   triggers: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
 })
-export const MemoryInlineUpdate = z.object({
+export const MemoryInlineUpdate = z.strictObject({
   text: z.string().trim().min(1).max(2000),
   topicKey: z.string().trim().max(120).nullable().optional(),
   importance: z.number().int().min(1).max(10).optional(),
   validUntil: z.number().int().nullable().optional(),
   triggers: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
 })
-export const MemoryPromoteInput = z.object({
+export const MemoryPromoteInput = z.strictObject({
   topicKey: z.string().trim().min(1).max(120).optional(),
   text: z.string().trim().min(1).max(2000).optional(),
 })
 export const MemoryScopeTarget = z
-  .object({
+  .strictObject({
     scope: MemoryScope,
     scopeRef: z.string().trim().min(1).nullable().optional(),
   })
@@ -108,6 +108,4 @@ export const MemoryDeletionImpact = z.object({
   supersessions: z.number().int(),
   effects: z.array(z.string()),
 })
-export const DeleteMemoryScope = MemoryScopeTarget.and(
-  z.object({ confirm: z.literal(true) }),
-)
+export const DeleteMemoryScope = MemoryScopeTarget.safeExtend({ confirm: z.literal(true) })

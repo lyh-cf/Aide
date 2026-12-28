@@ -2,8 +2,8 @@ import { z } from 'zod'
 
 export const ServiceStatus = z.object({ status: z.literal('online') })
 
-export const Credentials = z.object({ password: z.string().min(12).max(256) })
-export const Profile = z.object({
+export const Credentials = z.strictObject({ password: z.string().min(12).max(256) })
+export const Profile = z.strictObject({
   name: z.string().trim().min(1).max(40),
   avatar: z.enum(['🌿', '🌰', '🌙', '🪐', '🐈']),
   nickname: z.string().trim().max(40),
@@ -54,7 +54,7 @@ export function normalizeModelBase(raw: string): string | null {
   return normalized
 }
 
-export const EmbeddingConfig = z.object({
+export const EmbeddingConfig = z.strictObject({
   reuseMainProvider: z.boolean().default(false),
   embeddingBase: z.string().trim().max(512).optional(),
   embeddingModel: z
@@ -80,7 +80,7 @@ export const EmbeddingInfo = z.object({
 })
 export type EmbeddingInfo = z.infer<typeof EmbeddingInfo>
 
-export const ModelConfig = z.object({
+export const ModelConfig = z.strictObject({
   base: z.string().trim().min(1).max(512).optional(),
   model: z
     .string()
@@ -115,7 +115,7 @@ export const ModelInfo = z.object({
   failure: ModelFailure.nullable().default(null),
 })
 
-export const SearchConfig = z.object({
+export const SearchConfig = z.strictObject({
   key: z.string().trim().regex(/^[!-~]{8,256}$/),
 })
 export const SearchInfo = z.object({

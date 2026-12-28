@@ -53,6 +53,8 @@ export class ParentSources implements ReadSources {
   }
 
   artifact({ id, currentVersion, attachmentId }: ArtifactSource) {
+    // Replayed tools can report v1 after v2 has already been restored.
+    if ((this.artifacts.get(id)?.currentVersion ?? 0) > currentVersion) return
     this.artifacts.set(id, { id, currentVersion, attachmentId })
   }
 

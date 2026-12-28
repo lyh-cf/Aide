@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Ask, MediaRef, safeSandboxFileName, type ModelFailure } from '@aide/contracts'
 import { assertSafeModelText, SECRET_TRIPWIRE, trackSecrets } from '../../inference-guard.js'
 import { type Picture } from '../attachments/index.js'
-import { isVisionUnsupportedError, type ConverseUsage } from '../../adapters/pi/index.js'
+import type { ConverseUsage } from '../../adapters/pi/index.js'
 import {
   MIN_RECENT_TURNS,
   STAGE2_PREPARED_RATIO,
@@ -391,7 +391,7 @@ export function openTurnRunner(
       )
       const observations = createObservationLog(secrets.refresh)
       const activeTools = chatTools(
-        controlTask, input.id, temporary, current.topic, turnFiles, turnTaint, turnUnattended, observations, sources,
+        controlTask, input.id, temporary, current.topic, turnFiles, turnTaint, turnUnattended, observations, sources, generation,
       )
       const foreground = createClarifier(runtime, input.id, current.topic, generation, turnTaint)
       activeTools.push(foreground.tool)
@@ -480,15 +480,13 @@ export function openTurnRunner(
       const revisions = history.messages.flatMap(m => m.turnId ? [{ id: m.turnId, generation: m.generation ?? null }] : [])
       revisions.push({ id: input.id, generation })
       const parentWindow = activeWindow(revisions, history.epoch)
-      let usage = turnUsage()
+      const usage = turnUsage()
       const recordTurnUsage = (call: ConverseUsage) => {
         if (stop.signal.aborted || !db.open) return
         usage.record(call)
         setUsage.run(usage.totals, input.id, generation)
       }
 
-      let toolUsedVision = false
-      let effectivePicture = picture
       if (!db.prepare(`UPDATE turns SET answer='',activity='[]',tainted=?,history_tainted=? WHERE ${WRITING_GENERATION}`).run(
         Number(turnTaint.taintedByExternal),
         Number(Boolean(turnTaint.history)),
@@ -498,71 +496,28 @@ export function openTurnRunner(
         db.prepare('UPDATE turn_output SET partial=NULL,seq=seq+1 WHERE turn_id=? AND generation=? AND partial IS NOT NULL')
           .run(input.id, generation)
       }
-      let result: Awaited<ReturnType<typeof respond>>
-      try {
-        result = await respond(
-          input.id,
-          expandedPrompt,
-          messages,
-          memoryScope,
-          activeTools,
-          LIMITS.chat,
-          stop.signal,
-          recordTurnUsage,
-          trace,
-          picture,
-          false,
-          forceText,
-          () => {
-            toolUsedVision = true
-          },
-          current.topic,
-          undefined,
-          turnTaint,
-          foreground,
-        )
-      } catch (cause) {
-        if (stop.signal.aborted) return
-        const hadVision = picture?.mode === 'vision' || toolUsedVision || messages.some((m) => Boolean(m.image))
-        if (!hadVision || !isVisionUnsupportedError(cause)) throw cause
-        if (key) nonVisionModels.add(key)
-        const fallbackPicture =
-          input.image && picture?.mode === 'vision' ? await extractImageText(input.image.id, stop.signal) : picture
-        if (stop.signal.aborted) return
-        effectivePicture = fallbackPicture
-        if (fallbackPicture?.mode === 'text') urls.observe(fallbackPicture.text)
-        activeMode = fallbackPicture?.mode
-        const fallbackMessages = await resolveRecentImages(
-          recentWithPointers,
-          options.picture,
-          stop.signal,
-          true,
-          replayBudgetBytes,
-        )
-        if (stop.signal.aborted) return
-        usage = turnUsage()
-        if (!db.prepare(`UPDATE turns SET answer='',activity='[]',artifacts='[]' WHERE ${WRITING_GENERATION}`)
-          .run(input.id, generation).changes) return
-        result = await respond(
-          input.id,
-          expandedPrompt,
-          fallbackMessages,
-          memoryScope,
-          activeTools,
-          LIMITS.chat,
-          stop.signal,
-          recordTurnUsage,
-          trace,
-          fallbackPicture,
-          false,
-          true,
-          undefined,
-          current.topic,
-          undefined,
-          turnTaint,
-          foreground,
-        )
-      }
+      // Pi owns both image downgrade and transport retries inside a single response budget.
+      const result = await respond(
+        input.id,
+        expandedPrompt,
+        messages,
+        memoryScope,
+        activeTools,
+        LIMITS.chat,
+        stop.signal,
+        recordTurnUsage,
+        trace,
+        picture,
+        false,
+        forceText,
+        () => {
+          if (picture?.mode === 'vision') activeMode = 'text'
+        },
+        current.topic,
+        undefined,
+        turnTaint,
+        foreground,
+      )
       if (stop.signal.aborted || !db.open) return
 
       const settledDone = db
@@ -594,7 +549,7 @@ export function openTurnRunner(
             input.id, generation,
           )
           if (!committed.changes) throw Error('对话结算未提交')
-          const replayAnswer = updateTurnEstimate(input.id, effectivePicture?.mode === 'vision')
+          const replayAnswer = updateTurnEstimate(input.id, activeMode === 'vision')
           runtime.inbox?.snapshotInTx(input.id)
           if (invalidatedArchive) {
             db.prepare('UPDATE turns SET compacted = 0 WHERE topic = ? AND compacted != 0').run(current.topic)

@@ -1,3 +1,4 @@
+import { emptyCommand, readJsonBody } from './json-body.js'
 import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import {
@@ -49,7 +50,7 @@ export function accountRoutes(account: Account, onModelConfigured?: () => void) 
   let authenticating = false
   for (const action of ['setup', 'login'] as const)
     routes.post('/' + action, async (c) => {
-      const data = Credentials.safeParse(await c.req.json().catch(() => null))
+      const data = Credentials.safeParse(await readJsonBody(c.req.raw))
       if (!data.success) return c.body(null, 400)
       if (action === 'setup' && !data.data.password.trim())
         return c.body(null, 400)
@@ -74,13 +75,13 @@ export function accountRoutes(account: Account, onModelConfigured?: () => void) 
     if (!account.valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
     await next()
   })
-  routes.post('/private/logout', (c) => {
+  routes.post('/private/logout', emptyCommand, (c) => {
     account.logout(getCookie(c, 'aide') ?? '')
     deleteCookie(c, 'aide', { path: '/' })
     return c.body(null, 204)
   })
   routes.post('/private/profile', async (c) => {
-    const data = Profile.safeParse(await c.req.json().catch(() => null))
+    const data = Profile.safeParse(await readJsonBody(c.req.raw))
     if (!data.success) return c.body(null, 400)
     account.update(data.data)
     return c.body(null, 204)
@@ -94,9 +95,7 @@ export function accountRoutes(account: Account, onModelConfigured?: () => void) 
     })
   })
   routes.post('/private/model/list', async (c) => {
-    const input = ModelListRequest.safeParse(
-      await c.req.json().catch(() => null),
-    )
+    const input = ModelListRequest.safeParse(await readJsonBody(c.req.raw))
     if (!input.success) return c.body(null, 400)
     const result = await account.model.list(input.data)
     if (!account.valid(getCookie(c, 'aide') ?? '')) return c.body(null, 401)
@@ -105,17 +104,9 @@ export function accountRoutes(account: Account, onModelConfigured?: () => void) 
       : c.json(ModelList.parse(result))
   })
   routes.post('/private/model', async (c) => {
-    const raw = await c.req.json().catch(() => null)
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      'base' in raw &&
-      typeof (raw as { base?: unknown }).base === 'string' &&
-      !normalizeModelBase((raw as { base: string }).base)
-    )
-      return c.body(null, 422)
-    const data = ModelConfig.safeParse(raw)
+    const data = ModelConfig.safeParse(await readJsonBody(c.req.raw))
     if (!data.success) return c.body(null, 400)
+    if (data.data.base && !normalizeModelBase(data.data.base)) return c.body(null, 422)
     const status = await account.model.verify(data.data, () =>
       account.valid(getCookie(c, 'aide') ?? ''),
     )
@@ -124,25 +115,16 @@ export function accountRoutes(account: Account, onModelConfigured?: () => void) 
   })
   routes.get('/private/embedding', (c) => c.json(account.embedding.info()))
   routes.post('/private/embedding', async (c) => {
-    const raw = await c.req.json().catch(() => null)
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      !(raw as { reuseMainProvider?: unknown }).reuseMainProvider &&
-      'embeddingBase' in raw &&
-      typeof (raw as { embeddingBase?: unknown }).embeddingBase === 'string' &&
-      (raw as { embeddingBase: string }).embeddingBase.trim() !== '' &&
-      !normalizeModelBase((raw as { embeddingBase: string }).embeddingBase)
-    )
-      return c.body(null, 422)
-    const data = EmbeddingConfig.safeParse(raw)
+    const data = EmbeddingConfig.safeParse(await readJsonBody(c.req.raw))
     if (!data.success) return c.body(null, 400)
+    const { reuseMainProvider, embeddingBase } = data.data
+    if (!reuseMainProvider && embeddingBase && !normalizeModelBase(embeddingBase)) return c.body(null, 422)
     const status = await account.embedding.verify(data.data, () =>
       account.valid(getCookie(c, 'aide') ?? ''),
     )
     return c.body(null, status)
   })
-  routes.delete('/private/embedding', (c) => {
+  routes.delete('/private/embedding', emptyCommand, (c) => {
     account.embedding.clear()
     return c.body(null, 204)
   })

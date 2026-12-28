@@ -1,3 +1,4 @@
+import { emptyCommand, readJsonBody } from './json-body.js'
 import { Hono } from 'hono'
 import {
   DeleteMemoryScope,
@@ -31,26 +32,25 @@ export function memoryRoutes(memory: MemoryService) {
     return c.json(MemoryDeletionImpact.parse(memory.impact(target.data)))
   })
   api.post('/delete', async (c) => {
-    const body = DeleteMemoryScope.safeParse(await c.req.json().catch(() => null))
+    const body = DeleteMemoryScope.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     return c.body(null, memory.remove(body.data, body.data.confirm))
   })
   api.post('/consider', async (c) => {
-    const body = MemoryInput.safeParse(await c.req.json().catch(() => null))
+    const body = MemoryInput.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     await memory.prepareTextEmbedding(body.data.text, body.data.triggers)
     return c.json(memory.consider(body.data, { fresh: true, origin: 'owner' }))
   })
   api.patch('/:id', async (c) => {
-    const body = MemoryInlineUpdate.safeParse(await c.req.json().catch(() => null))
+    const body = MemoryInlineUpdate.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     await memory.prepareTextEmbedding(body.data.text, body.data.triggers)
     const item = memory.updateInline(c.req.param('id'), body.data)
     return item ? c.json(item) : c.body(null, 404)
   })
   api.post('/:id/promote', async (c) => {
-    const raw = await c.req.json().catch(() => ({}))
-    const body = MemoryPromoteInput.safeParse(raw ?? {})
+    const body = MemoryPromoteInput.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     if (body.data.text) {
       await memory.prepareTextEmbedding(body.data.text)
@@ -59,7 +59,7 @@ export function memoryRoutes(memory: MemoryService) {
     return item ? c.json(item) : c.body(null, 404)
   })
   api.post('/:id/supersede', async (c) => {
-    const body = MemorySupersede.safeParse(await c.req.json().catch(() => null))
+    const body = MemorySupersede.safeParse(await readJsonBody(c.req.raw))
     if (!body.success) return c.body(null, 400)
     await memory.prepareTextEmbedding(body.data.text, body.data.triggers)
     const item = memory.supersede(c.req.param('id'), body.data.text, body.data.quote, {
@@ -68,13 +68,13 @@ export function memoryRoutes(memory: MemoryService) {
     })
     return item ? c.json(item) : c.body(null, 404)
   })
-  api.post('/:id/forget', (c) =>
+  api.post('/:id/forget', emptyCommand, (c) =>
     c.body(null, memory.forget(c.req.param('id')) ? 204 : 404),
   )
-  api.post('/:id/delete', (c) =>
+  api.post('/:id/delete', emptyCommand, (c) =>
     c.body(null, memory.removeOne(c.req.param('id')) ? 204 : 404),
   )
-  api.post('/:id/restore', (c) => {
+  api.post('/:id/restore', emptyCommand, (c) => {
     const item = memory.restore(c.req.param('id'))
     return item ? c.json(item) : c.body(null, 409)
   })
