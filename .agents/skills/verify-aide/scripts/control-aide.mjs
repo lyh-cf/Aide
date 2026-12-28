@@ -2196,12 +2196,7 @@ async function driveDelegationAndResearch(page, meta) {
   ).json()
   const unreadBefore = notifDataBefore.unread
   const pulseText = (await pulse.innerText()).trim()
-  if (
-    !(
-      pulseText === `${unreadBefore} 条新结果` ||
-      /项委托后台执行中|项待你决定/.test(pulseText)
-    )
-  ) {
+  if (unreadBefore > 0 && pulseText !== `${unreadBefore} 条新结果`) {
     throw new Error(`Status pill "${pulseText}" does not match ${unreadBefore} unread results`)
   }
   const briefText = await awayBrief.innerText()
@@ -2313,7 +2308,13 @@ async function driveDelegationAndResearch(page, meta) {
   const endedCard = page.locator('.agreement').filter({ hasText: '模拟简报' })
   await endedCard.getByText('已结束', { exact: true }).waitFor()
   const catalog = await (await page.request.get(meta.url + '/api/private/delegations')).json()
-  const inactiveCount = catalog.filter((entry) => entry.state !== 'Active' || entry.schedule?.status === 'expired').length
+  const inactiveCount = catalog.filter(
+    (entry) =>
+      entry.state !== 'Active' ||
+      (entry.schedule?.status === 'expired' &&
+        entry.runState !== 'running' &&
+        entry.runState !== 'queued'),
+  ).length
   await page.getByRole('button', { name: '已暂停、取消或完成 (' + inactiveCount + ')', exact: true }).click()
   await endedCard.waitFor()
   await page.getByRole('button', { name: '全部 (' + catalog.length + ')', exact: true }).click()
@@ -2326,8 +2327,11 @@ async function driveDelegationAndResearch(page, meta) {
   await endedCard.waitFor({ state: 'detached' })
 
   const library = page.getByRole('region', { exact: true, name: '产物库' })
-  await library.getByText('开源模型动态周报').first().waitFor()
-  await library.getByText('v2 · 最新').first().waitFor()
+  const retainedCard = library
+    .locator('article.artifact-library-card')
+    .filter({ hasText: '开源模型动态周报' })
+    .filter({ hasText: 'v2 · 最新' })
+  await retainedCard.first().waitFor()
 
   await page.getByRole('button', { name: '主对话', exact: true }).click()
   const overflow = await assertNoHorizontalOverflow(
@@ -2978,6 +2982,99 @@ async function driveContinuousAndResponsive(page, meta) {
     throw new Error('Secret rendered on the settings page')
   }
 
+  // 8b. 核验分域 SSE 进度隔离（通知偏好变更不推进 chat 计数）与严格命令输入边界（400/413）
+  const phase3Checks = await page.evaluate(async () => {
+    const readFirstProgress = () =>
+      new Promise((resolve, reject) => {
+        const es = new EventSource('/api/private/progress')
+        const timer = setTimeout(() => {
+          es.close()
+          reject(new Error('progress SSE timeout'))
+        }, 4000)
+        es.onmessage = (event) => {
+          clearTimeout(timer)
+          es.close()
+          try {
+            resolve(JSON.parse(event.data))
+          } catch (err) {
+            reject(err)
+          }
+        }
+        es.onerror = () => {
+          clearTimeout(timer)
+          es.close()
+          reject(new Error('progress SSE error'))
+        }
+      })
+
+    const before = await readFirstProgress()
+    const requiredDomains = [
+      'version',
+      'chat',
+      'delegations',
+      'artifacts',
+      'memories',
+      'notifications',
+      'channels',
+      'browser',
+    ]
+    for (const k of requiredDomains) {
+      if (typeof before?.[k] !== 'number') {
+        throw new Error(`progress snapshot missing numeric domain "${k}": ${JSON.stringify(before)}`)
+      }
+    }
+
+    const prefRes = await fetch('/api/private/notifications/preferences', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        timezone: 'Asia/Shanghai',
+        dndStart: '00:00',
+        dndEnd: '00:00',
+        digestMinutes: 0,
+      }),
+    })
+    if (prefRes.status !== 204) {
+      throw new Error(`notification preferences PUT expected 204, got ${prefRes.status}`)
+    }
+    const after = await readFirstProgress()
+    if (after.chat !== before.chat || after.notifications <= before.notifications) {
+      throw new Error(
+        `progress domain isolation failed: before=${JSON.stringify(before)} after=${JSON.stringify(after)}`,
+      )
+    }
+
+    const badJson = await fetch('/api/private/notifications/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{',
+    })
+    const unknownKey = await fetch('/api/private/notifications/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'invalid-key' }),
+    })
+    const oversized = await fetch('/api/private/notifications/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: ' '.repeat(300 * 1024) + '{}',
+    })
+    if (badJson.status !== 400 || unknownKey.status !== 400 || oversized.status !== 413) {
+      throw new Error(
+        `fail-closed JSON boundary failed: badJson=${badJson.status}, unknownKey=${unknownKey.status}, oversized=${oversized.status}`,
+      )
+    }
+    return {
+      progressBefore: before,
+      progressAfter: after,
+      failClosedStatuses: {
+        badJson: badJson.status,
+        unknownKey: unknownKey.status,
+        oversized: oversized.status,
+      },
+    }
+  })
+
   // 9. 窄屏四主视图与 16 组多视口溢出巡检
   await page.setViewportSize({ width: 390, height: 844 })
   const mobileOverflows = {}
@@ -3007,6 +3104,7 @@ async function driveContinuousAndResponsive(page, meta) {
     artifactDrawerDualWidthVerified: true,
     themeCycle: themes,
     diagnosticsOpenedWithoutSecrets: true,
+    phase3Checks,
     mobile390OverflowsPx: mobileOverflows,
     layouts: await auditLayout(page, meta.evidenceDir),
   }
