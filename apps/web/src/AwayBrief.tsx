@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { Activity } from './agreementStatus.js'
 import { openDelegation } from './locate.js'
+import { MAIN_TOPIC_ID } from '@aide/contracts'
+import { useTimers } from './useDelegations.js'
 import { useNotifications } from './Notifications.js'
 import { formatTime } from './time.js'
 
@@ -24,6 +26,7 @@ function useShortScreen() {
 export function AwayBrief({ active, decisions, running }: Activity) {
   const client = useQueryClient()
   const data = useNotifications().data
+  const { data: timers = [] } = useTimers()
   const short = useShortScreen()
   const [expanded, setExpanded] = useState(false)
   const shown = (data?.items.filter((item) => !item.read) ?? []).slice(0, SHOWN)
@@ -36,6 +39,8 @@ export function AwayBrief({ active, decisions, running }: Activity) {
         ? [{ goal: d.terms.goal, at: d.schedule.nextRun, zone: d.schedule.timezone }]
         : [],
     )
+    .concat(timers.filter(timer => timer.topic === MAIN_TOPIC_ID && !timer.memoryDisabled && timer.status === 'pending')
+      .map(timer => ({ goal: timer.title, at: timer.fireAt, zone: timer.timezone })))
     .sort((a, b) => a.at - b.at)[0]
 
   async function seen(ids: string[]) {
@@ -75,10 +80,10 @@ export function AwayBrief({ active, decisions, running }: Activity) {
               <li key={item.id}>
                 <div>
                   <p className="brief-item-head">
-                    <strong>{item.title}</strong>
+                    <strong>{item.topic === MAIN_TOPIC_ID ? item.title : '独立话题有新进展'}</strong>
                     <small>{formatTime(item.created)}</small>
                   </p>
-                  <span>{item.body}</span>
+                  <span>{item.topic === MAIN_TOPIC_ID ? item.body : '点击查看该话题的消息'}</span>
                 </div>
                 {item.action && !item.action.startsWith('continue:') && (
                   <button
@@ -89,7 +94,7 @@ export function AwayBrief({ active, decisions, running }: Activity) {
                       await client.invalidateQueries({ queryKey: ['chat'] })
                       window.dispatchEvent(
                         new CustomEvent('aide:view', {
-                          detail: { view: '主对话', origin: item.action },
+                          detail: { view: '主对话', topic: item.topic, origin: item.action },
                         }),
                       )
                     }}

@@ -50,7 +50,7 @@ function renderResult(result: Result, spillover?: SpilloverStore, source?: strin
 
 export function wrapToolsWithSpillover(tools: ConverseTool[], spillover?: SpilloverStore, check?: CheckResult): ConverseTool[] {
   return tools.map(tool => {
-    const external = isExternalTool(tool.name) || tool.name === 'session_search' || tool.name === 'list_delegations'
+    const external = isExternalTool(tool.name) || tool.name === 'session_search' || tool.name === 'list_delegations' || tool.name === 'list_timers'
     if (!external && !spillover) return tool
     return {
       ...tool,
@@ -119,6 +119,7 @@ export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, ch
       }
       const result = await tool.execute(args, signal)
       if (['create_delegation', 'update_delegation', 'control_delegation'].includes(tool.name)) reset('list_delegations\n')
+      if (['set_followup_timer', 'cancel_timer'].includes(tool.name)) reset('list_timers\n')
       if (['create_artifact', 'update_artifact', 'sandbox_exec'].includes(tool.name)) reset('list_library\n')
       if (tool.name === 'update_artifact') reset(filePrefix(args.id))
       if (result instanceof SandboxReceipt) {

@@ -1,7 +1,8 @@
 import './delegation-ux.css'
 import { ARTIFACT_KIND_LABELS, openArtifactDrawer, useArtifacts } from './ArtifactDrawer.js'
 import { ArtifactsLibrarySection } from './ArtifactsLibrarySection.js'
-import { useDelegations } from './useDelegations.js'
+import { useDelegations, useTimers } from './useDelegations.js'
+import { TimersSection } from './TimersSection.js'
 export { useDelegations }
 import { SchedulePanel } from './Schedule.js'
 import React, { useState } from 'react'
@@ -453,6 +454,7 @@ export function DelegationList({
   onStartInChat?: () => void
 }) {
   const { data, isError, refetch } = useDelegations()
+  const { data: timers = [] } = useTimers()
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('all')
 
@@ -539,7 +541,8 @@ export function DelegationList({
         )}
       </div>
       <div className="delegation-details">
-        {items.length === 0 && (
+        <TimersSection timers={timers} />
+        {items.length === 0 && timers.length === 0 && (
           <div className="empty-welcome">
             <div>
               <strong>还没有委托。在主对话里说说想交给我的事。</strong>

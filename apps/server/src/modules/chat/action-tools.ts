@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { openTimerActions } from './timer-actions.js'
 import { MAIN_TOPIC_ID, MediaRef, SchedulePlan, Terms, describeCadence, shortDateTime } from '@aide/contracts'
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import { sessionSearchTool } from './session-search-tool.js'
@@ -131,6 +132,7 @@ const stateLabels: Record<string, string> = {
 // 完整的标注，或写在全文末尾、漏了结尾括号的标注
 export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
   const { db, delegations, memory, options, chatClock } = runtime
+  const timers = openTimerActions(runtime)
   function delegationTools(controlTask: ControlTask, origin: string, turnTaint: TurnTaint, sources?: ParentSources): ConverseTool[] {
     const tools: ConverseTool[] = [
       {
@@ -610,6 +612,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     const tools: ConverseTool[] = [
       ...workTools(topic, inputFiles, { turnId: origin, generation, unattended, sources, canSearchHistory: !memoryDisabled }, turnTaint, observations),
       ...delegationTools(controlTask, origin, turnTaint, sources),
+      ...timers.timerTools(origin, turnTaint, generation),
       updateTool(origin, turnTaint, urls),
     ]
     if (!memoryDisabled) tools.push(sessionSearchTool(runtime, origin, topic, turnTaint, sources))
@@ -679,7 +682,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     return tools
   }
 
-  return { chatTools, backgroundMemoryTool }
+  return { chatTools, backgroundMemoryTool, timers }
 }
 
 type ControlTask = (id: string, action: z.infer<typeof ControlArgs>['action']) => number | null

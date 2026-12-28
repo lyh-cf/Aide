@@ -74,6 +74,7 @@ npm run formal:scheduler-control:repro
 
 ## 覆盖同步记录
 
+- `2026-12-28` 核对 `refactor/always-on-core` Slice 2（ADR 188）工作区。`openScheduler` 拆分为同步零 `await` 的 `emitDue()`（将到期计划与独立跟进计时器指针幂等写入 `event_inbox`）和消费时原子领取的 `tick()`，并接入 `timer-runner.ts` / `timer-actions.ts`；原有 `formal/scheduler-control/` 模型（691 状态）与 6/6 回放（退出码 `1`）全过。同次新增 `formal/timer-inbox/`（`TimerInbox.tla` / `TimerInbox.cfg` / `tools/formal-timer-inbox.mjs`，14,417 个生成状态、3,328 个不同状态、深度 15）验证双轨指针发射、暂停/取消/停止未来/改期/改约/手动完成交错、跟进 3 次尝试上界、取消后迟到结算拒绝及关停禁止领取，6 项 `/tmp` 破坏守卫变异均以退出码 `12` 精确检出目标不变量并纳入 `formal/manifest.json` 与 `npm run verify`。
 - `2026-12-28` 核对 `refactor/always-on-core` Slice 1（ADR 186 / ADR 187）工作区。`delegation-runner.ts` 新增 `session_log` 后台执行轨迹记录并拆出 `delegation-helpers.ts`，未改动 `openScheduler.tick` 认领条件或 `controlTask` 状态转移；`formal/scheduler-control/` 模型（691 个生成状态、273 个不同状态、深度 7）、六场景回放（退出码 `1`）及 `/tmp` 破坏守卫变红验证保持 `in sync`。同次新增 `formal/inbox-batch/`（`InboxBatch.tla` / `InboxBatch.cfg` / `tools/formal-inbox-batch.mjs`，45,025 个生成状态、12,520 个不同状态、深度 14）校验统一收件箱渠道感知合批与 `source_class` / 边界事件 / 批首独占回执不变量，四条破坏守卫均在 `/tmp` 检出反例并纳入 `formal/manifest.json` 与 `npm run verify`。
 - `2026-12-28` 核对 Phase 3 / Wave 11（ADR 182）工作区。`scheduler/index.ts` 新增同步 `stop()` 停机围栏（清除轮询定时器并在 `tick()` 认领循环内拦截停机后的新增认领），未改变 `tick()` 事务内的 `status` / `nextRun` / `revision` / `schedule_version` / `after_completion` 复查或 `controlTask` 状态转移，TLA+ 模型（691 个生成状态、273 个不同状态、深度 7）、六场景回放（退出码 `1`）及 `/tmp` 破坏守卫变红验证保持 `in sync`。
 - `2026-12-28` 核对 Phase 2 / Wave 9（ADR 180）工作区。`delegation-runner.ts` 仅在 `recordOutcome` 结算内维护 `consecutiveReadFailures` 计数与 3 连败单次告警，未触及 `tick()` 认领条件或 `controlTask` 状态转移，TLA+ 模型与六场景回放保持 `in sync`。
@@ -85,18 +86,23 @@ npm run formal:scheduler-control:repro
   - ADR 169：网页管理卡将「取消委托 / 只停未来」按钮合并为「结束委托」（调用 `cancel`），底层 `controlTask` 完整保留 `pause | resume | cancel | stop_future` 四种动作；新增 `ReconfigureFuture` 与 `NoStaleDispatchAfterReconfigure` 覆盖异步等待期间改期到未来的认领复查，并在 `repro.ts` 增加 `reconfigure_future` 真实代码回放。
 - 在临时副本分别移除 `Claimable` 的状态复查和时刻复查，TLC 依次报告 `NoDispatchAfterAgentStop` 和 `NoStaleDispatchAfterReconfigure` 违反，检查脚本均退出 `1`。
 - 单机沙盒禁止 RMI 监听。临时禁用 RMI 网络传输后，`npm run formal:scheduler-control` 退出 `0`（339 个生成状态、137 个不同状态、深度 6）。原版 TLC 的 `-dfid 10` 也检查了 137 个不同状态。TypeScript 回放四个场景均未误派发，按约定退出 `1`。
-- 下列十一项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
+- 下列十六项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
 
 ```text
-1d513305730257dc6f9e2f4937b8cea0ba2dc10e55ee67c132d82b8132af08f1  apps/server/src/modules/scheduler/index.ts
+03ce7ad51cd31d29bb4625c0837be492b9c9f8d5f6518f6af74a5717b943d3c5  apps/server/src/modules/scheduler/index.ts
 62a58507db037972fa289ec71b15b427f97401aed9213ad75b6332c656cdf135  apps/server/src/modules/chat/delegation-runner.ts
 1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf  formal/scheduler-control/SchedulerControl.tla
 e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f  formal/scheduler-control/SchedulerControl.cfg
 f16d2defe37c0ef9d3a2b97add4d5abd4ec673e5cdc17c7e741a27f976b3ebf4  formal/scheduler-control/SchedulerControl.view.mjs
 f19b7ef968802729e70a635de72b7155d9272b1753cc07d30d776c94388ef514  formal/scheduler-control/repro.ts
 6a24a271aa9576de86be768746e4f44566335a055549ada4a0ef7934f9ea2a14  tools/formal-scheduler-control.mjs
-f8625b52e2c49966ca5b8b804bede4f4d23dcd6cec7222021f5bea110cc4be0a  apps/server/src/modules/inbox/index.ts
+3455ebf5868a81d2421ba67848ca39b1d003fe8f30faeabc54e48f5b41e3b884  apps/server/src/modules/inbox/index.ts
 a1d47387902c44b6745112b839e6a22a8c28f179439051eae5d947eceb2c020b  formal/inbox-batch/InboxBatch.tla
 d9b639b67b353da96108eecd1d73347e7f8e637d118761f6ea13480bc0c1af2a  formal/inbox-batch/InboxBatch.cfg
 9c5aa81263f23e0c43c40aac48704971bfd504df836c0261aeb220520fd40248  tools/formal-inbox-batch.mjs
+34db5c6ef623dbd54633a2be474a5904665f5c5fa83e4670cc0f4295dc1f01fe  apps/server/src/modules/chat/timer-runner.ts
+4c7d7eeabc1cdbedaebac030a364fb8c9c0d316efef8803e98a0be838a98618d  apps/server/src/modules/chat/timer-actions.ts
+ffd9afb3971f166017ad53e09d87ebbb41a170ac1cbb640ff8f266cb4d4bd168  formal/timer-inbox/TimerInbox.tla
+a21ad68a22b45920a8816452480b9d9d280ca6b1bb22a4dc0f5b1b487776e95e  formal/timer-inbox/TimerInbox.cfg
+5e5e33150489b67fe08940f2c546f4f6aec97ffbca1b3787cbedc20e6789090c  tools/formal-timer-inbox.mjs
 ```

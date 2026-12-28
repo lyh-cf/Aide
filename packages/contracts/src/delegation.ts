@@ -109,16 +109,35 @@ export const NotificationPreferences = z.strictObject({
   dndEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
   digestMinutes: z.number().int().nonnegative().max(1440),
 })
+export const FollowupTimer = z.object({
+  id: z.uuid(),
+  topic: z.number().int().positive(),
+  title: z.string(),
+  mode: z.enum(['remind', 'check']),
+  fireAt: z.number().int(),
+  timezone: z.string().refine(validTimeZone),
+  status: z.enum(['pending', 'running', 'retry', 'done', 'cancelled', 'failed']),
+  memoryDisabled: z.coerce.boolean(),
+  onTime: z.coerce.boolean(),
+  attempts: z.number().int().nonnegative(),
+  retryAt: z.number().int().nonnegative(),
+  resultTurnId: z.uuid().nullable(),
+})
+export type FollowupTimer = z.infer<typeof FollowupTimer>
+export const FollowupTimers = z.array(FollowupTimer)
+
 export const InboxNotification = z.object({
   id: z.uuid(),
-  delegation: z.uuid(),
+  delegation: z.uuid().nullable(),
+  timerId: z.uuid().nullable().default(null),
+  topic: z.number().int().positive().default(1),
   kind: z.string(),
   title: z.string(),
   body: z.string(),
   action: z.string().nullable().default(null),
   created: z.number().int(),
   read: z.coerce.boolean().default(false),
-})
+}).refine(item => (item.delegation != null) !== (item.timerId != null), '通知只能归属一个委托或跟进')
 export const NotificationOverview = z.object({
   preferences: NotificationPreferences,
   items: z.array(InboxNotification),

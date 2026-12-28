@@ -21,6 +21,7 @@ import { chatRoutes } from '../apps/server/src/routes/chat.js'
 import { delegationRoutes } from '../apps/server/src/routes/delegations.js'
 import { memoryRoutes } from '../apps/server/src/routes/memory.js'
 import { notificationRoutes } from '../apps/server/src/routes/notifications.js'
+import { timerRoutes } from '../apps/server/src/routes/timers.js'
 import { scheduleRoutes } from '../apps/server/src/routes/schedules.js'
 import { searchRoutes } from '../apps/server/src/routes/search.js'
 import { runArchitectureCheck } from './check-architecture.mjs'
@@ -223,12 +224,13 @@ test('其余 JSON 命令在进入服务前统一拒绝解析错误、额外字�
   app.route('/channels', channelRoutes(blocked()))
   app.route('/delegations', delegationRoutes(blocked(), blocked()))
   app.route('/schedules', scheduleRoutes(blocked()))
+  app.route('/timers', timerRoutes(blocked()))
   app.route('/search', searchRoutes(blocked()))
   for (const path of [
     '/artifacts/id/ask', '/artifacts/id/revise', '/browser/sites', '/browser/handoff', '/browser/refresh',
     '/browser/verify-site', '/browser/sites/id/clear', '/search', '/schedules/id', '/channels/pairing-code',
     '/channels/telegram', '/channels/telegram/test', '/channels/feishu', '/channels/feishu/test',
-    '/delegations/id/task-terms', '/delegations/id/control', '/delegations/id/run-now', '/delegations/id/delete',
+    '/timers/id/cancel', '/delegations/id/task-terms', '/delegations/id/control', '/delegations/id/run-now', '/delegations/id/delete',
   ]) {
     const method = path.startsWith('/schedules/') ? 'PUT' : 'POST'
     for (const body of ['{', '{"typo":1}', 'null']) expect((await app.request(path, { method, body })).status, path).toBe(400)

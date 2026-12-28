@@ -1,13 +1,18 @@
 {
-  "apps/server/src/modules/scheduler/index.ts": "1d513305730257dc6f9e2f4937b8cea0ba2dc10e55ee67c132d82b8132af08f1",
+  "apps/server/src/modules/scheduler/index.ts": "03ce7ad51cd31d29bb4625c0837be492b9c9f8d5f6518f6af74a5717b943d3c5",
   "apps/server/src/modules/chat/delegation-runner.ts": "62a58507db037972fa289ec71b15b427f97401aed9213ad75b6332c656cdf135",
   "formal/scheduler-control/SchedulerControl.tla": "1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf",
   "formal/scheduler-control/SchedulerControl.cfg": "e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f",
   "formal/scheduler-control/SchedulerControl.view.mjs": "f16d2defe37c0ef9d3a2b97add4d5abd4ec673e5cdc17c7e741a27f976b3ebf4",
   "formal/scheduler-control/repro.ts": "f19b7ef968802729e70a635de72b7155d9272b1753cc07d30d776c94388ef514",
   "tools/formal-scheduler-control.mjs": "6a24a271aa9576de86be768746e4f44566335a055549ada4a0ef7934f9ea2a14",
-  "apps/server/src/modules/inbox/index.ts": "f8625b52e2c49966ca5b8b804bede4f4d23dcd6cec7222021f5bea110cc4be0a",
+  "apps/server/src/modules/inbox/index.ts": "3455ebf5868a81d2421ba67848ca39b1d003fe8f30faeabc54e48f5b41e3b884",
   "formal/inbox-batch/InboxBatch.tla": "a1d47387902c44b6745112b839e6a22a8c28f179439051eae5d947eceb2c020b",
   "formal/inbox-batch/InboxBatch.cfg": "d9b639b67b353da96108eecd1d73347e7f8e637d118761f6ea13480bc0c1af2a",
-  "tools/formal-inbox-batch.mjs": "9c5aa81263f23e0c43c40aac48704971bfd504df836c0261aeb220520fd40248"
+  "tools/formal-inbox-batch.mjs": "9c5aa81263f23e0c43c40aac48704971bfd504df836c0261aeb220520fd40248",
+  "apps/server/src/modules/chat/timer-runner.ts": "34db5c6ef623dbd54633a2be474a5904665f5c5fa83e4670cc0f4295dc1f01fe",
+  "apps/server/src/modules/chat/timer-actions.ts": "4c7d7eeabc1cdbedaebac030a364fb8c9c0d316efef8803e98a0be838a98618d",
+  "formal/timer-inbox/TimerInbox.tla": "ffd9afb3971f166017ad53e09d87ebbb41a170ac1cbb640ff8f266cb4d4bd168",
+  "formal/timer-inbox/TimerInbox.cfg": "a21ad68a22b45920a8816452480b9d9d280ca6b1bb22a4dc0f5b1b487776e95e",
+  "tools/formal-timer-inbox.mjs": "5e5e33150489b67fe08940f2c546f4f6aec97ffbca1b3787cbedc20e6789090c"
 }

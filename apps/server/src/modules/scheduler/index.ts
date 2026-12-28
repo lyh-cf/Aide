@@ -1,3 +1,7 @@
+import {
+  emitSchedulePointerInTx, emitTimerPointerInTx, settleTimerPointerInTx, scheduleKey, timerKey,
+  type SchedulePointer, type TimerPointer,
+} from '../inbox/index.js'
 import type Database from 'better-sqlite3'
 import { SchedulePlan, ScheduleState } from '@aide/contracts'
 
@@ -125,7 +129,11 @@ function advance(plan: Plan, due: number, now: number) {
 
 type Handler = (delegation: string, at: number, claimedRunId?: string) => boolean | Promise<boolean>
 type ClaimOptions = { onClaim?: (delegation: string, at: number) => string | null }
-type DueSlot = { delegation: string; plan: string; nextRun: number; revision: number; schedule_version: number }
+type TimerRegistration = {
+  handler: (id: string, at: number, runId: string) => boolean | Promise<boolean>
+  onClaim: (id: string, at: number) => string | null
+}
+type Pending = { id: string; source: 'timer' | 'delegation'; target: string; key: string; payload: string; topic: number }
 
 export function openScheduler(
   db: Database.Database,
@@ -134,6 +142,11 @@ export function openScheduler(
   const clock = options.clock ?? Date.now
   const handlers = new Map<Purpose, ClaimOptions & { handler: Handler }>()
   const inFlight = new Set<string>()
+  const inFlightTimers = new Set<string>()
+  let timerRegistration: TimerRegistration | undefined
+  function registerTimer(handler: TimerRegistration['handler'], { onClaim }: Pick<TimerRegistration, 'onClaim'>) {
+    timerRegistration = { handler, onClaim }
+  }
   let timer: ReturnType<typeof setInterval> | undefined
   let stopped = false
   // 计划到了结束时间、刚变为已到期时调用一次
@@ -150,11 +163,13 @@ export function openScheduler(
   function scheduleRow(delegation: string) {
     return db
       .prepare(
-        `SELECT s.status,s.plan,s.nextRun,s.lastRun,s.missed,s.revision,s.schedule_version
-         FROM schedules s WHERE s.delegation=?`,
+        `SELECT s.status,s.plan,s.nextRun,s.lastRun,s.missed,s.revision,s.schedule_version,d.state,d.revision AS currentRevision
+         FROM schedules s JOIN delegations d ON d.id=s.delegation WHERE s.delegation=?`,
       )
       .get(delegation) as
       | {
+          state: string
+          currentRevision: number
           status: string
           plan: string | null
           nextRun: number | null
@@ -254,68 +269,139 @@ export function openScheduler(
     }
   }
 
+
+  const schedulesDue = db.prepare<[number], SchedulePointer>(`
+    SELECT s.delegation,s.plan,s.nextRun,d.revision,s.schedule_version AS scheduleVersion
+    FROM schedules s JOIN delegations d ON d.id=s.delegation
+    WHERE s.status='active' AND d.state='Active' AND s.plan IS NOT NULL
+      AND s.nextRun IS NOT NULL AND s.nextRun<=? ORDER BY s.nextRun,s.rowid`)
+  const timersDue = db.prepare<[number], TimerPointer>(`SELECT id AS timerId,topic,fire_at AS fireAt
+    FROM timers WHERE status='pending' AND fire_at<=? ORDER BY fire_at,rowid`)
+
+  function emitDue(at = clock()) {
+    const schedules: string[] = []
+    const timers: string[] = []
+    if (stopped) return { at, schedules, timers }
+    syncCompleted(at)
+    return db.transaction(() => {
+      for (const slot of schedulesDue.all(at)) {
+        if (!inFlight.has(slot.delegation) && handlers.has(SchedulePlan.parse(JSON.parse(slot.plan)).purpose))
+          schedules.push(emitSchedulePointerInTx(db, { ...slot, at }))
+      }
+      if (timerRegistration) {
+        for (const timer of timersDue.all(at)) {
+          if (!inFlightTimers.has(timer.timerId)) timers.push(emitTimerPointerInTx(db, { ...timer, at }))
+        }
+      }
+      return { at, schedules, timers }
+    }).immediate()
+  }
+
+  // Another tick may have consumed or cancelled this same snapshot while a handler awaited.
+  const pending = db.prepare(`SELECT 1 FROM event_inbox WHERE id=? AND state='pending'`)
+  function discard(id: string, at: number) {
+    settleTimerPointerInTx(db, id, 'cancelled', at)
+    return null
+  }
+
   const claimSlot = db.transaction((
-    row: DueSlot, at: number, kind: Plan['kind'], next: ReturnType<typeof advance>, onClaim: ClaimOptions['onClaim'],
+    ptr: Pending, row: SchedulePointer, at: number, kind: Plan['kind'],
+    next: ReturnType<typeof advance>, onClaim: ClaimOptions['onClaim'],
   ) => {
-    const current = scheduleRow(row.delegation)
+    if (!pending.get(ptr.id)) return null
+    const current = scheduleRow(ptr.target)
     if (
-      !current || current.status !== 'active' ||
-      current.nextRun !== row.nextRun ||
-      current.revision !== row.revision ||
-      current.schedule_version !== row.schedule_version
-    ) return null
-    if (kind === 'after_completion' && syncDueInterval.run({ at, delegation: row.delegation }).changes) return null
+      !current || current.status !== 'active' || current.state !== 'Active' ||
+      current.nextRun !== row.nextRun || current.plan !== row.plan ||
+      current.revision !== row.revision || current.currentRevision !== row.revision ||
+      current.schedule_version !== row.scheduleVersion ||
+      row.delegation !== ptr.target || scheduleKey(row) !== ptr.key || row.nextRun > at
+    ) return discard(ptr.id, at)
+    if (kind === 'after_completion' && syncDueInterval.run({ at, delegation: row.delegation }).changes)
+      return discard(ptr.id, at)
     const runId = onClaim?.(row.delegation, at)
-    if (runId === null) return null // Busy slots stay due. A cap pause belongs to the hook.
+    if (runId === null) {
+      if (scheduleRow(row.delegation)?.status !== 'active') return discard(ptr.id, at)
+      return null
+    }
     const advanced = db.prepare(
       `UPDATE schedules SET nextRun=?,lastRun=?,missed=missed+?
        WHERE delegation=? AND status='active' AND nextRun=? AND revision=? AND schedule_version=?`,
-    ).run(next.nextRun, at, next.missed, row.delegation, row.nextRun, row.revision, row.schedule_version)
-    if (!advanced.changes) throw Error('领取后计划未推进')
+    ).run(next.nextRun, at, next.missed, row.delegation, row.nextRun, row.revision, row.scheduleVersion)
+    if (advanced.changes !== 1) throw Error('领取后计划未推进')
+    settleTimerPointerInTx(db, ptr.id, 'done', at)
     return { runId }
+  })
+
+  const claimTimer = db.transaction((ptr: Pending, at: number, onClaim: TimerRegistration['onClaim']) => {
+    if (!pending.get(ptr.id)) return null
+    const row: TimerPointer = JSON.parse(ptr.payload)
+    const valid = db.prepare("SELECT 1 FROM timers WHERE id=? AND topic=? AND status='pending' AND fire_at=?")
+    if (row.timerId !== ptr.target || row.topic !== ptr.topic || row.fireAt > at || timerKey(row) !== ptr.key ||
+      !valid.get(ptr.target, ptr.topic, row.fireAt)) return discard(ptr.id, at)
+    const runId = onClaim(ptr.target, at)
+    if (runId === null) {
+      if (!valid.get(ptr.target, ptr.topic, row.fireAt)) return discard(ptr.id, at)
+      return null
+    }
+    settleTimerPointerInTx(db, ptr.id, 'done', at)
+    return runId
   })
 
   async function tick(at = clock()) {
     const triggered: { delegation: string; kind: Purpose }[] = []
+    emitDue(at)
     if (stopped) return { at, triggered }
-    syncCompleted(at)
-    const due = db
-      .prepare(
-        `SELECT s.delegation,s.plan,s.nextRun,d.revision,s.schedule_version
-         FROM schedules s JOIN delegations d ON d.id=s.delegation
-         WHERE s.status='active' AND d.state='Active' AND s.plan IS NOT NULL
-           AND s.nextRun IS NOT NULL AND s.nextRun<=?`,
-      )
-      .all(at) as DueSlot[]
+    const due = db.prepare<[number], Pending>(`SELECT id,source,external_id AS target,dedupe_key AS key,
+      payload_json AS payload,topic FROM event_inbox WHERE state='pending' AND source_class='timer'
+      AND source IN ('delegation','timer') AND available_at<=? ORDER BY seq`).all(at)
     const claimErrors: unknown[] = []
-    for (const row of due) {
-      // An earlier handler may have yielded to shutdown after the due scan.
+    for (const ptr of due) {
       if (stopped) break
+      const id = ptr.target
+      if (ptr.source === 'timer') {
+        if (!timerRegistration || inFlightTimers.has(id)) continue
+        let runId
+        try {
+          runId = claimTimer.immediate(ptr, at, timerRegistration.onClaim)
+        } catch (error) {
+          claimErrors.push(error)
+          continue
+        }
+        if (!runId) continue
+        inFlightTimers.add(id)
+        try {
+          await timerRegistration.handler(id, at, runId)
+        } catch {
+          // Timer recovery owns an interrupted attempt from here on.
+        } finally {
+          inFlightTimers.delete(id)
+        }
+        continue
+      }
+      if (inFlight.has(id)) continue
+      const row: SchedulePointer = JSON.parse(ptr.payload)
       const plan = SchedulePlan.parse(JSON.parse(row.plan))
       const registration = handlers.get(plan.purpose)
-      if (!registration || inFlight.has(row.delegation)) continue
+      if (!registration) continue
       const { handler, onClaim } = registration
       let claimed
       try {
-        // Calendar catch-up can be expensive. Validate its input slot again under the write lock.
         const next = advance(plan, row.nextRun, at)
-        claimed = claimSlot.immediate(row, at, plan.kind, next, onClaim)
+        claimed = claimSlot.immediate(ptr, row, at, plan.kind, next, onClaim)
       } catch (error) {
-        // Report the failed claim after giving other due reminders a chance to run.
         claimErrors.push(error)
         continue
       }
       if (!claimed) continue
-      inFlight.add(row.delegation)
+      inFlight.add(id)
       try {
-        const handled = claimed.runId === undefined
-          ? await handler(row.delegation, at)
-          : await handler(row.delegation, at, claimed.runId)
-        if (handled) triggered.push({ delegation: row.delegation, kind: plan.purpose })
+        const handled = claimed.runId === undefined ? await handler(id, at) : await handler(id, at, claimed.runId)
+        if (handled) triggered.push({ delegation: id, kind: plan.purpose })
       } catch {
         // A committed claim is recoverable even if the handler never started its attempt.
       } finally {
-        inFlight.delete(row.delegation)
+        inFlight.delete(id)
       }
     }
     if (claimErrors.length) throw claimErrors[0]
@@ -348,6 +434,6 @@ export function openScheduler(
     })
   }
 
-  return { configure, register, onExpire, tick, startup, stop, state }
+  return { configure, register, registerTimer, emitDue, onExpire, tick, startup, stop, state }
 }
 export type SchedulerService = ReturnType<typeof openScheduler>

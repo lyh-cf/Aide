@@ -2,6 +2,7 @@ import { z } from 'zod'
 import type { ConverseTool } from '../../adapters/pi/index.js'
 import { redactSecrets } from '../../inference-guard.js'
 import { searchArtifactPointers } from '../artifacts/index.js'
+import { sessionSearch, type SessionSearchInput } from '../history/index.js'
 import { safeSessionSearch } from './history-secrets.js'
 import type { ChatRuntime } from './runtime.js'
 import type { TurnTaint } from './tool-guardrails.js'
@@ -19,8 +20,10 @@ const SessionSearchArgs = z
 
 export function sessionSearchTool(
   runtime: ChatRuntime, origin: string, currentTopic: number, turnTaint: TurnTaint, sources?: ParentSources,
+  mode: 'foreground' | 'timer' = 'foreground',
 ): ConverseTool {
   const { db } = runtime
+  const timer = mode === 'timer'
   const formatAt = (at: number) =>
     at > 0
       ? new Date(at).toLocaleString('zh-CN', {
@@ -36,7 +39,7 @@ export function sessionSearchTool(
   return {
     name: 'session_search',
     label: '回查会话原文',
-    description:
+    description: timer ? '只读回查本话题的非无痕对话。提供 query 或 around_turn_id。' :
       '在 SQLite 全文索引（含已被压缩归档的早期历史对话）中检索原始问答及产物标题与摘要，或按 around_turn_id 展开某轮命中的前后 ±window（1..5）轮未压缩逐字原文。支持 scope="topic"（仅当前话题，含压缩前历史）或 scope="all"（跨全部话题）。',
     parameters: {
       type: 'object',
@@ -47,8 +50,8 @@ export function sessionSearchTool(
         },
         scope: {
           type: 'string',
-          enum: ['topic', 'all'],
-          description: '检索范围：topic 为当前话题（含已压缩轮次），all 为全部话题，默认 all 并优先当前话题',
+          enum: timer ? ['topic'] : ['topic', 'all'],
+          description: timer ? '仅当前话题' : '检索范围：topic 为当前话题（含已压缩轮次），all 为全部话题，默认 all 并优先当前话题',
         },
         around_turn_id: {
           type: 'string',
@@ -76,17 +79,20 @@ export function sessionSearchTool(
       const secrets = runtime.answering.get(origin)?.secrets.refresh() ?? runtime.forbiddenSecrets()
       // The returned snippets and their replay permissions must describe the same SQLite snapshot.
       const { res, ranked, retrieved } = db.transaction(() => {
-        const res = safeSessionSearch(db, {
+        const input: SessionSearchInput = {
           query: parsed.data.query ?? null,
-          scope: parsed.data.scope ?? null,
+          scope: timer ? 'topic' : parsed.data.scope ?? null,
           currentTopic,
           excludeTurnId: origin,
           aroundTurnId: parsed.data.around_turn_id ?? null,
           window: parsed.data.window ?? null,
           limit: parsed.data.limit ?? null,
-        }, secrets)
+        }
+        // Background checks may read redacted text but cannot repair stored history or traverse artifact pointers.
+        const res = timer ? sessionSearch(db, input, text => redactSecrets(text, secrets))
+          : safeSessionSearch(db, input, secrets)
         const limit = parsed.data.limit ?? 8
-        const artifacts = res.mode === 'query' && parsed.data.query
+        const artifacts = !timer && res.mode === 'query' && parsed.data.query
           ? searchArtifactPointers(db, parsed.data.query, origin, currentTopic, parsed.data.scope === 'topic', limit)
           : []
         // Interleave the two ranked sources, preferring this topic and exact title hits at a tie.
@@ -104,7 +110,7 @@ export function sessionSearchTool(
         if (ranked.some(r => 'artifact' in r && Boolean(r.artifact.tainted)) ||
             retrieved.some((item) => Boolean(tainted.get(item.topicId, item.turnId)))) {
           turnTaint.taintedByExternal = true
-          db.prepare('UPDATE turns SET tainted=1 WHERE id=?').run(origin)
+          if (!timer) db.prepare('UPDATE turns SET tainted=1 WHERE id=?').run(origin)
         }
         return { res, ranked, retrieved }
       })()

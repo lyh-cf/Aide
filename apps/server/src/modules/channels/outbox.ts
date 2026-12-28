@@ -45,11 +45,15 @@ export function openOutbox(db: Database.Database, pairing: ReturnType<typeof ope
   const insert = db.prepare(`INSERT INTO channel_outbox(
       id,deliveryId,channel,recipientId,text,artifactsJson,state,onTime,deliverAt,createdAt,updatedAt
     ) VALUES(?,?,?,?,?,?,'pending',?,?,?,?) ON CONFLICT(deliveryId,channel,recipientId) DO NOTHING`)
+  const queued = db.prepare('SELECT 1 FROM channel_outbox WHERE deliveryId=? AND channel=? AND recipientId=?')
   function enqueue(items: z.infer<typeof DeferredDelivery>[], recipients: Target[], now: number) {
     for (const item of items) {
       const artifacts = JSON.stringify(item.artifacts)
-      for (const { channel, recipientId } of recipients)
-        insert.run(randomUUID(), item.id, channel, recipientId, item.text, artifacts, Number(item.onTime), item.deliverAt, now, now)
+      for (const { channel, recipientId } of recipients) {
+        const saved = insert.run(randomUUID(), item.id, channel, recipientId, item.text, artifacts,
+          Number(item.onTime), item.deliverAt, now, now)
+        if (!saved.changes && !queued.get(item.id, channel, recipientId)) throw Error('收件人投递记录未提交')
+      }
     }
   }
 

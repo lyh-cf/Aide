@@ -344,6 +344,7 @@ test('超出 UTF-8 上限的正文截断并记录完整事件 SHA-256', async ()
 test.each([
   'DROP TABLE schema_meta', 'DELETE FROM schema_meta', 'UPDATE schema_meta SET schema_version=2',
   'CREATE TABLE channel_inbound_dedup(id TEXT)', 'CREATE TABLE job_matches(id TEXT)', 'PRAGMA user_version=1',
+  'DROP TABLE timers', 'DROP INDEX timers_turn_effect', 'DROP TRIGGER interrupt_timer_run',
   'DROP TABLE event_inbox', 'DROP TABLE runs', 'DROP TABLE session_events', 'DROP TABLE turns',
   'DROP TABLE memories', 'DROP TABLE attachments', 'DROP TABLE artifact_versions',
   'ALTER TABLE turns DROP COLUMN secretBlocked', 'DROP INDEX event_inbox_batch_owner',
@@ -733,4 +734,24 @@ test('澄清回复缺少代次时回滚整轮，保留父卡与无痕状态', ()
   expect(f.chat.get(parent)?.clarification?.status).toBe('pending')
   expect(f.chat.timeline()).toHaveLength(1)
   expect(f.db.prepare('SELECT id FROM event_inbox').all()).toEqual([])
+})
+
+test('Telegram 在同轮两个跟进落库后崩溃，重启换代重放相对时间时不再次安排', async () => {
+  const f = fixture()
+  const calls = ['甲', '乙'].map(title => ({
+    name: 'set_followup_timer', args: { mode: 'remind', title, prompt: '查看' + title, delay_minutes: 5 },
+  }))
+  f.fetchModel.mockResolvedValueOnce(response(calls))
+  f.hold()
+  f.im('五分钟后分别提醒我查看甲和乙')
+  await expect.poll(() => f.fetchModel.mock.calls.length).toBe(2)
+  const first = f.chat.listTimers()
+  expect(first).toHaveLength(2)
+  const { db, channels, chat } = await f.restart()
+  f.fetchModel.mockResolvedValueOnce(response(calls))
+  await channels.startup()
+  expect(f.rows()).toMatchObject([{ turn_generation: 1, state: 'done' }])
+  expect(chat.listTimers()).toEqual(first)
+  expect(db.prepare('SELECT effect_index FROM timers ORDER BY effect_index').pluck().all()).toEqual([0, 1])
+  expect(f.send).toHaveBeenCalledOnce()
 })

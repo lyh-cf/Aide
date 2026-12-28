@@ -28,6 +28,7 @@ export type MainDeliveryEvent = {
   artifacts: ArtifactRef[]
   delegationId?: string
   backgroundJobId?: string
+  timerId?: string
   sourceChannel?: TurnSourceChannel
   recurring?: boolean
   onTime?: boolean
@@ -55,6 +56,8 @@ export type ChatOptions = {
   channelsOverview?: () => import('@aide/contracts').ChannelsOverview | null
   home?: string
   clock?: () => number
+  minTimerDelayMs?: number
+  dailyTimerRunCap?: number
   dailyBgCallCap?: number
   dailyBgRunCap?: number
   onMainDelivery?: (delivery: MainDeliveryEvent) => void | Promise<void>
@@ -72,12 +75,14 @@ export type ChatOptions = {
     Promise<{ url: string; html: boolean; body: string; truncated: boolean }>
   configureSchedule?: (delegation: string, plan: typeof SchedulePlan._output) => boolean
   notify?: (input: {
-    delegation: string
+    delegation?: string | null
+    timerId?: string | null
+    topic?: number
     kind: string
     title: string
     body: string
     dedupeKey: string
-    action: string
+    action: string | null
     onTime?: boolean
   }) => unknown
   observer?: Observer

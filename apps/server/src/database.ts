@@ -11,7 +11,7 @@ export type { ProgressSnapshot }
 
 const progressTables = {
   chat: ['chat_topics', 'turns', 'turn_clarifications', 'turn_output'],
-  delegations: ['delegations', 'delegation_revisions', 'schedules', 'task_runs', 'delegation_attempts'],
+  delegations: ['delegations', 'delegation_revisions', 'schedules', 'task_runs', 'delegation_attempts', 'timers'],
   artifacts: ['artifacts', 'artifact_versions', 'artifact_followups', 'attachments'],
   memories: ['memories'],
   notifications: ['inbox_notifications', 'notification_queue', 'notification_preferences'],
@@ -360,21 +360,71 @@ WHEN OLD.state='running' AND NEW.state!='running' BEGIN
   WHERE run=NEW.id AND attempt=NEW.attempts;
 END;
 
+CREATE TABLE timers(
+  id TEXT PRIMARY KEY,
+  topic INTEGER NOT NULL REFERENCES chat_topics(id) ON DELETE CASCADE,
+  origin_turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+  effect_index INTEGER NOT NULL DEFAULT 0 CHECK(effect_index>=0),
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'check' CHECK(mode IN ('remind','check')),
+  fire_at INTEGER NOT NULL,
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','running','retry','done','cancelled','failed')),
+  tainted INTEGER NOT NULL CHECK(tainted IN (0,1)),
+  memory_disabled INTEGER NOT NULL CHECK(memory_disabled IN (0,1)),
+  on_time INTEGER NOT NULL DEFAULT 0 CHECK(on_time IN (0,1)),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),
+  retry_at INTEGER NOT NULL DEFAULT 0 CHECK(retry_at>=0),
+  result_turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+  last_error TEXT,
+  calls INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  fired_at INTEGER,
+  finished_at INTEGER
+);
+CREATE INDEX timers_due ON timers(status,fire_at) WHERE status='pending';
+CREATE INDEX timers_retry ON timers(status,retry_at) WHERE status='retry';
+CREATE INDEX timers_topic ON timers(topic,status,fire_at);
+CREATE UNIQUE INDEX timers_turn_effect ON timers(origin_turn_id,effect_index) WHERE origin_turn_id IS NOT NULL AND status!='cancelled';
+CREATE UNIQUE INDEX timers_result_turn ON timers(result_turn_id) WHERE result_turn_id IS NOT NULL;
+
+CREATE TRIGGER timer_delivery_insert BEFORE INSERT ON timers
+WHEN NEW.result_turn_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM turns WHERE id=NEW.result_turn_id AND kind='task' AND topic=NEW.topic AND state='done')
+BEGIN SELECT RAISE(ABORT,'invalid timer delivery'); END;
+CREATE TRIGGER timer_delivery_update BEFORE UPDATE OF result_turn_id,topic ON timers
+WHEN NEW.result_turn_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM turns WHERE id=NEW.result_turn_id AND kind='task' AND topic=NEW.topic AND state='done')
+BEGIN SELECT RAISE(ABORT,'invalid timer delivery'); END;
+CREATE TRIGGER keep_timer_on_topic BEFORE UPDATE OF topic,kind ON turns
+WHEN EXISTS(SELECT 1 FROM timers WHERE result_turn_id=OLD.id AND (topic!=NEW.topic OR NEW.kind!='task'))
+BEGIN SELECT RAISE(ABORT,'invalid timer topic'); END;
+
 CREATE TABLE notification_preferences(
   id INTEGER PRIMARY KEY CHECK(id=1), timezone TEXT NOT NULL, dndStart TEXT NOT NULL,
   dndEnd TEXT NOT NULL, digestMinutes INTEGER NOT NULL
 );
 INSERT INTO notification_preferences VALUES(1,'Asia/Shanghai','22:00','07:00',0);
 CREATE TABLE notification_queue(
-  id TEXT PRIMARY KEY, delegation TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
+  id TEXT PRIMARY KEY, delegation TEXT REFERENCES delegations(id) ON DELETE CASCADE,
+  timer_id TEXT REFERENCES timers(id) ON DELETE CASCADE, topic INTEGER NOT NULL DEFAULT 1,
   kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, dedupeKey TEXT NOT NULL UNIQUE,
-  digestGroup TEXT, created INTEGER NOT NULL, visibleAt INTEGER NOT NULL, deliveredAt INTEGER, action TEXT
+  digestGroup TEXT, created INTEGER NOT NULL, visibleAt INTEGER NOT NULL, deliveredAt INTEGER, action TEXT,
+  CHECK((delegation IS NOT NULL) <> (timer_id IS NOT NULL))
 );
 CREATE INDEX queue_due ON notification_queue(visibleAt) WHERE deliveredAt IS NULL;
 CREATE TABLE inbox_notifications(
-  id TEXT PRIMARY KEY, delegation TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
+  id TEXT PRIMARY KEY, delegation TEXT REFERENCES delegations(id) ON DELETE CASCADE,
+  timer_id TEXT REFERENCES timers(id) ON DELETE CASCADE, topic INTEGER NOT NULL DEFAULT 1,
   kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, dedupeKey TEXT NOT NULL UNIQUE,
-  created INTEGER NOT NULL, action TEXT, readAt INTEGER
+  created INTEGER NOT NULL, action TEXT, readAt INTEGER,
+  CHECK((delegation IS NOT NULL) <> (timer_id IS NOT NULL))
 );
 CREATE INDEX inbox_created ON inbox_notifications(created DESC);
 CREATE TABLE artifacts(
@@ -452,16 +502,28 @@ ON event_inbox WHEN OLD.batch_id IS NOT NULL AND
   (NEW.seq,NEW.id,NEW.batch_id,NEW.source,NEW.source_class,NEW.topic,NEW.sender_id,NEW.chat_id,NEW.external_id,NEW.dedupe_key)
   IS NOT (OLD.seq,OLD.id,OLD.batch_id,OLD.source,OLD.source_class,OLD.topic,OLD.sender_id,OLD.chat_id,OLD.external_id,OLD.dedupe_key)
 BEGIN SELECT RAISE(ABORT,'sealed inbox batch'); END;
+CREATE TRIGGER cancel_delegation_inbox_on_delete AFTER DELETE ON delegations BEGIN
+  UPDATE event_inbox SET state='cancelled', finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+    WHERE source='delegation' AND external_id=OLD.id AND state='pending';
+END;
+CREATE TRIGGER cancel_timer_inbox_on_delete AFTER DELETE ON timers BEGIN
+  UPDATE event_inbox SET state='cancelled', finished_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+    WHERE source='timer' AND external_id=OLD.id AND state='pending';
+END;
 CREATE TABLE runs(
   id TEXT PRIMARY KEY, topic INTEGER NOT NULL REFERENCES chat_topics(id) ON DELETE CASCADE,
   turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL, generation INTEGER,
   delegation_id TEXT REFERENCES delegations(id) ON DELETE CASCADE,
   task_run_id TEXT REFERENCES task_runs(id) ON DELETE CASCADE, attempt INTEGER,
+  timer_id TEXT REFERENCES timers(id) ON DELETE CASCADE,
   trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('web','feishu','telegram','timer','delegation','sandbox','deferred_resume')),
   state TEXT NOT NULL CHECK(state IN ('running','delivered','silent','deferred','failed','cancelled')),
-  started_at INTEGER NOT NULL, finished_at INTEGER, frozen_prefix_hash TEXT, error TEXT
+  started_at INTEGER NOT NULL, finished_at INTEGER, frozen_prefix_hash TEXT, error TEXT,
+  CHECK(NOT (task_run_id IS NOT NULL AND timer_id IS NOT NULL)),
+  CHECK(timer_id IS NULL OR (attempt IS NOT NULL AND attempt>=1))
 );
-CREATE UNIQUE INDEX runs_foreground ON runs(turn_id,generation) WHERE turn_id IS NOT NULL AND task_run_id IS NULL;
+CREATE UNIQUE INDEX runs_timer ON runs(timer_id,attempt) WHERE timer_id IS NOT NULL;
+CREATE UNIQUE INDEX runs_foreground ON runs(turn_id,generation) WHERE turn_id IS NOT NULL AND task_run_id IS NULL AND timer_id IS NULL;
 CREATE UNIQUE INDEX runs_background ON runs(task_run_id,attempt) WHERE task_run_id IS NOT NULL;
 CREATE INDEX runs_topic ON runs(topic);
 CREATE INDEX runs_delegation ON runs(delegation_id);
@@ -516,6 +578,18 @@ WHEN OLD.state='running' AND NEW.state IN ('paused','cancelled','retry','failed'
     error=NEW.state,finished_at=COALESCE(NEW.finished,CAST(unixepoch('subsec')*1000 AS INTEGER))
     WHERE task_run_id=OLD.id AND attempt=OLD.attempts AND state='running';
   SELECT RAISE(ABORT,'missing task settlement') WHERE changes()!=1;
+END;
+CREATE TRIGGER interrupt_timer_run AFTER UPDATE OF status ON timers
+WHEN OLD.status='running' AND NEW.status IN ('cancelled','retry','failed')
+  AND EXISTS (SELECT 1 FROM runs WHERE timer_id=OLD.id AND attempt=OLD.attempts AND state='running') BEGIN
+  INSERT INTO session_events(topic,run_id,kind,payload_json,created_at)
+    SELECT topic,id,'run_error',json_object('reason',NEW.status),COALESCE(NEW.finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    FROM runs WHERE timer_id=OLD.id AND attempt=OLD.attempts AND state='running';
+  SELECT RAISE(ABORT,'missing timer event') WHERE changes()!=1;
+  UPDATE runs SET state=CASE WHEN NEW.status='cancelled' THEN 'cancelled' ELSE 'failed' END,
+    error=NEW.status,finished_at=COALESCE(NEW.finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    WHERE timer_id=OLD.id AND attempt=OLD.attempts AND state='running';
+  SELECT RAISE(ABORT,'missing timer settlement') WHERE changes()!=1;
 END;
 CREATE TABLE channel_cursors(channel TEXT PRIMARY KEY, cursor TEXT NOT NULL, updatedAt INTEGER NOT NULL);
 CREATE TABLE channel_outbox(

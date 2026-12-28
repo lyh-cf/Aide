@@ -117,6 +117,7 @@ export function Chat({
   const thread = useRef<HTMLDivElement>(null)
   const anchor = useRef<{ element: HTMLElement; top: number } | null>(null)
   const [destination, setDestination] = useState<{ id: string; term?: string } | null>(null)
+  const [seeking, setSeeking] = useState(false)
   const visible = useMemo(
     () =>
       page?.entries.map((entry, i, entries) => ({
@@ -140,11 +141,15 @@ export function Chat({
     }
   }, [page])
 
-  const locating = Boolean(destination || origin)
+  const locating = Boolean(destination || origin || seeking)
 
   function locate(id: string, term?: string) {
     if (document.getElementById(id)) setDestination({ id, term })
-    else void load(`?around=${encodeURIComponent(id)}`, () => setDestination({ id, term }))
+    else {
+      setSeeking(true)
+      void load(`?around=${encodeURIComponent(id)}`, () => setDestination({ id, term }))
+        .finally(() => setSeeking(false))
+    }
   }
   useLayoutEffect(() => {
     if (!destination || !document.getElementById(destination.id)) return

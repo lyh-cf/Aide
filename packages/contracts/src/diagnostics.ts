@@ -21,6 +21,9 @@ export const DiagnosticsOverview = z.object({
     delegation: z.string(), status: ScheduleState.shape.status, nextRun: timestamp.nullable(),
     lastRun: timestamp.nullable(), missed: count,
   })),
+  timers: z.object({
+    pending: count, running: count, retry: count, done: count, cancelled: count, failed: count,
+  }).default({ pending: 0, running: 0, retry: 0, done: 0, cancelled: 0, failed: 0 }),
   promptCache: z.object({
     inputTokens: count, outputTokens: count, cacheReadTokens: count, cacheWriteTokens: count,
     hitRate: z.number().min(0).max(1),

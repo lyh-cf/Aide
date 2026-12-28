@@ -108,7 +108,9 @@ export function openNotifications(db: Database.Database) {
 
   function enqueue(
     input: {
-      delegation: string
+      delegation?: string | null
+      timerId?: string | null
+      topic?: number
       kind: string
       title: string
       body: string
@@ -121,6 +123,7 @@ export function openNotifications(db: Database.Database) {
     },
     at = Date.now(),
   ) {
+    if ((input.delegation != null) === (input.timerId != null)) throw Error('通知只能归属一个委托或跟进')
     if (input.important === false) return null
     const prefs = preferences()
     const allowed = nextAllowed(at, prefs)
@@ -132,157 +135,82 @@ export function openNotifications(db: Database.Database) {
     const id = randomUUID()
     const result = db
       .prepare(
-        `INSERT OR IGNORE INTO notification_queue
-         (id,delegation,kind,title,body,dedupeKey,digestGroup,created,visibleAt,deliveredAt,action)
-         VALUES(?,?,?,?,?,?,?,?,?,NULL,?)`,
+        `INSERT INTO notification_queue
+         (id,delegation,timer_id,topic,kind,title,body,dedupeKey,digestGroup,created,visibleAt,deliveredAt,action)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?) ON CONFLICT(dedupeKey) DO NOTHING`,
       )
       .run(
         id,
-        input.delegation,
+        input.delegation ?? null,
+        input.timerId ?? null,
+        input.topic ?? 1,
         input.kind,
         input.title,
         input.body,
         input.dedupeKey,
         prefs.digestMinutes > 0
-          ? input.digestGroup ?? input.delegation
+          ? input.digestGroup ?? input.delegation ?? input.timerId
           : null,
         at,
         visibleAt,
         input.action ?? null,
       )
+    if (!result.changes && !db.prepare('SELECT 1 FROM notification_queue WHERE dedupeKey=?').get(input.dedupeKey))
+      throw Error('通知未入队')
     return result.changes ? id : null
   }
 
-  function dispatch(now = Date.now()) {
-    return db.transaction(() => {
-      const rows = db
-        .prepare(
-          `SELECT id,delegation,kind,title,body,dedupeKey,digestGroup,created,action
-           FROM notification_queue
-           WHERE deliveredAt IS NULL AND visibleAt<=?
-           ORDER BY created,rowid`,
-        )
-        .all(now) as {
-        id: string
-        delegation: string
-        kind: string
-        title: string
-        body: string
-        dedupeKey: string
-        digestGroup: string | null
-        created: number
-        action: string | null
-      }[]
-      const groups = new Map<string, typeof rows>()
-      for (const row of rows) {
-        const key = row.action ? `action:${row.id}` : row.digestGroup ?? row.id
-        groups.set(key, [...(groups.get(key) ?? []), row])
-      }
-      let delivered = 0
-      for (const [group, items] of groups) {
-        const first = items[0]!
-        const dedupeKey = 'inbox:' + group + ':' + items.map((item) => item.id).join(',')
-        const title =
-          items.length === 1 ? first.title : `${items.length} 条更新摘要`
-        const body =
-          items.length === 1
-            ? first.body
-            : items.map((item) => `${item.title}：${item.body}`).join('\n')
-        const inserted = db
-          .prepare(
-            `INSERT OR IGNORE INTO inbox_notifications
-             (id,delegation,kind,title,body,dedupeKey,created,action)
-             VALUES(?,?,?,?,?,?,?,?)`,
-          )
-          .run(
-            randomUUID(),
-            first.delegation,
-            items.length === 1 ? first.kind : 'digest',
-            title,
-            body,
-            dedupeKey,
-            now,
-            items.length === 1 ? first.action : null,
-          )
-        if (inserted.changes) delivered += 1
-        db.prepare(
-          `UPDATE notification_queue SET deliveredAt=? WHERE id IN (${items.map(() => '?').join(',')})`,
-        ).run(now, ...items.map((item) => item.id))
-      }
-      return delivered
-    }).immediate()
+  type Queued = {
+    id: string; delegation: string | null; timerId: string | null; topic: number
+    kind: string; title: string; body: string; digestGroup: string | null; action: string | null
   }
 
-  function summary(now = Date.now()) {
+  function deliver(now: number, immediate: boolean) {
     return db.transaction(() => {
-      const rows = db
-        .prepare(
-          `SELECT id,delegation,kind,title,body,dedupeKey,created,action
-           FROM notification_queue WHERE deliveredAt IS NULL ORDER BY created,rowid`,
-        )
-        .all() as {
-        id: string
-        delegation: string
-        kind: string
-        title: string
-        body: string
-        dedupeKey: string
-        created: number
-        action: string | null
-      }[]
-      if (!rows.length) return 0
-      const groups = new Map<string, typeof rows>()
+      const rows = db.prepare<[number, number], Queued>(
+        `SELECT id,delegation,timer_id AS timerId,topic,kind,title,body,digestGroup,action
+         FROM notification_queue WHERE deliveredAt IS NULL AND (? OR visibleAt<=?) ORDER BY created,rowid`,
+      ).all(Number(immediate), now)
+      const groups = new Map<string, Queued[]>()
       for (const row of rows) {
-        const key = row.action
-          ? `action:${row.id}`
-          : `summary:${row.delegation}`
+        const owner = row.delegation ? 'd:' + row.delegation : 't:' + row.timerId
+        const key = row.action ? 'action:' + row.id : immediate ? 'summary:' + owner
+          : row.digestGroup ? owner + ':' + row.topic + ':' + row.digestGroup : row.id
         const group = groups.get(key) ?? []
         group.push(row)
         groups.set(key, group)
       }
       let delivered = 0
-      for (const items of groups.values()) {
+      for (const [group, items] of groups) {
         const first = items[0]!
-        // 只有一条时原样送达，多条才合并成摘要
-        const keepAction = items.length === 1
-        const dedupeKey = 'summary:' + items.map((item) => item.id).sort().join(',')
-        const title = keepAction
-          ? first.title
-          : `${items.length} 条待发送通知摘要`
-        const body = keepAction
-          ? first.body
-          : items
-              .map((item) => `${item.title}：${item.body}`)
-              .join('\n')
-        const inserted = db
-          .prepare(
-            `INSERT OR IGNORE INTO inbox_notifications
-             (id,delegation,kind,title,body,dedupeKey,created,action)
-             VALUES(?,?,?,?,?,?,?,?)`,
-          )
-          .run(
-            randomUUID(),
-            first.delegation,
-            keepAction ? first.kind : 'summary',
-            title,
-            body,
-            dedupeKey,
-            now,
-            keepAction ? first.action : null,
-          )
-        if (inserted.changes) delivered += 1
-        db.prepare(
-          `UPDATE notification_queue SET deliveredAt=? WHERE id IN (${items.map(() => '?').join(',')})`,
-        ).run(now, ...items.map((item) => item.id))
+        const ids = items.map(item => item.id)
+        const dedupeKey = immediate ? 'summary:' + ids.sort().join(',') : 'inbox:' + group + ':' + ids.join(',')
+        const single = items.length === 1
+        const title = single ? first.title : items.length + (immediate ? ' 条待发送通知摘要' : ' 条更新摘要')
+        const body = single ? first.body : items.map(item => `${item.title}：${item.body}`).join('\n')
+        const inserted = db.prepare(
+          `INSERT INTO inbox_notifications(id,delegation,timer_id,topic,kind,title,body,dedupeKey,created,action)
+           VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dedupeKey) DO NOTHING`,
+        ).run(randomUUID(), first.delegation, first.timerId, first.topic,
+          single ? first.kind : immediate ? 'summary' : 'digest', title, body, dedupeKey, now, single ? first.action : null)
+        if (inserted.changes === 1) delivered++
+        else if (!db.prepare('SELECT 1 FROM inbox_notifications WHERE dedupeKey=?').get(dedupeKey))
+          throw Error('站内通知未送达')
+        const marked = db.prepare(`UPDATE notification_queue SET deliveredAt=?
+          WHERE deliveredAt IS NULL AND id IN (SELECT value FROM json_each(?))`).run(now, JSON.stringify(ids))
+        if (marked.changes !== ids.length) throw Error('通知投递状态未完整提交')
       }
       return delivered
     }).immediate()
   }
 
+  function dispatch(now = Date.now()) { return deliver(now, false) }
+  function summary(now = Date.now()) { return deliver(now, true) }
+
   function overview() {
     const items = db
       .prepare(
-        `SELECT id,delegation,kind,title,body,action,created,readAt IS NOT NULL AS read
+        `SELECT id,delegation,timer_id AS timerId,topic,kind,title,body,action,created,readAt IS NOT NULL AS read
          FROM inbox_notifications ORDER BY created DESC, rowid DESC LIMIT 100`,
       )
       .all()

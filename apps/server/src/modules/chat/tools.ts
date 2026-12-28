@@ -202,6 +202,20 @@ function webSearchTool(search: SearchService, observations?: ObservationLog, obs
   }
 }
 
+// Timer checks never receive the general tool set or caller-injected extra tools.
+export function timerReadTools(options: ChatOptions, taint: TurnTaint): ConverseTool[] {
+  const tools: ConverseTool[] = []
+  if (options.search) tools.push(webSearchTool(options.search))
+  if (options.fetchPage) tools.push(fetchPageTool(options.fetchPage))
+  return tools.map(tool => ({
+    ...tool,
+    async execute(args, signal) {
+      taint.taintedByExternal = true
+      return tool.execute(args, signal)
+    },
+  }))
+}
+
 export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
   const { db, options } = runtime
   const sandboxTool = openSandboxTool(runtime, responder)

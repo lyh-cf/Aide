@@ -54,6 +54,9 @@ function activityLabel(tool: string, args: unknown) {
     if (act === 'select') return '受控浏览器选择'
     return '受控浏览器快照'
   }
+  if (tool === 'set_followup_timer') return '安排跟进'
+  if (tool === 'list_timers') return '查看跟进'
+  if (tool === 'cancel_timer') return '取消跟进'
   if (tool === 'create_delegation') return `建立委托：${String(value.title ?? '').slice(0, 40)}`
   if (tool === 'fetch_page') return `读取网页：${String(value.url ?? '').slice(0, 80)}`
   if (tool === 'list_delegations') return '查看我的委托'
@@ -210,6 +213,7 @@ export function openResponder(runtime: ChatRuntime) {
     memoryScope: { exchange: string } | { delegation: string; query: string } | null
     toolNames: string[]
     background: boolean
+    timer?: boolean
     turnId?: string
     now: number
   }) {
@@ -218,7 +222,7 @@ export function openResponder(runtime: ChatRuntime) {
         ? db.prepare('SELECT sourceChannel FROM turns WHERE id=?').pluck().get(input.turnId)
         : 'web'
     const snapshot = await collectRuntimeCapabilities({
-      ...options,
+      ...(input.timer ? { search: options.search, fetchPage: options.fetchPage } : options),
       memory: Boolean(memory),
       sourceChannel: sourceChannel === 'telegram' || sourceChannel === 'feishu' ? sourceChannel : 'web',
     })
@@ -229,6 +233,7 @@ export function openResponder(runtime: ChatRuntime) {
       nickname: profile?.nickname?.trim(),
       instructions: profile?.instructions?.trim(),
       background: input.background,
+      timer: input.timer,
       memoryDisabled: !input.memoryScope,
       toolNames: input.toolNames,
       prefixOnly: true,
@@ -291,6 +296,7 @@ export function openResponder(runtime: ChatRuntime) {
     onVisionDowngraded?: () => void,
     topic = MAIN_TOPIC_ID,
     streamSink?: {
+      timer?: boolean
       secrets?: ReturnType<typeof trackSecrets>
       onText?: (delta: string) => void
       onActivity?: (activity: ActivityItem[]) => void
@@ -316,6 +322,7 @@ export function openResponder(runtime: ChatRuntime) {
       memoryScope,
       toolNames: tools.map((tool) => tool.name),
       background,
+      timer: streamSink?.timer,
       now,
     })
     const currentCandidates =
@@ -438,7 +445,8 @@ export function openResponder(runtime: ChatRuntime) {
       isTainted: () => Boolean(externalResult || turnTaint?.taintedByExternal || turnTaint?.history || hasRecalledExternal),
       onSessionEvent: session && logModelEvents(db, session, chatClock, system,
         activeTools.map(({ name, description, parameters }) => ({ name, description, parameters }))),
-      reportTools: background ? ['notify_user', 'create_artifact', 'update_artifact'] : undefined,
+      reportTools: streamSink?.timer ? ['notify_user']
+        : background ? ['notify_user', 'create_artifact', 'update_artifact'] : undefined,
       ...(background ? {} : { sessionId: `topic-${topic}` }),
       clock: chatClock,
       onCacheFork: foreground ? request => {

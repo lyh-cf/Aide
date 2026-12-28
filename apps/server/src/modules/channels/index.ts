@@ -646,7 +646,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     if (!delivery.backgroundJobId && (delivery.sourceChannel === 'telegram' || delivery.sourceChannel === 'feishu')) {
       return
     }
-    if (!delivery.delegationId && !delivery.backgroundJobId) return
+    if (!delivery.delegationId && !delivery.backgroundJobId && !delivery.timerId) return
     const bodyText = delivery.answer.trim() ? delivery.answer : ''
     if (!bodyText && delivery.artifacts.length === 0) return
     const heading = delivery.question.trim() ? `【${delivery.question.trim()}】\n\n` : ''

@@ -21,6 +21,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { openDatabase, V3_SCHEMA_VERSION } from '../../database.js'
 import { interruptRunsInTx, recoverForegroundInTx } from '../session-log/index.js'
+import { openNotifications } from '../notifications/index.js'
 import { requeueClaimedInTx } from '../inbox/index.js'
 import { embedLocalBatchSync, serializeEmbedding } from '../memory/index.js'
 
@@ -185,6 +186,24 @@ export function createBackup(db: Database.Database, home: string, target: string
       snapshot.exec('DELETE FROM media_uploads; DELETE FROM sessions; DELETE FROM sandbox_runs;')
       const now = Date.now()
       recoverForegroundInTx(snapshot, now)
+      // Let the timer transition close its own attempt and append the terminal event first.
+      const exhausted = snapshot.prepare<[number], {
+        id: string; topic: number; title: string; memory_disabled: number; origin_turn_id: string | null
+      }>(`UPDATE timers SET status='failed',finished_at=?,last_error='备份时跟进执行中断'
+        WHERE status='running' AND attempts>=3 RETURNING id,topic,title,memory_disabled,origin_turn_id`).all(now)
+      const notifications = openNotifications(snapshot)
+      for (const timer of exhausted) notifications.enqueue({
+        timerId: timer.id, topic: timer.topic, kind: 'timer', title: timer.memory_disabled ? '无痕跟进' : timer.title,
+        body: '跟进连续三次未完成，请检查模型连接或重新安排。', action: timer.origin_turn_id,
+        dedupeKey: 'timer:' + timer.id + ':failed',
+      }, now)
+      snapshot.prepare(`UPDATE timers SET status='retry',retry_at=?,last_error='备份时跟进执行中断'
+        WHERE status='running' AND attempts<3`).run(now)
+      snapshot.prepare(`UPDATE event_inbox AS i SET state='cancelled',finished_at=? WHERE state='pending'
+        AND source='delegation' AND NOT EXISTS (
+          SELECT 1 FROM schedules s JOIN delegations d ON d.id=s.delegation WHERE s.delegation=i.external_id
+            AND s.status='active' AND d.state='Active' AND s.nextRun=i.available_at
+            AND s.revision=(i.payload_json->>'revision') AND s.schedule_version=(i.payload_json->>'scheduleVersion'))`).run(now)
       interruptRunsInTx(snapshot, now, true)
       requeueClaimedInTx(snapshot, null, true)
       snapshot.prepare(`UPDATE task_runs SET state='retry',retryAt=COALESCE(retryAt,created),
@@ -263,8 +282,68 @@ function matchesOriginal(home: string, root: string, id: string, size: number, e
   }
 }
 
+function verifyTimers(db: Database.Database) {
+  if (db.prepare(`SELECT 1 FROM event_inbox i LEFT JOIN timers t ON t.id=i.external_id
+      LEFT JOIN schedules s ON s.delegation=i.external_id
+    WHERE i.source IN ('timer','delegation') AND (
+      i.source_class!='timer' OR i.batch_id IS NOT NULL OR i.turn_id IS NOT NULL OR i.claimed_at IS NOT NULL
+      OR i.state NOT IN ('pending','done','cancelled') OR (i.state='pending')!=(i.finished_at IS NULL)
+      OR (i.source='timer' AND (
+        (i.payload_json->>'timerId') IS NOT i.external_id OR (i.payload_json->>'topic') IS NOT i.topic
+        OR (i.payload_json->>'fireAt') IS NOT i.available_at
+        OR i.dedupe_key!='timer:'||i.external_id||':'||i.available_at
+        OR (i.state!='cancelled' AND (t.id IS NULL OR t.topic!=i.topic OR t.fire_at!=i.available_at
+          OR (i.state='pending')!=(t.status='pending') OR (i.state='done' AND t.attempts=0)))))
+      OR (i.source='delegation' AND (
+        i.topic!=1 OR (i.payload_json->>'delegation') IS NOT i.external_id
+        OR (i.payload_json->>'nextRun') IS NOT i.available_at
+        OR json_type(i.payload_json,'$.revision') IS NOT 'integer'
+        OR json_type(i.payload_json,'$.scheduleVersion') IS NOT 'integer'
+        OR json_valid(i.payload_json->>'plan') IS NOT 1
+        OR i.dedupe_key IS NOT 'sched:'||i.external_id||':'||i.available_at||':'||
+          (i.payload_json->>'revision')||':'||(i.payload_json->>'scheduleVersion')
+        OR (i.state='pending' AND (s.delegation IS NULL OR s.status!='active' OR s.nextRun IS NOT i.available_at
+          OR s.revision IS NOT (i.payload_json->>'revision')
+          OR s.schedule_version IS NOT (i.payload_json->>'scheduleVersion')
+          OR s.plan IS NOT (i.payload_json->>'plan')))))) LIMIT 1`).get())
+    throw Error('跟进或委托与收件箱指针不一致')
+
+  if (db.prepare(`SELECT 1 FROM timers t LEFT JOIN turns u ON t.result_turn_id=u.id
+    LEFT JOIN turns o ON t.origin_turn_id=o.id WHERE
+      t.status='running' OR t.attempts>3 OR (t.attempts=0)!=(t.fired_at IS NULL)
+      OR (t.status IN ('done','cancelled','failed'))!=(t.finished_at IS NOT NULL)
+      OR (t.status='pending' AND t.attempts!=0)
+      OR (t.status='retry' AND t.attempts NOT BETWEEN 1 AND 2)
+      OR (t.status='failed' AND t.attempts!=3) OR (t.status='done' AND t.attempts=0)
+      OR (t.status='done' AND t.mode='remind' AND t.result_turn_id IS NULL)
+      OR (t.origin_turn_id IS NOT NULL AND (o.kind!='chat' OR o.topic!=t.topic OR o.memoryDisabled!=t.memory_disabled))
+      OR (t.result_turn_id IS NOT NULL AND (t.status!='done' OR u.topic!=t.topic OR u.kind!='task'
+          OR u.state!='done' OR u.memoryDisabled!=t.memory_disabled OR u.tainted<t.tainted))
+      OR t.attempts!=(SELECT COUNT(*) FROM runs WHERE timer_id=t.id)
+      OR (t.attempts>0 AND NOT EXISTS (SELECT 1 FROM event_inbox i
+        WHERE i.dedupe_key='timer:'||t.id||':'||t.fire_at AND i.source='timer' AND i.state='done'))
+    LIMIT 1`).get() ||
+    db.prepare(`SELECT 1 FROM runs r LEFT JOIN timers t ON t.id=r.timer_id WHERE
+      (r.trigger_kind='timer')!=(r.timer_id IS NOT NULL) OR (r.timer_id IS NOT NULL AND (
+        r.topic!=t.topic OR r.generation IS NOT NULL OR r.delegation_id IS NOT NULL
+        OR r.attempt NOT BETWEEN 1 AND t.attempts OR (r.attempt=1 AND r.started_at!=t.fired_at)
+        OR r.turn_id IS NOT (CASE WHEN r.attempt=t.attempts THEN t.result_turn_id END)
+        OR r.state!=CASE
+          WHEN r.attempt<t.attempts OR t.status IN ('failed','retry') THEN 'failed'
+          -- Cancelling a future retry leaves the already closed attempt intact.
+          WHEN t.status='cancelled' AND r.error='retry' AND t.attempts<3 THEN 'failed'
+          WHEN t.status='cancelled' THEN 'cancelled'
+          WHEN t.result_turn_id IS NULL THEN 'silent' ELSE 'delivered' END)) LIMIT 1`).get())
+    throw Error('跟进状态、尝试或交付记录不完整')
+  for (const table of ['notification_queue', 'inbox_notifications']) {
+    if (db.prepare(`SELECT 1 FROM ${table} n JOIN timers t ON t.id=n.timer_id WHERE n.topic!=t.topic LIMIT 1`).get())
+      throw Error('跟进通知话题不一致')
+  }
+}
+
 function verifyJournal(db: Database.Database) {
   if (db.prepare("SELECT 1 FROM runs WHERE state='running'").get()) throw Error('快照存在未结算运行')
+  verifyTimers(db)
   if (db.prepare(`SELECT 1 FROM sandbox_completions c WHERE NOT EXISTS (
           SELECT 1 FROM event_inbox i WHERE i.dedupe_key='sandbox:'||c.turnId AND i.topic=c.topic
             AND i.source='sandbox' AND i.state='pending')
@@ -349,6 +428,8 @@ export function verifyHome(home: string) {
       artifacts: count('SELECT COUNT(*) FROM artifacts'),
       delegations: count('SELECT COUNT(*) FROM delegations'),
       schedules: count('SELECT COUNT(*) FROM schedules'),
+      timers: count('SELECT COUNT(*) FROM timers'),
+      pendingTimers: count("SELECT COUNT(*) FROM timers WHERE status IN ('pending','running','retry')"),
       eventInbox: count('SELECT COUNT(*) FROM event_inbox'),
       runs: count('SELECT COUNT(*) FROM runs'),
       sessionEvents: count('SELECT COUNT(*) FROM session_events'),

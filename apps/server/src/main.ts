@@ -14,6 +14,7 @@ import { openDiagnostics } from './modules/diagnostics/index.js'
 import { openSearch, fetchPublicPage } from './modules/search/index.js'
 import { searchRoutes } from './routes/search.js'
 import { memoryRoutes } from './routes/memory.js'
+import { timerRoutes } from './routes/timers.js'
 import { scheduleRoutes } from './routes/schedules.js'
 import { notificationRoutes } from './routes/notifications.js'
 import { diagnosticsRoutes } from './routes/diagnostics.js'
@@ -119,6 +120,8 @@ const chat = openChat(
     observer,
   },
 )
+app.route('/api/private/timers', timerRoutes(chat))
+scheduler.registerTimer(chat.runTimer, { onClaim: chat.claimTimerRun })
 scheduler.register('agent', chat.runDelegation, { onClaim: chat.claimScheduledRun })
 scheduler.onExpire((delegation) => chat.notifyExpired(delegation))
 app.route('/api/private/chat', chatRoutes(chat, account.valid))
@@ -138,6 +141,7 @@ void channels.startup().catch(() => console.error('消息通道启动失败'))
 // 所有处理器注册完成后再启动调度，避免首轮扫描时处理器尚未就绪
 void scheduler.startup().catch(() => console.error('调度启动失败'))
 function recoverBackgroundWork() {
+  void chat.recoverTimers().catch(() => console.error('跟进恢复失败'))
   void chat.recoverDelegations().catch(() => console.error('委托恢复失败'))
   void chat.recoverSandboxCompletions().catch(() => console.error('沙盒后台结果尚未交付，将继续重试'))
 }

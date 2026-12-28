@@ -74,6 +74,15 @@ export function startTaskInTx(db: Db, task: string, delegation: string, attempt:
   return run
 }
 
+export function startTimerInTx(db: Db, timerId: string, topic: number, attempt: number, now: number) {
+  if (!db.inTransaction || !Number.isSafeInteger(attempt) || attempt < 1) throw Error('跟进领取无效')
+  const run = { id: randomUUID(), topic, turnId: null, generation: null }
+  const inserted = db.prepare(`INSERT INTO runs(id,topic,timer_id,attempt,trigger_kind,state,started_at)
+    VALUES(?,?,?,?,'timer','running',?)`).run(run.id, topic, timerId, attempt, now)
+  if (inserted.changes !== 1) throw Error('跟进运行未登记')
+  return run
+}
+
 export type SessionRun = Run
 export function logModelEvents(db: Db, run: Run, clock: () => number, system: string, tools: unknown) {
   db.prepare("UPDATE runs SET frozen_prefix_hash=? WHERE id=? AND state='running'").run(
@@ -113,13 +122,13 @@ export function finishRunInTx(db: Db, run: Run, state: Terminal, now: number, op
 export function finishCurrentTurnInTx(db: Db, turnId: string, state: Terminal, now: number, text?: string) {
   const run = db.prepare<[string], Run>(`SELECT r.id,r.topic,r.turn_id AS turnId,r.generation FROM runs r
     LEFT JOIN turn_output o ON o.turn_id=r.turn_id
-    WHERE r.turn_id=? AND r.generation=COALESCE(o.generation,0) AND r.task_run_id IS NULL AND r.state='running'`).get(turnId)
+    WHERE r.turn_id=? AND r.generation=COALESCE(o.generation,0) AND r.task_run_id IS NULL AND r.timer_id IS NULL AND r.state='running'`).get(turnId)
   if (run) finishRunInTx(db, run, state, now, { text, reason: state === 'delivered' ? undefined : state })
 }
 
 export function interruptRunsInTx(db: Db, now: number, all = false) {
   const rows = db.prepare<[], Run>(`SELECT id,topic,turn_id AS turnId,generation FROM runs
-    WHERE state='running' ${all ? '' : 'AND task_run_id IS NULL'}`).all()
+    WHERE state='running' ${all ? '' : 'AND task_run_id IS NULL AND timer_id IS NULL'}`).all()
   for (const run of rows) finishRunInTx(db, run, 'failed', now, { reason: 'interrupted' })
 }
 

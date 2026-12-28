@@ -251,7 +251,7 @@ export function Notifications() {
                           await client.invalidateQueries({ queryKey: ['chat'] })
                           window.dispatchEvent(
                             new CustomEvent('aide:view', {
-                              detail: { view: '主对话', origin: item.action },
+                              detail: { view: '主对话', topic: item.topic, origin: item.action },
                             }),
                           )
                         }}

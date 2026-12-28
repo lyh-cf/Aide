@@ -56,7 +56,7 @@ test('共享 SSE 首帧、保活及未变化重连零失效，断线期间只补
   expect(close).not.toHaveBeenCalled()
   const reads: string[] = []
   const keys = [
-    ['chat', 1], ['chat-topics'], ['timeline-search', '问', 0], ['notifications'], ['delegations'],
+    ['chat', 1], ['chat-topics'], ['timeline-search', '问', 0], ['notifications'], ['delegations'], ['timers'],
     ['memories-all'], ['memories'], ['memory-turn-times', ['id']], ['artifacts'], ['artifact', 'id'],
     ['attachments'], ['browser-sites'], ['channels'], ['diagnostics'], ['status'], ['model'], ['session'],
   ]
@@ -92,7 +92,7 @@ test('共享 SSE 首帧、保活及未变化重连零失效，断线期间只补
   await expect.poll(() => client.isFetching()).toBe(0)
   expect(reads.sort()).toEqual([
     'artifact', 'artifacts', 'attachments', 'browser-sites', 'channels',
-    'delegations', 'memories', 'memories-all', 'memory-turn-times',
+    'delegations', 'memories', 'memories-all', 'memory-turn-times', 'timers',
   ])
   expect(cancel).not.toHaveBeenCalled()
 })

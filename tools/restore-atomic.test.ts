@@ -220,7 +220,7 @@ test('已有目录在自身挂载点暂存，数据库发布后的清理失败�
   expect(verifyHome(target)).toMatchObject({ missingArtifacts: [], missingAttachments: [] })
 })
 
-test.each(['unrelated', 'foreign-key', 'schema_meta', 'event_inbox', 'runs', 'session_events'])('验证与恢复均在写入前拒绝 %s 快照且可原地重试', async kind => {
+test.each(['unrelated', 'foreign-key', 'schema_meta', 'event_inbox', 'runs', 'session_events', 'timers'])('验证与恢复均在写入前拒绝 %s 快照且可原地重试', async kind => {
   const { source, target, manifest, save, retry } = await fixture()
   const path = join(source, 'aide.sqlite')
   const original = readFileSync(path)

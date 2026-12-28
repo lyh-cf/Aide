@@ -1,5 +1,5 @@
 import React from 'react'
-import { Delegations, ProgressSnapshot, type ProgressDomain, type TimelinePage } from '@aide/contracts'
+import { Delegations, FollowupTimers, ProgressSnapshot, type ProgressDomain, type TimelinePage } from '@aide/contracts'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { refreshQueries } from './queryRefresh.js'
 
@@ -8,7 +8,7 @@ type ProgressStream = { events: EventSource; refs: number; last: ProgressSnapsho
 const progressStreams = new WeakMap<QueryClient, ProgressStream>()
 const queries = {
   chat: ['chat', 'chat-topics', 'timeline-search', 'memory-turn-times'],
-  delegations: ['delegations'],
+  delegations: ['delegations', 'timers'],
   artifacts: ['artifacts', 'artifact', 'attachments'],
   memories: ['memories-all', 'memories', 'memory-turn-times'],
   notifications: ['notifications'],
@@ -67,6 +67,14 @@ export function subscribeProgress(client: QueryClient) {
       progressStreams.delete(client)
     }
   }
+}
+
+export function useTimers() {
+  return useQuery({
+    queryKey: ['timers'],
+    gcTime: 0,
+    queryFn: async () => FollowupTimers.parse(await (await fetch('/api/private/timers')).json()),
+  })
 }
 
 export function useDelegations(enabled = true) {

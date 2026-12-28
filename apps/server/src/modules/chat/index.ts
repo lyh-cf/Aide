@@ -76,6 +76,8 @@ import { openWorkTools } from './tools.js'
 import { openActionTools } from './action-tools.js'
 import { openDelegationRunner } from './delegation-runner.js'
 import { openSandboxRecovery, releaseSandboxOutputs } from './sandbox-settlement.js'
+import { openTimerRunner } from './timer-runner.js'
+export { DEFAULT_DAILY_TIMER_RUN_CAP } from './timer-runner.js'
 import { openTurnRunner } from './turn-runner.js'
 import { protectQuestion } from './history-secrets.js'
 import { acceptChatReply, submitCard } from './clarification.js'
@@ -217,7 +219,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   const { db, options, model, chatClock, mainDeliveryListeners, answering, enqueueTopicTask, topicSlotReleases, turnCompletions } = runtime
   const responder = openResponder(runtime)
   const workTools = openWorkTools(runtime, responder)
-  const { chatTools, backgroundMemoryTool } = openActionTools(runtime, workTools)
+  const { chatTools, backgroundMemoryTool, timers } = openActionTools(runtime, workTools)
+  const timerRunner = openTimerRunner(runtime, responder, timers)
   const { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, interruptDelegations, notifyExpired, controlTask } =
     openDelegationRunner(runtime, responder, workTools, backgroundMemoryTool)
   const { produce, wakeClaims, compactingTopics, triggerTopicCompaction, updateTurnEstimate } =
@@ -279,7 +282,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       ((t.state='writing' AND t.runPhase='queued') OR
        (t.state='interrupted' AND i.turn_id IS NOT NULL))
     ORDER BY t.admissionSeq,t.rowid`)
-  function resumeQueued() {
+  function resumeQueued(resumeTimers = true) {
     if (!db.open || !runtime.accepting()) return
     wakeClaims()
     const configured = Boolean(model.info().model)
@@ -297,9 +300,10 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       else schedule(topic, id)
     }
     inbox?.wake()
+    if (resumeTimers && configured) void timerRunner.recoverTimers().catch(() => console.error('跟进恢复失败'))
   }
   recoverRunning.immediate()
-  resumeQueued()
+  resumeQueued(false)
 
   function restartOutput(id: string, preservePartial = false) {
     db.prepare(`UPDATE turns SET prompt_tokens=0,completion_tokens=0,total_tokens=0,
@@ -388,6 +392,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
         throw Error('话题删除未提交')
       return new Set(pending)
     }).immediate()
+    timers.abortTopicTimers(id)
     for (const turnId of writingIds) {
       answering.get(turnId)?.stop.abort()
       topicSlotReleases.get(turnId)?.()
@@ -611,6 +616,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       restartOutput(id, preserve)
       runtime.recordAdmission(guarded, Boolean(row.unattended), recovering)
       if (edit !== undefined) {
+        timers.cancelEditedTimersInTx(id)
         db.prepare('DELETE FROM turn_effect_receipts WHERE turnId=?').run(id)
         // Fence late timeline snapshots carrying the old selection without changing its stored provenance.
         db.prepare(`UPDATE turn_output SET seq=seq+1 WHERE (turn_id,generation) IN (
@@ -657,6 +663,9 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   }
 
   return {
+    ...timerRunner,
+    listTimers: timers.listTimers,
+    cancelTimer: timers.cancelTimer,
     claimScheduledRun,
     runDelegation,
     triggerDelegationNow,
@@ -685,6 +694,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     beginShutdown: runtime.beginShutdown,
     async shutdown(timeoutMs?: number) {
       runtime.beginShutdown()
+      timerRunner.interruptTimers()
       if (db.open) interruptDelegations()
       await runtime.shutdown(timeoutMs, () => { if (db.open) recoverRunning.immediate() })
     },

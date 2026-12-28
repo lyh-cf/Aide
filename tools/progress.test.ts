@@ -52,12 +52,13 @@ test('领域进度与业务写入原子提交，通知、聊天等七个领域�
     "INSERT INTO delegations(id,origin,state,terms) VALUES('d','o','Active','{}')",
     "INSERT INTO delegation_revisions(delegation,revision,terms,created) VALUES('d',1,'{}',1)",
     "INSERT INTO schedules(delegation,revision,status,plan) VALUES('d',1,'active','{}')",
+    "INSERT INTO timers(id,topic,title,prompt,fire_at,tainted,memory_disabled,created_at) VALUES('t',1,'提醒','记录',2,0,0,1)",
     "INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES('r','d',1,'queued',1)",
   )
   changes('notifications',
     "UPDATE notification_preferences SET digestMinutes=5",
-    "INSERT INTO notification_queue(id,delegation,kind,title,body,dedupeKey,created,visibleAt) VALUES('n','d','alert','提示','摘要','n',1,1)",
-    "INSERT INTO inbox_notifications(id,delegation,kind,title,body,dedupeKey,created) VALUES('n','d','alert','提示','摘要','n',1)",
+    "INSERT INTO notification_queue(id,delegation,timer_id,topic,kind,title,body,dedupeKey,created,visibleAt) VALUES('n','d',NULL,1,'alert','提示','摘要','n',1,1)",
+    "INSERT INTO inbox_notifications(id,delegation,timer_id,topic,kind,title,body,dedupeKey,created) VALUES('n',NULL,'t',1,'alert','提示','摘要','n',1)",
     'UPDATE inbox_notifications SET readAt=2', 'DELETE FROM inbox_notifications',
   )
   changes('artifacts',

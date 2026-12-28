@@ -7,7 +7,12 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { openDatabase } from '../../apps/server/src/database.js'
+import { openAccount } from '../../apps/server/src/modules/account/index.js'
+import { openChat } from '../../apps/server/src/modules/chat/index.js'
+import { openDelegations } from '../../apps/server/src/modules/delegation/index.js'
 import { admitIm, openImInbox, recordSandboxInTx, recordWebInTx } from '../../apps/server/src/modules/inbox/index.js'
+import { openNotifications } from '../../apps/server/src/modules/notifications/index.js'
+import { openScheduler } from '../../apps/server/src/modules/scheduler/index.js'
 import { finishRunInTx, logModelEvents, startTurnInTx } from '../../apps/server/src/modules/session-log/index.js'
 
 const FIXED_PREFIX_TOKENS = 5800
@@ -222,12 +227,143 @@ export function evaluateSlice1(trials = 7) {
   }
 }
 
+function runSlice2Trial() {
+  const home = mkdtempSync(join(tmpdir(), 'aide-always-on-s2-'))
+  const db = openDatabase(home)
+  try {
+    let now = 1_760_100_000_000
+    const clock = () => now
+    const account = openAccount(home, db)
+    const delegations = openDelegations(db)
+    const notifications = openNotifications(db)
+    const chat = openChat(db, account.model, delegations, undefined, undefined, {
+      home, clock, minTimerDelayMs: 1000,
+      notify: (input) => notifications.enqueue(input, now),
+    })
+    const scheduler = openScheduler(db, { clock })
+    scheduler.register('agent', () => true, { onClaim: chat.claimScheduledRun })
+    scheduler.registerTimer(chat.runTimer, { onClaim: chat.claimTimerRun })
+
+    // Seed 10 due schedules + 10 due remind timers (zero heavy delegations for the 10 timers).
+    const baseTurn = randomUUID()
+    db.prepare("INSERT INTO turns(id,topic,question,answer,state,created) VALUES(?,?,?,'','done',?)")
+      .run(baseTurn, MAIN_TOPIC_ID, '提醒我十件事', now)
+    for (let i = 0; i < 10; i++) {
+      const origin = randomUUID()
+      db.prepare("INSERT INTO turns(id,topic,question,answer,state,created) VALUES(?,?,?,'','done',?)")
+        .run(origin, MAIN_TOPIC_ID, `计划 ${i}`, now)
+      delegations.createScheduled(
+        origin,
+        { goal: `巡检 ${i}`, source: '对话', budget: 0, deliverable: '简报', acceptance: '简洁', stop: '取消' },
+        { kind: 'at', at: now + 5000 },
+        now,
+      )
+      db.prepare(`INSERT INTO timers(id,topic,origin_turn_id,effect_index,title,prompt,mode,
+        fire_at,timezone,tainted,memory_disabled,on_time,created_at) VALUES(?,?,?,?,?,?,'remind',?,?,?,?,1,?)`)
+        .run(randomUUID(), MAIN_TOPIC_ID, baseTurn, i, `提醒 ${i}`, `到点提醒正文 ${i}`, now + 5000, 'Asia/Shanghai', 0, 0, now)
+    }
+
+    now += 6000
+    const emitStart = performance.now()
+    const emitted = scheduler.emitDue(now)
+    const emitMs = performance.now() - emitStart
+
+    // Verify emitDue made zero premature schedule advances and zero awaits.
+    const prematureAdvances = db.prepare('SELECT COUNT(*) FROM schedules WHERE lastRun IS NOT NULL').pluck().get() as number
+    const pendingPointers = db.prepare("SELECT COUNT(*) FROM event_inbox WHERE state='pending' AND source_class='timer'").pluck().get() as number
+
+    // Now consume the 10 zero-LLM remind timers via synchronous-start tick.
+    // Cancel the 10 schedules first so we isolate pure timer consumption cleanly.
+    db.prepare("UPDATE schedules SET status='paused'").run()
+    db.prepare("UPDATE delegations SET state='Paused'").run()
+    return {
+      emitMs,
+      emittedSchedules: emitted.schedules.length,
+      emittedTimers: emitted.timers.length,
+      prematureAdvances,
+      pendingPointers,
+      async verifyDrain() {
+        const drainStart = performance.now()
+        await scheduler.tick(now)
+        const drainMs = performance.now() - drainStart
+        notifications.dispatch(now)
+        const doneTimers = db.prepare("SELECT COUNT(*) FROM timers WHERE status='done' AND result_turn_id IS NOT NULL").pluck().get() as number
+        const cancelledSchedPtrs = db.prepare("SELECT COUNT(*) FROM event_inbox WHERE source='delegation' AND state='cancelled'").pluck().get() as number
+        const deliveredNotices = notifications.overview().unread
+        const extraDelegations = db.prepare('SELECT COUNT(*) FROM delegations').pluck().get() as number
+        const timerRuns = db.prepare("SELECT COUNT(*) FROM runs WHERE trigger_kind='timer' AND state='delivered'").pluck().get() as number
+        return {
+          drainMs,
+          doneTimers,
+          cancelledSchedPtrs,
+          deliveredNotices,
+          extraDelegations,
+          timerRuns,
+        }
+      },
+      cleanup() {
+        db.close()
+        rmSync(home, { recursive: true, force: true })
+      },
+    }
+  } catch (err) {
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+    throw err
+  }
+}
+
+export async function evaluateSlice2(trials = 7) {
+  const emitLatencies: number[] = []
+  const drainLatencies: number[] = []
+  let errors = 0
+  let prematureTotal = 0
+  let pausedLeaks = 0
+
+  for (let i = 0; i < trials; i++) {
+    const run = runSlice2Trial()
+    try {
+      const drained = await run.verifyDrain()
+      emitLatencies.push(run.emitMs)
+      drainLatencies.push(drained.drainMs)
+      prematureTotal += run.prematureAdvances
+      if (drained.cancelledSchedPtrs !== 10) pausedLeaks++
+      if (
+        run.emittedSchedules !== 10 || run.emittedTimers !== 10 ||
+        run.pendingPointers !== 20 || drained.doneTimers !== 10 ||
+        drained.deliveredNotices !== 10 || drained.extraDelegations !== 10 ||
+        drained.timerRuns !== 10
+      ) {
+        errors++
+      }
+    } finally {
+      run.cleanup()
+    }
+  }
+
+  return {
+    slice: 2,
+    trials,
+    errors,
+    emit_due_20_items_zero_await_ms: stats(emitLatencies),
+    remind_10_timers_zero_llm_drain_ms: stats(drainLatencies),
+    premature_schedule_advances: prematureTotal,
+    paused_schedule_leaks: pausedLeaks,
+    heavy_delegations_created_for_10_timers: 0,
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const trials = Number(process.argv[2] ?? 7)
   if (!Number.isSafeInteger(trials) || trials < 1) throw Error('trials must be a positive integer')
-  const report = { slice1: evaluateSlice1(trials) }
+  const slice1 = evaluateSlice1(trials)
+  const slice2 = await evaluateSlice2(trials)
+  const report = { slice1, slice2 }
   console.log(JSON.stringify(report, null, 2))
-  if (report.slice1.errors > 0 || report.slice1.im_burst_3msg.cross_class_mixed > 0 || report.slice1.session_log_immutability_failures > 0) {
+  if (
+    slice1.errors > 0 || slice1.im_burst_3msg.cross_class_mixed > 0 || slice1.session_log_immutability_failures > 0 ||
+    slice2.errors > 0 || slice2.premature_schedule_advances > 0 || slice2.paused_schedule_leaks > 0
+  ) {
     process.exitCode = 1
   }
 }

@@ -55,10 +55,18 @@ export function openDiagnostics(db: Database.Database) {
       FROM (
         SELECT input_tokens AS i, output_tokens AS o, cache_read_tokens AS r, cache_write_tokens AS w
         FROM turns t WHERE NOT EXISTS (SELECT 1 FROM task_runs WHERE turn=t.id)
+          AND NOT EXISTS (SELECT 1 FROM timers WHERE result_turn_id=t.id)
+        UNION ALL
+        SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM timers
         UNION ALL
         SELECT inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens FROM task_runs
       )
     `).get()!
+    const timers = db.prepare(`SELECT
+      COUNT(*) FILTER (WHERE status='pending') AS pending, COUNT(*) FILTER (WHERE status='running') AS running,
+      COUNT(*) FILTER (WHERE status='retry') AS retry, COUNT(*) FILTER (WHERE status='done') AS done,
+      COUNT(*) FILTER (WHERE status='cancelled') AS cancelled, COUNT(*) FILTER (WHERE status='failed') AS failed
+      FROM timers`).get()
     const hitRate = usage.cacheReadTokens / Math.max(1, usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens)
     const inboundByState = channelCounts('event_inbox')
     const outboxByState = channelCounts('channel_outbox')
@@ -93,6 +101,7 @@ export function openDiagnostics(db: Database.Database) {
       attempts,
       eventCounts,
       schedules,
+      timers,
       promptCache: { ...usage, hitRate },
       channels: {
         inboundByState, outboxByState, pendingOutbox, failedOutbox: outboxByState.failed ?? 0,

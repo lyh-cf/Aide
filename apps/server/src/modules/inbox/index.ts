@@ -237,3 +237,56 @@ export function openImInbox(db: Db, { debounce, max, inspect }: Window) {
     get active() { return active },
   }
 }
+
+type TimerSource = 'delegation' | 'timer'
+export type SchedulePointer = {
+  delegation: string; nextRun: number; revision: number; scheduleVersion: number; plan: string
+}
+export type TimerPointer = { timerId: string; topic: number; fireAt: number }
+
+export const scheduleKey = (p: Omit<SchedulePointer, 'plan'>) =>
+  `sched:${p.delegation}:${p.nextRun}:${p.revision}:${p.scheduleVersion}`
+export const timerKey = (p: TimerPointer) => `timer:${p.timerId}:${p.fireAt}`
+
+function emitPointer(db: Db, source: TimerSource, topic: number, externalId: string, key: string,
+  payload: TimerPointer | SchedulePointer, due: number, at: number) {
+  const find = db.prepare<[string, string, number, string], { id: string; state: string }>(
+    `SELECT id,state FROM event_inbox WHERE dedupe_key=? AND source=? AND topic=? AND external_id=? AND source_class='timer'`)
+  const existing = find.get(key, source, topic, externalId)
+  if (existing) {
+    // Resuming a paused one-shot schedule can restore the exact same unclaimed slot.
+    if (existing.state === 'cancelled' && source === 'delegation') {
+      if (!db.prepare(`UPDATE event_inbox SET state='pending',finished_at=NULL
+        WHERE id=? AND state='cancelled'`).run(existing.id).changes) throw Error('到期指针恢复失败')
+    } else if (existing.state !== 'pending') throw Error('到期指针已消费')
+    return existing.id
+  }
+  const id = randomUUID()
+  const inserted = db.prepare(`INSERT INTO event_inbox(id,topic,source,source_class,external_id,dedupe_key,
+    payload_json,state,available_at,created_at) VALUES(?,?,?,'timer',?,?,?,'pending',?,?)
+    ON CONFLICT(dedupe_key) DO NOTHING`).run(id, topic, source, externalId, key, JSON.stringify(payload), due, at)
+  if (inserted.changes === 1) return id
+  const saved = find.get(key, source, topic, externalId)
+  if (!saved) throw Error('到期指针未能入箱')
+  return saved.id
+}
+
+export function emitSchedulePointerInTx(db: Db, { at, ...slot }: SchedulePointer & { at: number }) {
+  return emitPointer(db, 'delegation', MAIN_TOPIC_ID, slot.delegation, scheduleKey(slot), slot, slot.nextRun, at)
+}
+
+export function emitTimerPointerInTx(db: Db, { at, ...timer }: TimerPointer & { at: number }) {
+  return emitPointer(db, 'timer', timer.topic, timer.timerId, timerKey(timer), timer, timer.fireAt, at)
+}
+
+export function settleTimerPointerInTx(db: Db, id: string, state: 'done' | 'cancelled', now: number) {
+  if (db.prepare(`UPDATE event_inbox SET state=?,finished_at=? WHERE id=? AND state='pending'
+    AND source IN ('delegation','timer') AND source_class='timer'`).run(state, now, id).changes !== 1)
+    throw Error('到期指针未结算')
+}
+
+export function cancelTimerPointersInTx(db: Db, source: TimerSource, externalId: string, now: number) {
+  const where = "source=? AND external_id=? AND source_class='timer' AND state='pending'"
+  db.prepare(`UPDATE event_inbox SET state='cancelled',finished_at=? WHERE ${where}`).run(now, source, externalId)
+  if (db.prepare(`SELECT 1 FROM event_inbox WHERE ${where}`).get(source, externalId)) throw Error('到期指针取消失败')
+}

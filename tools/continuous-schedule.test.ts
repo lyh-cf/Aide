@@ -1,10 +1,59 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { expect, test } from 'vitest'
-import { Delegation, SchedulePlan } from '@aide/contracts'
-import { Agreement } from '../apps/web/src/Agreement.js'
+import { expect, onTestFinished, test, vi } from 'vitest'
+import { Delegation, FollowupTimer, SchedulePlan } from '@aide/contracts'
+import { Agreement, DelegationList } from '../apps/web/src/Agreement.js'
+import { AwayBrief } from '../apps/web/src/AwayBrief.js'
 import { defaultSchedule, fromLocalInput, localInput, ScheduleFields } from '../apps/web/src/Schedule.js'
+
+function timerView() {
+  const client = new QueryClient()
+  onTestFinished(() => client.clear())
+  client.setQueryData(['delegations'], [])
+  const timer = (title: string, overrides: Partial<FollowupTimer> = {}) => FollowupTimer.parse({
+    id: crypto.randomUUID(), topic: 1, mode: 'remind', title, fireAt: Date.parse('2031-04-23T02:00:00Z'),
+    timezone: 'Asia/Shanghai', status: 'pending', memoryDisabled: false, onTime: true, attempts: 0,
+    retryAt: 0, resultTurnId: null, ...overrides,
+  })
+  function render(component: React.ReactElement, timers: FollowupTimer[]) {
+    client.setQueryData(['timers'], timers)
+    return renderToStaticMarkup(React.createElement(QueryClientProvider, { client }, component))
+  }
+  return { client, timer, render }
+}
+
+test('委托页无跟进时保留空态，仅有跟进时显示本地时刻和状态，只有未结束项可以取消', () => {
+  const { render, timer } = timerView()
+  const page = React.createElement(DelegationList, { locate: () => {} })
+  const empty = render(page, [])
+  expect(empty).not.toContain('提醒与跟进')
+  expect(empty).toContain('还没有委托')
+  for (const status of FollowupTimer.shape.status.options) {
+    const live = ['pending', 'running', 'retry'].includes(status)
+    const html = render(page, [timer('测试标题', { status, mode: live ? 'remind' : 'check' })])
+    expect(html).not.toContain('还没有委托')
+    for (const text of ['测试标题', '10:00', 'Asia/Shanghai', live ? '准时提醒' : '自动跟进'])
+      expect(html).toContain(text)
+    expect(html.includes('取消跟进')).toBe(live)
+  }
+})
+
+test('主对话简报仅列出主话题非无痕的下次跟进，独立话题有查看入口但不展示内容', () => {
+  vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) })
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  const { render, timer, client } = timerView()
+  client.setQueryData(['notifications'], { unread: 1, items: [{
+    topic: 2, id: crypto.randomUUID(), title: '私有标题', body: '私有正文', action: crypto.randomUUID(), created: 1,
+  }] })
+  const html = render(React.createElement(AwayBrief, { active: [], decisions: [], running: [] }), [
+    timer('私有话题', { topic: 2 }), timer('私有跟进', { memoryDisabled: true }),
+    timer('已取消', { status: 'cancelled' }), timer('主话题提醒', { fireAt: Date.parse('2031-04-24T02:00:00Z') }),
+  ])
+  expect(html).toContain('下一次：主话题提醒')
+  expect(html).toContain('>查看<')
+  expect(html).not.toMatch(/私有|已取消/)
+})
 
 test('计划日期输入按所选 IANA 时区双向换算并拒绝非法时区', () => {
   const newYorkWinter = Date.parse('2026-12-20T14:00:00Z')
