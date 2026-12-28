@@ -163,12 +163,12 @@ test.each(['{}', '[null]', '[{"id":"x","options":{}}]', '{invalid'])('异常澄�
   }
 })
 
-test('已有 v2 库首次开库生成双字副本，后续对账不分词，改为无痕时清除副本', () => {
+test('完整 v3 库重新生成丢失的双字投影，后续对账不分词，改为无痕时清除副本', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-projection-'))
   let db = openDatabase(home)
   try {
     db.exec(`INSERT INTO turns(id,question,answer,state) VALUES('first','海岸','骑行','done');
-      DROP TABLE turn_search_bigrams`)
+      DELETE FROM turn_search_bigrams`)
     db.close()
     db = openDatabase(home)
     const projection = () => db.prepare("SELECT bigrams FROM turn_search_bigrams WHERE turn_id='first'").pluck().get()

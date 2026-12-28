@@ -1,3 +1,4 @@
+import { recordWebInTx } from '../inbox/index.js'
 import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { z } from 'zod'
@@ -159,7 +160,9 @@ export function acceptChatReply(db: Database.Database, topic: number, input: Gua
     return input
   }
   const memoryDisabled = Boolean(card.memoryDisabled) || Boolean(input.memoryDisabled)
-  if (memoryDisabled && !input.memoryDisabled) db.prepare('UPDATE turns SET memoryDisabled=1 WHERE id=?').run(input.id)
+  if (memoryDisabled && !input.memoryDisabled &&
+      !db.prepare('UPDATE turns SET memoryDisabled=1 WHERE id=?').run(input.id).changes)
+    throw Error('澄清回复未能继承无痕设置')
   consume(db, card, input.id, reply.answers, now)
   return { ...input, memoryDisabled }
 }
@@ -202,9 +205,11 @@ export function submitCard({ db, chatClock, model, forbiddenSecrets, recordAdmis
     const now = chatClock()
     db.prepare(`INSERT INTO turns(id,question,state,topic,memoryDisabled,created,sourceChannel)
       VALUES(?,?,'writing',?,?,?,'web')`).run(payload.id, input.question, card.topic, Number(effectiveMemoryDisabled), now)
-    db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(payload.id)
+    if (!db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(payload.id).changes)
+      throw Error('澄清回复代次未登记')
     consume(db, card, payload.id, answers, now)
     recordAdmission(input)
+    recordWebInTx(db, input.id, card.topic, now)
     db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(now, card.topic)
     return input
   }).immediate()
@@ -219,12 +224,4 @@ export function expandClarification(db: Database.Database, turnId: string, quest
     ...original, reply.content].filter(Boolean).join('\n')
 }
 
-export function formatClarificationForChannel(card: ClarificationState) {
-  const sections = card.questions.map((q, i) => [
-    `${i + 1}. ${q.question}（${q.multiSelect ? '可多选' : '单选'}）`,
-    ...q.options.map((o, j) => `${String.fromCharCode(65 + j)}. ${o.label}${o.recommended ? '（推荐）' : ''}${o.description ? ' — ' + o.description : ''}`),
-  ].join('\n'))
-  const example = card.questions.length > 1 ? '1A 2B' : '1A'
-  return [card.intro || '为了给你更贴合的方案，先确认几个关键偏好：', ...sections,
-    `可直接回复编号（如“${example}”）或自由补充。也可回复“跳过”，我会按稳妥假设直接继续。`].join('\n\n')
-}
+export { formatClarificationForChannel } from '../clarification/index.js'

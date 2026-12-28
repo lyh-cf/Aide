@@ -19,8 +19,9 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { openDatabase } from '../../database.js'
-import { recoverUnsettledTurns } from '../clarification/index.js'
+import { openDatabase, V3_SCHEMA_VERSION } from '../../database.js'
+import { interruptRunsInTx, recoverForegroundInTx } from '../session-log/index.js'
+import { requeueClaimedInTx } from '../inbox/index.js'
 import { embedLocalBatchSync, serializeEmbedding } from '../memory/index.js'
 
 function digest(path: string) {
@@ -178,28 +179,19 @@ export function createBackup(db: Database.Database, home: string, target: string
   const database = join(target, 'aide.sqlite')
   db.prepare('VACUUM INTO ?').run(database)
   const files: { path: string; digest: string; size: number }[] = []
-  const snapshot = openDatabase(target)
+  const snapshot = openDatabase(target, { verifyExisting: true })
   try {
-    snapshot.exec('DELETE FROM media_uploads; DELETE FROM sessions;')
-    snapshot.prepare('DELETE FROM sandbox_runs').run()
-    // Keep unstarted admissions and their inbox bindings. Verification never opens the chat executor.
-    snapshot.transaction(() => recoverUnsettledTurns(snapshot)).immediate()
-    snapshot
-      .prepare(
-        `UPDATE channel_inbound_dedup
-         SET state = 'queued',
-             turnId = (SELECT id FROM turns WHERE id = channel_inbound_dedup.turnId)
-         WHERE state = 'running'`,
-      )
-      .run()
-    snapshot
-      .prepare(
-        "UPDATE task_runs SET state='retry', retryAt=COALESCE(retryAt, created), lastError=COALESCE(lastError, '备份快照恢复待重试') WHERE state='running'",
-      )
-      .run()
-    snapshot
-      .prepare("UPDATE browser_sites SET status='needs_login', cookieCount=0 WHERE status='logged_in'")
-      .run()
+    snapshot.transaction(() => {
+      snapshot.exec('DELETE FROM media_uploads; DELETE FROM sessions; DELETE FROM sandbox_runs;')
+      const now = Date.now()
+      recoverForegroundInTx(snapshot, now)
+      interruptRunsInTx(snapshot, now, true)
+      requeueClaimedInTx(snapshot, null, true)
+      snapshot.prepare(`UPDATE task_runs SET state='retry',retryAt=COALESCE(retryAt,created),
+        lastError=COALESCE(lastError,'备份快照恢复待重试') WHERE state='running'`).run()
+      snapshot.prepare("UPDATE browser_sites SET status='needs_login', cookieCount=0 WHERE status='logged_in'").run()
+      verifyJournal(snapshot)
+    }).immediate()
     syncMemoriesEmbeddingsIfNeeded(snapshot)
 
     const attachmentRows = attachments(snapshot)
@@ -244,7 +236,7 @@ export function createBackup(db: Database.Database, home: string, target: string
     if (digest(destination) !== file.digest) throw Error('备份文件校验失败：' + file.path)
   }
   const manifest = {
-    version: 2,
+    version: V3_SCHEMA_VERSION,
     createdAt: new Date().toISOString(),
     database: {
       path: 'aide.sqlite',
@@ -271,6 +263,53 @@ function matchesOriginal(home: string, root: string, id: string, size: number, e
   }
 }
 
+function verifyJournal(db: Database.Database) {
+  if (db.prepare("SELECT 1 FROM runs WHERE state='running'").get()) throw Error('快照存在未结算运行')
+  if (db.prepare(`SELECT 1 FROM sandbox_completions c WHERE NOT EXISTS (
+          SELECT 1 FROM event_inbox i WHERE i.dedupe_key='sandbox:'||c.turnId AND i.topic=c.topic
+            AND i.source='sandbox' AND i.state='pending')
+        UNION ALL SELECT 1 FROM event_inbox i WHERE i.source='sandbox' AND
+          (i.source_class!='system' OR i.batch_id IS NOT NULL OR i.dedupe_key!='sandbox:'||i.external_id
+            OR (i.payload_json->>'turnId') IS NOT i.external_id
+            OR (i.state='done' AND i.turn_id IS NOT i.external_id)
+            OR (i.state='pending' AND (i.turn_id IS NOT NULL OR NOT EXISTS (
+              SELECT 1 FROM sandbox_completions c WHERE c.turnId=i.external_id AND c.topic=i.topic))))
+        LIMIT 1`).get()) throw Error('沙盒结果与收件箱指针不一致')
+  if (db.prepare(`SELECT 1 FROM event_inbox WHERE batch_id IS NOT NULL GROUP BY batch_id
+    HAVING SUM(batch_owner)!=1 OR MIN(seq)!=MAX(CASE WHEN batch_owner THEN seq END)
+      OR COUNT(DISTINCT state)>1 OR COUNT(DISTINCT topic)>1 OR COUNT(DISTINCT source)>1
+      OR COUNT(DISTINCT source_class)>1 OR COUNT(DISTINCT sender_id)>1 OR COUNT(DISTINCT chat_id)>1
+      OR COUNT(DISTINCT turn_generation)>1 OR COUNT(DISTINCT turn_id)>1
+      OR COUNT(turn_id) NOT IN (0,COUNT(*))`).get() ||
+      db.prepare(`SELECT 1 FROM event_inbox i LEFT JOIN turn_output o ON o.turn_id=i.turn_id
+        LEFT JOIN turns t ON t.id=i.turn_id
+        WHERE i.state='claimed' OR (i.batch_id IS NULL AND (i.batch_owner=1 OR (i.source IN ('feishu','telegram') AND i.turn_id IS NOT NULL)))
+          OR (i.source IN ('feishu','telegram') AND i.source_class!='human')
+          OR NOT json_valid(i.receipts_json) OR json_type(i.receipts_json)!='array'
+          OR (i.reply_json IS NOT NULL AND (i.turn_id IS NULL OR NOT json_valid(i.reply_json)))
+          OR (i.batch_owner=0 AND (i.reply_json IS NOT NULL OR i.receipts_json!='[]' OR i.attempts!=0 OR i.retry_at!=0))
+          OR i.topic!=t.topic OR (i.source IN ('feishu','telegram') AND i.turn_id IS NOT NULL AND
+            (i.turn_generation>COALESCE(o.generation,0) OR (i.batch_owner=1 AND i.state IN ('pending','claimed')
+              AND i.reply_json IS NULL AND i.turn_generation!=COALESCE(o.generation,0))))`).get())
+    throw Error('收件箱批次所有者、绑定或代次不完整')
+  if (db.prepare(`SELECT 1 FROM session_events e LEFT JOIN runs r ON r.id=e.run_id
+      LEFT JOIN turns t ON t.id=e.turn_id WHERE e.topic!=r.topic
+        OR (e.turn_id IS NOT NULL AND (t.id IS NULL OR t.topic!=e.topic OR
+          (e.run_id IS NOT NULL AND e.turn_id IS NOT r.turn_id)))
+        OR e.generation!=COALESCE(r.generation,0) AND e.run_id IS NOT NULL`).get() ||
+      db.prepare(`SELECT 1 FROM runs r LEFT JOIN turns t ON t.id=r.turn_id
+        LEFT JOIN turn_output o ON o.turn_id=r.turn_id LEFT JOIN task_runs a ON a.id=r.task_run_id
+        WHERE t.topic!=r.topic OR r.generation>COALESCE(o.generation,0)
+          OR (r.task_run_id IS NOT NULL AND (a.delegation IS NOT r.delegation_id OR r.attempt IS NULL
+            OR r.attempt NOT BETWEEN 1 AND a.attempts OR (r.state='delivered' AND a.turn IS NOT r.turn_id)))
+          OR (r.trigger_kind IN ('web','feishu','telegram','sandbox') AND (r.generation IS NULL OR r.turn_id IS NULL))
+          OR (r.state!='deferred' AND r.finished_at IS NULL)
+          OR NOT EXISTS (SELECT 1 FROM session_events e WHERE e.run_id=r.id AND
+            e.kind=CASE r.state WHEN 'delivered' THEN 'assistant_final' WHEN 'silent' THEN 'system_notice'
+              WHEN 'deferred' THEN 'deferred_wait' ELSE 'run_error' END)`).get())
+    throw Error('会话运行或日志引用不完整')
+}
+
 export function verifyHome(home: string) {
   if (!pathInfo(join(home, 'aide.sqlite'))?.isFile()) throw Error('数据库快照缺失或不是普通文件')
   const db = openDatabase(home, { verifyExisting: true })
@@ -278,6 +317,7 @@ export function verifyHome(home: string) {
     if (db.pragma('quick_check', { simple: true }) !== 'ok') throw Error('SQLite 快速检查失败')
     db.prepare("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')").run()
     db.prepare("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')").run()
+    verifyJournal(db)
     const originals = attachments(db)
     const missingAttachments = originals.filter(file =>
       !matchesOriginal(home, 'attachments', file.id, file.bytes, file.digest))
@@ -309,7 +349,11 @@ export function verifyHome(home: string) {
       artifacts: count('SELECT COUNT(*) FROM artifacts'),
       delegations: count('SELECT COUNT(*) FROM delegations'),
       schedules: count('SELECT COUNT(*) FROM schedules'),
-      queuedChannelInbox: count("SELECT COUNT(*) FROM channel_inbound_dedup WHERE state = 'queued'"),
+      eventInbox: count('SELECT COUNT(*) FROM event_inbox'),
+      runs: count('SELECT COUNT(*) FROM runs'),
+      sessionEvents: count('SELECT COUNT(*) FROM session_events'),
+      queuedChannelInbox: count(`SELECT COUNT(*) FROM event_inbox WHERE state='pending'
+        AND source IN ('feishu','telegram') AND source_class='human'`),
     }
   } finally {
     db.close()
@@ -327,7 +371,7 @@ function stageBackup(source: string, stage: string) {
     throw Error('无法读取备份清单或清单格式无效')
   }
   const validDigest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
-  if (manifest?.version !== 2 || manifest.database?.path !== 'aide.sqlite' ||
+  if (manifest?.version !== V3_SCHEMA_VERSION || manifest.database?.path !== 'aide.sqlite' ||
       !validDigest(manifest.database.digest) || !Array.isArray(manifest.files))
     throw Error('备份清单无效')
 

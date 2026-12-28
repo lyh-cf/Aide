@@ -88,12 +88,13 @@ export function openPairing(
   }
 
   function writeCursor(key: string, cursor: string) {
-    if (!db.open) return
-    db.prepare(
+    if (!db.open) throw Error('游标未持久化')
+    const saved = db.prepare(
       `INSERT INTO channel_cursors(channel, cursor, updatedAt)
        VALUES(?, ?, ?)
        ON CONFLICT(channel) DO UPDATE SET cursor=excluded.cursor, updatedAt=excluded.updatedAt`,
     ).run(key, cursor, nowFn())
+    if (!saved.changes) throw Error('游标未持久化')
   }
 
   function deleteCursor(key: string) {

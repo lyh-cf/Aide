@@ -191,7 +191,7 @@ export function openConnections(
   function overview(): ChannelsOverview {
     const queuedCount = db.open
       ? Number(
-          db.prepare("SELECT COUNT(*) FROM channel_inbound_dedup WHERE state IN ('queued','running')").pluck().get() ?? 0,
+          db.prepare("SELECT COUNT(*) FROM event_inbox WHERE source IN ('feishu','telegram') AND source_class='human' AND state IN ('pending','claimed')").pluck().get() ?? 0,
         )
       : 0
 

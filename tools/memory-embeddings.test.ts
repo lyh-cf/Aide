@@ -77,10 +77,9 @@ function fixture() {
   return { home, db, memory, add, seed, stored, config, cloud, key, batches, delay }
 }
 
-test('旧版 v2 迁移，触发词编辑、提升和重开保留单调版本且不暴露内部字段', async () => {
+test('完整 v3 库，触发词编辑、提升和重开保留单调版本且不暴露内部字段', async () => {
   const { home, db, seed } = fixture()
   const [id] = seed(1)
-  db.exec('ALTER TABLE memories DROP COLUMN contentRevision')
   db.close()
   const upgraded = openDatabase(home)
   const revision = (store: typeof db) => store.prepare('SELECT contentRevision FROM memories').pluck().get()

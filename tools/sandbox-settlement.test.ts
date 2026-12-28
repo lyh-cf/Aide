@@ -14,7 +14,7 @@ import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { beginArtifactAttempt } from '../apps/server/src/modules/chat/artifact-attempt.js'
 import { openResponder } from '../apps/server/src/modules/chat/response.js'
 import { createChatRuntime } from '../apps/server/src/modules/chat/runtime.js'
-import { checkSandboxFiles, openSandboxRecovery, submitSandboxCompletion, type SandboxCompletion } from '../apps/server/src/modules/chat/sandbox-settlement.js'
+import { checkSandboxFiles, openSandboxRecovery, saveSandboxCompletion, submitSandboxCompletion, type SandboxCompletion } from '../apps/server/src/modules/chat/sandbox-settlement.js'
 import { openSandboxTool } from '../apps/server/src/modules/chat/sandbox-tool.js'
 import { turnUsage } from '../apps/server/src/modules/chat/turn-output.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
@@ -59,9 +59,8 @@ function fixture() {
     turnId: randomUUID(), topic, outputs, jobId: randomUUID(), question: '后台任务完成', answer,
     failure: null, memoryDisabled: 0, totals: turnUsage().totals,
   })
-  function stage({ turnId, topic, ...snapshot }: SandboxCompletion) {
-    db.prepare('INSERT INTO sandbox_completions(turnId,topic,payload) VALUES(?,?,?)')
-      .run(turnId, topic, JSON.stringify(snapshot))
+  function stage(completion: SandboxCompletion) {
+    saveSandboxCompletion(createChatRuntime(db, model, delegations, undefined, undefined, options), completion)
   }
   const pending = () => JSON.parse(db.prepare('SELECT payload FROM sandbox_completions').pluck().get() as string)
   const path = (file: Output) => join(home, 'attachments', file.attachmentId)

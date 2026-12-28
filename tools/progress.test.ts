@@ -71,7 +71,9 @@ test('领域进度与业务写入原子提交，通知、聊天等七个领域�
   changes('browser', "UPDATE browser_sites SET cookieCount=1 WHERE siteKey='github'")
   changes('channels',
     "INSERT INTO channel_cursors VALUES('telegram','1',0)",
-    "INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,createdAt) VALUES('i','telegram','m','s','s','{}',1)",
+    `INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES('i','telegram','m','s','s','{}',1,'human','telegram:m',0,'telegram:m',1)`,
     "INSERT INTO channel_outbox(id,channel,recipientId,text,state,deliverAt,createdAt,updatedAt) VALUES('o','feishu','s','答','pending',1,1,1)",
     "UPDATE channel_outbox SET state='sending'",
   )
@@ -126,19 +128,21 @@ test('投影进度跟随交付反馈、委托置顶和 IM 等待恢复，跳过�
   change('DELETE FROM task_runs', 'delegations')
   expect(chat.get(task)?.delivery).toBeNull()
 
-  change(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,createdAt,turnId)
-    VALUES('i','telegram','m','s','s','{}',1,'${interrupted}')`, 'channels')
+  change(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,created_at,turn_id,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES('i','telegram','m','s','s','{}',1,'${interrupted}','human','telegram:m',0,'telegram:m',1)`, 'channels')
   expect(chat.get(interrupted)?.pendingRecovery).toBe(true)
-  change("UPDATE channel_inbound_dedup SET receiptsJson='[1]',attempts=1", 'channels', false)
-  change("UPDATE channel_inbound_dedup SET state='failed'", 'channels')
+  change("UPDATE event_inbox SET receipts_json='[1]',attempts=1", 'channels', false)
+  change("UPDATE event_inbox SET state='failed'", 'channels')
   expect(chat.get(interrupted)?.pendingRecovery).toBeFalsy()
-  change("UPDATE channel_inbound_dedup SET state='running'", 'channels')
-  change("UPDATE channel_inbound_dedup SET replyJson='{}'", 'channels')
+  change("UPDATE event_inbox SET state='claimed'", 'channels')
+  change("UPDATE event_inbox SET state='pending'", 'channels', false)
+  change("UPDATE event_inbox SET reply_json='{}'", 'channels')
   expect(chat.get(interrupted)?.pendingRecovery).toBeFalsy()
-  change('UPDATE channel_inbound_dedup SET replyJson=NULL', 'channels')
-  change('UPDATE channel_inbound_dedup SET turnGeneration=1', 'channels')
-  change('UPDATE channel_inbound_dedup SET turnGeneration=0', 'channels')
-  change('UPDATE channel_inbound_dedup SET turnId=NULL', 'channels')
+  change('UPDATE event_inbox SET reply_json=NULL', 'channels')
+  change('UPDATE event_inbox SET turn_generation=1', 'channels')
+  change('UPDATE event_inbox SET turn_generation=0', 'channels')
+  change('UPDATE event_inbox SET turn_id=NULL', 'channels')
   expect(chat.get(interrupted)?.pendingRecovery).toBeFalsy()
 })
 
@@ -156,14 +160,9 @@ test('删除委托最后一份产物使委托链接失效，独立产物不唤�
   expect(readProgressSnapshot(db)).toMatchObject({ delegations: before.delegations + 1, chat: before.chat })
 })
 
-test('已有 v2 库原地升级保留全局版本，替换旧触发器，重开不重置或重复推进', () => {
+test('完整 v3 库保留全局版本与领域计数，重开不重置或重复推进', () => {
   const { home, db } = fixture()
-  for (const name of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'progress_%'").pluck().all())
-    db.exec(`DROP TRIGGER ${name}`)
-  db.exec(`DROP TABLE progress;
-    CREATE TABLE progress(version INTEGER NOT NULL);
-    INSERT INTO progress VALUES(41);
-    CREATE TRIGGER progress_turns_INSERT AFTER INSERT ON turns BEGIN UPDATE progress SET version=version+1; END;`)
+  db.exec('UPDATE progress SET version=41')
   db.close()
   const upgraded = openDatabase(home)
   try {

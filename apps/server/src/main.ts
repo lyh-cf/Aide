@@ -105,7 +105,17 @@ const chat = openChat(
     artifacts,
     fetchPage: (url, signal, onNavigation) => fetchPublicPage(url, { signal, onNavigation, fixtureOrigin: process.env.AIDE_TEST_PAGE_ORIGIN }),
     configureSchedule: (delegation, plan) => scheduler.configure(delegation, plan),
-    notify: (input) => notifications.enqueue(input),
+    notify: (input) => {
+      const id = notifications.enqueue(input)
+      if (id) {
+        queueMicrotask(() => {
+          try {
+            if (db.open) notifications.dispatch()
+          } catch {}
+        })
+      }
+      return id
+    },
     observer,
   },
 )
@@ -114,6 +124,7 @@ scheduler.onExpire((delegation) => chat.notifyExpired(delegation))
 app.route('/api/private/chat', chatRoutes(chat, account.valid))
 const envTgTimeout = Number(process.env.AIDE_TELEGRAM_POLL_TIMEOUT_SECONDS)
 const channels = openChannels(db, home, chat, {
+  imDebounceMs: 700,
   attachments,
   artifacts,
   notifications,

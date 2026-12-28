@@ -220,7 +220,7 @@ test('已有目录在自身挂载点暂存，数据库发布后的清理失败�
   expect(verifyHome(target)).toMatchObject({ missingArtifacts: [], missingAttachments: [] })
 })
 
-test.each(['unrelated', 'foreign-key'])('验证与恢复均在迁移前拒绝 %s 快照且可原地重试', async kind => {
+test.each(['unrelated', 'foreign-key', 'schema_meta', 'event_inbox', 'runs', 'session_events'])('验证与恢复均在写入前拒绝 %s 快照且可原地重试', async kind => {
   const { source, target, manifest, save, retry } = await fixture()
   const path = join(source, 'aide.sqlite')
   const original = readFileSync(path)
@@ -228,11 +228,12 @@ test.each(['unrelated', 'foreign-key'])('验证与恢复均在迁移前拒绝 %s
   const snapshot = new Database(path)
   try {
     if (kind === 'unrelated') snapshot.exec('CREATE TABLE other(id INTEGER)')
-    else snapshot.exec("PRAGMA foreign_keys=OFF; UPDATE artifact_versions SET artifactId='absent'")
+    else if (kind === 'foreign-key') snapshot.exec("PRAGMA foreign_keys=OFF; UPDATE artifact_versions SET artifactId='absent'")
+    else snapshot.exec(`DROP TABLE ${kind}`)
   } finally { snapshot.close() }
   const corrupt = readFileSync(path)
   save({ ...manifest, database: { ...manifest.database, digest: createHash('sha256').update(corrupt).digest('hex') } })
-  const message = kind === 'unrelated' ? /核心表/ : /外键/
+  const message = kind === 'foreign-key' ? /外键/ : /核心表/
   expect(() => verifyHome(source)).toThrow(message)
   expect(readFileSync(path).equals(corrupt)).toBe(true)
   expect(() => restoreBackup(source, target)).toThrow(message)

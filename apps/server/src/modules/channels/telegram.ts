@@ -360,7 +360,7 @@ export function startTelegramLongPolling(options: {
   retryDelayMs?: number
   fetchImpl?: typeof fetch
   getOffset: () => number
-  setOffset: (offset: number) => void
+  setOffset: (offset: number) => void | Promise<void>
   authorizeChat: (
     chatId: string,
     chatType: string,
@@ -373,7 +373,7 @@ export function startTelegramLongPolling(options: {
     senderId: string
     chatId: string
     payload: ChannelInboxPayload
-  }) => void
+  }) => void | Promise<void>
 }) {
   const controller = new AbortController()
   const pollTimeoutSeconds = options.pollTimeoutSeconds ?? 15
@@ -431,7 +431,7 @@ export function startTelegramLongPolling(options: {
                   msg.message_id !== undefined
                     ? `${chatId}:${msg.message_id}`
                     : `update:${update.update_id}`
-                options.onInbound({
+                await options.onInbound({
                   externalMessageId,
                   senderId,
                   chatId,
@@ -441,8 +441,8 @@ export function startTelegramLongPolling(options: {
             }
           }
           if (update.update_id + 1 > nextOffset) {
+            await options.setOffset(update.update_id + 1)
             nextOffset = update.update_id + 1
-            options.setOffset(nextOffset)
           }
         }
       } catch (error) {

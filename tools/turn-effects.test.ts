@@ -196,9 +196,8 @@ test('重试未再次读取外部资料，复用版本仍保留原有污点', as
   expect(visibleArtifact(f.db, retry.artifacts[0]!.id, 1)).toMatchObject({ tainted: 1 })
 })
 
-test('已有 v2 库补建回执，多次重开后随轮次级联清理', async () => {
+test('完整 v3 库保留回执，多次重开后随轮次级联清理', async () => {
   const f = fixture()
-  f.db.exec('DROP TABLE turn_effect_receipts')
   const app = f.reopen()
   f.interrupt(create())
   const turn = (await app.chat.askAndWait(f.request())).turn!

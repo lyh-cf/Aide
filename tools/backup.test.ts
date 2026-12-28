@@ -206,7 +206,7 @@ function walkRelativePaths(root: string, prefix = ''): string[] {
   return out
 }
 
-test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / browser-profile / cache / spillover / *.part，完整恢复全部 v2 领域状态与 FTS/向量索引', async () => {
+test('v3 全域一致性备份与恢复审计：100% 排除全部 *.secret* / browser-profile / cache / spillover / *.part，完整恢复全部 v3 领域状态与 FTS/向量索引', async () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-v2-backup-home-'))
   const backupDir = join(mkdtempSync(join(tmpdir(), 'aide-v2-backup-out-')), 'snapshot')
   const restoredHome = join(mkdtempSync(join(tmpdir(), 'aide-v2-backup-restored-')), 'home')
@@ -409,12 +409,14 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
       "UPDATE browser_sites SET status='logged_in', cookieCount=4 WHERE siteKey='xiaohongshu'",
     ).run()
     db.prepare(
-      `INSERT INTO channel_inbound_dedup(id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt)
-       VALUES('in-writing', 'feishu', 'om_writing_1', 'ou_1', 'oc_1', '{"text":"半截消息","media":[]}', 'running', ?, ?)`,
-    ).run(writingTurnId, now - 900)
+      `INSERT INTO event_inbox(id, source, external_id, sender_id, chat_id, payload_json, state, turn_id, created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner,topic)
+    VALUES('in-writing', 'feishu', 'om_writing_1', 'ou_1', 'oc_1', '{"text":"半截消息","media":[]}', 'claimed', ?, ?,'human','feishu:om_writing_1',0,'feishu:om_writing_1',1,?)`,
+    ).run(writingTurnId, now - 900, threadTopicId)
     db.prepare(
-      `INSERT INTO channel_inbound_dedup(id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt)
-       VALUES('in-done-undelivered', 'telegram', 'tg_done_1', '1001', '1001', '{"text":"已完成待投递","media":[]}', 'running', ?, ?)`,
+      `INSERT INTO event_inbox(id, source, external_id, sender_id, chat_id, payload_json, state, turn_id, created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES('in-done-undelivered', 'telegram', 'tg_done_1', '1001', '1001', '{"text":"已完成待投递","media":[]}', 'claimed', ?, ?,'human','telegram:tg_done_1',0,'telegram:tg_done_1',1)`,
     ).run(tgDoneTurnId, now - 800)
 
     const manifest = createBackup(db, home, backupDir)
@@ -577,11 +579,11 @@ test('v2 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
       expect(restoredArtifacts.get(csvArt.artifact.id)?.kind).toBe('data')
 
       const inboxRows = restoredDb
-        .prepare('SELECT id, state, turnId FROM channel_inbound_dedup ORDER BY id ASC')
+        .prepare(`SELECT id, state, turn_id AS turnId FROM event_inbox WHERE source IN ('telegram','feishu') ORDER BY id ASC`)
         .all() as { id: string; state: string; turnId: string | null }[]
       expect(inboxRows).toEqual([
-        { id: 'in-done-undelivered', state: 'queued', turnId: tgDoneTurnId },
-        { id: 'in-writing', state: 'queued', turnId: writingTurnId },
+        { id: 'in-done-undelivered', state: 'pending', turnId: tgDoneTurnId },
+        { id: 'in-writing', state: 'pending', turnId: writingTurnId },
       ])
 
       const xhsSite = restoredDb

@@ -372,12 +372,12 @@ test('openDatabase 明确拒绝不兼容的旧版 v1 数据库与未知高版本
     expect(() => openDatabase(v1Home)).toThrow(/AIDE_HOME/)
     expect(readFileSync(join(v1Home, 'aide.sqlite')).equals(legacyBytes)).toBe(true)
 
-    const validV2 = openDatabase(futureHome)
-    validV2.prepare('UPDATE schema_meta SET schema_version = 99 WHERE id = 1').run()
-    validV2.pragma('journal_mode = DELETE')
-    validV2.close()
+    const validV3 = openDatabase(futureHome)
+    validV3.prepare('UPDATE schema_meta SET schema_version = 99 WHERE id = 1').run()
+    validV3.pragma('journal_mode = DELETE')
+    validV3.close()
     const futureBytes = readFileSync(join(futureHome, 'aide.sqlite'))
-    expect(() => openDatabase(futureHome)).toThrow(/高于当前 Aide v2\.0 支持的版本/)
+    expect(() => openDatabase(futureHome)).toThrow(/高于当前 Aide v3 支持的版本/)
     expect(readFileSync(join(futureHome, 'aide.sqlite')).equals(futureBytes)).toBe(true)
   } finally {
     rmSync(v1Home, { recursive: true, force: true })

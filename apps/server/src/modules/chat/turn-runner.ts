@@ -1,3 +1,5 @@
+import { finishCurrentTurnInTx, finishRunInTx, startTurnInTx, terminalCardText } from '../session-log/index.js'
+import { InboxWriteError } from '../inbox/index.js'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Ask, MediaRef, safeSandboxFileName, type ModelFailure } from '@aide/contracts'
@@ -241,6 +243,11 @@ export function openTurnRunner(
     RETURNING topic, memoryDisabled, question, image, files, sourceChannel, unattended, secretBlocked,
       (SELECT generation FROM turn_output WHERE turn_id=turns.id) AS generation`)
 
+  const start = db.transaction((id: string) => {
+    const turn = claim.get(id)
+    if (turn) return { ...turn, run: startTurnInTx(db, id, turn, chatClock(), runtime.forbiddenSecrets()) }
+  })
+
   const stillQueued = db.prepare("SELECT 1 FROM turns WHERE id=? AND state='writing' AND runPhase='queued'")
   const failQueued = db.transaction((id: string, denied: boolean) => {
     const message = denied ? '通道已停用或收件人未获授权。' : '暂时无法领取对话，请重试。'
@@ -259,6 +266,7 @@ export function openTurnRunner(
     const changed = db.prepare(`UPDATE turns SET state='interrupted',runPhase='settled',failure=?
       WHERE ${WRITING_GENERATION}`).run(JSON.stringify(failure), id, generation).changes
     if (!changed) return !db.prepare(`SELECT 1 FROM turns WHERE ${WRITING_GENERATION}`).get(id, generation)
+    finishCurrentTurnInTx(db, id, 'failed', chatClock())
     supersedeParentCard(db, id, chatClock())
     updateTurnEstimate(id)
     runtime.inbox?.snapshotInTx(id)
@@ -283,7 +291,7 @@ export function openTurnRunner(
   }
 
   async function produce(id: string, signal: AbortSignal) {
-    let current: ReturnType<typeof claim.get>
+    let current: ReturnType<typeof start>
     let attempt = 0
     while (db.open && !signal.aborted) {
       try {
@@ -297,7 +305,7 @@ export function openTurnRunner(
           failQueued.immediate(id, access === 'deny')
           return
         }
-        current = claim.get(id)
+        current = start.immediate(id)
         if (current) break
         if (!stillQueued.get(id)) return
       } catch {
@@ -307,7 +315,7 @@ export function openTurnRunner(
       attempt++
     }
     if (!current || signal.aborted) return
-    const { generation } = current
+    const { generation, run } = current
     const temporary = Boolean(current.memoryDisabled)
     const stop = new AbortController()
     const secrets = trackSecrets(runtime.forbiddenSecrets)
@@ -517,18 +525,18 @@ export function openTurnRunner(
         undefined,
         turnTaint,
         foreground,
+        run,
       )
       if (stop.signal.aborted || !db.open) return
 
-      const settledDone = db
+      const settle = db
         .transaction((): boolean => {
           const settled = db.prepare(`SELECT rowid, compacted, artifacts FROM turns WHERE ${WRITING_GENERATION}`)
             .get(input.id, generation) as
             | { rowid: number; compacted: number; artifacts: string }
             | undefined
           if (!settled) return false
-          const card = db.prepare('SELECT 1 FROM turn_clarifications WHERE parent_turn_id=? AND parent_generation=?')
-            .get(input.id, generation)
+          const card = terminalCardText(db, input.id, generation)
           const answerText = result.stopReason === 'stop' ? result.text : ''
           const nextState = card || (result.stopReason === 'stop' && (answerText.trim() || settled.artifacts !== '[]'))
             ? 'done' : 'interrupted'
@@ -550,6 +558,10 @@ export function openTurnRunner(
           )
           if (!committed.changes) throw Error('对话结算未提交')
           const replayAnswer = updateTurnEstimate(input.id, activeMode === 'vision')
+          finishRunInTx(db, run, nextState === 'done' ? 'delivered' : 'failed', chatClock(), {
+            text: card || answerText, tainted: Boolean(turnTaint.taintedByExternal || turnTaint.history),
+            reason: nextState === 'done' ? undefined : result.stopReason, secrets: secrets.forSettlement(),
+          })
           runtime.inbox?.snapshotInTx(input.id)
           if (invalidatedArchive) {
             db.prepare('UPDATE turns SET compacted = 0 WHERE topic = ? AND compacted != 0').run(current.topic)
@@ -592,7 +604,18 @@ export function openTurnRunner(
           }
           return nextState === 'done'
         })
-        .immediate()
+        .immediate
+      let settledDone = false
+      for (let ms = 25; db.open && !stop.signal.aborted; ms = Math.min(1000, ms * 2)) {
+        try {
+          settledDone = settle()
+          break
+        } catch (cause) {
+          // A partial IM snapshot rolled the answer and final event back too. Retain the topic slot.
+          if (!(cause instanceof InboxWriteError)) throw cause
+          await delay(ms, undefined, { signal: stop.signal }).catch(() => {})
+        }
+      }
 
       if (settledDone && db.open) {
         const postEstimate = computeTopicContextEstimate(db, {

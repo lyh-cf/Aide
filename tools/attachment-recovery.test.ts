@@ -134,20 +134,12 @@ test('上传仍在进行时打开同一资料目录，不回收活跃上传', as
   }
 })
 
-test('重开带主话题约束的 v2 库，保留媒体、交付关联、行号和 FTS，并允许已有话题收取完成消息', () => {
+test('重开 v3 库，保留媒体、交付关联、行号和 FTS，并允许已有话题收取完成消息', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-topic-recovery-'))
   let db = openDatabase(home)
   try {
-    const ddl = db.prepare("SELECT sql FROM sqlite_schema WHERE name='turns'").pluck().get() as string
-    db.exec(`PRAGMA foreign_keys=OFF;
-      DROP TABLE turns;
-      ${ddl.replace("kind!='task' OR state='done'", "kind!='task' OR (topic=1 AND state='done')")};
-      PRAGMA foreign_keys=ON;`)
     const media = JSON.stringify([{ id: randomUUID(), name: 'check.csv', mime: 'text/csv', size: 20 }])
     const origin = randomUUID()
-    db.exec(`CREATE TRIGGER turns_fts_insert AFTER INSERT ON turns BEGIN
-      INSERT INTO turns_fts(rowid,turn_id,question,answer,bigrams) VALUES(NEW.rowid,NEW.id,NEW.question,'','');
-    END;`)
     db.prepare("INSERT INTO turns(rowid,id,question,state,kind,files) VALUES(42,?,'forecast','done','task',?)").run(
       origin,
       media,
@@ -157,9 +149,6 @@ test('重开带主话题约束的 v2 库，保留媒体、交付关联、行号�
     db.prepare(
       "INSERT INTO task_runs(id,delegation,turn,state,scheduledAt,created) VALUES('run','task',?,'succeeded',1,1)",
     ).run(origin)
-    expect(() =>
-      db.prepare("INSERT INTO turns(id,topic,kind,question,state) VALUES(?,2,'task','batch','done')").run(randomUUID()),
-    ).toThrow(/CHECK/)
     db.close()
     db = openDatabase(home)
     expect(db.prepare('SELECT t.rowid,t.files FROM task_runs r JOIN turns t ON r.turn=t.id').get()).toEqual({

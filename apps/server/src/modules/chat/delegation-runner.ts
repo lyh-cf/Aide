@@ -1,3 +1,5 @@
+import { claimAttempt } from './delegation-helpers.js'
+import { finishRunInTx } from '../session-log/index.js'
 import { beginArtifactAttempt } from './artifact-attempt.js'
 import { checkSandboxFiles } from './sandbox-settlement.js'
 import { trackSecrets } from '../../inference-guard.js'
@@ -235,33 +237,11 @@ export function openDelegationRunner(
     scheduled?: { delegation: string; at: number }
     recoveryAt?: number
   } = {}) {
+    if (!runtime.accepting()) return false
     const now = chatClock()
-    const claimed = db
-      .prepare(
-        `UPDATE task_runs SET state='running',attempts=attempts+1,retryAt=NULL,lastError=NULL
-         WHERE id=@id AND state IN ('queued','retry') AND (retryAt IS NULL OR retryAt<=@now)
-           AND (@delegation IS NULL OR
-             (delegation=@delegation AND scheduledAt=@scheduledAt AND state='queued' AND manual=0))
-           AND NOT EXISTS (
-             SELECT 1 FROM task_runs other
-             LEFT JOIN delegation_attempts a ON a.run=other.id AND a.attempt=1
-             LEFT JOIN schedules s ON s.delegation=other.delegation
-             WHERE other.delegation=task_runs.delegation AND other.state='running'
-               AND (task_runs.manual=1 OR task_runs.attempts>0
-                 OR (other.manual=1 AND a.schedule_version=COALESCE(s.schedule_version,1)))
-           )`,
-      )
-      .run({
-        id: runId, now: execOptions.recoveryAt ?? now,
-        delegation: execOptions.scheduled?.delegation ?? null, scheduledAt: execOptions.scheduled?.at ?? null,
-      })
-    if (!claimed.changes) return false
-    const run = db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId) as {
-      delegation: string
-      attempts: number
-      scheduledAt: number
-      manual: number
-    }
+    const claimed = claimAttempt(db, runId, now, execOptions)
+    if (!claimed) return false
+    const { run, session } = claimed
     if (run.manual) execOptions = { ...execOptions, manual: true }
     const attempt = { delegation: run.delegation, controller: new AbortController() }
     const turn = randomUUID()
@@ -427,6 +407,8 @@ export function openDelegationRunner(
             },
           },
           taskTaint,
+          undefined,
+          session,
         )
         if (result.stopReason === 'stop') {
           answer = result.text
@@ -473,10 +455,17 @@ export function openDelegationRunner(
 
       const snapshot = observations.snapshot(previous?.observation?.snapshot)
       const recordOutcome = (outcome: 'no_change' | 'delivered' | 'read_failed', observed: string | null, settledAt: number) => {
-        db.prepare(
+        const settled = db.prepare(
           `UPDATE task_runs SET state='succeeded',outcome=?,turn=?,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL
            WHERE id=?`,
         ).run(outcome, outcome === 'delivered' ? turn : null, observed, Number(Boolean(observed) && taskTaint.taintedByExternal), settledAt, runId)
+        if (!settled.changes) throw Error('委托未结算')
+        finishRunInTx(db, session, outcome === 'delivered' ? 'delivered' : outcome === 'no_change' ? 'silent' : 'failed',
+          settledAt, {
+            turnId: outcome === 'delivered' ? turn : undefined, text: outcome === 'delivered' ? finalAnswer : undefined,
+            reason: outcome === 'read_failed' ? outcome : undefined, tainted: taskTaint.taintedByExternal,
+            secrets: secrets.forSettlement(),
+          })
         const health = recordHealth.get({ at: settledAt, outcome, delegation: run.delegation, runId })
         let afterCommit: (() => void) | undefined
         if (outcome === 'read_failed' && health?.consecutiveReadFailures === 3) {
@@ -716,23 +705,26 @@ export function openDelegationRunner(
     return status
   }
 
+  function recoverAttempt(id: string, at: number) {
+    const run = db.prepare<[string], { delegation: string; attempts: number }>(
+      "SELECT delegation,attempts FROM task_runs WHERE id=? AND state='running'").get(id)
+    if (!run) return
+    if (run.attempts >= MAX_ATTEMPTS) settleFailure(id, run, '进程多次中断，已停止自动重试')
+    else if (!db.prepare("UPDATE task_runs SET state='retry',retryAt=?,lastError=? WHERE id=? AND state='running'")
+      .run(at, '服务重启，未完成的执行将重新开始', id).changes) throw Error('委托未回队')
+  }
+
+  function interruptDelegations() {
+    db.transaction(() => {
+      for (const id of activeAttempts.keys()) recoverAttempt(id, chatClock())
+    }).immediate()
+    for (const attempt of activeAttempts.values()) attempt.controller.abort()
+  }
+
   /** 接续已领取但未开始的任务、进程退出时中断的执行以及到期的重试。 */
   const recoverDelegations = singleFlight(async (at: number = chatClock()) => {
     const orphaned = db.prepare("SELECT id FROM task_runs WHERE state='running'").pluck().all() as string[]
-    for (const id of orphaned) {
-      if (activeAttempts.has(id)) continue
-      const run = db.prepare('SELECT delegation,attempts FROM task_runs WHERE id=?').get(id) as {
-        delegation: string
-        attempts: number
-      }
-      if (run.attempts >= MAX_ATTEMPTS) settleFailure(id, run, '进程多次中断，已停止自动重试')
-      else
-        db.prepare("UPDATE task_runs SET state='retry',retryAt=?,lastError=? WHERE id=? AND state='running'").run(
-          at,
-          '服务重启，未完成的执行将重新开始',
-          id,
-        )
-    }
+    for (const id of orphaned) if (!activeAttempts.has(id)) recoverAttempt(id, at)
     const due = db
       .prepare("SELECT id FROM task_runs WHERE state='queued' OR (state='retry' AND retryAt<=?) ORDER BY rowid")
       .pluck()
@@ -771,5 +763,5 @@ export function openDelegationRunner(
     })
   }
 
-  return { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, notifyExpired, controlTask }
+  return { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, interruptDelegations, notifyExpired, controlTask }
 }

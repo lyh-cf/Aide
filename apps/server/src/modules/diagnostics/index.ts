@@ -20,11 +20,16 @@ function redact(value: unknown) {
 }
 
 export function openDiagnostics(db: Database.Database) {
-  function channelCounts(table: 'channel_inbound_dedup' | 'channel_outbox'): Record<string, number> {
+  function channelCounts(table: 'event_inbox' | 'channel_outbox'): Record<string, number> {
     const rows = db.prepare<[], { state: string; count: number }>(
-      `SELECT state, COUNT(*) AS count FROM ${table} GROUP BY state`,
+      `SELECT state, COUNT(*) AS count FROM ${table}
+       ${table === 'event_inbox' ? "WHERE source IN ('feishu','telegram') AND source_class='human'" : ''} GROUP BY state`,
     ).all()
-    return Object.fromEntries(rows.map(row => [row.state, row.count]))
+    return Object.fromEntries(rows.map(row => {
+      const state = table !== 'event_inbox' ? row.state
+        : row.state === 'pending' ? 'queued' : row.state === 'claimed' ? 'running' : row.state
+      return [state, row.count]
+    }))
   }
 
   function overview(): DiagnosticsOverview {
@@ -55,7 +60,7 @@ export function openDiagnostics(db: Database.Database) {
       )
     `).get()!
     const hitRate = usage.cacheReadTokens / Math.max(1, usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens)
-    const inboundByState = channelCounts('channel_inbound_dedup')
+    const inboundByState = channelCounts('event_inbox')
     const outboxByState = channelCounts('channel_outbox')
     const pendingOutbox = ['pending', 'retry', 'sending'].reduce((sum, state) => sum + (outboxByState[state] ?? 0), 0)
     const compaction = db.prepare(`

@@ -395,23 +395,10 @@ test('前台按轮累计净输入、输出和缓存读写，后台运行、追�
   }
 })
 
-test('已有 v2 库重复打开只增补缺失列，历史合计不推断命中或写入', () => {
+test('完整 v3 库重复打开保留缓存分账，历史合计不推断命中或写入', () => {
   const { db, home, patrol } = session()
   db.prepare("INSERT INTO turns(id,question,state,prompt_tokens) VALUES(?,'旧对话','done',250)").run(randomUUID())
   const task = patrol()
-  db.exec(`DROP TRIGGER attempt_usage;
-    ALTER TABLE turns DROP COLUMN input_tokens;
-    ALTER TABLE turns DROP COLUMN output_tokens;
-    ALTER TABLE turns DROP COLUMN cache_read_tokens;
-    ALTER TABLE turns DROP COLUMN cache_write_tokens;
-    ALTER TABLE task_runs DROP COLUMN cacheReadTokens;
-    ALTER TABLE task_runs DROP COLUMN cacheWriteTokens;
-    ALTER TABLE delegation_attempts DROP COLUMN cacheReadTokens;
-    ALTER TABLE delegation_attempts DROP COLUMN cacheWriteTokens;
-    CREATE TRIGGER attempt_usage AFTER UPDATE OF calls ON task_runs BEGIN
-      UPDATE delegation_attempts SET cacheTokens=cacheTokens+NEW.cacheTokens-OLD.cacheTokens
-        WHERE run=NEW.id AND attempt=NEW.attempts;
-    END;`)
   db.prepare("INSERT INTO task_runs(id,delegation,scheduledAt,state,created) VALUES('old',?,1,'queued',1)").run(task.id)
   db.exec(`UPDATE task_runs SET attempts=1,state='running';
     UPDATE task_runs SET calls=1,cacheTokens=50;`)

@@ -72,7 +72,7 @@ function fixture(imageFailure = false) {
   })
   let chat = open()
   const connect = () => openChannels(db, home, chat, {
-    attachments: openAttachments(db, home),
+    attachments: openAttachments(db, home), imDebounceMs: 0,
     fetchImpl: async (url, init) => {
       if (String(url).endsWith('/getMe')) return Response.json({ ok: true, result: { id: 1, username: 'bot' } })
       if (String(url).endsWith('/getFile')) return Response.json({ ok: true, result: { file_path: 'docs/a.txt' } })
@@ -261,7 +261,7 @@ test('运行中的 IM 重启沿用原轮重试，后续已排队的 IM 只执行
   expect(app.requests[1]?.at(-1)).toContain('恢复首问')
   expect(app.requests[2]?.join(' ')).toMatch(/恢复首问.*答复2.*排队追问/)
   expect(app.replies).toEqual(['答复2', '答复3'])
-  expect(app.db.prepare("SELECT count(*) FROM channel_inbound_dedup WHERE state='done'").pluck().get()).toBe(2)
+  expect(app.db.prepare("SELECT count(*) FROM event_inbox WHERE source IN ('telegram','feishu') AND state='done'").pluck().get()).toBe(2)
 })
 
 test('手动停止的 IM 重启后只发送停止说明', async () => {
@@ -291,7 +291,7 @@ test('第一条 IM 的网络投递阻塞时，第二条的原回答在结算事�
     app.inbound('第二问')
     const id = app.chat.timeline().at(-1)!.id
     await app.chat.waitForTurn(id)
-    expect.soft(app.db.prepare('SELECT replyJson FROM channel_inbound_dedup WHERE turnId=?').pluck().get(id))
+    expect.soft(app.db.prepare(`SELECT reply_json AS replyJson FROM event_inbox WHERE source IN ('telegram','feishu') AND turn_id=?`).pluck().get(id))
       .toContain('答复2')
     expect(app.chat.edit(id, '网页编辑')).toBe(202)
     expect((await app.chat.waitForTurn(id))?.answer).toBe('答复3')
@@ -432,15 +432,10 @@ test('在备份自己的目录恢复，缺少模型凭据时保留队列，配�
   }
 })
 
-test('旧库 writing 无法证明未执行，幂等补列后保留行序并结算为中断', async () => {
+test('v3 writing 无法证明未执行，重复重开后保留行序并结算为中断', async () => {
   const app = fixture()
   const id = randomUUID()
   app.db.prepare("INSERT INTO turns(rowid,id,state,question,answer) VALUES(42,?,'writing','旧轮','片段')").run(id)
-  app.db.exec(`DROP INDEX turn_admission_order;
-    ALTER TABLE turns DROP COLUMN runPhase;
-    ALTER TABLE turns DROP COLUMN admissionSeq;
-    ALTER TABLE turns DROP COLUMN secretBlocked;
-    ALTER TABLE turns DROP COLUMN unattended;`)
   app.reopen()
   app.reopen()
   expect(app.chat.get(id)).toMatchObject({ state: 'interrupted', answer: '片段' })
@@ -508,7 +503,7 @@ test('关停时继续投递已绑定的多条 IM，按序回信后才关闭', as
   await drained
   expect(app.chat.timeline().map(t => t.state)).toEqual(['done', 'done'])
   expect(app.replies).toEqual(['答复1', '答复2'])
-  expect(app.db.prepare("SELECT count(*) FROM channel_inbound_dedup WHERE state='done'").pluck().get()).toBe(2)
+  expect(app.db.prepare("SELECT count(*) FROM event_inbox WHERE source IN ('telegram','feishu') AND state='done'").pluck().get()).toBe(2)
 })
 
 test('关停期限内回信被阻塞时中止传输，重启只补发已保存的回答', async () => {
@@ -520,8 +515,8 @@ test('关停期限内回信被阻塞时中止传输，重启只补发已保存�
   await expect.poll(() => app.send.mock.calls.length).toBe(1)
   await Promise.all([app.channels.shutdown(15), app.chat.shutdown(15)])
   expect(app.send.mock.calls[0]?.[1]?.aborted).toBe(true)
-  expect(app.db.prepare('SELECT state,replyJson FROM channel_inbound_dedup').get())
-    .toMatchObject({ state: 'queued', replyJson: expect.stringContaining('答复1') })
+  expect(app.db.prepare(`SELECT state,reply_json AS replyJson FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
+    .toMatchObject({ state: 'pending', replyJson: expect.stringContaining('答复1') })
   app.reopen()
   await app.channels.startup()
   expect(app.requests).toHaveLength(1)
@@ -593,7 +588,7 @@ test.each(['排队中', '重启后'])('IM %s撤销配对时，在执行前拒绝
   }
   expect(app.requests).toHaveLength(1)
   expect(app.chat.get(id)?.state).toBe('interrupted')
-  expect(app.db.prepare('SELECT state,lastError FROM channel_inbound_dedup').get())
+  expect(app.db.prepare(`SELECT state,last_error AS lastError FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
     .toMatchObject({ state: 'failed', lastError: expect.stringMatching(/授权|认证/) })
   expect(app.replies).toEqual([])
 })
@@ -612,8 +607,8 @@ test.each(['模型', '通道'])('恢复缺少两份凭据时保留 IM 绑定，�
   restoreBackup(backup, copy)
   app.reopen(copy)
   await app.channels.startup()
-  const inbox = () => app.db.prepare('SELECT turnId,state,attempts FROM channel_inbound_dedup ORDER BY rowid').all()
-  const pending = [running, id].map(turnId => ({ turnId, state: 'queued', attempts: 0 }))
+  const inbox = () => app.db.prepare(`SELECT turn_id AS turnId,state,attempts FROM event_inbox WHERE source IN ('telegram','feishu') ORDER BY seq`).all()
+  const pending = [running, id].map(turnId => ({ turnId, state: 'pending', attempts: 0 }))
   expect(inbox()).toEqual(pending)
   const account = openAccount(app.home, app.db, async () =>
     Response.json({ choices: [{ message: { role: 'assistant', content: 'OK' } }] }))
@@ -697,14 +692,14 @@ test('收件箱首次领取失败后无需新消息唤醒，自动完成已接�
   const app = fixture()
   let failures = 0
   app.db.function('inbox_refuse_once', () => Number(failures++ === 0))
-  app.db.exec(`CREATE TEMP TRIGGER refuse_inbox BEFORE UPDATE OF state ON channel_inbound_dedup
-    WHEN NEW.state='running' AND inbox_refuse_once()
+  app.db.exec(`CREATE TEMP TRIGGER refuse_inbox BEFORE UPDATE OF state ON event_inbox
+    WHEN NEW.state='claimed' AND inbox_refuse_once()
     BEGIN SELECT RAISE(ABORT,'临时写入故障'); END`)
   expect(app.inbound('已接收')).toBe(true)
   await expect.poll(() => app.replies.length, { timeout: 1200 }).toBe(1)
   await app.channels.waitForIdle()
   expect(app.requests).toHaveLength(1)
-  expect(app.db.prepare('SELECT state,attempts FROM channel_inbound_dedup').get()).toEqual({ state: 'done', attempts: 0 })
+  expect(app.db.prepare(`SELECT state,attempts FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ state: 'done', attempts: 0 })
 })
 
 test('对话先耗尽关停时间时，在途 IM 不固化临时中断，重启仍按原轮重试', async () => {
@@ -715,8 +710,8 @@ test('对话先耗尽关停时间时，在途 IM 不固化临时中断，重启�
   const id = app.chat.timeline()[0]!.id
   await Promise.all([app.chat.shutdown(5), app.channels.shutdown(300)])
   expect(app.replies).toEqual([])
-  expect(app.db.prepare('SELECT turnId,state,replyJson,attempts FROM channel_inbound_dedup').get())
-    .toEqual({ turnId: id, state: 'queued', replyJson: null, attempts: 0 })
+  expect(app.db.prepare(`SELECT turn_id AS turnId,state,reply_json AS replyJson,attempts FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
+    .toEqual({ turnId: id, state: 'pending', replyJson: null, attempts: 0 })
   app.reopen()
   await app.channels.startup()
   expect(app.chat.get(id)).toMatchObject({ generation: 1, state: 'done' })
@@ -770,14 +765,14 @@ test('收件箱领取退避遇到关停立即取消，保留消息和尝试次�
   const app = fixture()
   let claims = 0
   app.db.function('count_claim', () => ++claims)
-  app.db.exec(`CREATE TEMP TRIGGER refuse_inbox BEFORE UPDATE OF state ON channel_inbound_dedup
-    WHEN NEW.state='running' BEGIN SELECT count_claim(); SELECT RAISE(ABORT,'临时写入故障'); END`)
+  app.db.exec(`CREATE TEMP TRIGGER refuse_inbox BEFORE UPDATE OF state ON event_inbox
+    WHEN NEW.state='claimed' BEGIN SELECT count_claim(); SELECT RAISE(ABORT,'临时写入故障'); END`)
   app.inbound('等待领取')
   expect(claims).toBe(1)
   await app.channels.shutdown(100)
   await new Promise(resolve => setTimeout(resolve, 75))
   expect(claims).toBe(1)
-  expect(app.db.prepare('SELECT state,attempts FROM channel_inbound_dedup').get()).toEqual({ state: 'queued', attempts: 0 })
+  expect(app.db.prepare(`SELECT state,attempts FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ state: 'pending', attempts: 0 })
   app.reopen()
   await app.channels.startup()
   expect(app.replies).toEqual(['答复1'])
@@ -813,7 +808,7 @@ test('待恢复 IM 在重新连接前拒绝 Web 改写，重试只绑定原始�
   await app.channels.waitForIdle()
   expect(app.requests[1]?.at(-1)).toContain('原手机问题')
   expect(app.chat.get(id)).toMatchObject({ generation: 1, state: 'done' })
-  expect(app.db.prepare('SELECT turnGeneration,state FROM channel_inbound_dedup').get())
+  expect(app.db.prepare(`SELECT turn_generation AS turnGeneration,state FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
     .toEqual({ turnGeneration: 1, state: 'done' })
   expect(app.replies).toEqual(['答复2'])
 })
@@ -850,7 +845,7 @@ test.each(['已送达', '已固定'])('IM 回信%s后解除配对，Web 编辑�
     expect(await app.chat.waitForTurn(id)).toMatchObject({ question: '网页新题', answer: '答复2', state: 'done' })
     expect(app.chat.retry(id)).toBe(202)
     expect(await app.chat.waitForTurn(id)).toMatchObject({ answer: '答复3', generation: 2, state: 'done' })
-    if (mode === '已固定') expect(app.db.prepare('SELECT replyJson FROM channel_inbound_dedup').pluck().get()).toContain('答复1')
+    if (mode === '已固定') expect(app.db.prepare(`SELECT reply_json AS replyJson FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toContain('答复1')
   } finally {
     blocked.release()
     await app.channels.waitForIdle()
@@ -875,8 +870,8 @@ test('备份中未绑定的已确认媒体在仅恢复通道时不下载、不�
   await app.channels.startup()
   await app.channels.configureTelegram(telegram)
   await app.channels.waitForIdle()
-  const inbox = () => app.db.prepare('SELECT state,attempts,turnId FROM channel_inbound_dedup').get()
-  expect(inbox()).toEqual({ state: 'queued', attempts: 0, turnId: null })
+  const inbox = () => app.db.prepare(`SELECT state,attempts,turn_id AS turnId FROM event_inbox WHERE source IN ('telegram','feishu')`).get()
+  expect(inbox()).toEqual({ state: 'pending', attempts: 0, turnId: null })
   expect(app.download).toHaveBeenCalledTimes(1)
   expect(app.replies).toEqual([])
   writeFileSync(join(copy, 'model.secret'), JSON.stringify({
@@ -902,11 +897,11 @@ test.each(['ABORT', 'IGNORE'])('IM 恢复换代登记首次遇到 SQLite %s，�
   await app.channels.waitForIdle()
   await app.chat.waitForTurn(next.id)
   expect(attempts).toBe(2)
-  expect(app.db.prepare('SELECT turnGeneration FROM channel_inbound_dedup').pluck().get()).toBe(1)
+  expect(app.db.prepare(`SELECT turn_generation AS turnGeneration FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe(1)
   expect(app.chat.get(id)).toMatchObject({ generation: 1, state: 'done' })
   expect(app.requests[2]?.join(' ')).toMatch(/原手机问题.*答复2.*后继网页问题/)
   expect(app.replies).toEqual(['答复2'])
-  expect(app.db.prepare('SELECT state,attempts FROM channel_inbound_dedup').get()).toEqual({ state: 'done', attempts: 0 })
+  expect(app.db.prepare(`SELECT state,attempts FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ state: 'done', attempts: 0 })
 })
 
 test.each(['图片', '模型'])('执行中%s失败，中断结算先被忽略再抛错，写入成功前不释放队位', async cause => {
@@ -975,10 +970,11 @@ test('缺少快照的旧 IM 记录不能把不匹配代次的 Web 答复发回�
   app.db.prepare("INSERT INTO turns(id,question,state,answer,sourceChannel) VALUES(?,?,'done','桌面答复','telegram')")
     .run(turn.id, turn.question)
   app.db.prepare('INSERT INTO turn_output(turn_id,generation) VALUES(?,1)').run(turn.id)
-  app.db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,turnGeneration,createdAt)
-    VALUES(?,'telegram','stale','owner','owner','{"text":"旧题","media":[]}',?,0,0)`).run(randomUUID(), turn.id)
+  app.db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,turn_generation,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES(?,'telegram','stale','owner','owner','{"text":"旧题","media":[]}',?,0,0,'human','telegram:stale',0,'telegram:stale',1)`).run(randomUUID(), turn.id)
   await app.channels.startup()
-  expect(app.db.prepare('SELECT state,replyJson FROM channel_inbound_dedup').get())
+  expect(app.db.prepare(`SELECT state,reply_json AS replyJson FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
     .toEqual({ state: 'failed', replyJson: null })
   expect(app.replies).toEqual([])
   expect(app.requests).toEqual([])

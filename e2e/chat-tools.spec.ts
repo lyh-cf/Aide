@@ -500,7 +500,7 @@ test('免打扰期间送达的结果：抽屉写明通知何时送达，可以�
     })
     expect(set.status()).toBe(204)
     await app.ask('睡前把今天讨论的要点交给你整理，明早我来看')
-    await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('article').filter({ hasText: '后台交付：已整理完三条要点。' })).toBeVisible({ timeout: 10000 })
     await expect(page.locator('.notif-badge')).toHaveText('1 待送达', { timeout: 5000 })
     await page.getByText('站内通知', { exact: true }).click()
     const drawer = page.locator('.notifications-drawer')
@@ -600,7 +600,7 @@ test('「睡前交给你」立即在后台执行，结果自动出现在对话�
     await expect(page.getByText('✓ 建立委托：夜间整理')).toBeVisible()
     await expect(page.getByText(/已建立并开始在后台执行：夜间整理/)).toBeVisible()
     await expect(page.getByText('委托「夜间整理」 · 后台执行')).toBeVisible({ timeout: 10000 })
-    await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible()
+    await expect(page.getByRole('article').filter({ hasText: '后台交付：已整理完三条要点。' })).toBeVisible()
     await expect
       .poll(async () => {
         const list = (await (await page.request.get(app.server.address + '/api/private/delegations')).json()) as {
@@ -647,7 +647,7 @@ test('执行过的后台委托可以在「我的委托」里删除，对话里�
   const app = await boot(page)
   try {
     await app.ask('睡前把今天讨论的要点交给你整理，明早我来看')
-    await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('article').filter({ hasText: '后台交付：已整理完三条要点。' })).toBeVisible({ timeout: 10000 })
     await page.getByRole('button', { name: '委托与产物', exact: true }).click()
     const card = page.locator('.agreement').filter({ hasText: '夜间整理' })
     await expect(card.getByLabel('执行用量', { exact: true })).toContainText('已执行 1 次')
@@ -662,7 +662,7 @@ test('执行过的后台委托可以在「我的委托」里删除，对话里�
     }[]
     expect(list.some((d) => d.terms.goal === '夜间整理')).toBe(false)
     await page.getByRole('button', { name: '主对话', exact: true }).click()
-    await expect(page.getByText('后台交付：已整理完三条要点。')).toBeVisible()
+    await expect(page.getByRole('article').filter({ hasText: '后台交付：已整理完三条要点。' })).toBeVisible()
   } finally {
     await app.close()
   }

@@ -8,7 +8,7 @@ import { openDatabase } from '../apps/server/src/database.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { fixture, terms, oneShot, taskRuns, taskNotices } from './background-fixture.js'
 
-test('巡检健康迁移多次重开保留行序、尝试、外键和交付约束', () => {
+test('巡检健康 v3 多次重开保留行序、尝试、外键和交付约束', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-health-'))
   let db = openDatabase(home)
   try {
@@ -18,16 +18,8 @@ test('巡检健康迁移多次重开保留行序、尝试、外键和交付约�
       { kind: 'fixed_interval', everyMs: 600_000 }, 1000)!
     db.prepare("INSERT INTO task_runs(rowid,id,delegation,scheduledAt,state,created) VALUES(27,'old',?,1,'queued',1)").run(id)
     db.exec(`UPDATE task_runs SET state='running',attempts=1;
-      UPDATE task_runs SET state='succeeded',outcome='no_change',snapshot='有效基准',snapshotTainted=1;
-      PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON`)
-    for (const table of ['delegations', 'task_runs']) {
-      const ddl = db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').pluck().get(table) as string
-      db.exec(`ALTER TABLE ${table} RENAME TO prior;
-        ${ddl.replace(/'read_failed',\s*/, '')};
-        INSERT INTO ${table} SELECT * FROM prior; DROP TABLE prior;`)
-    }
-    db.exec('UPDATE task_runs SET rowid=27')
-    expect(() => db.exec("UPDATE task_runs SET outcome='read_failed'")).toThrow()
+      UPDATE task_runs SET state='succeeded',outcome='no_change',snapshot='有效基准',snapshotTainted=1`)
+    expect(() => db.exec("UPDATE task_runs SET outcome='unknown'")).toThrow()
     for (let i = 0; i < 2; i++) {
       db.close()
       db = openDatabase(home)

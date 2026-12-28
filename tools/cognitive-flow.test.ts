@@ -1416,8 +1416,9 @@ test.each(['重启', '备份恢复', '手动停止后重启', '手动停止后�
   db.prepare("UPDATE turns SET state='writing', answer='' WHERE id=?").run(id)
   const stopped = mode.startsWith('手动停止')
   if (stopped) expect(fx.chat.stop(id)).toBe(202)
-  db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,state,turnId,createdAt)
-    VALUES(?, 'telegram', '200', '70001', '70001', ?, 'running', ?, ?)`)
+  db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,state,turn_id,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES(?, 'telegram', '200', '70001', '70001', ?, 'claimed', ?, ?,'human','telegram:200',0,'telegram:200',1)`)
     .run(randomUUID(), JSON.stringify({ text: '1B', media: [] }), id, Date.now())
   const target = mode.endsWith('备份恢复') ? join(home, 'restored') : home
   if (target !== home) {
@@ -1438,7 +1439,7 @@ test.each(['重启', '备份恢复', '手动停止后重启', '手动停止后�
       stopped, sourceChannel: 'telegram', question: '1B' })
     expect(fx.gateway.requests).toHaveLength(stopped ? 2 : 3)
     expect(chat.get(parent.id)?.clarification?.replyTurnId).toBe(id)
-    expect(copy.prepare('SELECT turnId,state FROM channel_inbound_dedup').get()).toEqual({ turnId: id, state: 'done' })
+    expect(copy.prepare(`SELECT turn_id AS turnId,state FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ turnId: id, state: 'done' })
     expect(tg.sentMessages.map(m => m.text)).toEqual([stopped ? '本轮回答已在工作台手动停止。' : '按地铁路线继续'])
   } finally {
     await channels.shutdown()
@@ -1458,8 +1459,9 @@ test('IM 重启后附图重试失败只投递失败说明，旧库 answer 片段
     db.prepare(`INSERT INTO turns(id,question,image,state,answer,sourceChannel)
       VALUES(?,'看一下图片',?,'interrupted','旧回答片段','telegram')`)
       .run(id, JSON.stringify({ id: randomUUID(), mode: 'vision' }))
-    db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,state,turnId,createdAt)
-      VALUES(?,'telegram','201','70001','70001','{}','running',?,?)`).run(randomUUID(), id, Date.now())
+    db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,state,turn_id,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES(?,'telegram','201','70001','70001','{}','claimed',?,?,'human','telegram:201',0,'telegram:201',1)`).run(randomUUID(), id, Date.now())
     await channels.configureTelegram({ enabled: true, apiBase: tg.origin, botToken: tg.validToken, allowedChatIds: ['70001'] })
     await channels.startup()
     const message = '图片已删除或不可用，请重新选择。'

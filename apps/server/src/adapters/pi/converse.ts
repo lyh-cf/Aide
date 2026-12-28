@@ -1,3 +1,4 @@
+import { safeSessionText } from '../../modules/session-log/index.js'
 import type { LiveDraft } from '@aide/contracts'
 import { runAgentLoop, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
 import { validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
@@ -167,7 +168,31 @@ export type ConverseHistoryMessage = {
   media?: { id: string; ocr?: string }
 }
 
+type SessionEvent = { round: number; tainted: boolean } & (
+  | { kind: 'assistant_tool_call'; ordinal: number; toolCallId: string; toolName: string
+      args: unknown; authorized: boolean; blockReason?: string }
+  | { kind: 'tool_result'; ordinal: number; toolCallId: string; toolName: string; text: string; isError: boolean }
+  | { kind: 'assistant_final'; text: string }
+)
+
+// Only traverse declared properties. Never serialize model configuration, unknown fields or image parts.
+function safeArgs(value: unknown, schema: unknown, secrets: readonly string[], depth = 0): unknown {
+  if (depth > 12 || !schema || typeof schema !== 'object') return undefined
+  const shape = schema as { items?: unknown; properties?: Record<string, unknown> }
+  if (Array.isArray(value)) return value.map(item => safeArgs(item, shape.items, secrets, depth + 1))
+  if (!value || typeof value !== 'object') return typeof value === 'string' ? safeSessionText(value, secrets) : value
+  const args = value as Record<string, unknown>
+  return Object.fromEntries(Object.entries(shape.properties ?? {}).flatMap(([key, prop]) => {
+    if (!Object.hasOwn(args, key) || /secret|token|cookie|password|credential|authorization|api_?key|base64|jpeg|screenshot|^data$/i.test(key))
+      return []
+    return [[key, safeArgs(args[key], prop, secrets, depth + 1)]]
+  }))
+}
+
 export type ConverseTask = {
+  onSessionEvent?: (event: SessionEvent) => void
+  isTainted?: () => boolean
+  takeSessionToolText?: () => string | undefined
   system: string
   forbiddenSecrets?: readonly string[]
   sessionId?: string
@@ -276,7 +301,19 @@ export async function converse(task: ConverseTask) {
 }
 
 export async function converseResult(task: ConverseTask): Promise<ConverseResult> {
-  const credentials = () => [...(task.forbiddenSecrets ?? []), task.config.key]
+  let lastKnownSecrets: readonly string[] = [task.config.key]
+  const credentials = () => {
+    const resolved = [...(task.forbiddenSecrets ?? []), task.config.key]
+    lastKnownSecrets = resolved
+    return resolved
+  }
+  const settlementCredentials = () => {
+    try {
+      return credentials()
+    } catch {
+      return lastKnownSecrets
+    }
+  }
   const currentImage = task.disableVision
     ? undefined
     : (task.image ?? (task.jpeg ? { data: task.jpeg, mimeType: 'image/jpeg' as const } : undefined))
@@ -321,6 +358,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       task.signal.throwIfAborted()
       if (!permits.has(id)) throw Error(blocked.get(id) ?? budgetDenied)
       checkToolCall(id, tool.name, credentials(), params)
+      recordCall(id, tool.name, params, true)
       startedCalls.add(id)
       task.onTool({ id, tool: tool.name, args: params, status: 'running' })
       const result = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
@@ -393,6 +431,23 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   const blocked = new Map<string, string>()
   const permits = new Map<string, ToolAuthorization>()
   const startedCalls = new Set<string>()
+  let ordinal = -1
+  let pendingArgs: unknown
+  const tainted = () => task.isTainted?.() ?? false
+  function recordCall(id: string, name: string, args: unknown, authorized: boolean) {
+    if (!task.onSessionEvent) return
+    const secrets = credentials()
+    const filtered = safeArgs(args, task.tools.find(tool => tool.name === name)?.parameters, secrets)
+    if (name === 'browser' && filtered && typeof filtered === 'object') {
+      for (const field of ['text', 'key', 'value']) Reflect.deleteProperty(filtered, field)
+    }
+    task.onSessionEvent({
+      kind: 'assistant_tool_call', round, ordinal, authorized, tainted: tainted(),
+      toolCallId: safeSessionText(id, secrets), toolName: safeSessionText(name, secrets),
+      args: filtered ?? {},
+      ...(!authorized && { blockReason: safeSessionText(blocked.get(id) ?? budgetDenied, secrets) }),
+    })
+  }
 
   // Pi emits tool_execution_start before beforeToolCall. Publish running only at the authorized execute boundary.
   function planBatch(calls: ToolCall[], truncated: boolean) {
@@ -502,7 +557,10 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           const info = permits.get(toolCall.id)
           if (!info) return { block: true, reason: blocked.get(toolCall.id) ?? budgetDenied }
           const denial = task.authorizeToolCall?.({ ...info, args: args as Record<string, unknown> })
-          if (denial) permits.delete(toolCall.id)
+          if (denial) {
+            permits.delete(toolCall.id)
+            blocked.set(toolCall.id, denial.reason)
+          }
           return denial
         },
         getSteeringMessages: async () => {
@@ -528,7 +586,12 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         },
       },
       (event) => {
+        if (event.type === 'tool_execution_start') {
+          ordinal++
+          pendingArgs = event.args
+        }
         if (event.type === 'tool_execution_end') {
+          if (!startedCalls.has(event.toolCallId)) recordCall(event.toolCallId, event.toolName, pendingArgs, false)
           const text = textOf(event.result?.content)
           let failed = true
           try {
@@ -538,6 +601,14 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
             assertSafeModelText(text, secrets)
             failed = event.isError || denied(text)
           } finally {
+            if (task.onSessionEvent) {
+              const secrets = settlementCredentials()
+              task.onSessionEvent({
+                kind: 'tool_result', round, ordinal, tainted: tainted(), isError: failed,
+                toolCallId: safeSessionText(event.toolCallId, secrets), toolName: safeSessionText(event.toolName, secrets),
+                text: safeSessionText(task.takeSessionToolText?.() ?? text, secrets),
+              })
+            }
             if (startedCalls.delete(event.toolCallId)) task.onTool({
               id: event.toolCallId, tool: event.toolName, args: null, status: failed ? 'error' : 'done',
             })
@@ -558,6 +629,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           blocked.clear()
           permits.clear()
           startedCalls.clear()
+          ordinal = -1
         }
         if (event.type === 'message_update' && event.message.role === 'assistant') {
           const delta = event.assistantMessageEvent
@@ -673,5 +745,8 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       throw Error('模型拒绝了当前请求，已保留执行过的工具结果。', { cause: failure })
     throw Error(failure)
   }
+  if (terminal.stopReason === 'stop') task.onSessionEvent?.({
+    kind: 'assistant_final', round, tainted: tainted(), text: safeSessionText(terminal.text, settlementCredentials()),
+  })
   return terminal
 }

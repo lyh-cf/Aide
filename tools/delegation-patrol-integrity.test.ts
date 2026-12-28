@@ -569,20 +569,14 @@ test.each(['manual', 'tick'])('同一委托手动与定时并发，%s 先认领�
   }
 })
 
-test('已有 v2 库幂等补齐观察列，多次重开保留原条款、执行次数和已写入基准', () => {
-  const home = mkdtempSync(join(tmpdir(), 'aide-v2-compat-'))
+test('完整 v3 库，多次重开保留原条款、执行次数和已写入基准', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aide-v3-reopen-'))
   let db = openDatabase(home)
   try {
     const origin = randomUUID()
     db.prepare("INSERT INTO turns(id,question,state) VALUES(?,'定期检查','done')").run(origin)
     const { id } = openDelegations(db).createScheduled(origin, terms('巡检', '记录变化'), daily, Date.now())!
     const oldRow = db.prepare('SELECT delegation,revision,terms,created,tainted FROM delegation_revisions').get() as Record<string, unknown>
-    db.exec('ALTER TABLE delegation_revisions DROP COLUMN initialObservation')
-    db.exec('ALTER TABLE delegation_revisions DROP COLUMN initialObservationTainted')
-    db.exec('ALTER TABLE delegations DROP COLUMN consecutiveReadFailures')
-    db.exec('ALTER TABLE delegations DROP COLUMN readFailedAlertEpoch')
-    db.exec('ALTER TABLE delegations DROP COLUMN preCapCheckAt')
-    db.exec('ALTER TABLE delegations DROP COLUMN preCapCheckOutcome')
     db.close()
     db = openDatabase(home)
     expect(openDelegations(db).get(id)?.consecutiveReadFailures).toBe(0)
@@ -595,7 +589,7 @@ test('已有 v2 库幂等补齐观察列，多次重开保留原条款、执行�
     db.prepare("UPDATE delegation_revisions SET initialObservation='样例',initialObservationTainted=1 WHERE delegation=?").run(id)
     db.close()
     db = openDatabase(home)
-    expect(db.prepare('SELECT schema_version FROM schema_meta').pluck().get()).toBe(2)
+    expect(db.prepare('SELECT schema_version FROM schema_meta').pluck().get()).toBe(3)
     expect(db.prepare('SELECT consecutiveReadFailures,readFailedAlertEpoch FROM delegations').get())
       .toEqual({ consecutiveReadFailures: 2, readFailedAlertEpoch: 1 })
     expect(db.prepare('SELECT * FROM delegation_revisions').get()).toEqual({

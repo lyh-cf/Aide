@@ -1,3 +1,5 @@
+import { finishSandboxInTx, recordSandboxInTx } from '../inbox/index.js'
+import { logSandboxInTx } from '../session-log/index.js'
 import { rmSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
@@ -108,13 +110,16 @@ function serialize({ turnId, topic, ...snapshot }: SandboxCompletion) {
   return JSON.stringify(snapshot)
 }
 
-export function saveSandboxCompletion({ db }: ChatRuntime, result: SandboxCompletion) {
+export function saveSandboxCompletion({ db, chatClock }: ChatRuntime, result: SandboxCompletion) {
   const payload = serialize(result)
-  const saved = db.prepare(`INSERT INTO sandbox_completions(turnId,topic,payload) VALUES(?,?,?)
-    ON CONFLICT(turnId) DO UPDATE SET payload=excluded.payload
-    WHERE topic=excluded.topic AND payload->>'jobId'=excluded.payload->>'jobId'`)
-    .run(result.turnId, result.topic, payload)
-  if (!saved.changes) throw Error('沙盒后台结果未保存')
+  db.transaction(() => {
+    const saved = db.prepare(`INSERT INTO sandbox_completions(turnId,topic,payload) VALUES(?,?,?)
+      ON CONFLICT(turnId) DO UPDATE SET payload=excluded.payload
+      WHERE topic=excluded.topic AND payload->>'jobId'=excluded.payload->>'jobId'`)
+      .run(result.turnId, result.topic, payload)
+    if (!saved.changes) throw Error('沙盒后台结果未保存')
+    recordSandboxInTx(db, result.turnId, result.topic, chatClock())
+  }).immediate()
   return payload
 }
 
@@ -141,6 +146,8 @@ function settle(runtime: ChatRuntime, result: SandboxCompletion, payload: string
       estimateTurnTokens({ question, answer }), Math.max(result.memoryDisabled, currentOriginDisabled),
       failure ? JSON.stringify({ kind: 'other', message: failure }) : null,
     )
+    finishSandboxInTx(db, turnId, topic, at)
+    logSandboxInTx(db, turnId, topic, at, answer, Boolean(failure))
     db.prepare('UPDATE chat_topics SET updated=? WHERE id=?').run(at, topic)
     const artifacts = !failure && drafts ? drafts.publish() : []
     if (topic !== MAIN_TOPIC_ID) return null
@@ -207,7 +214,8 @@ export function openSandboxRecovery(runtime: ChatRuntime) {
 async function recoverSandboxCompletions(runtime: ChatRuntime, rejectedTurns: Set<string>) {
   const { db, options, enqueueTopicTask } = runtime
   const pending = db.prepare<[], { turnId: string; topic: number }>(
-    'SELECT turnId,topic FROM sandbox_completions ORDER BY rowid',
+    `SELECT c.turnId,c.topic FROM sandbox_completions c JOIN event_inbox i ON i.dedupe_key='sandbox:'||c.turnId
+      WHERE i.source='sandbox' AND i.source_class='system' AND i.state='pending' ORDER BY i.seq`,
   ).all()
   // Topic deletion also drops its pending completions.
   for (const id of rejectedTurns) if (!pending.some(row => row.turnId === id)) rejectedTurns.delete(id)

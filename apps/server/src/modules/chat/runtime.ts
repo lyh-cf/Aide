@@ -43,6 +43,7 @@ export type AskTurnOptions = {
 }
 
 export type InboundPolicy = {
+  flushReadyImBeforeWeb: () => void
   access: (id: string) => 'allow' | 'defer' | 'deny'
   rejectInTx: (id: string) => void
   snapshotInTx: (id: string) => void

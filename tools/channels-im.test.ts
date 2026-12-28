@@ -77,7 +77,7 @@ function inboxFixture() {
       })),
     },
   })
-  const rows = () => db.prepare('SELECT state,attempts,retryAt,lastError,turnId FROM channel_inbound_dedup ORDER BY rowid').all()
+  const rows = () => db.prepare(`SELECT state,attempts,retry_at AS retryAt,last_error AS lastError,turn_id AS turnId FROM event_inbox WHERE source IN ('telegram','feishu') ORDER BY seq`).all()
   async function restart() {
     await channels.shutdown()
     channels = open()
@@ -126,7 +126,7 @@ test.each([false, true])('收件箱照片下载 503 后复用附件服务读取�
     expect(model).toHaveBeenCalledOnce()
     expect(String(model.mock.calls[0]![1]?.body)).toContain('image_url')
     expect(replies).toEqual(['已看到图片'])
-    expect(db.prepare('SELECT state,attempts FROM channel_inbound_dedup').get()).toEqual({ state: 'done', attempts: 1 })
+    expect(db.prepare(`SELECT state,attempts FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ state: 'done', attempts: 1 })
   } finally {
     model.mockRestore()
     await channels.shutdown()
@@ -173,10 +173,10 @@ test('收件箱回信退避 150 和 300 毫秒，第三次失败终止，永久�
   app.enqueue('消息')
   const done = app.channels.waitForIdle()
   await vi.advanceTimersByTimeAsync(149)
-  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 1, retryAt: 1150 }])
+  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 1, retryAt: 1150 }])
   app.clock.now += 150
   await vi.advanceTimersByTimeAsync(1)
-  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 2, retryAt: 1450 }])
+  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 2, retryAt: 1450 }])
   await vi.advanceTimersByTimeAsync(299)
   expect(app.send).toHaveBeenCalledTimes(2)
   app.clock.now += 300
@@ -206,7 +206,7 @@ test('收件箱关停取消退避，重启恢复回信不再执行原问题', as
   await waiting
   await vi.advanceTimersByTimeAsync(1000)
   expect(app.send).toHaveBeenCalledOnce()
-  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 1, turnId: expect.any(String) }])
+  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 1, turnId: expect.any(String) }])
   app.clock.now += 1000
   await app.restart()
   expect(app.ask).toHaveBeenCalledOnce()
@@ -223,7 +223,7 @@ test('收件箱回信第二段失败后重启，只补未确认分片并清除�
   const question = '内容'.repeat(2500)
   app.enqueue(question)
   await vi.advanceTimersByTimeAsync(0)
-  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 1 }])
+  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 1 }])
   app.clock.now += 150
   await app.restart()
   const parts = app.send.mock.calls.flat()
@@ -231,7 +231,7 @@ test('收件箱回信第二段失败后重启，只补未确认分片并清除�
   expect(parts[0]! + parts[1]!).toBe('回信 ' + question)
   expect(parts[2]).toBe(parts[1])
   expect(app.ask).toHaveBeenCalledOnce()
-  expect(app.db.prepare('SELECT state,replyJson FROM channel_inbound_dedup').get()).toEqual({ state: 'done', replyJson: null })
+  expect(app.db.prepare(`SELECT state,reply_json AS replyJson FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ state: 'done', replyJson: null })
 })
 
 test.each(['停用', '换绑', '重启后撤销'])('收件箱回信退避期间%s不再投递或重跑对话', async mode => {
@@ -240,7 +240,7 @@ test.each(['停用', '换绑', '重启后撤销'])('收件箱回信退避期间%
   app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
   app.enqueue('原收件人')
   await vi.advanceTimersByTimeAsync(0)
-  expect(app.rows()).toMatchObject([{ state: 'queued', attempts: 1 }])
+  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 1 }])
   if (mode === '重启后撤销') {
     await app.channels.shutdown()
     app.db.prepare("INSERT OR REPLACE INTO channel_cursors VALUES('telegram:paired',?,?)").run('["owner"]', app.clock.now)
@@ -292,38 +292,31 @@ test.each(['writing', 'done'])('收件箱重启补发固定使用原回信，Web
   expect(app.rows()).toMatchObject([{ state: 'done', attempts: 1 }])
 })
 
-test('收件箱旧库重复升级保留去重键、历史回信和到期时间', () => {
+test('收件箱 v3 多次重开保留去重键、历史回信和到期时间', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-inbox-migration-'))
   let db = openDatabase(home)
   try {
-    db.exec(`DROP TRIGGER IF EXISTS progress_channel_inbound_dedup_INSERT;
-      DROP TRIGGER IF EXISTS progress_channel_inbound_dedup_UPDATE;
-      DROP TRIGGER IF EXISTS progress_channel_inbound_dedup_DELETE;
-      ALTER TABLE channel_inbound_dedup DROP COLUMN attempts;
-      ALTER TABLE channel_inbound_dedup DROP COLUMN turnGeneration;
-      ALTER TABLE channel_inbound_dedup DROP COLUMN retryAt;
-      ALTER TABLE channel_inbound_dedup DROP COLUMN lastError;
-      ALTER TABLE channel_inbound_dedup DROP COLUMN replyJson;
-      ALTER TABLE channel_inbound_dedup DROP COLUMN receiptsJson;
-      ALTER TABLE channel_outbox DROP COLUMN onTime;
-      ALTER TABLE channel_outbox DROP COLUMN receiptsJson;
+    db.exec(`
       INSERT INTO turns(id,state,question) VALUES('turn','interrupted','旧问题');
       INSERT INTO turn_output(turn_id,generation) VALUES('turn',3);
-      INSERT INTO channel_inbound_dedup VALUES('old','telegram','m1','owner','owner','{}','queued','turn',1)`)
+      INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,state,turn_id,created_at,turn_generation,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES('old','telegram','m1','owner','owner','{}','pending','turn',1,3,'human','telegram:m1',0,'telegram:m1',1)`)
     db.close()
     db = openDatabase(home)
-    expect(db.prepare('SELECT replyJson,receiptsJson FROM channel_inbound_dedup').get()).toEqual({ replyJson: null, receiptsJson: '[]' })
-    expect(db.prepare('SELECT turnGeneration FROM channel_inbound_dedup').pluck().get()).toBe(3)
+    expect(db.prepare(`SELECT reply_json AS replyJson,receipts_json AS receiptsJson FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ replyJson: null, receiptsJson: '[]' })
+    expect(db.prepare(`SELECT turn_generation AS turnGeneration FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe(3)
     expect(db.prepare('SELECT onTime,receiptsJson FROM channel_outbox').all()).toEqual([])
-    expect(db.prepare('SELECT attempts,retryAt,lastError,turnId FROM channel_inbound_dedup').get())
+    expect(db.prepare(`SELECT attempts,retry_at AS retryAt,last_error AS lastError,turn_id AS turnId FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
       .toEqual({ attempts: 0, retryAt: 0, lastError: null, turnId: 'turn' })
-    db.exec("UPDATE channel_inbound_dedup SET retryAt=999,attempts=2,lastError='temporary'")
+    db.exec("UPDATE event_inbox SET retry_at=999,attempts=2,last_error='temporary'")
     db.close()
     db = openDatabase(home)
-    expect(db.prepare('SELECT attempts,retryAt,lastError,turnId FROM channel_inbound_dedup').get())
+    expect(db.prepare(`SELECT attempts,retry_at AS retryAt,last_error AS lastError,turn_id AS turnId FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
       .toEqual({ attempts: 2, retryAt: 999, lastError: 'temporary', turnId: 'turn' })
-    expect(() => db.exec(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,createdAt)
-      VALUES('copy','telegram','m1','owner','owner','{}',2)`)).toThrow(/UNIQUE/)
+    expect(() => db.exec(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES('copy','telegram','m1','owner','owner','{}',2,'human','telegram:m1',0,'telegram:m1',1)`)).toThrow(/UNIQUE/)
   } finally {
     if (db.open) db.close()
     rmSync(home, { recursive: true, force: true })
@@ -357,9 +350,9 @@ test('收件箱落库前遮盖凭据，排队时换钥仍只回熔断提示且�
     })
     expect(enqueue('first', '普通问题')).toBe(true)
     expect(enqueue('blocked', '检查 ' + key)).toBe(true)
-    const row = () => db.prepare("SELECT payload,state FROM channel_inbound_dedup WHERE externalMessageId='blocked'").get() as
+    const row = () => db.prepare("SELECT payload_json AS payload,state FROM event_inbox WHERE source IN ('telegram','feishu') AND external_id='blocked'").get() as
       { payload: string; state: string }
-    expect(row().state).toBe('queued')
+    expect(row().state).toBe('pending')
     expect(row().payload.includes(key)).toBe(false)
     expect(row().payload).toContain('[REDACTED_SECRET]')
     save('synthetic-new-credential')
@@ -374,18 +367,19 @@ test('收件箱落库前遮盖凭据，排队时换钥仍只回熔断提示且�
     db.prepare("INSERT INTO turns(id,question,state,failure) VALUES(?,'旧轮','interrupted',?)")
       .run(prior, JSON.stringify({ kind: 'other', message: SECRET_TRIPWIRE }))
     const retry = vi.spyOn(chat, 'retryAndWait').mockRejectedValue(Error('不应重试'))
-    const queue = db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,createdAt)
-      VALUES(?,'telegram',?,'owner','owner',?,?,0)`)
-    queue.run(randomUUID(), 'recovered', JSON.stringify({ text: key, media: [] }), prior)
-    queue.run(randomUUID(), 'malformed', '{' + key, null)
+    const queue = db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES(?,'telegram',?,'owner','owner',?,?,0,'human','telegram:'||?,0,lower(hex(randomblob(16))),1)`)
+    queue.run(randomUUID(), 'recovered', JSON.stringify({ text: key, media: [] }), prior, 'recovered')
+    expect(() => queue.run(randomUUID(), 'malformed', '{' + key, null, 'malformed')).toThrow(/CHECK/)
     await channels.drainInbox()
     expect(retry).not.toHaveBeenCalled()
     expect(replies.filter(text => text.includes(SECRET_TRIPWIRE))).toHaveLength(2)
-    expect(JSON.stringify([channels.overview(), replies, db.prepare('SELECT payload FROM channel_inbound_dedup').all()])
+    expect(JSON.stringify([channels.overview(), replies, db.prepare(`SELECT payload_json AS payload FROM event_inbox WHERE source IN ('telegram','feishu')`).all()])
       .includes(key)).toBe(false)
     const linked = randomUUID()
     db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'已处理问题','done','已完成回复')").run(linked)
-    queue.run(randomUUID(), 'legacy', '{}', linked)
+    queue.run(randomUUID(), 'legacy', '{}', linked, 'legacy')
     await channels.drainInbox()
     expect(replies.at(-1)).toBe('已完成回复')
   } finally {
@@ -430,7 +424,7 @@ test('收件箱在入队和下载时检查附件名，命中时不存文件、�
         text: '请查收', media: [{ kind: 'telegram_file', fileId: externalMessageId, fileName, mimeHint: null, asVisionImage: false }],
         ...(resolved ? { resolvedFiles: [{ id: randomUUID(), name: key + '.txt', mime: 'text/plain' as const, size: 8 }] } : {}),
       } })
-    const rows = () => db.prepare('SELECT state,payload FROM channel_inbound_dedup ORDER BY rowid').all()
+    const rows = () => db.prepare(`SELECT state,payload_json AS payload FROM event_inbox WHERE source IN ('telegram','feishu') ORDER BY seq`).all()
     enqueue('descriptor', key + '.txt')
     enqueue('resolved', 'ordinary.txt', true)
     enqueue('normalized', 'synthetic inbox credential.txt')
@@ -569,7 +563,7 @@ test('pbbp2 纯 TypeScript 二进制帧编解码支持 uint64 SeqID/LogID、控�
 })
 
 test(
-  'Telegram 长轮询端到端：getMe 校验、首条私聊自动配对与陌生人拦截、图片与文件入站、小红书无人值守远程自动降级、Artifact 投递与重复消息幂等去重',
+  'Telegram 长轮询端到端（真实 Chromium）：getMe 校验、首条私聊自动配对与陌生人拦截、图片与文件入站、小红书无人值守远程自动降级、Artifact 投递与重复消息幂等去重',
   { timeout: 35_000 },
   async () => {
     const prevKeyless = process.env.AIDE_KEYLESS_SEARCH_URL
@@ -996,11 +990,12 @@ test(
     })
 
     const interrupted = db.prepare(
-      `INSERT INTO channel_inbound_dedup(id, channel, externalMessageId, senderId, chatId, payload, state, turnId, createdAt)
-       VALUES(?, 'feishu', ?, 'ou_owner_001', 'ou_owner_001', ?, 'running', NULL, ?)`,
+      `INSERT INTO event_inbox(id, source, external_id, sender_id, chat_id, payload_json, state, turn_id, created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES(?, 'feishu', ?, 'ou_owner_001', 'ou_owner_001', ?, 'claimed', NULL, ?,'human','feishu:'||?,0,lower(hex(randomblob(16))),1)`,
     )
     const pending = JSON.stringify({ text: '崩溃前未执行完的飞书消息', media: [] })
-    interrupted.run(randomUUID(), 'om_revoked', pending, Date.now() - 5_000)
+    interrupted.run(randomUUID(), 'om_revoked', pending, Date.now() - 5_000, 'om_revoked')
 
     const channels = openChannels(db, home, chat, {
       attachments,
@@ -1051,7 +1046,7 @@ test(
       expect(feishu.wsEndpointPaths).toContain('/callback/ws/endpoint')
 
       expect(feishu.sentMessages).toHaveLength(0)
-      expect(db.prepare("SELECT state FROM channel_inbound_dedup WHERE externalMessageId='om_revoked'").pluck().get()).toBe('failed')
+      expect(db.prepare("SELECT state FROM event_inbox WHERE source IN ('telegram','feishu') AND external_id='om_revoked'").pluck().get()).toBe('failed')
 
       feishu.sendReceiveMessageEvent({
         seqId: 99n,
@@ -1197,7 +1192,7 @@ test(
         .toBe(true)
 
       await channels.waitForIdle()
-      interrupted.run(randomUUID(), 'om_crash_recover_1', pending, Date.now() - 5_000)
+      interrupted.run(randomUUID(), 'om_crash_recover_1', pending, Date.now() - 5_000, 'om_crash_recover_1')
       await channels.startup()
       expect(feishu.sentMessages.some(m => String(m.content.text ?? '').includes('服务重启后已自动恢复'))).toBe(true)
       const feishuTurns = chat.timeline(MAIN_TOPIC_ID)

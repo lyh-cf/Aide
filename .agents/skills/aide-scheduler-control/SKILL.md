@@ -74,6 +74,7 @@ npm run formal:scheduler-control:repro
 
 ## 覆盖同步记录
 
+- `2026-12-28` 核对 `refactor/always-on-core` Slice 1（ADR 186 / ADR 187）工作区。`delegation-runner.ts` 新增 `session_log` 后台执行轨迹记录并拆出 `delegation-helpers.ts`，未改动 `openScheduler.tick` 认领条件或 `controlTask` 状态转移；`formal/scheduler-control/` 模型（691 个生成状态、273 个不同状态、深度 7）、六场景回放（退出码 `1`）及 `/tmp` 破坏守卫变红验证保持 `in sync`。同次新增 `formal/inbox-batch/`（`InboxBatch.tla` / `InboxBatch.cfg` / `tools/formal-inbox-batch.mjs`，45,025 个生成状态、12,520 个不同状态、深度 14）校验统一收件箱渠道感知合批与 `source_class` / 边界事件 / 批首独占回执不变量，四条破坏守卫均在 `/tmp` 检出反例并纳入 `formal/manifest.json` 与 `npm run verify`。
 - `2026-12-28` 核对 Phase 3 / Wave 11（ADR 182）工作区。`scheduler/index.ts` 新增同步 `stop()` 停机围栏（清除轮询定时器并在 `tick()` 认领循环内拦截停机后的新增认领），未改变 `tick()` 事务内的 `status` / `nextRun` / `revision` / `schedule_version` / `after_completion` 复查或 `controlTask` 状态转移，TLA+ 模型（691 个生成状态、273 个不同状态、深度 7）、六场景回放（退出码 `1`）及 `/tmp` 破坏守卫变红验证保持 `in sync`。
 - `2026-12-28` 核对 Phase 2 / Wave 9（ADR 180）工作区。`delegation-runner.ts` 仅在 `recordOutcome` 结算内维护 `consecutiveReadFailures` 计数与 3 连败单次告警，未触及 `tick()` 认领条件或 `controlTask` 状态转移，TLA+ 模型与六场景回放保持 `in sync`。
 - `2026-12-28` 核对 Phase 2 / Wave 7（ADR 178）工作区。`delegation-runner.ts` 仅增加尝试级凭据追踪与 `drafts.publish()` 前复查，未触及 `tick()` 认领事务或 `controlTask` 状态转移，TLA+ 模型（691 个生成状态、273 个不同状态、深度 7）与六场景回放保持 `in sync`。
@@ -84,14 +85,18 @@ npm run formal:scheduler-control:repro
   - ADR 169：网页管理卡将「取消委托 / 只停未来」按钮合并为「结束委托」（调用 `cancel`），底层 `controlTask` 完整保留 `pause | resume | cancel | stop_future` 四种动作；新增 `ReconfigureFuture` 与 `NoStaleDispatchAfterReconfigure` 覆盖异步等待期间改期到未来的认领复查，并在 `repro.ts` 增加 `reconfigure_future` 真实代码回放。
 - 在临时副本分别移除 `Claimable` 的状态复查和时刻复查，TLC 依次报告 `NoDispatchAfterAgentStop` 和 `NoStaleDispatchAfterReconfigure` 违反，检查脚本均退出 `1`。
 - 单机沙盒禁止 RMI 监听。临时禁用 RMI 网络传输后，`npm run formal:scheduler-control` 退出 `0`（339 个生成状态、137 个不同状态、深度 6）。原版 TLC 的 `-dfid 10` 也检查了 137 个不同状态。TypeScript 回放四个场景均未误派发，按约定退出 `1`。
-- 下列七项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
+- 下列十一项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
 
 ```text
 1d513305730257dc6f9e2f4937b8cea0ba2dc10e55ee67c132d82b8132af08f1  apps/server/src/modules/scheduler/index.ts
-116f8be9b33f7c361e65928481b99e85992926040cdfe1c8e339c9163fca2f4e  apps/server/src/modules/chat/delegation-runner.ts
+62a58507db037972fa289ec71b15b427f97401aed9213ad75b6332c656cdf135  apps/server/src/modules/chat/delegation-runner.ts
 1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf  formal/scheduler-control/SchedulerControl.tla
 e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f  formal/scheduler-control/SchedulerControl.cfg
 f16d2defe37c0ef9d3a2b97add4d5abd4ec673e5cdc17c7e741a27f976b3ebf4  formal/scheduler-control/SchedulerControl.view.mjs
 f19b7ef968802729e70a635de72b7155d9272b1753cc07d30d776c94388ef514  formal/scheduler-control/repro.ts
 6a24a271aa9576de86be768746e4f44566335a055549ada4a0ef7934f9ea2a14  tools/formal-scheduler-control.mjs
+f8625b52e2c49966ca5b8b804bede4f4d23dcd6cec7222021f5bea110cc4be0a  apps/server/src/modules/inbox/index.ts
+a1d47387902c44b6745112b839e6a22a8c28f179439051eae5d947eceb2c020b  formal/inbox-batch/InboxBatch.tla
+d9b639b67b353da96108eecd1d73347e7f8e637d118761f6ea13480bc0c1af2a  formal/inbox-batch/InboxBatch.cfg
+9c5aa81263f23e0c43c40aac48704971bfd504df836c0261aeb220520fd40248  tools/formal-inbox-batch.mjs
 ```

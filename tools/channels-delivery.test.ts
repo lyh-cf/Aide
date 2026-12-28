@@ -205,12 +205,13 @@ test('收件箱传输层识别嵌套在网络异常里的永久拒绝，首次�
   const { db, clock, channels, send } = deliveryFixture()
   const turnId = randomUUID()
   db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'提问','done','答复')").run(turnId)
-  db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,replyJson,createdAt)
-    VALUES(?,'telegram','message','owner','owner','{}',?,?,?)`)
+  db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,reply_json,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES(?,'telegram','message','owner','owner','{}',?,?,?,'human','telegram:message',0,'telegram:message',1)`)
     .run(randomUUID(), turnId, JSON.stringify({ text: '答复' }), clock.now)
   send.mockRejectedValueOnce(new TypeError('fetch failed', { cause: new AggregateError([{ statusCode: 403 }]) }))
   await channels.drainInbox()
-  expect(db.prepare('SELECT state,attempts,lastError FROM channel_inbound_dedup').get())
+  expect(db.prepare(`SELECT state,attempts,last_error AS lastError FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
     .toEqual({ state: 'failed', attempts: 1, lastError: '通道请求失败（HTTP 403）' })
   expect(send).toHaveBeenCalledOnce()
 })
@@ -231,15 +232,16 @@ test.each(['发件箱', '收件箱'] as const)('%s附件读取中断后只重试
   } else {
     const turnId = randomUUID()
     db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'提问','done','已答复')").run(turnId)
-    db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,replyJson,createdAt)
-      VALUES(?,'telegram','message','owner','owner','{}',?,?,?)`)
+    db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,reply_json,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES(?,'telegram','message','owner','owner','{}',?,?,?,'human','telegram:message',0,'telegram:message',1)`)
       .run(randomUUID(), turnId, JSON.stringify({ text: '已答复', artifacts: [ref] }), clock.now)
-    const state = () => db.prepare('SELECT state,attempts,receiptsJson,lastError FROM channel_inbound_dedup').get()
+    const state = () => db.prepare(`SELECT state,attempts,receipts_json AS receiptsJson,last_error AS lastError FROM event_inbox WHERE source IN ('telegram','feishu')`).get()
     vi.useFakeTimers()
     try {
       const drain = app.channels.drainInbox()
       await vi.advanceTimersByTimeAsync(0)
-      expect(state()).toMatchObject({ state: 'queued', attempts: 1, receiptsJson: '["text:0"]' })
+      expect(state()).toMatchObject({ state: 'pending', attempts: 1, receiptsJson: '["text:0"]' })
       expect(JSON.stringify(state())).not.toContain('private-detail')
       await vi.advanceTimersByTimeAsync(150)
       await drain
@@ -605,19 +607,20 @@ test('收件箱飞书按发送者核对授权，解除配对后不再补发', as
     const app = deliveryFixture([], ['ou_owner'])
     const turn = randomUUID()
     app.db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'请求','done','回复')").run(turn)
-    app.db.prepare(`INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,turnId,createdAt)
-      VALUES(?,'feishu','message','ou_owner','oc_private',?,?,?)`)
+    app.db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES(?,'feishu','message','ou_owner','oc_private',?,?,?,'human','feishu:message',0,'feishu:message',1)`)
       .run(randomUUID(), JSON.stringify({ text: '请求', media: [] }), turn, app.clock.now)
     app.send.mockResolvedValueOnce(Response.json({ code: 230020 }, { status: 400 }))
     const pending = app.channels.drainInbox()
     await vi.advanceTimersByTimeAsync(0)
     expect(JSON.parse(String(app.send.mock.calls[0]![1]?.body)).receive_id).toBe('ou_owner')
-    expect(app.db.prepare('SELECT state FROM channel_inbound_dedup').pluck().get()).toBe('queued')
+    expect(app.db.prepare(`SELECT state FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe('pending')
     await app.channels.removeFeishu()
     await vi.advanceTimersByTimeAsync(150)
     await pending
     expect(app.send).toHaveBeenCalledOnce()
-    expect(app.db.prepare('SELECT state FROM channel_inbound_dedup').pluck().get()).toBe('failed')
+    expect(app.db.prepare(`SELECT state FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe('failed')
   } finally {
     vi.useRealTimers()
   }

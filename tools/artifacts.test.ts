@@ -226,7 +226,7 @@ test('产物回放排除旧轮次代次的创建和修订，同一编号的新�
   expect(await call(origin, 'file_read', { attachment_id: old.id })).not.toContain('丢弃的旧稿')
 })
 
-test('产物回放旧库两次升级只从对应版本卡片还原标题，缺失的早期标题不借用未来版本', () => {
+test('产物回放 v3 多次重开保留对应版本标题，缺失的早期标题不借用未来版本', () => {
   const { home, db, artifacts, turn } = artifactSession()
   const first = turn()
   db.prepare('INSERT INTO turn_output(turn_id,generation) VALUES(?,2)').run(first)
@@ -237,8 +237,7 @@ test('产物回放旧库两次升级只从对应版本卡片还原标题，缺�
   const cutoff = turn()
   const last = turn()
   for (const target of [id, other]) artifacts.updateText({ id: target, title: '未来标题', content: '修订稿', turnId: last })
-  for (const column of ['title', 'turnGeneration', 'priorTurnRowid'])
-    db.exec('ALTER TABLE artifact_versions DROP COLUMN ' + column)
+  db.prepare('UPDATE artifact_versions SET title=NULL WHERE artifactId=? AND version=1').run(other)
   for (let i = 0; i < 2; i++) {
     const upgraded = openDatabase(home)
     try {

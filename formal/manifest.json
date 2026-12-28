@@ -1,9 +1,13 @@
 {
   "apps/server/src/modules/scheduler/index.ts": "1d513305730257dc6f9e2f4937b8cea0ba2dc10e55ee67c132d82b8132af08f1",
-  "apps/server/src/modules/chat/delegation-runner.ts": "116f8be9b33f7c361e65928481b99e85992926040cdfe1c8e339c9163fca2f4e",
+  "apps/server/src/modules/chat/delegation-runner.ts": "62a58507db037972fa289ec71b15b427f97401aed9213ad75b6332c656cdf135",
   "formal/scheduler-control/SchedulerControl.tla": "1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf",
   "formal/scheduler-control/SchedulerControl.cfg": "e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f",
   "formal/scheduler-control/SchedulerControl.view.mjs": "f16d2defe37c0ef9d3a2b97add4d5abd4ec673e5cdc17c7e741a27f976b3ebf4",
   "formal/scheduler-control/repro.ts": "f19b7ef968802729e70a635de72b7155d9272b1753cc07d30d776c94388ef514",
-  "tools/formal-scheduler-control.mjs": "6a24a271aa9576de86be768746e4f44566335a055549ada4a0ef7934f9ea2a14"
+  "tools/formal-scheduler-control.mjs": "6a24a271aa9576de86be768746e4f44566335a055549ada4a0ef7934f9ea2a14",
+  "apps/server/src/modules/inbox/index.ts": "f8625b52e2c49966ca5b8b804bede4f4d23dcd6cec7222021f5bea110cc4be0a",
+  "formal/inbox-batch/InboxBatch.tla": "a1d47387902c44b6745112b839e6a22a8c28f179439051eae5d947eceb2c020b",
+  "formal/inbox-batch/InboxBatch.cfg": "d9b639b67b353da96108eecd1d73347e7f8e637d118761f6ea13480bc0c1af2a",
+  "tools/formal-inbox-batch.mjs": "9c5aa81263f23e0c43c40aac48704971bfd504df836c0261aeb220520fd40248"
 }

@@ -166,7 +166,7 @@ test('重开数据库后只统计仍活跃的巡检连续失败，事务回滚�
   expect(JSON.stringify(health)).not.toContain('PRIVATE_GOAL')
 })
 
-test('旧 v2 库升级后同时接续排队、运行中和到期重试，未来重试保持原时刻', async () => {
+test('v3 库重开后同时接续排队、运行中和到期重试，未来重试保持原时刻', async () => {
   const home = tempHome()
   let db = openDatabase(home)
   const at = 1_000_000
@@ -181,11 +181,7 @@ test('旧 v2 库升级后同时接续排队、运行中和到期重试，未来�
   }
   db.exec(`UPDATE schedules SET nextRun=NULL;
     UPDATE task_runs SET state='running',attempts=1 WHERE id!='queued';
-    UPDATE task_runs SET state='retry',retryAt=scheduledAt+(id='later') WHERE id IN ('due','later');
-    DROP TRIGGER attempt_started;
-    ALTER TABLE task_runs DROP COLUMN claimed_revision;
-    ALTER TABLE task_runs DROP COLUMN claimed_schedule_version;
-    ALTER TABLE task_runs DROP COLUMN claimed_schedule_plan;`)
+    UPDATE task_runs SET state='retry',retryAt=scheduledAt+(id='later') WHERE id IN ('due','later')`)
   db.close()
   db = openDatabase(home)
   const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, { clock: () => at })

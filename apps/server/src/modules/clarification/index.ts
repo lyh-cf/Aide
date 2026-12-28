@@ -194,3 +194,13 @@ export function replayClarificationCard(answer: string, questionsJson: string, i
   const body = [intro.trim(), prompts.join('；')].filter(Boolean).join(' ')
   return [answer, `[已向用户确认关键偏好：${body}]`].filter(Boolean).join('\n')
 }
+
+export function formatClarificationForChannel(card: Pick<ClarificationState, 'questions' | 'intro'>) {
+  const sections = card.questions.map((q, i) => [
+    `${i + 1}. ${q.question}（${q.multiSelect ? '可多选' : '单选'}）`,
+    ...q.options.map((o, j) => `${String.fromCharCode(65 + j)}. ${o.label}${o.recommended ? '（推荐）' : ''}${o.description ? ' — ' + o.description : ''}`),
+  ].join('\n'))
+  const example = card.questions.length > 1 ? '1A 2B' : '1A'
+  return [card.intro || '为了给你更贴合的方案，先确认几个关键偏好：', ...sections,
+    `可直接回复编号（如“${example}”）或自由补充。也可回复“跳过”，我会按稳妥假设直接继续。`].join('\n\n')
+}

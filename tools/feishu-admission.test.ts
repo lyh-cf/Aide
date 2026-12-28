@@ -127,9 +127,9 @@ test('飞书 SQLite 拒写返回 500，重投及重复事件只在收件箱可�
   try {
     await channels.startup()
     await setImmediate()
-    const count = () => db.prepare("SELECT COUNT(*) FROM channel_inbound_dedup WHERE externalMessageId='one'").pluck().get()
+    const count = () => db.prepare("SELECT COUNT(*) FROM event_inbox WHERE source IN ('telegram','feishu') AND external_id='one'").pluck().get()
     socket.durable = () => !db.inTransaction && count() === 1
-    db.exec(`CREATE TRIGGER fail_inbound BEFORE INSERT ON channel_inbound_dedup
+    db.exec(`CREATE TRIGGER fail_inbound BEFORE INSERT ON event_inbox
       BEGIN SELECT RAISE(ABORT, 'synthetic-sqlite-detail'); END`)
     socket.receive(1n, event('one'))
     await setImmediate()

@@ -35,8 +35,9 @@ test('诊断跨七个子系统汇总，交付轮次不重复计费，静默任�
              ('b','global','private-content','','user','active',0,NULL,1,'episodic','owner'),
              ('c','global','private-content','','user','active',0,1,1,'episodic','owner'),
              ('d','global','private-content','','user','forgotten',0,NULL,1,'core','owner');
-      INSERT INTO channel_inbound_dedup(id,channel,externalMessageId,senderId,chatId,payload,state,createdAt)
-      VALUES ('in','telegram','msg','owner','room','private-content','queued',1);
+      INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,state,created_at,
+      source_class,dedupe_key,available_at,batch_id,batch_owner)
+    VALUES('in','telegram','msg','owner','room','{"text":"private-content"}','pending',1,'human','telegram:msg',0,'telegram:msg',1);
       INSERT INTO sandbox_completions(turnId,topic,payload)
       VALUES ('one',1,'{"answer":"private-content","outputs":[]}'),
              ('two',1,'{"answer":"SANDBOX_SECRET","outputs":[{},{}]}');

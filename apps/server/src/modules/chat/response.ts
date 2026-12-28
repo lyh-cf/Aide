@@ -1,3 +1,4 @@
+import { logModelEvents, type SessionRun } from '../session-log/index.js'
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { assertSafeModelText, SECRET_TRIPWIRE, SECRET_UNAVAILABLE, trackSecrets } from '../../inference-guard.js'
@@ -296,6 +297,7 @@ export function openResponder(runtime: ChatRuntime) {
     },
     turnTaint?: TurnTaint,
     foreground?: ReturnType<typeof createClarifier>,
+    session?: SessionRun,
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
@@ -421,9 +423,21 @@ export function openResponder(runtime: ChatRuntime) {
       }
     })
     let cacheFork: PiCacheFork | undefined
+    // Pi executes calls sequentially. Keep the checked result only until the matching end event.
+    let sessionText: string | undefined
+    let externalResult = false
     return converseResult({
       system,
       get forbiddenSecrets() { return secrets.refresh() },
+      takeSessionToolText() {
+        const raw = sessionText
+        sessionText = undefined
+        externalResult = false
+        return raw
+      },
+      isTainted: () => Boolean(externalResult || turnTaint?.taintedByExternal || turnTaint?.history || hasRecalledExternal),
+      onSessionEvent: session && logModelEvents(db, session, chatClock, system,
+        activeTools.map(({ name, description, parameters }) => ({ name, description, parameters }))),
       reportTools: background ? ['notify_user', 'create_artifact', 'update_artifact'] : undefined,
       ...(background ? {} : { sessionId: `topic-${topic}` }),
       clock: chatClock,
@@ -442,6 +456,10 @@ export function openResponder(runtime: ChatRuntime) {
       },
       tools: guardTools(activeTools, spilloverStore, (text, source) => {
         assertSafeModelText(text, secrets.refresh())
+        if (session) {
+          sessionText ??= text
+          externalResult ||= Boolean(source)
+        }
         if (source) turnTaint?.urls?.observe(text)
       }),
       config,

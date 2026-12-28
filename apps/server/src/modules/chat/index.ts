@@ -1,3 +1,5 @@
+import { advanceGenerationInTx, awaitingImReply, InboxWriteError, recordWebInTx } from '../inbox/index.js'
+import { finishCurrentTurnInTx, recoverForegroundInTx } from '../session-log/index.js'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fetchPublicPage } from '../search/index.js'
@@ -21,7 +23,7 @@ import {
   type TimelineMatches,
 } from '@aide/contracts'
 import type { Account } from '../account/index.js'
-import { displayedSelection, recoverUnsettledTurns, redactClarificationCredentials, supersedeParentCard } from '../clarification/index.js'
+import { displayedSelection, redactClarificationCredentials, supersedeParentCard } from '../clarification/index.js'
 import { syncTurnSearchIndex, timelineCandidates } from '../history/index.js'
 import { type MemoryService } from '../memory/index.js'
 import { MIN_EPISODIC_RELEVANCE, buildCoreProfileSnapshot, recallEpisodicContext } from './memory-context.js'
@@ -97,10 +99,9 @@ export {
 
 const RATEABLE = `SELECT d.id FROM delegations d JOIN schedules s ON s.delegation=d.id
   WHERE d.state IN ('Active','Paused') AND s.status IN ('active','paused')`
-const pendingReply = `i.state IN ('queued','running') AND i.replyJson IS NULL
-  AND i.turnGeneration=COALESCE((SELECT generation FROM turn_output WHERE turn_id=i.turnId),0)`
+const pendingReply = awaitingImReply('i')
 const pendingRecovery = `u.state='interrupted' AND u.stopped=0 AND EXISTS (
-  SELECT 1 FROM channel_inbound_dedup i WHERE i.turnId=u.id AND ${pendingReply})`
+  SELECT 1 FROM event_inbox i WHERE i.turn_id=u.id AND ${pendingReply})`
 // 每轮对话连同它作为后台交付的评价
 const TURNS = `SELECT u.id, u.topic, u.kind, u.question, u.answer, u.state, u.memoryDisabled, u.created,
     u.activity, u.stopped, u.failure, u.memories, u.image, u.files, u.artifacts, u.tainted, u.sourceChannel, u.admissionSeq,
@@ -217,17 +218,17 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   const responder = openResponder(runtime)
   const workTools = openWorkTools(runtime, responder)
   const { chatTools, backgroundMemoryTool } = openActionTools(runtime, workTools)
-  const { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, notifyExpired, controlTask } =
+  const { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, interruptDelegations, notifyExpired, controlTask } =
     openDelegationRunner(runtime, responder, workTools, backgroundMemoryTool)
   const { produce, wakeClaims, compactingTopics, triggerTopicCompaction, updateTurnEstimate } =
     openTurnRunner(runtime, responder, chatTools, controlTask)
   const recoverRunning = db.transaction(() => {
-    for (const id of recoverUnsettledTurns(db)) updateTurnEstimate(id)
+    for (const id of recoverForegroundInTx(db, chatClock())) updateTurnEstimate(id)
   })
 
   const deferredTopics = new Set<number>()
   const deferredTurns = new Set<string>()
-  const awaitingReply = db.prepare(`SELECT 1 FROM channel_inbound_dedup i WHERE i.turnId=? AND ${pendingReply}`)
+  const awaitingReply = db.prepare(`SELECT 1 FROM event_inbox i WHERE i.turn_id=? AND ${pendingReply}`)
 
   // Reserve the FIFO slot first. A failed registration must neither publish the old
   // interruption nor let a successor read history before the new generation settles.
@@ -272,11 +273,11 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   // Merge unfinished IM recoveries with never-started work before registering any successors.
   // No network or model operation runs in the SQLite scan.
   const pending = db.prepare<[], { id: string; topic: number; bound: number; state: string }>(`
-    SELECT t.id,t.topic,t.state,i.turnId IS NOT NULL AS bound
-    FROM turns t LEFT JOIN channel_inbound_dedup i ON i.turnId=t.id AND ${pendingReply}
+    SELECT t.id,t.topic,t.state,i.turn_id IS NOT NULL AS bound
+    FROM turns t LEFT JOIN event_inbox i ON i.turn_id=t.id AND ${pendingReply}
     WHERE t.kind='chat' AND t.stopped=0 AND
       ((t.state='writing' AND t.runPhase='queued') OR
-       (t.state='interrupted' AND i.turnId IS NOT NULL))
+       (t.state='interrupted' AND i.turn_id IS NOT NULL))
     ORDER BY t.admissionSeq,t.rowid`)
   function resumeQueued() {
     if (!db.open || !runtime.accepting()) return
@@ -379,17 +380,18 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       .get(id)
     if (hasDependentDelegation) return 409
     const writingIds = db.prepare("SELECT id FROM turns WHERE topic=? AND state='writing'").pluck().all(id) as string[]
-    for (const turnId of writingIds) {
-      answering.get(turnId)?.stop.abort()
-      topicSlotReleases.get(turnId)?.()
-    }
     const originals = db.transaction(() => {
       const pending = db.prepare(`SELECT DISTINCT f.value->>'attachmentId'
         FROM sandbox_completions c, json_each(c.payload,'$.outputs') f WHERE c.topic=?`).pluck().all(id) as string[]
       db.prepare('DELETE FROM turns WHERE topic=?').run(id)
-      db.prepare("DELETE FROM chat_topics WHERE id=? AND kind='thread'").run(id)
+      if (!db.prepare("DELETE FROM chat_topics WHERE id=? AND kind='thread'").run(id).changes)
+        throw Error('话题删除未提交')
       return new Set(pending)
     }).immediate()
+    for (const turnId of writingIds) {
+      answering.get(turnId)?.stop.abort()
+      topicSlotReleases.get(turnId)?.()
+    }
     releaseSandboxOutputs(runtime, originals)
     responder.evictTopicPrefix(id)
     return 204
@@ -546,6 +548,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
             | undefined)
     if (!topicRow) return 404
     if (!model.info().model) return 422
+    if (sourceChannel === 'web' && targetTopic === MAIN_TOPIC_ID) runtime.inbox?.flushReadyImBeforeWeb()
     if (deferredTopics.has(targetTopic)) resumeQueued()
     const now = chatClock()
     db.transaction(() => {
@@ -556,7 +559,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       db.prepare(
         "INSERT INTO turns(id,question,state,topic,memoryDisabled,created,image,files,sourceChannel) VALUES(?,?,'writing',?,?,?,?,?,?)",
       ).run(guarded.id, guarded.question, targetTopic, guarded.memoryDisabled ? 1 : 0, now, image, files, sourceChannel)
-      db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(guarded.id)
+      if (!db.prepare('INSERT INTO turn_output(turn_id) VALUES(?)').run(guarded.id).changes)
+        throw new InboxWriteError('对话代次未登记')
       const turn = acceptChatReply(db, targetTopic, guarded, now)
       if (targetTopic !== MAIN_TOPIC_ID && !topicRow.title && !hasPriorTurns) {
         const titleSeed =
@@ -567,6 +571,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       }
       runtime.recordAdmission(turn, turnOptions?.unattended)
       // Bind the inbox row in the same transaction that consumes a pending clarification.
+      if (sourceChannel === 'web') recordWebInTx(db, turn.id, targetTopic, now)
       turnOptions?.onTurnInserted?.(guarded.id)
     }).immediate()
     schedule(targetTopic, guarded.id)
@@ -591,11 +596,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     const guarded = protectQuestion(input.data, runtime.forbiddenSecrets())
     const preserve = edit === undefined && row.state === 'interrupted' && row.image !== null
     const updated = db.transaction(() => {
-      if (recovering) {
-        const linked = db.prepare(`UPDATE channel_inbound_dedup AS i SET turnGeneration=turnGeneration+1
-          WHERE turnId=? AND ${pendingReply}`).run(id)
-        if (!linked.changes) return false
-      }
+      if (recovering && !advanceGenerationInTx(db, id)) return false
       const result = db.prepare(`UPDATE turns SET question=@question, state='writing',
           answer=CASE WHEN @preserve THEN answer ELSE '' END, activity='[]', artifacts='[]',
           tainted=CASE WHEN @preserve AND answer!='' THEN tainted ELSE 0 END,
@@ -641,6 +642,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
         if (count) {
           supersedeParentCard(db, id, chatClock())
           updateTurnEstimate(id)
+          finishCurrentTurnInTx(db, id, 'cancelled', chatClock())
           runtime.inbox?.snapshotInTx(id)
         }
         return count
@@ -681,12 +683,16 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     awaitingConfiguration: (id: string) => deferredTurns.has(id),
     accepting: runtime.accepting,
     beginShutdown: runtime.beginShutdown,
-    shutdown: (timeoutMs?: number) => runtime.shutdown(timeoutMs, () => {
-      if (db.open) recoverRunning.immediate()
-    }),
+    async shutdown(timeoutMs?: number) {
+      runtime.beginShutdown()
+      if (db.open) interruptDelegations()
+      await runtime.shutdown(timeoutMs, () => { if (db.open) recoverRunning.immediate() })
+    },
     waitForOutput: responder.waitForOutput,
     submitClarification(parentId: string, payload: SubmitClarification) {
       if (!runtime.accepting()) return 503 as const
+      if (db.prepare('SELECT 1 FROM turns WHERE id=? AND topic=?').get(parentId, MAIN_TOPIC_ID))
+        runtime.inbox?.flushReadyImBeforeWeb()
       const input = submitCard(runtime, parentId, payload)
       if (typeof input === 'number') return input
       schedule(input.topic!, input.id)

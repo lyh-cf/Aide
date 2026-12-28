@@ -495,6 +495,9 @@ test(
             text: '崩溃恢复幂等接续测试消息',
           },
         },
+      )
+      await enteredInFlight
+      tgUpdates.push(
         {
           update_id: 1003,
           message: {
@@ -506,7 +509,6 @@ test(
         },
       )
 
-      await enteredInFlight
       await expect
         .poll(
           () => {
@@ -514,7 +516,7 @@ test(
             try {
               const rows = midFlightDb
                 .prepare(
-                  "SELECT externalMessageId, state FROM channel_inbound_dedup WHERE externalMessageId IN ('77001:502', '77001:503') ORDER BY externalMessageId ASC",
+                  "SELECT external_id AS externalMessageId, state FROM event_inbox WHERE source IN ('telegram','feishu') AND external_id IN ('77001:502', '77001:503') ORDER BY external_id ASC",
                 )
                 .all() as { externalMessageId: string; state: string }[]
               return rows
@@ -525,8 +527,8 @@ test(
           { timeout: 5_000 },
         )
         .toEqual([
-          { externalMessageId: '77001:502', state: 'running' },
-          { externalMessageId: '77001:503', state: 'queued' },
+          { externalMessageId: '77001:502', state: 'claimed' },
+          { externalMessageId: '77001:503', state: 'pending' },
         ])
 
       await activeServer.stop('SIGKILL')
@@ -556,7 +558,7 @@ test(
                 )
                 .get() as { silentChecksCount: number; lastCheckOutcome: string | null } | undefined
               const inboxDone = db
-                .prepare("SELECT COUNT(*) FROM channel_inbound_dedup WHERE state != 'done'")
+                .prepare("SELECT COUNT(*) FROM event_inbox WHERE source IN ('telegram','feishu') AND state != 'done'")
                 .pluck()
                 .get() as number
               return (
