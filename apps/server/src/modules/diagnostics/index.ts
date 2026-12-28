@@ -1,3 +1,4 @@
+import { dreamSummary } from '../memory/index.js'
 import { statSync } from 'node:fs'
 import type Database from 'better-sqlite3'
 import { DiagnosticsOverview } from '@aide/contracts'
@@ -97,6 +98,7 @@ export function openDiagnostics(db: Database.Database) {
       }
     }
     return DiagnosticsOverview.parse({
+      dreaming: dreamSummary(db),
       runs,
       attempts,
       eventCounts,

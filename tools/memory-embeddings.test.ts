@@ -329,18 +329,26 @@ test('同一前台轮只准备一次查询，文档批次未返回时也能提�
   const requests: string[] = []
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
     requests.push(String(init?.body))
-    const delta = { role: 'assistant', content: '完成' }
-    return new Response('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'stop' }] }) +
+    const delta = requests.length === 2 ? {
+      role: 'assistant', tool_calls: [{
+        index: 0, id: 'lookup', type: 'function',
+        function: { name: 'memory_search', arguments: JSON.stringify({ query: 'sample279' }) }
+      }]
+    } : { role: 'assistant', content: '完成' }
+    return new Response('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: requests.length === 2 ? 'tool_calls' : 'stop' }] }) +
       '\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })
   })
   const chat = openChat(db, openAccount(home, db).model, openDelegations(db), memory)
   try {
     const { turn } = await chat.askAndWait({ id: randomUUID(), question: 'sample279' })
     expect(turn).toMatchObject({ state: 'done', answer: '完成' })
-    expect(requests[0]).toContain('情景与近期记忆')
+    expect(requests[0]).not.toContain('情景与近期记忆')
+    expect(query).not.toHaveBeenCalled()
+    await chat.askAndWait({ id: randomUUID(), question: '查询资料' })
+    expect(requests[2]).toContain('sample279')
     await chat.askAndWait({ id: randomUUID(), question: 'sample227', memoryDisabled: true })
     await tick()
-    expect(requests[1]).not.toContain('情景与近期记忆')
+    expect(requests[3]).not.toContain('memory_search')
     expect(query).toHaveBeenCalledOnce()
     expect(batches.map(batch => batch.length)).toEqual([1, 64])
   } finally {

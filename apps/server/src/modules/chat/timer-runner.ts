@@ -1,3 +1,5 @@
+import { openLedgers } from '../memory/index.js'
+import { memoryRetrievalTools } from './memory-retrieval-tools.js'
 import { createTurnTaint } from './taint-lock.js'
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
@@ -118,11 +120,14 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
     const secrets = trackSecrets(runtime.forbiddenSecrets)
     try {
       let text = timer.prompt
+      const ledger = openLedgers(db, { topic: timer.topic, timer: id, sourceRun: session.id }, secrets.refresh, chatClock)
       let silent = false
       if (timer.mode === 'check') {
         const outcome = notificationDecision()
         const tools = timerReadTools(options, taint)
         if (!timer.memory_disabled) tools.push(sessionSearchTool(runtime, turnId, timer.topic, taint, undefined, 'timer'))
+        if (!timer.memory_disabled && runtime.memory) tools.push(...memoryRetrievalTools(runtime.memory, ledger,
+          { exchange: timer.origin_turn_id ?? turnId }, taint, chatClock, 'timer'))
         tools.push(outcome.tool)
         const result = await responder.respond(
           turnId, `现在执行一次跟进「${timer.title}」。用户不在场，只读核查，不要提问。未达到通知条件时只回复 NO_REPLY。\n${timer.prompt}`,
@@ -152,6 +157,7 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
       const delivery = db.transaction((): MainDeliveryEvent | null => {
         if (!valid()) throw Error('跟进状态已改变')
         if (!silent) {
+          if (!timer.memory_disabled && timer.mode === 'check') ledger.claim(now, tainted, { key: answer.trim().slice(0, 512), title: question.slice(0, 70) })
           const t = usage.totals
           const result = db.prepare(`INSERT INTO turns(id,topic,kind,state,question,answer,created,
             memoryDisabled,tainted,prompt_tokens,completion_tokens,total_tokens,estimated_tokens,

@@ -241,12 +241,15 @@ test(
         '用户常驻城市为杭州',
       )
 
+      const beforeRecall = capturedCalls.length
       await sendWebTurn(
         page,
         '周末去哪放松？',
         '结合你平时喜欢人少安静的露营和徒步，推荐周末去莫干山清幽竹海放松',
       )
 
+      expect(capturedCalls[beforeRecall]!.tools).toContain('memory_search')
+      expect(capturedCalls.slice(beforeRecall).some(call => call.messages.some(m => m.role === 'tool' && String(m.content).includes(control.outdoorMemoryId)))).toBe(true)
       await page.getByLabel('输入消息', { exact: true }).fill('帮我读一下这篇外部装备测评帖')
       await page.getByRole('button', { exact: true, name: '发送' }).click()
       const taintTurn = page.locator('.chat-turn').filter({ hasText: '帮我读一下这篇外部装备测评帖' }).last()

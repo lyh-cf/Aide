@@ -1,3 +1,4 @@
+import { recoverInterruptedDreams } from '../memory/index.js'
 import type Database from 'better-sqlite3'
 import { Attachment } from '@aide/contracts'
 import { createHash } from 'node:crypto'
@@ -189,6 +190,7 @@ export function createBackup(db: Database.Database, home: string, target: string
       snapshot.exec('DELETE FROM media_uploads; DELETE FROM sessions; DELETE FROM sandbox_runs;')
       const now = Date.now()
       recoverForegroundInTx(snapshot, now)
+      recoverInterruptedDreams(snapshot, now)
       // Let the timer transition close its own attempt and append the terminal event first.
       const exhausted = snapshot.prepare<[number], {
         id: string; topic: number; title: string; memory_disabled: number; origin_turn_id: string | null
@@ -347,6 +349,7 @@ function verifyTimers(db: Database.Database) {
 
 function verifyJournal(db: Database.Database,home:string) {
   if (db.prepare("SELECT 1 FROM runs WHERE state='running'").get()) throw Error('快照存在未结算运行')
+  if (db.prepare("SELECT 1 FROM dream_runs WHERE status='running'").get()) throw Error('快照存在未结算记忆整理')
   verifyTimers(db)
   if (db.prepare(`SELECT 1 FROM sandbox_completions c WHERE NOT EXISTS (
           SELECT 1 FROM event_inbox i WHERE i.dedupe_key='sandbox:'||c.turnId AND i.topic=c.topic

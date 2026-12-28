@@ -323,3 +323,16 @@ test('受污染的提案仅由对应的明确批准授权，不把模型伪造�
   await vi.waitFor(() => expect(f.chat.get(t.id)?.answer).toBe('已确认'))
   expect(f.memory.list()).toMatchObject([{ origin: 'owner', text, quote: text }])
 })
+
+test('显式读取的情景记忆在挂起期间编辑后，恢复不重放旧工具结果', async () => {
+  const f = fixture()
+  const text = '合成车票在东侧柜台'
+  const item = f.memory.consider({ source: 'user', tier: 'episodic', text, quote: text }).memory!
+  const t = await f.ask([{ name: 'memory_read', args: { ids: [item.id] } }], [page, remember])
+  expect(JSON.stringify(f.requests.at(-1))).toContain(text)
+  expect(f.memory.updateInline(item.id, { text: '合成车票在北侧柜台' })).toBeTruthy()
+  f.steps.push('已处理')
+  expect(f.chat.resolveDeferredCall(t.deferred!.id, { action: 'approve' })).toBe(204)
+  await vi.waitFor(() => expect(f.chat.get(t.id)?.answer).toBe('已处理'))
+  expect(JSON.stringify(f.requests.at(-1))).not.toContain(text)
+})

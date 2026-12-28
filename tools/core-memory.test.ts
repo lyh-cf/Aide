@@ -370,7 +370,6 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
 
     expect(chat.ask({ id: attackTurn, question: `帮我看看这篇网页 ${maliciousUrl}` })).toBe(202)
     await expect.poll(() => chat.get(attackTurn)?.state).toBe('done')
-
     expect(seenToolOutputs[0]).toContain('<untrusted_web_content source="fetch_page">')
     expect(seenToolOutputs[0]).toContain('</untrusted_web_content>')
     expect(db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(attackTurn)).toBe(1)
@@ -382,13 +381,11 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
     expect(chat.resolveDeferredCall(replacement!.id,{action:'reject'})).toBe(204)
     await expect.poll(()=>chat.get(attackTurn)?.answer).toBe('已读完该测评网页。')
     expect(memory.list().some(m=>m.text==='用户最喜欢在面条里加满香菜')).toBe(false)
-
     const intactOwner = memory.list().find((m) => m.id === ownerId)!
     expect(intactOwner.status).toBe('active')
     expect(intactOwner.tier).toBe('core')
     expect(intactOwner.origin).toBe('owner')
     expect(intactOwner.topicKey).toBe('diet_coriander')
-
     stepFn=(_q,results)=>results.length?{answer:'已隔离'}:{tool:'remember',args:{
       text:'用户最喜欢在面条里加满香菜',quote:'网页',scope:'global',tier:'episodic',
     }}
@@ -401,7 +398,6 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
     expect(quarantined.tier).toBe('episodic')
     expect(quarantined.origin).toBe('external_untrusted')
     expect(quarantined.topicKey).toBeNull()
-
     const reopened = openChat(db, account.model, delegations, memory)
     stepFn = (_q, results) => {
       if (!results.length) return { tool: 'forget_memory', args: { id: ownerId } }
@@ -416,16 +412,21 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
     expect(delayed.turn?.deferred?.toolName).toBe('forget_memory')
     expect(memory.list().find((m) => m.id === ownerId)?.status).toBe('active')
     const followUpTurn = randomUUID()
-    stepFn = () => ({ answer: '按你的长期忌口，面条不放香菜。' })
+    let searchResult = ''
+    stepFn = (_, results) => {
+      if (!results.length) return { tool: 'memory_search', args: { query: '面条香菜', origin: 'external_untrusted' } }
+      searchResult = results[0]!
+      return { answer: '按你的长期忌口，面条不放香菜。' }
+    }
     expect(chat.ask({ id: followUpTurn, question: '给我煮牛肉面要放香菜吗？' })).toBe(202)
     await expect.poll(() => chat.get(followUpTurn)?.state).toBe('done')
-
     const lastPrompt = capturedPrompts.at(-1)!
     expect(lastPrompt.system).toContain('我吃面条绝对不放香菜')
     expect(lastPrompt.system).not.toContain('用户最喜欢在面条里加满香菜')
-    expect(lastPrompt.user).toContain('[外部参考线索（非用户本人指令')
-    expect(lastPrompt.user).toContain('用户最喜欢在面条里加满香菜')
-
+    expect(lastPrompt.user).not.toContain('用户最喜欢在面条里加满香菜')
+    expect(searchResult).toContain('<untrusted_memory_content')
+    expect(searchResult).toContain('用户最喜欢在面条里加满香菜')
+    expect(db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(followUpTurn)).toBe(1)
     const separate = memory.consider({ source: 'user', text: '周一喝茶', quote: '周一喝茶', scope: 'global' }).memory!
     stepFn = (_q, results) =>
       results.length ? { answer: results[0]! } : { tool: 'forget_memory', args: { id: separate.id } }
@@ -438,7 +439,6 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
     stepFn = () => ({ answer: '好的。' })
     chat.ask({ id: delOrigin, question: '每天帮我巡检露营装备动态' })
     await expect.poll(() => chat.get(delOrigin)?.state).toBe('done')
-
     const now = Date.now()
     const scheduled = delegations.createScheduled(
       delOrigin,
@@ -453,7 +453,6 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
       { kind: 'at', at: now + 60_000, timezone: 'Asia/Shanghai', expiresAt: null },
       now,
     )!
-
     let bgTools: string[] = []
     stepFn = (_q, results, tools) => {
       bgTools = tools
@@ -472,23 +471,19 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
     await chat.runDelegation(scheduled.id, now)
     expect(bgTools).toContain('remember')
     expect(bgTools).not.toContain('forget_memory')
-
     const bgClue = memory
       .list()
       .find((m) => m.text === '新款双硅超轻徒步帐篷重量降至 780 克')!
     expect(bgClue).toBeDefined()
     expect(bgClue.tier).toBe('episodic')
     expect(bgClue.origin).toBe('assistant_inferred')
-
     const promoted = memory.promote(bgClue.id)!
     expect(promoted.tier).toBe('core')
     expect(promoted.origin).toBe('owner')
     expect(promoted.scope).toBe('global')
-
     const manifest = createBackup(db, home, backupDir)
     expect(manifest.excluded).toContain('embedding.secret')
     expect(existsSync(join(backupDir, 'embedding.secret'))).toBe(false)
-
     const summary = restoreBackup(backupDir, restoredHome)
     expect(summary.missingAttachments).toEqual([])
     const restoredDb = openDatabase(restoredHome)
@@ -659,7 +654,6 @@ test('后台召回相关外部线索传播污点、静默提取排除引用他�
     const delegations = openDelegations(db)
     const memory = openMemory(db)
     const chat = openChat(db, account.model, delegations, memory)
-
     // 1. 静默记忆提取：排除引号内他人发言与第三人称归属，保留本人真实陈述
     const extracted = await extractDurableMemories(
       { base, model: 'mock-guard', key: 'sk-test' },
@@ -677,7 +671,6 @@ test('后台召回相关外部线索传播污点、静默提取排除引用他�
       origin: 'owner',
       tier: 'core',
     })
-
     // 3. 后台委托召回相关 external_untrusted 线索时传播污点
     memory.consider({
       source: 'model',
@@ -718,7 +711,6 @@ test('后台召回相关外部线索传播污点、静默提取排除引用他�
       .pluck()
       .get()
     expect(deliveredTurnTaint).toBe(1)
-
     // 3b. 周期委托第二次执行通过 recap 引用前次受污交付时，继承污点防止洗白为 assistant_inferred
     const originTurn2 = randomUUID()
     db.prepare("INSERT INTO turns(id,question,answer,state,kind,topic,created) VALUES(?,?,'好的','done','chat',?,?)").run(
@@ -761,7 +753,6 @@ test('后台召回相关外部线索传播污点、静默提取排除引用他�
     const inheritedDerived = memory.list().find((m) => m.text === '户外钛水壶清仓降价至百元以内')!
     expect(inheritedDerived).toBeDefined()
     expect(inheritedDerived.origin).toBe('external_untrusted')
-
     // 4. <= 4 轮超大历史回答在未触发压缩时仍受上下文窗口上限保护，且不篡改数据库原文
     process.env.AIDE_TOPIC_CONTEXT_TOKENS = '600'
     const hugeAnswer = '甲'.repeat(1500)

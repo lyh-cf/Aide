@@ -1,5 +1,8 @@
 import type { Wait } from '../deferred/index.js'
 import { openDeferredRunner } from './deferred-runner.js'
+import { memoryRetrievalTools } from './memory-retrieval-tools.js'
+import { openLedgers } from '../memory/index.js'
+import type { Memory } from './memory-context.js'
 import { finishCurrentTurnInTx, finishRunInTx, startTurnInTx, terminalCardText } from '../session-log/index.js'
 import { InboxWriteError } from '../inbox/index.js'
 import { once } from 'node:events'
@@ -382,10 +385,7 @@ export function openTurnRunner(
         expandClarification(db, input.id, input.question, history.messages)].join('\n')
       let expandedPrompt = promptForHistory()
 
-      const memoryScope = temporary ? null : { exchange: input.id, preparedQuery: expandedPrompt }
-      if (memory && memoryScope) {
-        await memory.prepareQueryEmbedding(memoryScope.preparedQuery, stop.signal)
-      }
+      const memoryScope = temporary ? null : { exchange: input.id }
       if (stop.signal.aborted || !db.open) return
       const taintedHistory = db
         .prepare(
@@ -416,6 +416,10 @@ export function openTurnRunner(
       )
       const foreground = createClarifier(runtime, input.id, current.topic, generation, turnTaint)
       activeTools.push(foreground.tool)
+      const retrieved = new Map<string, Memory & { contentRevision: number }>()
+      if (memory && memoryScope) activeTools.push(...memoryRetrievalTools(memory,
+        openLedgers(db, { topic: current.topic, sourceRun: run.id }, secrets.refresh, chatClock), memoryScope,
+        turnTaint, chatClock, 'foreground', item => { if (!retrieved.has(item.id)) retrieved.set(item.id, item) }))
       const { system: stableSystem } = await resolveStableSystemPrefix({
         topic: current.topic,
         prompt: expandedPrompt,
@@ -540,13 +544,14 @@ export function openTurnRunner(
         turnTaint,
         foreground,
         run,
+        retrieved,
       )
       if (stop.signal.aborted || !db.open) return
 
       if(result.deferred) {
         try {
           deferred.suspend(result.deferred,id,run.id,generation,current.topic,temporary,turnTaint,usage.totals,
-            revisions,history.epoch,result.memoryIds??[],wait)
+            revisions, history.epoch, result.memoryRevisions ?? [], wait)
         } catch (error) {
           result.deferred.defer.bind?.(()=>{})()
           deferred.collect()

@@ -323,6 +323,11 @@ test('配置联网搜索后，「去给我搜索 10 条 Java 岗位」会调用�
       'forget_memory',
       'create_delegation',
       'ask_user',
+      'memory_search',
+      'task_progress_read',
+      'reported_check',
+      'memory_read',
+      'task_progress_update',
     ])
     expect(JSON.stringify(last.messages)).toContain('不要说自己无法联网')
     expect(app.server.logs()).not.toContain('tvly-test-key')

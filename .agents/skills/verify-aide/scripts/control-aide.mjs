@@ -360,6 +360,11 @@ const server = createServer(async (req, res) => {
   const anyMessageHasImage = messages.some((m) => hasImagePart(m?.content))
   const lastUserHasImage = hasImagePart(lastUserMsg?.content)
 
+  if (textOf(messages[0]?.content).includes('只整理资料')) {
+    sseReply(res, JSON.stringify({ episodicMerges: [], coreUpdates: [] }))
+    return
+  }
+
   if (body.model === 'ocr-fallback-model' && anyMessageHasImage) {
     res.writeHead(400, { 'content-type': 'application/json' })
     res.end(
@@ -771,6 +776,28 @@ const server = createServer(async (req, res) => {
       return
     }
     sseReply(res, '好的，记下了。')
+    return
+  }
+
+  if (lastUserText.includes('最近最关心的事是什么') && toolNames.includes('memory_search')) {
+    if (!turnTools.length) {
+      sseReply(res, '', {
+        name: 'memory_search',
+        args: { query: '下个月的面试', limit: 3 },
+      })
+      return
+    }
+    const foundIds = [
+      ...new Set(
+        [...String(turnTools[0]?.content ?? '').matchAll(/^- id=([0-9a-f-]{36})｜/gm)].map((m) => m[1]),
+      ),
+    ]
+    sseReply(
+      res,
+      foundIds.length
+        ? '已按需检索到你近期关注下个月的面试。\\n⟦记忆：' + foundIds[0] + '⟧'
+        : '未检索到近期关注记录。',
+    )
     return
   }
 
@@ -2612,6 +2639,19 @@ async function driveMaterialsAndMemory(page, meta) {
   await usedMemory.getByRole('button', { exact: true, name: '忘掉' }).click()
   await usedMemory.getByText(/已忘掉/).waitFor()
 
+  // 索引优先按需 memory_search 检索情景记忆并进入「这一轮的记忆」引用
+  const episodicLookupQuestion = '我最近最关心的事是什么？'
+  await composer.fill(episodicLookupQuestion)
+  await composer.press('Enter')
+  const episodicLookupTurn = page
+    .getByRole('article')
+    .filter({ hasText: episodicLookupQuestion })
+    .last()
+  await episodicLookupTurn.getByText('已按需检索到你近期关注下个月的面试。').waitFor({ timeout: 10000 })
+  const episodicLookupCited = episodicLookupTurn.getByRole('group', { exact: true, name: '这一轮的记忆' })
+  await episodicLookupCited.locator('summary').click()
+  await episodicLookupCited.getByRole('listitem').filter({ hasText: '我最近最关心：下个月的面试' }).waitFor()
+
   const vimQuestion = '记住我习惯用 Vim'
   await composer.fill(vimQuestion)
   await composer.press('Enter')
@@ -2647,8 +2687,29 @@ async function driveMaterialsAndMemory(page, meta) {
     throw new Error('Restored memory is not active: ' + (await vimStatus()))
   }
 
-  // 回到「资料与记忆」：核对情景记忆提升为核心画像、限期记忆、内联编辑、纠正、遗忘撤销提示与单条删除
+  // 回到「资料与记忆」：核对 800 字核心预算与手动「立即整理记忆」（Dreaming）
   await page.getByRole('button', { name: '资料与记忆', exact: true }).click()
+  await page.getByText(/\/ 800 字/).waitFor()
+  const dreamBtn = page.getByRole('button', { exact: true, name: '立即整理记忆' })
+  await dreamBtn.scrollIntoViewIfNeeded()
+  await assertInViewport(dreamBtn, viewport, 'dream-button')
+  await dreamBtn.click()
+  const dreamStatus = page.locator('.dream-status [role="status"]')
+  await dreamStatus.filter({ hasText: /上次已整理/ }).waitFor({ timeout: 12000 })
+  const dreamAfter = await (await page.request.get(meta.url + '/api/private/memories/dream')).json()
+  if (dreamAfter.lastStatus !== 'completed' || dreamAfter.totalCompleted < 1) {
+    throw new Error('Manual dreaming did not complete cleanly: ' + JSON.stringify(dreamAfter))
+  }
+  const dreamBadStatus = (
+    await page.request.post(meta.url + '/api/private/memories/dream', {
+      headers: { origin: meta.url },
+      data: { unexpected: true },
+    })
+  ).status()
+  if (dreamBadStatus !== 400) {
+    throw new Error(`POST /api/private/memories/dream expected 400 on unknown field, got ${dreamBadStatus}`)
+  }
+
   const forgottenHistory = page.getByRole('group', { exact: true, name: '记忆历史' })
   if (!(await forgottenHistory.evaluate((el) => el.open))) {
     await forgottenHistory.locator('summary').click()
@@ -2787,6 +2848,8 @@ async function driveMaterialsAndMemory(page, meta) {
     selectedDeadline: deadline.end,
     restoredDeadline: restored.validUntil,
     getToKnowSavedMemoryAndInstructions: true,
+    onDemandMemorySearchCitationVerified: true,
+    manualDreamCompleted: dreamAfter.totalCompleted,
     episodicPromotedToCore: true,
     usedMemoryShownAndForgottenUnderAnswer: true,
     memoryEditedCorrectedForgottenAndSingleDeleted: true,
@@ -3005,6 +3068,7 @@ async function driveContinuousAndResponsive(page, meta) {
   await diagnostics.getByText('运行记录').waitFor()
   await diagnostics.getByText('运行概况').waitFor()
   await diagnostics.getByText(/提示缓存命中率/).waitFor()
+  await diagnostics.getByText(/记忆整理已完成 \d+ 次 · 活跃任务 \d+ · 有效报告 \d+/).waitFor()
   await diagnostics.getByText(/含重试积压/).waitFor()
   await diagnostics.getByText(/待结算沙盒/).waitFor()
   await diagnostics.getByText(/巡检连续失败/).waitFor()
@@ -3021,7 +3085,10 @@ async function driveContinuousAndResponsive(page, meta) {
     diagJson.secretsIncluded !== false ||
     typeof diagJson.channels?.outboxRetryBacklog !== 'number' ||
     typeof diagJson.security?.readFailedStreaks !== 'number' ||
-    typeof diagJson.storage?.pendingSandboxSettlements !== 'number'
+    typeof diagJson.storage?.pendingSandboxSettlements !== 'number' ||
+    typeof diagJson.dreaming?.totalCompleted !== 'number' ||
+    typeof diagJson.dreaming?.activeTaskProgress !== 'number' ||
+    typeof diagJson.dreaming?.activeReportedItems !== 'number'
   ) {
     throw new Error(`Unexpected diagnostics payload: ${JSON.stringify(diagJson)}`)
   }

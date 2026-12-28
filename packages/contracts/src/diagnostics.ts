@@ -6,7 +6,14 @@ const timestamp = z.number().int()
 const runState = z.enum(['queued', 'running', 'paused', 'retry', 'cancelled', 'failed', 'succeeded'])
 const states = z.record(z.string(), count)
 
+export const DreamSummary = z.object({
+  lastRunAt: timestamp.nullable(),
+  lastStatus: z.enum(['running', 'completed', 'failed', 'skipped']).nullable(),
+  totalCompleted: count, activeTaskProgress: count, activeReportedItems: count,
+  stats: states.optional(), error: z.string().nullable().optional(),
+})
 export const DiagnosticsOverview = z.object({
+  dreaming: DreamSummary.optional(),
   runs: z.array(z.object({
     id: z.string(), delegation: z.string(), state: runState, attempts: count, calls: count,
     inputTokens: count, outputTokens: count, cacheTokens: count, lastError: z.string().nullable(),

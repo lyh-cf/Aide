@@ -301,7 +301,7 @@ const daily = {
   purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '08:00', firstBehavior: 'notify',
 } as const
 
-function healthFixture(dailyBgRunCap?: number) {
+function healthFixture(dailyBgRunCap?: number, report = false) {
   const home = mkdtempSync(join(tmpdir(), 'aide-patrol-health-'))
   const db = openDatabase(home)
   const delegations = openDelegations(db)
@@ -321,7 +321,7 @@ function healthFixture(dailyBgRunCap?: number) {
     const read = messages.some((m: { role: string }) => m.role === 'tool')
     const delta = read ? { content: outcome === 'delivered' ? '更新已确认' : 'NO_REPLY' } : {
       tool_calls: [{ index: 0, id: 'r1', type: 'function', function: {
-        name: 'fetch_page', arguments: JSON.stringify({ url: 'https://example.invalid/news' }),
+          name: report ? 'mark_reported' : 'fetch_page', arguments: JSON.stringify(report ? { key: 'news-1', title: '新闻' } : { url: 'https://example.invalid/news' }),
       } }],
     }
     const event = { choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: read ? 'stop' : 'tool_calls' }] }
@@ -338,7 +338,7 @@ function healthFixture(dailyBgRunCap?: number) {
     expect(db.inTransaction).toBe(true)
     return notifications.enqueue(notice, now)
   })
-  const chat = openChat(db, openAccount(home, db).model, delegations, undefined, undefined, {
+  const chat = openChat(db, openAccount(home, db).model, delegations, report ? openMemory(db) : undefined, undefined, {
     home, clock: () => now, notify, dailyBgRunCap,
     fetchPage: async url => {
       if (outcome === 'read_failed') throw Error('HTTP 503')
@@ -638,4 +638,14 @@ test('前台搜索继承成功结果和查询词，忽略失败的抓取与模�
   } finally {
     app.close()
   }
+})
+
+test('同一巡检条目只交付一次，重复认领在交付事务内降为静默', async () => {
+  const f = healthFixture(undefined, true)
+  await f.run('delivered')
+  await f.run('delivered')
+  expect(f.db.prepare('SELECT outcome FROM task_runs ORDER BY rowid').pluck().all()).toEqual(['delivered', 'no_change'])
+  expect(f.db.prepare("SELECT count(*) FROM turns WHERE kind='task'").pluck().get()).toBe(1)
+  expect(f.queue()).toHaveLength(1)
+  expect(f.db.prepare('SELECT canonical_key FROM reported_items').pluck().all()).toEqual(['news-1'])
 })

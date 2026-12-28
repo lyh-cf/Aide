@@ -208,7 +208,7 @@ test(
         'view_media',
         'create_artifact',
         'update_artifact',
-        'remember',
+        'remember', 'memory_search', 'task_progress_read', 'reported_check', 'memory_read', 'task_progress_update', 'mark_reported',
         'notify_user',
       ])
 

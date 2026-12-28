@@ -1,3 +1,4 @@
+import { memoryStateSchema } from './database-memory-state.js'
 import { awaitingImReply, isHumanIm } from './modules/inbox/index.js'
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
@@ -592,6 +593,7 @@ WHEN OLD.status='running' AND NEW.status IN ('cancelled','retry','failed')
     WHERE timer_id=OLD.id AND attempt=OLD.attempts AND state='running';
   SELECT RAISE(ABORT,'missing timer settlement') WHERE changes()!=1;
 END;
+${memoryStateSchema}
 CREATE TABLE channel_cursors(channel TEXT PRIMARY KEY, cursor TEXT NOT NULL, updatedAt INTEGER NOT NULL);
 CREATE TABLE channel_outbox(
   id TEXT PRIMARY KEY, channel TEXT NOT NULL CHECK(channel IN ('telegram','feishu')),

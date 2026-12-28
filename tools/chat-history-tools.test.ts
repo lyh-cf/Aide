@@ -1397,11 +1397,14 @@ test('第三次重复工具调用按规范化参数截断，下一轮不继承�
   }
 })
 
-test('跨上海午夜仍复用稳定前缀，本轮日期和超额画像召回随问题变化', async () => {
+test('跨上海午夜仍复用稳定前缀，本轮日期更新且超额画像改由 memory_search 按需召回', async () => {
   let now = Date.now() + 86400000
   now -= (now + 8 * 3600000) % 86400000
   now += 86400000 - 500
-  const app = await fixture(() => [{ answer: () => '已读' }], () => now)
+  let lookup = ''
+  const app = await fixture(() => lookup
+    ? [{ tool: 'memory_search', args: { query: lookup, tier: 'core', limit: 5 } }, { answer: results => results[0] ?? '' }]
+    : [{ answer: () => '已读' }], () => now)
   try {
     const entries = Array.from({ length: 20 }, (_, i) => {
       const text = '方案代号 ' + String.fromCharCode(65 + i).repeat(6) + ' ' + ('合成说明' + i).repeat(70)
@@ -1415,11 +1418,13 @@ test('跨上海午夜仍复用稳定前缀，本轮日期和超额画像召回�
     const day = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(now)
     expect(first.at(-1)?.content).toContain('会话日期：' + day())
     now += 1000
-    await app.say(omitted.text)
-    const next = app.requests.at(-1)!.messages
+    lookup = omitted.text.slice(0, 14)
+    const searched = await app.say(omitted.text)
+    const next = app.requests.at(-2)!.messages
     expect(next[0]!.content).toBe(first[0]!.content)
     expect(next.at(-1)?.content).toContain('会话日期：' + day())
-    expect(next.at(-1)?.content).toContain('id=' + omitted.id)
+    expect(next.at(-1)?.content).not.toContain('id=' + omitted.id)
+    expect(searched.answer).toContain('id=' + omitted.id)
   } finally {
     app.close()
   }

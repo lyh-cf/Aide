@@ -225,8 +225,12 @@ test.each(['遗忘', '删除', '取代', '过期', '无关记忆'])('动态情�
   const f = fixture()
   const text = '蓝色门票领取地点在北侧柜台'
   const item = f.memory.consider({ text, quote: text, tier: 'episodic', source: 'user', validUntil: f.clock() + 1000 }).memory!
+  f.handlers.chat = () => {
+    delete f.handlers.chat
+    return reply({ name: 'memory_search', args: { query: '蓝色门票领取地点' } })
+  }
   await f.ask('蓝色门票领取地点')
-  expect(f.requests[0]!.body).toContain(text)
+  expect(f.requests.at(-1)!.body).toContain(text)
   f.updateDuringFlush(() => {
     if (mode === '过期') f.advance(1001)
     if (mode === '遗忘') f.memory.forget(item.id)
@@ -497,8 +501,12 @@ test.each(['遗忘核心记忆', '删除情景记忆', '情景记忆过期', '�
     f.db.prepare('UPDATE turns SET files=? WHERE id=?').run(
       JSON.stringify([{ id: note.id, name: note.name, size: note.bytes, mime: note.type }]), f.tail)
     const artifact = f.artifacts.createText({ title: '模拟产物', content: '合成材料', turnId: f.tail }).artifact
+    f.handlers.chat = () => {
+      delete f.handlers.chat
+      return reply({ name: 'memory_search', args: { query: '蓝色门票领取地点' } })
+    }
     await f.ask('蓝色门票领取地点')
-    for (const marker of [text, '模拟产物', '模拟附件']) expect(f.requests[0]!.body).toContain(marker)
+    for (const marker of [text, '模拟产物', '模拟附件']) expect(f.requests.at(-1)!.body).toContain(marker)
     f.handlers.fork = () => {
       if (mode === '遗忘核心记忆') f.memory.forget(item.id)
       if (mode === '删除情景记忆' || mode === '仅分支失败') f.memory.removeOne(item.id)

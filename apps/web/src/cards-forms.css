@@ -689,3 +689,16 @@ label input[type='checkbox']:disabled {
 .card-desc a:hover {
   color: var(--text);
 }
+
+.dream-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 6px;
+}
+.dream-status .quiet.btn-sm {
+  padding: 4px 10px;
+  font-size: 13px;
+  min-height: 32px;
+}

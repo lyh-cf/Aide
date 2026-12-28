@@ -34,7 +34,7 @@ export function uniqueVisibleRange(original: string, anchor: string) {
 
 export function fenceExternal(source: string, text: string, fullText = text) {
   const web = ['web_search', 'fetch_page', 'browser', 'comparison'].includes(source)
-  const tag = web ? 'untrusted_web_content' : 'untrusted_external_content'
+  const tag = web ? 'untrusted_web_content' : source === 'memory' ? 'untrusted_memory_content' : 'untrusted_external_content'
   let attrs = source === 'comparison' ? 'origin="external_untrusted"' : `source="${source}"`
   let body = stripInvisibleUnicode(text)
   if (source === 'browser') {
@@ -50,7 +50,7 @@ export function fenceExternal(source: string, text: string, fullText = text) {
 }
 
 export function truncateToolText(text: string, limit: number, omitted: string) {
-  const fence = /^<(untrusted_(?:web|external)_content) [^>]*>\n/u.exec(text)
+  const fence = /^<(untrusted_(?:web|external|memory)_content) [^>]*>\n/u.exec(text)
   const close = fence ? `\n</${fence[1]}>` : ''
   const suffix = '\n（尾部已省略，末条信息可能不完整，请核对后使用。）' + close
   const minimum = fence ? fence[0].length + (text.startsWith(warning, fence[0].length) ? warning.length : 0) : 0

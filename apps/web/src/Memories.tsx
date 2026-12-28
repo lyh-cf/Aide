@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  Delegations,
+  Delegations, DreamSummary,
   Memories as MemoriesSchema,
   MemoryTurnTimes,
 } from '@aide/contracts'
@@ -22,7 +22,7 @@ const statusLabel: Record<MemoryItem['status'], string> = {
   forgotten: '已遗忘',
 }
 
-const CORE_BUDGET_CHARS = 3000
+const CORE_BUDGET_CHARS = 800
 
 const TOPIC_KEY_LABELS: Record<string, string> = {
   diet_coriander: '香菜忌口',
@@ -76,6 +76,16 @@ export function useAllMemories() {
 
 export function Memories() {
   const client = useQueryClient()
+  const [organizing, setOrganizing] = useState(false)
+  const dream = useQuery({
+    queryKey: ['dream'],
+    queryFn: async () => {
+      const res = await fetch('/api/private/memories/dream')
+      if (!res.ok) throw Error('状态暂不可用')
+      return DreamSummary.parse(await res.json())
+    },
+    refetchInterval: query => query.state.data?.lastStatus === 'running' ? 2000 : 60000,
+  })
   const memories = useAllMemories() ?? []
   const delegations = useQuery({
     queryKey: ['delegations'],
@@ -439,8 +449,28 @@ export function Memories() {
       >
         <div>
           <h2>个人记忆</h2>
+          <div className="dream-status">
+            <small role="status">{organizing ? '整理中…' : dream.data?.lastStatus
+              ? ({ running: '整理中', completed: '上次已整理', failed: '上次整理失败', skipped: '上次已跳过' })[dream.data.lastStatus]
+              : dream.isError ? '状态暂不可用' : '尚未整理'}
+              {!organizing && dream.data?.lastRunAt ? ' · ' + formatTime(dream.data.lastRunAt) : ''}</small>
+            <button className="quiet btn-sm" type="button" disabled={organizing || dream.data?.lastStatus === 'running'}
+              onClick={async () => {
+                setNote('')
+                setOrganizing(true)
+                try {
+                  const response = await fetch('/api/private/memories/dream', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+                  })
+                  if (!response.ok) throw Error()
+                  client.setQueryData(['dream'], DreamSummary.parse(await response.json()))
+                  await refresh()
+                } catch { setNote('记忆整理失败，请稍后重试') }
+                finally { setOrganizing(false) }
+              }}>立即整理记忆</button>
+          </div>
           <span className="card-desc">
-            分层管理长期身份偏好与近期情景线索。核心画像常驻系统提示并在会话内保持冻结；情景与外部线索按语义混合相关性与 30 天半衰期按需召回。遗忘后不再使用，删除此条会彻底移除单条记录。
+            分层管理长期身份偏好与近期情景线索。核心画像精简置顶（≤800 字）并在会话内保持冻结，其余核心与情景线索通过按需语义检索调用，支持空闲与手动整理去重。遗忘后不再使用，删除此条会彻底移除单条记录。
           </span>
         </div>
 

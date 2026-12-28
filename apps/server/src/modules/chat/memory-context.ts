@@ -8,9 +8,9 @@ import {
   type MemoryService,
 } from '../memory/index.js'
 
-export const CORE_PROFILE_BUDGET = 3000
+export const CORE_PROFILE_BUDGET = 800
 export const EPISODIC_MEMORY_BUDGET = 4000
-export const BACKGROUND_MEMORY_BUDGET = 4096
+export const BACKGROUND_MEMORY_BUDGET = 1200
 export const MIN_EPISODIC_RELEVANCE = 0.105
 
 const scopeLabels = { exchange: '当前交流', delegation: '委托', global: '长期' } as const
@@ -93,7 +93,7 @@ export function buildCoreProfileSnapshot(
   const exchangeItems: Memory[] = []
   const coreItems: Memory[] = []
   for (const item of candidates()) {
-    if (item.scope === 'exchange') {
+    if (item.scope === 'exchange' && item.origin !== 'external_untrusted') {
       exchangeItems.push(item)
     } else if (item.tier === 'core' && item.origin === 'owner' && item.scope === 'global') {
       coreItems.push(item)
@@ -114,7 +114,7 @@ function fitTrustedEntries(items: Memory[], budget: number, query: string, now: 
   const pinnedEntries: Entry[] = []
   let usedChars = 0
   const priority = items.filter(item => item.tier === 'core' && item.scope === 'global' &&
-    (item.importance >= 8 || safetyConstraint(item)))
+    (item.importance >= 8 || safetyConstraint(item) || ['slot:preferred_name', 'slot:residence_city'].includes(item.topicKey ?? '')))
     .sort((a, b) => Number(safetyConstraint(b)) - Number(safetyConstraint(a)) || b.importance - a.importance)
   for (const item of [...items.filter(item => item.scope === 'exchange'), ...priority]) {
     const entry = renderMemoryLine(item, now)
@@ -263,4 +263,11 @@ export function memoryContext(
     externalEntries,
     omitted,
   }
+}
+
+export function buildMemoryDirectory(items: Memory[], rendered: Set<string>, progress: number, reported: number) {
+  const core = items.filter(m => m.tier === 'core')
+  const episodes = items.filter(m => m.tier === 'episodic')
+  const external = episodes.filter(m => m.origin === 'external_untrusted').length
+  return `记忆目录：核心 ${core.length} 条，另有 ${core.filter(m => !rendered.has(m.id)).length} 条未置顶，可用 memory_search 检索。情景 ${episodes.length} 条（可信 ${episodes.length - external}，外部线索 ${external}）。进行中任务 ${progress}，近30天已报告 ${reported}。`
 }

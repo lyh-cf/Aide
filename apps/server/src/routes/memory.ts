@@ -11,7 +11,7 @@ import {
 } from '@aide/contracts'
 import type { MemoryService } from '../modules/memory/index.js'
 
-export function memoryRoutes(memory: MemoryService) {
+export function memoryRoutes(memory: MemoryService, options: Omit<Parameters<MemoryService['runDream']>[0], 'trigger'> = {}) {
   const api = new Hono()
   api.get('/', (c) =>
     c.json(
@@ -22,6 +22,11 @@ export function memoryRoutes(memory: MemoryService) {
       }),
     ),
   )
+  api.get('/dream', c => c.json(memory.dreamSummary()))
+  api.post('/dream', emptyCommand, async c => {
+    await memory.runDream({ ...options, trigger: 'manual' })
+    return c.json(memory.dreamSummary())
+  })
   api.get('/all', (c) => c.json(memory.list()))
   api.get('/delete-impact', (c) => {
     const target = MemoryScopeTarget.safeParse({

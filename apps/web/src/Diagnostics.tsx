@@ -75,6 +75,9 @@ export function Diagnostics() {
               <small>近期尝试</small>
             </div>
           </div>
+          {data.dreaming && <small className="card-desc">
+            记忆整理已完成 {data.dreaming.totalCompleted} 次 · 活跃任务 {data.dreaming.activeTaskProgress} · 有效报告 {data.dreaming.activeReportedItems}
+          </small>}
           <HealthSummary data={data} />
           <h4>执行尝试与用量</h4>
           {data.runs.length === 0 ? (

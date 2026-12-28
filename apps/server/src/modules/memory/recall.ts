@@ -1,4 +1,4 @@
-import { MemoryRecord, type MemoryTier } from '@aide/contracts'
+import { MemoryRecord, type MemoryOrigin, type MemoryTier } from '@aide/contracts'
 import { ftsQueryTokens } from '../../keywords.js'
 import {
   cacheCloudQueryEmbedding,
@@ -124,23 +124,24 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     exchange?: string
     at?: number
     tier?: MemoryTier
+    origin?: MemoryOrigin
   }
 
-  function* modelCandidates(input: ModelScope = {}) {
+  function* modelCandidates(input: ModelScope = {}, ids?: readonly string[]) {
     const at = input.at ?? clock()
     const rows = db
       .prepare(
         `SELECT m.* FROM memories m
-         WHERE m.status='active' AND m.validFrom<=? AND (m.validUntil IS NULL OR m.validUntil>?)
+         WHERE (${ids ? 'm.id IN (SELECT value FROM json_each(?))' : '1'}) AND m.status='active' AND m.validFrom<=? AND (m.validUntil IS NULL OR m.validUntil>?)
            AND (m.scope='global' OR (m.scope='delegation' AND m.scopeRef=?) OR (m.scope='exchange' AND m.scopeRef=?))
-           AND (? IS NULL OR m.tier=?)
+           AND (? IS NULL OR m.tier=?) AND (? IS NULL OR m.origin=?)
            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.id=m.sourceTurn AND t.memoryDisabled=1)
          ORDER BY CASE m.scope WHEN 'exchange' THEN 0 WHEN 'delegation' THEN 1 ELSE 2 END, m.created DESC, m.rowid DESC`,
       )
-      .iterate(at, at, input.delegation ?? null, input.exchange ?? null, input.tier ?? null, input.tier ?? null)
+      .iterate(...(ids ? [JSON.stringify(ids)] : []), at, at, input.delegation ?? null, input.exchange ?? null, input.tier ?? null, input.tier ?? null, input.origin ?? null, input.origin ?? null)
     for (const row of rows) {
       const item = MemoryRecord.parse(row)
-      yield item
+      yield { ...item, contentRevision: (row as { contentRevision: number }).contentRevision }
     }
   }
 
@@ -170,6 +171,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
   function recall(input: {
     query: string
     tier?: MemoryTier
+    origin?: MemoryOrigin
     delegation?: string
     exchange?: string
     at?: number
@@ -179,7 +181,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     mmrLambda?: number
     renderLength?: (item: typeof MemoryRecord._output) => number
   }): {
-    items: HybridScoredItem<typeof MemoryRecord._output>[]
+    items: HybridScoredItem<typeof MemoryRecord._output & { contentRevision: number }>[]
     omitted: boolean
   } {
     const now = input.at ?? clock()
@@ -188,7 +190,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
         delegation: input.delegation,
         exchange: input.exchange,
         at: now,
-        tier: input.tier,
+        tier: input.tier, origin: input.origin,
       }),
     ]
     if (!rawCandidates.length) return { items: [], omitted: false }
@@ -223,6 +225,12 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
       lambda: input.mmrLambda ?? 0.75,
     })
 
+    if (!selected.length && input.minRelevance && ftsScores.size) {
+      const exact = mmrSelectWithBudget(withLengths.filter(row => ftsScores.has(row.item.id)), {
+        budgetChars: input.budgetChars ?? 4000, limit: input.limit, minRelevance: 0, lambda: input.mmrLambda ?? 0.75,
+      })
+      return { items: exact.selected, omitted }
+    }
     return { items: selected, omitted }
   }
 
@@ -240,6 +248,9 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     ...documents,
     ftsBoostMap,
     modelCandidates,
+    visibleByIds(ids: readonly string[], scope: ModelScope = {}) {
+      return ids.length ? [...modelCandidates(scope, ids)] : []
+    },
     contextForModel,
     recall,
     recallAsync,

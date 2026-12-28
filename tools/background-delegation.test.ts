@@ -90,7 +90,7 @@ test('每天执行的委托：到点触发一次，结果写入时间线并只�
     for (const absent of ['list_delegations', 'control_delegation', 'draft_delegation', '临时交流', '理解用户的话'])
       expect(system).not.toContain(absent)
     expect(system).toContain('后台执行')
-    expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_library', 'file_read', 'inspect_media', 'view_media', 'remember', 'notify_user'])
+    expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_library', 'file_read', 'inspect_media', 'view_media', 'remember', 'memory_search', 'task_progress_read', 'reported_check', 'memory_read', 'task_progress_update', 'mark_reported', 'notify_user'])
     expect(app.db.prepare("SELECT title,action FROM notification_queue WHERE kind='task'").all()).toEqual([
       { title: 'AI 圈早报 已完成', action: turn.id },
     ])
@@ -229,7 +229,7 @@ test('后台记忆超出预算时优先保留本委托约束和与交付物直�
     await app.scheduler.tick()
     const system = String(app.model.requests[0]!.messages[0]!.content)
     const list = system.split('\n').filter((line) => line.startsWith('- id=')).join('\n')
-    expect(list.length).toBeLessThanOrEqual(4096)
+    expect(list.length).toBeLessThanOrEqual(1200)
     expect(list).toContain(scoped.id)
     expect(list).toContain(relevant.id)
     expect(list).not.toContain(other.id)
@@ -646,7 +646,6 @@ test('执行中途修改委托标题或改为单次计划：旧执行重试失�
     await app.scheduler.tick()
     // Newer one-shot run finished, older recurring run is still active -> Active until older run settles
     expect(app.delegations.listScheduled().find((d) => d.id === recurring.id)?.state).toBe('Active')
-
     app.slowSearch.wait = false
     app.slowSearch.finish()
     expect(await olderSilentRun).toBe(true)
@@ -683,7 +682,6 @@ test('首次检查设为静默建立基准（firstBehavior=baseline）时：首�
       { purpose: 'agent', kind: 'calendar', timezone: 'Asia/Shanghai', timeOfDay: '09:00', firstBehavior: 'baseline' },
       app.clock.now,
     )!
-
     // Run 1: initial silent baseline with worth_notifying=false and ordinary summary -> 0 turns, 0 notices, snapshot saved
     app.clock.now = created.nextRun + 1000
     await app.scheduler.tick()
@@ -693,7 +691,6 @@ test('首次检查设为静默建立基准（firstBehavior=baseline）时：首�
       lastCheckOutcome: 'no_change',
       silentChecksCount: 1,
     })
-
     // Run 2: receives Run 1's silent baseline snapshot, replies NO_REPLY -> still 0 turns, 0 notices
     phase = 2
     app.clock.now = Date.parse('2026-12-18T01:00:01Z')
@@ -703,7 +700,6 @@ test('首次检查设为静默建立基准（firstBehavior=baseline）时：首�
     expect(app.chat.timeline().filter((t) => t.kind === 'task')).toHaveLength(0)
     expect(taskNotices(app)).toEqual([])
     expect(app.delegations.listScheduled().find((d) => d.id === created.id)?.silentChecksCount).toBe(2)
-
     // Run 3: across Run 2's NO_REPLY (turn=NULL), Run 1's baseline snapshot is STILL preserved for comparison!
     phase = 3
     app.clock.now = Date.parse('2026-12-19T01:00:01Z')
@@ -747,7 +743,6 @@ test('首次静默巡检若调用搜索后直接回复 NO_REPLY，仍自动持�
     expect(seenPrompts.get(2)).toContain('上次巡检基准')
     expect(seenPrompts.get(2)).toContain('[web_search]')
     expect(seenPrompts.get(2)).toContain('https://news.example/item')
-
     // Revising the monitoring assignment to a new subject resets silent baseline initialization for the new revision
     expect(
       app.delegations.reviseTask(created.id, {

@@ -7,7 +7,7 @@ import { openSandbox } from './modules/sandbox/index.js'
 import { sandboxRoutes } from './routes/sandbox.js'
 import { openBrowserPool } from './modules/browser/index.js'
 import { attachBrowserLiveWebSocket, browserRoutes } from './routes/browser.js'
-import { openMemory } from './modules/memory/index.js'
+import { openMemory, recoverInterruptedDreams } from './modules/memory/index.js'
 import { openScheduler } from './modules/scheduler/index.js'
 import { openNotifications } from './modules/notifications/index.js'
 import { openDiagnostics } from './modules/diagnostics/index.js'
@@ -34,7 +34,7 @@ import { ServiceStatus } from '@aide/contracts'
 
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { openAccount } from './modules/account/index.js'
+import { openAccount, collectForbiddenSecrets } from './modules/account/index.js'
 import { accountRoutes } from './routes/account.js'
 import { useEnvProxy } from './proxy.js'
 import { openObserver } from './adapters/langfuse/index.js'
@@ -55,6 +55,18 @@ app.get('/api/status', (c) => {
 const db = openDatabase(home)
 const account = openAccount(home, db)
 const memory = openMemory(db, { embedding: account.embedding })
+recoverInterruptedDreams(db)
+const dreamStop = new AbortController()
+const dreamOptions = {
+  model: () => account.model.connection(),
+  forbiddenSecrets: () => collectForbiddenSecrets(home, account.model.connection()?.key),
+  signal: dreamStop.signal,
+}
+const interval = Number(process.env.AIDE_DREAM_INTERVAL_MS)
+const dreamTimer = setInterval(() => {
+  void memory.runDream({ ...dreamOptions, trigger: 'idle' }).catch(() => console.error('记忆整理失败'))
+}, interval > 0 && interval <= 2147483647 ? interval : 6 * 3600000)
+dreamTimer.unref()
 const delegations = openDelegations(db, memory)
 const scheduler = openScheduler(db)
 app.route('/api', accountRoutes(account, () => chat.resumeQueued()))
@@ -83,7 +95,7 @@ app.route('/api/private/sandbox', sandboxRoutes(sandbox))
 const browser = openBrowserPool(db, home)
 app.route('/api/private/browser', browserRoutes(browser))
 let channelsHandle: ReturnType<typeof openChannels> | null = null
-app.route('/api/private/memories', memoryRoutes(memory))
+app.route('/api/private/memories', memoryRoutes(memory, dreamOptions))
 app.route('/api/private/schedules', scheduleRoutes(scheduler))
 app.route('/api/private/diagnostics', diagnosticsRoutes(diagnostics))
 app.route('/api/private/notifications', notificationRoutes(notifications))
@@ -174,6 +186,8 @@ async function shutdown() {
   server.close()
   chat.beginShutdown()
   scheduler.stop()
+  dreamStop.abort()
+  clearInterval(dreamTimer)
   clearInterval(notificationTimer)
   clearInterval(recoveryTimer)
   const timeoutMs = 3000

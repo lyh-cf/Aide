@@ -82,8 +82,13 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     if (text && wait.channel_origin_json) deliver(JSON.parse(wait.channel_origin_json), 'defer_final:' + wait.id, text)
   }
   function suspend(capture: CapturedDefer, turn: string, run: string, generation: number, topic: number, disabled: boolean,
-    lock: TurnTaint, usage: object, revisions: Revision[], epoch: number, memoryIds: string[], previous?: Wait) {
+    lock: TurnTaint, usage: object, revisions: Revision[], epoch: number, memoryRevisions: { id: string; contentRevision: number }[], previous?: Wait) {
     const { defer, frozenMessages, frozenSystem, frozenTools, cancelledSiblings, sessionId, ...loop } = capture
+    // A second suspension can still contain results retrieved before the first one.
+    if (previous && lock.resumeFrom) {
+      const prior: typeof memoryRevisions = JSON.parse(previous.sources_json).memoryRevisions ?? []
+      memoryRevisions = [...prior, ...memoryRevisions.filter(item => !prior.some(old => old.id === item.id))]
+    }
     const config = model.connection()!
     const id = randomUUID(), now = clock()
     const messages = freezeImages(frozenMessages, cache.write)
@@ -111,7 +116,7 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)`).run(
         id, topic, run, turn, generation, loop.round, loop.ordinal, defer.kind, loop.toolCallId, loop.toolName, defer.canonicalKey,
         json(defer.command), defer.summary, json(defer.uiPayload), frozenSystem, json(frozenTools), messages, json(cancelledSiblings),
-        json(state), json(binding), json({ memoryIds, topicCompactionCount: epoch, turnRevisions: revisions }), hash,
+        json(state), json(binding), json({ memoryIds: memoryRevisions.map(r => r.id), memoryRevisions, topicCompactionCount: epoch, turnRevisions: revisions }), hash,
         Number(lock.isPrivilegedLocked()), Number(disabled), origin ? json(origin) : null, code, now)
       if (!db.prepare("UPDATE runs SET state='deferred',frozen_prefix_hash=? WHERE id=? AND state='running'").run(hash, run).changes)
         throw Error('挂起运行失败')
@@ -218,7 +223,9 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     if (result.applied && command.name === 'set_followup_timer') lock.timerEffectIndex++
     const binding = JSON.parse(row.model_binding_json), config = model.connection()!
     const sources = JSON.parse(row.sources_json)
-    const revoked = sources.memoryIds.some((id: string) => !db.prepare("SELECT 1 FROM memories WHERE id=? AND status='active'").get(id))
+    const visible = memory?.visibleByIds(sources.memoryIds, { exchange: row.turn_id, at: clock() }) ?? []
+    const revoked = sources.memoryIds.some((id: string) => !visible.some(m => m.id === id &&
+      sources.memoryRevisions?.some((r: { id: string; contentRevision: number }) => r.id === id && r.contentRevision === m.contentRevision)))
     const stale = sources.turnRevisions.some((r: Revision) => r.generation !== null &&
       db.prepare('SELECT generation FROM turn_output WHERE turn_id=?').pluck().get(r.id) !== r.generation)
     const compacted = db.prepare('SELECT compaction_count FROM chat_topics WHERE id=?').pluck().get(row.topic) !== sources.topicCompactionCount

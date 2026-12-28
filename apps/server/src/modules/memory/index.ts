@@ -28,7 +28,6 @@ import {
   type HybridScoredItem,
   type ParsedEmbedding,
 } from './embedder.js'
-
 export {
   LOCAL_MODEL_KEY,
   clearQueryEmbeddingCache,
@@ -54,7 +53,6 @@ export {
   type HybridScoredItem,
   type ParsedEmbedding,
 }
-
 export type MemoryInputValue = {
   text: string
   quote: string
@@ -78,7 +76,6 @@ export type ConsiderOptions = {
   fromCheckpoint?: boolean
   canSupersede?: (target: typeof MemoryRecord._output) => boolean
 }
-
 import { normalizeTriggers, composeEmbeddingText, openRecall, type MemoryOptions } from './recall.js'
 import {
   canonicalSlotKey,
@@ -101,37 +98,28 @@ export {
 }
 export { candidateSlotKey, slotEmbeddingInputs } from './supersede.js'
 export type { CloudEmbedService, MemoryOptions } from './recall.js'
-
 interface MemoryRow extends Omit<typeof MemoryRecord._output, 'triggers'> {
   triggers: string
   embedding: Buffer | null
   embeddingModel: string | null
 }
-
 const record = (row: MemoryRow) => MemoryRecord.parse(row)
-
 function currentRecord(row: MemoryRow, now: number) {
   const item = record(row)
   if (item.status === 'active' && item.validUntil !== null && item.validUntil <= now) item.status = 'expired'
   return item
 }
-
 function isCore(item?: { tier: string } | null) {
   return item?.tier === 'core'
 }
-
 const fingerprint = (text: string) => createHash('sha256').update(text.trim().toLowerCase()).digest('hex')
-
 /** A resolved option is task context. Only free text can serve as a verbatim owner statement. */
 export function clarificationOwnerText(db: Database.Database, turnId: string) {
   return resolveClarificationReply(db, turnId)?.ownerText
 }
-
 export { memoryOptOut, stopRememberingPattern } from './consent.js'
 export { factTokens, normalizeFactText, ownerWords, substantiveFactTokens } from './facts.js'
-
 const sentenceBreak = /(?<=[。！？；!?;])|(?<=\.)(?![\p{L}\p{N}_])|\n/u
-
 export function verifyOwnerQuote(question: string, quote: string): boolean {
   if (!question || !quote) return false
   if (question.includes(quote)) return true
@@ -139,14 +127,12 @@ export function verifyOwnerQuote(question: string, quote: string): boolean {
   if (nq.length < 2) return false
   return normalizeSemanticText(question).includes(nq)
 }
-
 const memorySearchRows = `SELECT rowid,id,text,triggers_text,cjk_bigrams(text||char(10)||triggers_text) AS bigrams
   FROM (SELECT rowid,id,text,COALESCE((
     SELECT group_concat(value,' ') FROM json_each(CASE WHEN json_valid(triggers) THEN triggers ELSE '[]' END)
     WHERE type='text' AND typeof(key)='integer'
   ),'') AS triggers_text FROM memories)`
 const indexMemoryRows = `INSERT INTO memories_fts(rowid,memory_id,text,triggers_text,bigrams) ${memorySearchRows}`
-
 export function reconcileMemorySearchIndex(db: Database.Database) {
   return db.transaction(() => {
     const drift = db.prepare(`SELECT 1 FROM (${memorySearchRows}) expected
@@ -161,7 +147,6 @@ export function reconcileMemorySearchIndex(db: Database.Database) {
     return true
   }).immediate()
 }
-
 export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
   const clock = options.clock ?? Date.now
   let revocationCounter = 0
@@ -189,25 +174,20 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     syncMemoryFts,
     bumpRevocation,
   )
-
   const revocationListeners = new Set<(sourceTurn?: string) => void>()
-
   function bumpRevocation(sourceTurn?: string) {
     revocationCounter++
     for (const listener of revocationListeners) listener(sourceTurn)
   }
-
   function syncMemoryFts(id: string) {
     db.prepare('DELETE FROM memories_fts WHERE memory_id=?').run(id)
     db.prepare(indexMemoryRows + ' WHERE id=?').run(id)
   }
-
   const byId = db.prepare<[string], MemoryRow>('SELECT * FROM memories WHERE id=?')
   function from(id: string) {
     const row = byId.get(id)
     return row ? currentRecord(row, clock()) : null
   }
-
   function list() {
     const now = clock()
     return db
@@ -215,7 +195,6 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       .all()
       .map((row) => currentRecord(row, now))
   }
-
   function suppress(text: string, reason: string, at: number) {
     const key = fingerprint(text)
     if (
@@ -231,14 +210,12 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       at,
     )
   }
-
   function suppressEntry(item: { text: string; quote?: string | null }, reason: string, at: number) {
     suppress(item.text, reason, at)
     if (item.quote && item.quote.trim() && fingerprint(item.quote) !== fingerprint(item.text)) {
       suppress(item.quote, reason, at)
     }
   }
-
   function scopeRows(input: { scope: 'exchange' | 'delegation' | 'global'; scopeRef?: string | null }) {
     if (input.scope === 'global')
       return input.scopeRef
@@ -248,7 +225,6 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     return db.prepare<[string, string], MemoryRow>('SELECT * FROM memories WHERE scope=? AND scopeRef=?')
       .all(input.scope, input.scopeRef)
   }
-
   function impact(input: { scope: 'exchange' | 'delegation' | 'global'; scopeRef?: string | null }) {
     const now = clock()
     const rows = scopeRows(input).map((row) => currentRecord(row, now))
@@ -283,7 +259,6 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       ],
     })
   }
-
   function planWrite(input: MemoryInputValue, callOptions: ConsiderOptions, preview = false) {
     const origin: MemoryOrigin = callOptions.origin ?? input.origin ?? 'owner'
     if (origin === 'owner' && input.source !== 'user')
@@ -391,16 +366,13 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         reason: '外部线索与模型推断不得覆盖或取代已有记忆',
       })
     }
-
     const scope = input.scope ?? (input.delegation ? 'delegation' : input.exchange ? 'exchange' : 'global')
-
     if (scope === 'delegation' && !input.delegation)
       return MemoryConsiderResult.parse({
         status: 'rejected',
         memory: null,
         reason: '请指定这条偏好所属的委托',
       })
-
     let scopeRef: string | null = null
     if (scope === 'delegation') scopeRef = input.delegation!
     if (scope === 'exchange') {
@@ -412,10 +384,8 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           reason: '当前交流记忆需要交流标识',
         })
     }
-
     const tier: MemoryTier =
       origin !== 'owner' || scope !== 'global' || input.validUntil !== undefined ? 'episodic' : (input.tier ?? 'core')
-
     const supportingSentence =
       turnQuestion && input.quote
         ? (turnQuestion
@@ -442,12 +412,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         })
       }
     }
-
     // The delivery check reads targets now. Execution resolves them again under the write lock.
     function replacements(now: number) {
       const explicitOld = input.supersedes ? from(input.supersedes) : null
       if (input.supersedes && (!explicitOld || explicitOld.status !== 'active')) return null
-
       const matches = tier === 'core' ? matchingCore(input.text, effectiveTopicKey, now, '', residenceEvidence) : []
       if (callOptions.fromCheckpoint && input.sourceTurn && matches.length) {
         // An older checkpoint cannot roll back a later correction, including an inline edit or one made while the model was running.
@@ -470,12 +438,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     }
     return { origin, scope, scopeRef, tier, effectiveTopicKey, spokenAt, fpText, fpQuote, replacements }
   }
-
   function canConsider(input: MemoryInputValue, callOptions: ConsiderOptions = {}) {
     const plan = planWrite(input, callOptions)
     return !('status' in plan) && plan.replacements(clock()) !== null
   }
-
   function consider(input: MemoryInputValue, callOptions: ConsiderOptions = {}) {
     const plan = planWrite(input, callOptions)
     if ('status' in plan) return plan
@@ -484,7 +450,6 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     const importance = Math.min(10, Math.max(1, Math.round(input.importance ?? 5)))
     const composedText = composeEmbeddingText(input.text, triggers)
     const immediateEmb = resolveImmediateEmbedding(composedText, tier)
-
     const now = clock()
     const id = randomUUID()
     const stored = db
@@ -507,16 +472,13 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
           fpText,
           fpQuote,
         )
-
         const primaryOld = toSupersede[0]
         const finalTopicKey =
           tier === 'core' && origin === 'owner' ? (effectiveTopicKey ?? primaryOld?.topicKey ?? null) : effectiveTopicKey
-
         const expiresAt =
           explicitOld?.expiresAt == null
             ? (input.validUntil ?? null)
             : Math.min(explicitOld.expiresAt, input.validUntil ?? explicitOld.expiresAt)
-
         db.prepare(
           `INSERT INTO memories(
           id,scope,scopeRef,tier,origin,topicKey,supersededBy,importance,triggers,
@@ -550,24 +512,20 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         return { replacedCore: toSupersede.some(isCore) }
       })
       .immediate()
-
     if (!stored)
       return MemoryConsiderResult.parse({
         status: 'rejected',
         memory: null,
         reason: '要取代的记忆不存在、已不再生效或与用户授权不符',
       })
-
     enqueueDocument(id)
     if (stored.replacedCore) bumpRevocation(callOptions.fresh || callOptions.fromCheckpoint ? undefined : input.sourceTurn)
-
     return MemoryConsiderResult.parse({
       status: 'stored',
       memory: from(id),
       reason: null,
     })
   }
-
   function forget(id: string, turn?: string) {
     const forgotten = db
       .transaction(() => {
@@ -585,7 +543,6 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     if (isCore(forgotten)) bumpRevocation()
     return Boolean(forgotten)
   }
-
   function restore(id: string) {
     const restored = db
       .transaction(() => {
@@ -637,7 +594,6 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     if (restored?.changedCore) bumpRevocation()
     return restored?.item ?? null
   }
-
   function remove(
     input: {
       scope: 'exchange' | 'delegation' | 'global'
@@ -666,7 +622,6 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     if (removed.some(isCore)) bumpRevocation()
     return 204
   }
-
   function removeOne(id: string) {
     const removed = db
       .transaction(() => {
@@ -683,7 +638,6 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     if (isCore(removed)) bumpRevocation()
     return Boolean(removed)
   }
-
   function resolve(
     input: {
       delegation?: string
@@ -702,11 +656,9 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       .all(at, at, input.delegation ?? '', input.exchange ?? '')
     return { at, memories: rows.map(record) }
   }
-
   function suppressed(text: string) {
     return Boolean(db.prepare('SELECT 1 FROM memory_suppressions WHERE fingerprint=?').get(fingerprint(text)))
   }
-
   async function considerAsync(
     input: MemoryInputValue,
     callOptions: ConsiderOptions = {},
@@ -714,9 +666,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     await prepareTextEmbedding(input.text, input.triggers)
     return consider(input, callOptions)
   }
-
-  return {
+  const service = {
     list,
+    dreamSummary: () => dreamSummary(db, clock()),
+    visibleByIds: embeddings.visibleByIds,
     previewSupersession(input: MemoryInputValue) {
       const plan = planWrite(input, {}, true)
       return 'status' in plan ? [] : plan.replacements(clock())?.toSupersede ?? []
@@ -772,6 +725,15 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       return rows.length
     },
   }
+  return {
+    ...service, runDream: createDreamRunner(db, service, verifyOwnerQuote, id => {
+      syncMemoryFts(id)
+      invalidateDocument(id)
+      enqueueDocument(id)
+    }, clock)
+  }
 }
-
+import { createDreamRunner, dreamSummary } from './dreaming.js'
+export { recoverInterruptedDreams, dreamSummary } from './dreaming.js'
+export { openLedgers, canonicalKey, type Report } from './state-ledgers.js'
 export type MemoryService = ReturnType<typeof openMemory>

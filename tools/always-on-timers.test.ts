@@ -224,7 +224,7 @@ test.each(['NO_REPLY', 'notify_user'])('只读检查 %s：静默结算，没有�
   else f.steps.push('NO_REPLY')
   await f.tick()
   expect(f.timer(id)).toMatchObject({ status: 'done', resultTurnId: null })
-  expect(f.requests[0]!.tools.map(t => t.function.name).sort()).toEqual(['fetch_page', 'notify_user', 'session_search', 'web_search'])
+  expect(f.requests[0]!.tools.map(t => t.function.name).sort()).toEqual(['fetch_page', 'memory_search', 'notify_user', 'reported_check', 'session_search', 'task_progress_read', 'web_search'])
   expect(f.scalar('SELECT state FROM runs')).toBe('silent')
   expect(f.scalar('SELECT kind FROM session_events ORDER BY seq DESC')).toBe('system_notice')
   for (const table of ['turns', 'notification_queue', 'channel_outbox']) expect(f.scalar('SELECT COUNT(*) FROM ' + table)).toBe(0)

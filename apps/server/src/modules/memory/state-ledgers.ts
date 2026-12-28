@@ -1,0 +1,108 @@
+import type Database from 'better-sqlite3'
+import { createHash, randomUUID } from 'node:crypto'
+import { assertSafeModelText } from '../../inference-guard.js'
+
+type Binding = { topic: number; delegation?: string; timer?: string; ownsAttempt?: () => boolean; sourceRun?: string }
+type Progress = { task_key: string; title: string; summary: string; state?: unknown; status?: string; expected_revision?: number; scope?: 'topic' | 'global' }
+export type Report = { key: string; title: string; summary?: string; source_url?: string }
+const credentials = /^(?:token|access_token|api_?key|key|secret|sig|signature|auth|password|passwd|credential|session|jwt|x-amz-signature|x-amz-credential)$/i
+export function canonicalKey(raw: string, requireUrl = false) {
+  const key = raw.trim()
+  if (!key) throw Error('缺少条目标识')
+  if (!requireUrl && !/^https?:/i.test(key)) return key
+  let url: URL
+  try { url = new URL(key) } catch { throw Error('无效的网址') }
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw Error('不安全的网址')
+  url.hash = ''
+  for (const name of [...url.searchParams.keys()]) {
+    if (credentials.test(name)) throw Error('网址包含凭据')
+    if (/^(utm_.*|fbclid|gclid|spm|from|vd_source|igshid|mc_cid|mc_eid)$/i.test(name)) url.searchParams.delete(name)
+  }
+  url.searchParams.sort()
+  return url.href
+}
+function assertSafeLedgerPayload(payload: unknown, secrets: readonly string[]) {
+  const json = JSON.stringify(payload)
+  assertSafeModelText(json, secrets)
+  JSON.parse(json, (key, value: unknown) => {
+    assertSafeModelText(key, secrets)
+    if (typeof value === 'string') assertSafeModelText(value, secrets)
+    return value
+  })
+}
+const fingerprint = (key: string) => createHash('sha256').update(key).digest('hex')
+export function openLedgers(db: Database.Database, binding: Binding, refresh: () => readonly string[], clock = Date.now) {
+  const { delegation, timer, topic, sourceRun } = binding
+  const progressScope = delegation ? 'delegation' : 'topic'
+  const progressRef = delegation ?? String(topic)
+  const reportScope = delegation ? 'delegation' : timer ? 'timer' : 'global'
+  const reportRef = delegation ?? timer ?? ''
+  const staged = new Map<string, Report>()
+  function validate(item: Report) {
+    const key = canonicalKey(item.key)
+    const source_url = item.source_url ? canonicalKey(item.source_url, true) : null
+    assertSafeLedgerPayload([item, key, source_url], refresh())
+    if (Buffer.byteLength(item.title) > 300 || Buffer.byteLength(item.summary ?? '') > 4096 || Buffer.byteLength(source_url ?? '') > 2048)
+      throw Error('报告条目过长')
+    return { key, source_url }
+  }
+  function read(taskKey?: string) {
+    return db.prepare(`SELECT scope,task_key,title,status,summary,state_json,tainted,revision FROM task_progress
+      WHERE ((scope=? AND scope_ref=?) OR scope='global')
+      AND CASE WHEN ? IS NULL THEN status IN ('active','blocked') ELSE task_key=? END
+      ORDER BY updated_at DESC LIMIT 20`).all(progressScope, progressRef, taskKey ?? null, taskKey ?? null) as
+      { title: string; summary: string; tainted: number; revision: number }[]
+  }
+  function reports(keys?: string[], query = '', limit = 5) {
+    return db.prepare(`SELECT title,summary,canonical_key,source_url,tainted FROM reported_items
+      WHERE ((scope=? AND scope_ref=?) OR scope='global') AND (expires_at IS NULL OR expires_at>?)
+      AND (? IS NULL OR canonical_key IN (SELECT value FROM json_each(?)))
+      AND instr(lower(title||summary||canonical_key),lower(?))>0 ORDER BY reported_at DESC LIMIT ?`)
+      .all(reportScope, reportRef, clock(), keys ? 1 : null, JSON.stringify(keys?.map(k => canonicalKey(k)) ?? []), query, limit) as
+      { title: string; summary: string; tainted: number }[]
+  }
+  return {
+    read, reports,
+    update: db.transaction((input: Progress, locked: boolean) => {
+      if (timer || (delegation && !binding.ownsAttempt?.())) throw Error('任务执行权已失效')
+      const scope = delegation ? 'delegation' : input.scope ?? 'topic'
+      const ref = scope === 'global' ? '' : progressRef
+      const old = db.prepare('SELECT * FROM task_progress WHERE scope=? AND scope_ref=? AND task_key=?')
+        .get(scope, ref, input.task_key) as { revision: number; tainted: number; origin: string } | undefined
+      if (locked && old && (!old.tainted || old.origin === 'owner'))
+        throw Error('已拦截：受外部不可信内容污染的轮次不能覆盖可信任务进度，请改用独立 task_key 或在新对话更新。')
+      if (input.expected_revision !== undefined && input.expected_revision !== (old?.revision ?? 0))
+        throw Error('当前版本为 ' + (old?.revision ?? 0))
+      const tainted = Number(locked || !!old?.tainted)
+      const now = clock()
+      const row = [randomUUID(), scope, ref, input.task_key, input.title, input.status ?? 'active', input.summary,
+      JSON.stringify(input.state ?? {}), tainted, tainted ? 'external_untrusted' : old?.origin ?? 'assistant_inferred', sourceRun ?? null, now, now]
+      assertSafeLedgerPayload([input, row], refresh())
+      db.prepare(`INSERT INTO task_progress(id,scope,scope_ref,task_key,title,status,summary,state_json,tainted,origin,source_run_id,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,scope_ref,task_key) DO UPDATE SET
+        title=excluded.title,status=excluded.status,summary=excluded.summary,state_json=excluded.state_json,
+        tainted=excluded.tainted,origin=excluded.origin,source_run_id=excluded.source_run_id,updated_at=excluded.updated_at,revision=revision+1`).run(...row)
+      return { revision: (old?.revision ?? 0) + 1 }
+    }).immediate,
+    stage(item: Report) {
+      if (!delegation) throw Error('仅委托可登记')
+      staged.set(validate(item).key, item)
+    },
+    get stagedCount() { return staged.size },
+    claim(at: number, tainted: boolean, fallback?: Report) {
+      if (!db.inTransaction) throw Error('需在结算事务内登记')
+      let inserted = 0
+      for (const item of staged.size ? staged.values() : fallback ? [fallback] : []) {
+        const { key, source_url } = validate(item)
+        const hash = fingerprint(key)
+        db.prepare('DELETE FROM reported_items WHERE scope=? AND scope_ref=? AND dedupe_fingerprint=? AND expires_at<=?')
+          .run(reportScope, reportRef, hash, at)
+        inserted += db.prepare(`INSERT OR IGNORE INTO reported_items(id,scope,scope_ref,dedupe_fingerprint,canonical_key,topic,
+          title,summary,source_url,tainted,source_run_id,reported_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(randomUUID(), reportScope, reportRef, hash, key, topic, item.title, item.summary ?? '', source_url, Number(tainted),
+            sourceRun ?? null, at, at + 30 * 86400000).changes
+      }
+      return inserted
+    },
+  }
+}

@@ -98,7 +98,7 @@ test('冻结画像溢出时优先放入过敏、禁忌与高重要度条目，�
     const ordinary = Array.from({ length: 12 }, (_, i) => add('网络安全 ' + i + ' ' + '普通景区资料'.repeat(65)))
     const empty = () => ({ kind: 'cloud_dense' as const, dense: new Float32Array(1), dim: 1, tokens: [], modelKey: 'empty' })
     const offline = { ...memory, resolveQueryEmbeddingSync: empty, resolveDocumentEmbedding: empty }
-    for (const [build, budget] of [[buildCoreProfileSnapshot, 3000], [memoryContext, 4096]] as const) {
+    for (const [build, budget] of [[buildCoreProfileSnapshot, 800], [memoryContext, 1200]] as const) {
       const profile = build(() => [...ordinary, ...critical], '出行规划', Date.now(), offline)
       expect(profile.omitted).toBe(true)
       expect(profile.entries.slice(0, critical.length).map(e => e.id).sort()).toEqual(critical.map(m => m.id).sort())

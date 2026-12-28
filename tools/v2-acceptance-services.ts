@@ -350,7 +350,8 @@ export async function startAcceptanceServices() {
         answer = `核心画像已原位更新：${toolOutputs[0]}`
       }
     } else if (question.includes('周末去哪放松')) {
-      const recalledCamping = question.includes('平时喜欢人少安静的露营和徒步')
+      if (!toolOutputs.length) plannedTool = { name: 'memory_search', args: { query: '周末去哪放松？', tier: 'episodic' } }
+      const recalledCamping = toolOutputs.some(output => output.includes('平时喜欢人少安静的露营和徒步'))
       answer = recalledCamping
         ? '结合你平时喜欢人少安静的露营和徒步，推荐周末去莫干山清幽竹海放松。'
         : '未召回露营徒步偏好。'

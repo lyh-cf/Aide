@@ -5,13 +5,13 @@
 ## Sub-features
 
 - `direct-natural-language-delegation` 用户在主对话干净轮次交代每日、每周或定期任务时，模型调用 `create_delegation` 直接建立「约定已生效」的后台委托，不弹出 `$0` 费用草稿阻塞门；当轮受外部不可信内容或同话题未压缩污点历史影响时，`create_delegation` / `update_delegation` / `control_delegation` 由结构化污点锁统一挂起为非阻塞 `region "待确认操作"`（展示隐形字符清洗后的目标、指令、计划与 `涉及网址`，`批准并执行` 后按冻结快照生效并保留建单当轮已读取外部来源的初始巡检基线 `initialObservation`，`拒绝` 后阻止同轮重复重试；后台无人值守运行直接硬拦截）。对话时间线内仅挂载轻量 `region "委托回执"`（展示状态徽标、目标名称、执行规律与 `button "管理委托"`，不在聊天流摊开全套管理按钮），点击「管理委托」直接定位到「委托与产物」页对应卡片。管理页卡片展示「后台委托 · 约定 vN」与「执行规律」（带截止时间时显示「每天 09:00，到 12月31日 23:59 为止」），主操作行收敛为「立即执行」「修改」「暂停」/「恢复」「结束委托」（合并归档取消与停未来，不再裸露「取消委托」「只停未来」）与右侧「删除委托」：点「暂停」状态变为「已暂停」，点「恢复」回到「约定已生效」，点「修改」可更新「每次要做的事」并保存为「约定 v2」（视口内提示「已保存，下次执行按新的要求」），点「结束委托」归档为「已结束」，点「删除委托」在 `dialog "删除委托确认"` 中「确认删除」即可彻底移除委托。
-- `one-click-run-and-artifacts` 后台委托卡片提供「立即执行」按钮，无需等待定时触发即可当场运行一轮；后台交付正文优先保留末次工具调用后的正式汇报（末次收尾为空时可沿用汇报工具附带正文），不混入工具调用前的过渡旁白。执行过程中模型调用 `create_artifact` 生成正式产物（如 Markdown 周报或结构化数据），交付后委托卡片与主对话对应交付轮次均挂载「打开产物 <标题>」按钮。
+- `one-click-run-and-artifacts` 后台委托卡片提供「立即执行」按钮，无需等待定时触发即可当场运行一轮；后台交付正文优先保留末次工具调用后的正式汇报（末次收尾为空时可沿用汇报工具附带正文），不混入工具调用前的过渡旁白。后台委托执行时自动携带绑定到本委托的 `task_progress` 与近期 `reported_items` 摘要（含污点时自动围栏并传播污点），并开放按需检索与账本工具（`memory_search` / `memory_read` / `task_progress_read` / `task_progress_update` / `reported_check` / `mark_reported`，写进度校验尝试所有权、约定版本、乐观 `expected_revision` 与粘性污点，删除委托级联清理）。自动周期巡检通过 `mark_reported` 暂存规范化去重键（保留路径与参数大小写、剔除追踪参数并拦截凭据链接、30 天有效期），交付事务内原子认领 `reported_items`：若全部暂存条目均命中未过期已报告记录，则原子降级为静默 `no_change`（零重复轮次、丢弃草稿产物、零通知并递增静默计数；手动「立即执行」旁路去重）。执行过程中模型调用 `create_artifact` 生成正式产物（如 Markdown 周报或结构化数据），交付后委托卡片与主对话对应交付轮次均挂载「打开产物 <标题>」按钮。
 - `non-blocking-artifact-drawer` 点击「打开产物 <标题>」在工作台右侧展开 `complementary "产物预览"` 非模态分栏，主对话的「输入消息」框依然在视口内可见可交互。分栏顶部提供 `group "产物版本"` 切换按钮（如 `v1`、`v2 · 最新`，最新版默认 `aria-pressed="true"`）、Markdown「下载」链接与「关闭产物预览」按钮；含标题章节的文本产物上方展示 `navigation "目录"`，点击章节按钮可将对应标题聚焦。底部 `region "产物追问与修订"` 提供「追问或修订要求」输入框：点「追问」在 `region "追问回答"` 内给出核实答复而不改动原文；文本类产物点「修订生成新版」生成 `v2 · 最新`，视口内提示「已生成 v2 · 历史旧版已完整保留」，旧版仍可随时切回查阅。
 - `persistent-artifact-library` 「委托与产物」页下方的 `region "产物库"` 独立管理全部历史产物卡片（含标题、当前版本徽标与「预览 <标题>」入口）。即使来源委托到期并被用户彻底删除，已生成的产物及其全部历史版本依然持久保留在产物库中。
 - `new-message-pill` 用户向上翻阅历史对话（距离底部超过 160 像素）时，对话区底部浮出「回到最新」按钮。此期间后台委托交付到达不会强行把滚动条拉到底部，按钮变为「N 条新消息」，点击后才跳转到第一条新交付并高亮。
 - `delivery-feedback` 仍会继续执行的周期后台委托每次交付下方展示 `group "评价这次交付"`，含「有用」「没用」按钮（选中项 `aria-pressed="true"`）。点击后展开「补一句说明」与「保存说明」，保存后在视口内显示「下次执行会参考：没用 · 说明」，刷新后持久保留并注入同一委托的下一次执行上下文。
 - `away-brief-and-expiration` 主对话顶部的 `region "委托进展简报"`（标题「你不在时」，最多展开 5 条未读、视口高度 ≤640px 时默认收起）汇总未读通知（如「模拟简报 已完成」「模拟简报 已结束」；来自独立话题的通知在主对话简报中脱敏为「独立话题有新进展 / 点击查看该话题的消息」），底部在存在下次计划时写明「就这些。 下一次：<委托名或主话题非无痕跟进标题> <时间>」（超过 5 条时显示超出提示），同时对话工具条显示 `.activity-pulse-pill`「N 条新结果」。点击单条的「查看」将该条标为已读并按所属 `topic` 切换并滚动聚焦到对应交付轮次；点击「都看过了」清空当前列出的至多 5 条未读项并在重载后不再复现。周期计划到达 `expiresAt` 后状态自动变为 `expired`（已结束运行时卡片显示「已结束」并归入「已暂停、取消或完成」筛选组；若末次运行尚在执行则显示「计划已到期，本次尚未结束」且结算前仍留在「执行与待处理」分组），发出包含「之后不再执行」的结束通知。对话内追改已有产物时，模型可通过回放指针或 `session_search` 定位并调用 `file_read` 读取正文，再用 `update_artifact`（支持 `old_text` / `new_text` 唯一匹配局部替换）产出新版。
-- `followup-timers-section` 「委托与产物」页在存在跟进计时器时于委托列表上方渲染 `region "提醒与跟进"`（`GET /api/private/timers`，随 `delegations` 进度域 SSE 自动刷新），展示每条跟进的标题、模式（`准时提醒` / `自动跟进`）、触发时间、状态徽标（`等待中`/`执行中`/`等待重试`/`已完成`/`已取消`/`跟进失败`）与一键 `取消跟进` 按钮（`POST /api/private/timers/:id/cancel`）；调度器通过零 `await` 的 `emitDue()` 将到期计划与跟进指针幂等写入 `event_inbox`，消费时原子领取。
+- `followup-timers-section` 「委托与产物」页在存在跟进计时器时于委托列表上方渲染 `region "提醒与跟进"`（`GET /api/private/timers`，随 `delegations` 进度域 SSE 自动刷新），展示每条跟进的标题、模式（`准时提醒` / `自动跟进`）、触发时间、状态徽标（`等待中`/`执行中`/`等待重试`/`已完成`/`已取消`/`跟进失败`）与一键 `取消跟进` 按钮（`POST /api/private/timers/:id/cancel`）；调度器通过零 `await` 的 `emitDue()` 将到期计划与跟进指针幂等写入 `event_inbox`，消费时原子领取。非无痕 `check` 模式跟进仅暴露严格只读的 `memory_search`、`task_progress_read` 与 `reported_check`（不开放 `memory_read` / 写进度 / `mark_reported`），交付时登记 `scope='timer'` 的 `reported_items`。
 
 ## How to get to it (user POV)
 
@@ -39,7 +39,7 @@ Preconditions:
 
 - 在「产物库」中确认删除指定产物以及删除后的接口状态由 `e2e/artifacts.spec.ts` 覆盖。
 - 对话中通过 `list_delegations`、`update_delegation`、`control_delegation` 工具直接用自然语言改期或停用委托。
-- 「提醒与跟进」面板的创建、取消与持久化由 `e2e/timers.spec.ts` 与 `tools/always-on-timers.test.ts` 覆盖。
+- 「提醒与跟进」面板的创建、取消与持久化由 `e2e/timers.spec.ts` 与 `tools/always-on-timers.test.ts` 覆盖；跨运行 `task_progress` 持久化、周期巡检重复条目原子降级静默与计时器只读检索工具由 `tools/always-on-memory-dreaming.test.ts`、`tools/delegation-patrol-integrity.test.ts` 与 `tools/always-on-timers.test.ts` 覆盖。
 - 产物预览分栏从 `v2 · 最新` 切回 `v1` 历史旧版对照正文内容（由 `e2e/artifacts.spec.ts` 覆盖）。
 
 ## Gotchas

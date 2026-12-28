@@ -67,7 +67,9 @@ test('设置页停留跨过午夜时自动把限期记忆移入历史', async ({
 })
 
 test('设置有效至当天，跨过本地午夜后旧回答的引用显示已过期', async ({ page }) => {
-  const provider = await scriptedServer(() => undefined)
+  const provider = await scriptedServer((results) =>
+    results.length === 0 ? { name: 'memory_search', args: { query: '出差' } } : undefined,
+  )
   const server = await start('0', { AIDE_MODEL_BASE: provider.base })
   try {
     await page.clock.install({ time: new Date('2032-02-29T12:00:00Z') })

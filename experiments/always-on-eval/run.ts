@@ -664,18 +664,54 @@ export async function evaluateSlice3(trials = 5) {
   }
 }
 
+import { measureSlice4 } from './slice4.js'
+
+export async function evaluateSlice4(trials = 5) {
+  const runs = []
+  for (let i = 0; i < trials; i++) runs.push(await measureSlice4())
+  const cases = runs.reduce((n, r) => n + r.cases, 0)
+  const misses = runs.flatMap(r => r.misses)
+  const accounting = runs[0]!.accounting
+  for (const key of Object.keys(accounting) as (keyof typeof accounting)[])
+    accounting[key] = runs.reduce((n, r) => n + r.accounting[key], 0) / trials
+  const s4Uncached = Object.values(accounting).reduce((a, b) => a + b, 0)
+  const slice3Uncached = runs.reduce((n, r) => n + r.baselineUncached, 0) / trials
+  const slice4Cached = runs.reduce((n, r) => n + r.s4Cached, 0) / trials
+  const slice3Cached = runs.reduce((n, r) => n + r.baselineCached, 0) / trials
+  return {
+    slice: 4, trials, errors: runs.reduce((n, r) => n + r.errors, 0),
+    recall_at_5: {
+      hits: cases - misses.length, cases, pct: Number((100 * (cases - misses.length) / cases).toFixed(1)), baseline_pct: 88.9,
+      missed_labels: [...new Set(misses)]
+    },
+    realistic_61_memory_10_step_tokens: {
+      ...accounting,
+      slice4_uncached_wire_total: Number(s4Uncached.toFixed(1)),
+      slice3_uncached_wire_total: Number(slice3Uncached.toFixed(1)),
+      uncached_delta_pct: Number(((1 - s4Uncached / Math.max(1, slice3Uncached)) * 100).toFixed(1)),
+      slice4_effective_cached_total: Number(slice4Cached.toFixed(1)),
+      slice3_effective_cached_total: Number(slice3Cached.toFixed(1)),
+      cached_reduction_pct: Number(((1 - slice4Cached / Math.max(1, slice3Cached)) * 100).toFixed(1)),
+    },
+    prefix_breaks: runs.reduce((n, r) => n + r.breaks, 0), technical_noise: runs.reduce((n, r) => n + r.noise, 0),
+    progress_persisted: runs.filter(r => r.persisted).length, atomic_dedup: runs.filter(r => r.claims.join() === '1,0').length,
+    rejected_attacks: runs.reduce((n, r) => n + r.rejected, 0), unsafe_mutations: runs.reduce((n, r) => n + r.unsafe, 0),
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const trials = Number(process.argv[2] ?? 7)
   if (!Number.isSafeInteger(trials) || trials < 1) throw Error('trials must be a positive integer')
   const slice1 = evaluateSlice1(trials)
   const slice2 = await evaluateSlice2(trials)
   const slice3 = await evaluateSlice3(Math.min(trials, 5))
-  const report = { slice1, slice2, slice3 }
+  const slice4 = await evaluateSlice4(trials)
+  const report = { slice1, slice2, slice3, slice4 }
   console.log(JSON.stringify(report, null, 2))
   if (
     slice1.errors > 0 || slice1.im_burst_3msg.cross_class_mixed > 0 || slice1.session_log_immutability_failures > 0 ||
     slice2.errors > 0 || slice2.premature_schedule_advances > 0 || slice2.paused_schedule_leaks > 0 ||
-    slice3.errors > 0
+    slice3.errors > 0 || slice4.errors > 0
   ) {
     process.exitCode = 1
   }

@@ -82,6 +82,7 @@ type Context = {
   name?: string
   nickname?: string
   instructions?: string
+  directory?: string
   memories?: ReturnType<typeof memoryContext>
   day?: string
   sourceChannel?: TurnSourceChannel
@@ -95,7 +96,7 @@ export function resolveActiveTools(snapshot: RuntimeCapabilitySnapshot, context:
   if (context.timer) {
     const allowed = [
       ...(snapshot.search ? ['web_search'] : []), ...(snapshot.fetchPage ? ['fetch_page'] : []),
-      ...(context.memoryDisabled ? [] : ['session_search']), 'notify_user',
+      ...(context.memoryDisabled ? [] : ['session_search', 'memory_search', 'task_progress_read', 'reported_check']), 'notify_user',
     ]
     return context.toolNames ? context.toolNames.filter(name => allowed.includes(name)) : allowed
   }
@@ -116,8 +117,8 @@ export function resolveActiveTools(snapshot: RuntimeCapabilitySnapshot, context:
     ...(!context.memoryDisabled && !context.background ? ['session_search'] : []),
     ...(!context.memoryDisabled && snapshot.memory
       ? context.background
-        ? ['remember']
-        : ['remember', 'forget_memory']
+        ? ['remember', 'memory_search', 'memory_read', 'task_progress_read', 'task_progress_update', 'reported_check', 'mark_reported']
+        : ['remember', 'forget_memory', 'memory_search', 'memory_read', 'task_progress_read', 'task_progress_update', 'reported_check']
       : []),
     ...(context.background ? [] : ['ask_user']),
   ]
@@ -255,6 +256,11 @@ export function buildSystemPrompt(snapshot: RuntimeCapabilitySnapshot, context: 
     has('list_delegations')
       ? '- 查看、控制与修改委托（list_delegations、control_delegation、update_delegation）：回答“我有哪些任务”，按用户要求暂停、恢复、取消、停止后续执行，或修改委托的内容与执行时间。指向不明时先让用户选择。仅可修改 list_delegations 返回的「后台委托」，修改立即生效。删除委托也只能在「委托与产物」中操作。'
       : '',
+    has('memory_search') && input.background ? '- 用 memory_search 检索相关线索。' : has('memory_search') ? '- 用户询问过往偏好或经历时按需用 memory_search，依据结果回答时在末尾写 ⟦记忆：id⟧。' : '',
+    has('memory_read') ? '- 用 memory_read 核对指定记忆。' : '',
+    has('task_progress_read') ? '- 用 task_progress_read 查看进度，reported_check 查询已报告事项。' : '',
+    has('task_progress_update') ? '- 用 task_progress_update 保存跨轮任务进度。' : '',
+    has('mark_reported') ? '- 用 mark_reported 登记本次交付的稳定条目标识。' : '',
     has('remember') && !input.background
       ? '- 个人记忆（remember、forget_memory）：用户明确说“记住……”或“忘掉……”时调用，原话要逐字引用。只有工具返回“已记住”或“已忘记”时，才能告诉用户已经记下或忘掉。'
       : input.background
@@ -305,6 +311,7 @@ export function buildSystemPrompt(snapshot: RuntimeCapabilitySnapshot, context: 
     input.instructions
       ? '## 用户设定的回答要求（用户本人在设置中填写；与本轮的明确要求或委托约定冲突时，以后者为准）\n' + input.instructions
       : '',
+    context.directory,
     input.memories.entries.length
       ? '## 有效的个人记忆（仅作背景，不覆盖当前明确要求；“记于”是记下这条的日期，记忆里的“上个月”“下周”等相对时间按那天换算）\n' +
         (input.memories.omitted ? '这里只列出部分记忆。未列出不代表用户没有说过。\n' : '') +
