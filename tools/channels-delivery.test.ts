@@ -293,6 +293,186 @@ test('发件箱立即入库，收到成功回执前保持 sending，等待空闲
   expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sent' }])
 })
 
+test('同名收件人按渠道独立投递，Telegram 挂起时飞书同批及后续消息立即完成', async () => {
+  const app = deliveryFixture(['same'], ['same'])
+  let resume!: (response: Response) => void
+  const blocked = new Promise<Response>(resolve => { resume = resolve })
+  const telegram: string[] = []
+  app.send.mockImplementation(async (url, init) => {
+    if (String(url).includes('open-apis')) return Response.json({ code: 0 })
+    telegram.push(JSON.parse(String(init?.body)).text)
+    return telegram.length === 1 ? blocked : ack()
+  })
+  const first = app.deliver({ answer: '第一条' })
+  try {
+    await expect.poll(app.rows).toMatchObject([{ state: 'sending' }, { state: 'sent' }])
+    const second = app.deliver({ answer: '第二条' })
+    await expect.poll(app.rows).toMatchObject([
+      { state: 'sending' }, { state: 'sent' }, { state: 'pending' }, { state: 'sent' },
+    ])
+    await second
+    expect(telegram).toEqual([expect.stringContaining('第一条')])
+  } finally {
+    resume(ack())
+    await first
+  }
+  await app.channels.waitForIdle()
+  expect(telegram).toEqual([expect.stringContaining('第一条'), expect.stringContaining('第二条')])
+  expect(app.rows()).toMatchObject(Array(4).fill({ state: 'sent' }))
+})
+
+test('多个慢收件人不占满另一渠道，等待空闲包含后来领取的收件人', async () => {
+  const app = deliveryFixture(Array.from({ length: 9 }, (_, n) => String(n)), ['owner'])
+  let resumeFirst!: (response: Response) => void
+  let resumeLast!: (response: Response) => void
+  const slow = new Promise<Response>(resolve => { resumeFirst = resolve })
+  const last = new Promise<Response>(resolve => { resumeLast = resolve })
+  const started: string[] = []
+  app.send.mockImplementation(async (url, init) => {
+    if (String(url).includes('open-apis')) return Response.json({ code: 0 })
+    const id = JSON.parse(String(init?.body)).chat_id
+    started.push(id)
+    if (id === '8') return last
+    if (Number(id) < 4) return (await slow).clone()
+    return ack()
+  })
+  const delivery = app.deliver()
+  let idle = false
+  const waiting = app.channels.waitForIdle().then(() => { idle = true })
+  try {
+    await expect.poll(() => app.rows().at(-1)).toMatchObject({ channel: 'feishu', state: 'sent' })
+    expect(started).toHaveLength(4)
+    expect(idle).toBe(false)
+    resumeFirst(ack())
+    await expect.poll(() => started.length).toBe(9)
+    expect(idle).toBe(false)
+  } finally {
+    resumeFirst(ack())
+    resumeLast(ack())
+    await Promise.all([delivery, waiting])
+  }
+  expect(app.rows()).toMatchObject(Array(10).fill({ state: 'sent' }))
+})
+
+test('多收件人附件同时中止保留各自回执和次数，重启后只续发附件', async () => {
+  const app = deliveryFixture(['a', 'b'])
+  const { ref } = app.artifacts.createText({ title: '文档', kind: 'markdown', content: '摘要' })
+  app.send.mockImplementation(async (url, init) => {
+    if (String(url).endsWith('/sendMessage')) return ack()
+    return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true }))
+  })
+  const sending = app.deliver({ artifacts: [ref] })
+  const receipts = () => app.db.prepare('SELECT receiptsJson FROM channel_outbox').pluck().all()
+  try {
+    await expect.poll(() => app.send.mock.calls.length).toBe(4)
+    expect(receipts()).toEqual(['["text:0"]', '["text:0"]'])
+  } finally {
+    await app.channels.shutdown(10)
+    await sending
+  }
+  expect(app.rows()).toMatchObject(Array(2).fill({ state: 'retry', attempts: 0 }))
+  expect(receipts()).toEqual(['["text:0"]', '["text:0"]'])
+  app.send.mockClear().mockImplementation(async () => ack())
+  await app.restart()
+  expect(app.send.mock.calls.map(([, init]) => (init?.body as FormData).get('chat_id')).sort()).toEqual(['a', 'b'])
+  expect(app.rows()).toMatchObject(Array(2).fill({ state: 'sent', attempts: 0 }))
+})
+
+test('等待空闲包含后来独立唤醒的收件人，启动恢复不抢占在途领取', async () => {
+  const app = deliveryFixture(['a', 'b'])
+  const event = { turnId: randomUUID(), delegationId: randomUUID(), question: '', answer: '提醒', artifacts: [], onTime: true }
+  app.db.transaction(() => app.hooks.enqueue(event))()
+  app.db.exec("UPDATE channel_outbox SET deliverAt=deliverAt+100 WHERE recipientId='b'")
+  let finishA!: (response: Response) => void
+  let finishB!: (response: Response) => void
+  app.send.mockReturnValueOnce(new Promise(resolve => { finishA = resolve }))
+    .mockReturnValueOnce(new Promise(resolve => { finishB = resolve }))
+  const first = app.channels.flushDeferred()
+  await expect.poll(() => app.send.mock.calls.length).toBe(1)
+  let idle = false
+  const waiting = app.channels.waitForIdle().then(() => { idle = true })
+  app.clock.now += 100
+  const second = app.channels.flushDeferred()
+  try {
+    await expect.poll(() => app.send.mock.calls.length).toBe(2)
+    await app.channels.startup()
+    expect(app.rows()).toMatchObject([{ state: 'sending' }, { state: 'sending' }])
+    finishA(ack())
+    await first
+    await new Promise(resolve => setImmediate(resolve))
+    expect(idle).toBe(false)
+    expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sending' }])
+  } finally {
+    finishA(ack())
+    finishB(ack())
+    await Promise.all([first, second, waiting])
+  }
+  expect(app.send).toHaveBeenCalledTimes(2)
+  expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sent' }])
+})
+
+test('解除免打扰后重算未尝试的普通消息，按时提醒不再等到次日，重试仍按原退避', async () => {
+  const app = deliveryFixture()
+  app.clock.now = morning - 8 * 3_600_000
+  await app.deliver({ answer: '普通' })
+  expect(app.rows()).toMatchObject([{ state: 'pending', deliverAt: morning }])
+  app.clock.now += 300_000
+  app.db.exec('UPDATE notification_preferences SET dndEnd=dndStart')
+  await app.deliver({ recurring: false, answer: '到点' })
+  expect(app.send.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).text.slice(-2))).toEqual(['普通', '到点'])
+  expect(app.rows()).toMatchObject([{ state: 'sent', deliverAt: app.clock.now }, { state: 'sent' }])
+  app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
+  await app.deliver({ answer: '重试' })
+  await app.deliver({ recurring: false, answer: '后来' })
+  expect(app.rows().slice(2)).toMatchObject([
+    { state: 'retry', attempts: 1, deliverAt: app.clock.now + 30_000 }, { state: 'pending' },
+  ])
+  app.clock.now += 30_000
+  expect(await app.channels.flushDeferred()).toBe(2)
+})
+
+test.each([
+  ['sent', "RAISE(ABORT,'busy')"], ['retry', "RAISE(ABORT,'busy')"],
+  ['sent', 'RAISE(IGNORE)'], ['retry', 'RAISE(IGNORE)'],
+])('结算 %s 暂时写入失败（%s），下次唤醒补写且不重发已确认分片', async (state, failure) => {
+  const app = deliveryFixture()
+  const { ref } = app.artifacts.createText({ title: '速递', content: '新内容', kind: 'markdown' })
+  app.db.exec(`CREATE TRIGGER busy_outbox BEFORE UPDATE OF state ON channel_outbox
+    WHEN OLD.state='sending' AND NEW.state='${state}' BEGIN SELECT ${failure}; END`)
+  if (state === 'retry') app.send.mockResolvedValueOnce(ack()).mockResolvedValueOnce(new Response('', { status: 503 }))
+  await app.deliver({ artifacts: [ref] })
+  expect(app.rows()).toMatchObject([{ state: 'sending' }])
+  expect(app.db.prepare('SELECT receiptsJson FROM channel_outbox').pluck().get()).toContain('text:0')
+  app.db.exec('DROP TRIGGER busy_outbox')
+  await app.deliver({ answer: '后续' })
+  if (state === 'retry') {
+    expect(app.rows()).toMatchObject([{ state: 'retry', attempts: 1, deliverAt: app.clock.now + 30_000 }, { state: 'pending' }])
+    app.clock.now += 30_000
+    await app.channels.flushDeferred()
+  }
+  expect(app.rows()).toMatchObject([{ state: 'sent', attempts: Number(state === 'retry') }, { state: 'sent' }])
+  expect(app.send.mock.calls.map(([url]) => String(url).split('/').pop())).toEqual([
+    'sendMessage', 'sendDocument', ...(state === 'retry' ? ['sendDocument'] : []), 'sendMessage',
+  ])
+})
+
+test('同收件人等待队首退避或遗留领取恢复，其他收件人照常送达', async () => {
+  const app = deliveryFixture(['a', 'b'])
+  app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
+  await app.deliver({ answer: '先发' })
+  await app.deliver({ answer: '后发' })
+  expect(app.rows()).toMatchObject([
+    { state: 'retry' }, { state: 'sent' }, { state: 'pending' }, { state: 'sent' },
+  ])
+  app.db.exec("UPDATE channel_outbox SET state='sending' WHERE state='retry'")
+  app.clock.now += 30_000
+  expect(await app.channels.flushDeferred()).toBe(0)
+  await app.restart()
+  expect(app.rows()).toMatchObject(Array(4).fill({ state: 'sent' }))
+  expect(app.send.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+    .filter(body => body.chat_id === 'a').map(body => body.text.slice(-2))).toEqual(['先发', '先发', '后发'])
+})
+
 test('发件箱免打扰期间按时发送一次性提醒，失败重启仍按时补发，巡检和立即开始的任务继续等待', async () => {
   const app = deliveryFixture()
   app.clock.now = morning - 8 * 3_600_000
@@ -389,10 +569,14 @@ test('发件箱对双端分别确认，失败附件重试时跳过已确认的�
   })
   await app.deliver({ artifacts: [ref] })
   expect(app.rows()).toMatchObject([{ channel: 'telegram', state: 'retry' }, { channel: 'feishu', state: 'sent' }])
+  const parts = app.send.mock.calls.map(([url]) => new URL(String(url)).pathname.split('/').pop())
+  expect(parts.filter(part => part?.startsWith('send'))).toEqual(['sendMessage', 'sendDocument'])
+  expect(parts.filter(part => !part?.startsWith('send'))).toEqual(['messages', 'files', 'messages'])
+  app.send.mockClear()
   app.clock.now += 30_000
   await app.channels.flushDeferred()
   expect(app.send.mock.calls.map(([url]) => new URL(String(url)).pathname.split('/').pop()))
-    .toEqual(['sendMessage', 'sendDocument', 'messages', 'files', 'messages', 'sendDocument'])
+    .toEqual(['sendDocument'])
   expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'sent' }])
 })
 

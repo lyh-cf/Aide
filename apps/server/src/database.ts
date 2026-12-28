@@ -1,10 +1,96 @@
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { MAIN_TOPIC_ID } from '@aide/contracts'
+import { MAIN_TOPIC_ID, ProgressSnapshot, type ProgressDomain } from '@aide/contracts'
 import { cjkBigrams } from './keywords.js'
 import { reconcileMemorySearchIndex } from './modules/memory/index.js'
 import { installTurnSearchIndex } from './modules/history/index.js'
+
+export type { ProgressSnapshot }
+
+const progressTables = {
+  chat: ['chat_topics', 'turns', 'turn_clarifications', 'turn_output'],
+  delegations: ['delegations', 'delegation_revisions', 'schedules', 'task_runs', 'delegation_attempts'],
+  artifacts: ['artifacts', 'artifact_versions', 'artifact_followups', 'attachments'],
+  memories: ['memories'],
+  notifications: ['inbox_notifications', 'notification_queue', 'notification_preferences'],
+  channels: ['channel_outbox', 'channel_inbound_dedup', 'channel_cursors'],
+  browser: ['browser_sites'],
+} satisfies Record<ProgressDomain, string[]>
+
+export function readProgressSnapshot(db: Database.Database): ProgressSnapshot {
+  return ProgressSnapshot.parse(db.prepare('SELECT * FROM progress').get())
+}
+
+// Some views join other domains. Check both ends of a changed association so
+// unlinking a turn, a pending IM reply or the last artifact also refreshes it.
+function projectionProgress(table: string, event: string) {
+  const sides = event === 'INSERT' ? ['NEW'] : event === 'DELETE' ? ['OLD'] : ['OLD', 'NEW']
+  const either = (test: (row: string) => string) => sides.map(row => `(${test(row)})`).join(' OR ')
+  const changed = (...columns: string[]) => event !== 'UPDATE' ? '1'
+    : columns.map(column => `OLD.${column} IS NOT NEW.${column}`).join(' OR ')
+  const bump = (domain: ProgressDomain, condition: string) =>
+    `, ${domain}=${domain}+CASE WHEN ${condition} THEN 1 ELSE 0 END`
+  const hasDelivery = (id: string) =>
+    `EXISTS (SELECT 1 FROM task_runs WHERE delegation=${id} AND turn IS NOT NULL AND state='succeeded')`
+
+  switch (table) {
+    case 'delegations': {
+      const pinned = either(row => `EXISTS (SELECT 1 FROM turns WHERE id=${row}.origin)`)
+      const eligibility = event === 'UPDATE'
+        ? `(OLD.state IN ('Active','Paused')) != (NEW.state IN ('Active','Paused')) AND ${hasDelivery('NEW.id')}`
+        : '0'
+      return bump('chat', `((${changed('origin')}) AND (${pinned})) OR (${eligibility})`)
+    }
+    case 'schedules': {
+      const eligibility = event === 'UPDATE'
+        ? `OLD.delegation != NEW.delegation OR (OLD.status IN ('active','paused')) != (NEW.status IN ('active','paused'))`
+        : '1'
+      return bump('chat', `(${eligibility}) AND (${either(row => hasDelivery(row + '.delegation'))})`)
+    }
+    case 'task_runs':
+      return bump('chat', `(${changed('turn', 'state', 'delegation', 'rating', 'note')})
+        AND (${either(row => `${row}.turn IS NOT NULL AND ${row}.state='succeeded'`)})`)
+    case 'channel_inbound_dedup': {
+      const pending = either(row => `${row}.state IN ('queued','running') AND ${row}.replyJson IS NULL
+        AND EXISTS (SELECT 1 FROM turns u LEFT JOIN turn_output o ON o.turn_id=u.id
+          WHERE u.id=${row}.turnId AND u.state='interrupted' AND u.stopped=0
+            AND ${row}.turnGeneration=COALESCE(o.generation,0))`)
+      return bump('chat', `(${changed('state', 'turnId', 'turnGeneration', 'replyJson')}) AND (${pending})`)
+    }
+    case 'artifacts':
+      return bump('delegations', `(${changed('delegationId', 'kind', 'title', 'currentVersion', 'updatedAt')})
+        AND (${either(row => `${row}.delegationId IS NOT NULL`)})`)
+    case 'artifact_versions':
+      return bump('delegations', `(${changed('artifactId', 'version', 'mimeType', 'size', 'summary', 'attachmentId')})
+        AND (${either(row => `EXISTS (SELECT 1 FROM artifacts WHERE id=${row}.artifactId
+          AND currentVersion=${row}.version AND delegationId IS NOT NULL)`)})`)
+    default:
+      return ''
+  }
+}
+
+function installProgressTriggers(db: Database.Database) {
+  for (const [domain, tables] of Object.entries(progressTables)) {
+    for (const table of tables) {
+      // Draft text and sequence-only writes stay on the per-turn stream.
+      const events = table === 'turn_output' ? ['UPDATE'] : ['INSERT', 'UPDATE', 'DELETE']
+      for (const event of events) {
+        let when = ''
+        if (table === 'turn_output')
+          when = 'WHEN OLD.progress_json != NEW.progress_json OR OLD.generation != NEW.generation'
+        if (table === 'turns' && event === 'UPDATE')
+          when = `WHEN OLD.state != 'writing' OR NEW.state != 'writing'
+            OR OLD.activity != NEW.activity OR OLD.artifacts != NEW.artifacts
+            OR OLD.stopped != NEW.stopped OR OLD.question != NEW.question`
+        const trigger = `progress_${table}_${event}`
+        db.exec(`DROP TRIGGER IF EXISTS ${trigger};
+          CREATE TRIGGER ${trigger} AFTER ${event} ON ${table} ${when}
+          BEGIN UPDATE progress SET version=version+1, ${domain}=${domain}+1${projectionProgress(table, event)}; END;`)
+      }
+    }
+  }
+}
 
 const turnsTable = `CREATE TABLE IF NOT EXISTS turns(
   id TEXT PRIMARY KEY, topic INTEGER NOT NULL DEFAULT 1 REFERENCES chat_topics(id),
@@ -64,7 +150,7 @@ CREATE TABLE IF NOT EXISTS account(
 );
 CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS progress(version INTEGER NOT NULL);
-INSERT INTO progress SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM progress);
+INSERT INTO progress(version) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM progress);
 
 CREATE TABLE IF NOT EXISTS chat_topics(
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK(kind IN ('main','thread')),
@@ -101,9 +187,6 @@ CREATE TABLE IF NOT EXISTS turn_clarifications(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS pending_clarification_topic ON turn_clarifications(topic) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS turn_clarifications_parent ON turn_clarifications(parent_turn_id, parent_generation DESC);
-CREATE TRIGGER IF NOT EXISTS progress_turn_output_UPDATE AFTER UPDATE ON turn_output
-  WHEN OLD.progress_json != NEW.progress_json OR OLD.generation != NEW.generation
-  BEGIN UPDATE progress SET version=version+1; END;
 DROP TRIGGER IF EXISTS settle_turn_output;
 CREATE TRIGGER settle_turn_output AFTER UPDATE OF state ON turns
   WHEN (OLD.state='writing' AND NEW.state!='writing') OR (OLD.state='interrupted' AND NEW.state='done')
@@ -290,6 +373,8 @@ CREATE TABLE IF NOT EXISTS channel_outbox(
   UNIQUE(deliveryId,channel,recipientId)
 );
 CREATE INDEX IF NOT EXISTS channel_outbox_due ON channel_outbox(state,deliverAt);
+CREATE INDEX IF NOT EXISTS channel_outbox_lane ON channel_outbox(channel,recipientId)
+  WHERE state IN ('pending','retry','sending');
 `
 
 const RETIRED_V1_TABLES = new Set([
@@ -424,6 +509,7 @@ export function openDatabase(home: string, { verifyExisting = false } = {}): Dat
       db.prepare('INSERT OR IGNORE INTO schema_meta(id,schema_version) VALUES(1,?)').run(V2_SCHEMA_VERSION)
       const cacheColumns = { cacheReadTokens: 'INTEGER NOT NULL DEFAULT 0', cacheWriteTokens: 'INTEGER NOT NULL DEFAULT 0' }
       for (const [table, columns] of Object.entries({
+        progress: Object.fromEntries(Object.keys(progressTables).map(domain => [domain, 'INTEGER NOT NULL DEFAULT 0'])),
         turns: {
           runPhase: "TEXT NOT NULL DEFAULT 'settled' CHECK(runPhase IN ('queued','running','settled'))",
           admissionSeq: 'INTEGER', secretBlocked: 'INTEGER NOT NULL DEFAULT 0', unattended: 'INTEGER NOT NULL DEFAULT 0',
@@ -575,23 +661,7 @@ export function openDatabase(home: string, { verifyExisting = false } = {}): Dat
       }
       installTurnSearchIndex(db)
       reconcileMemorySearchIndex(db)
-      // Replace the unconditional trigger on existing databases as well.
-      db.exec('DROP TRIGGER IF EXISTS progress_turns_UPDATE')
-      for (const table of [
-        'chat_topics', 'turns', 'turn_clarifications', 'attachments', 'memories', 'delegations', 'schedules', 'task_runs',
-        'inbox_notifications', 'notification_queue', 'notification_preferences', 'artifacts',
-        'browser_sites', 'channel_inbound_dedup', 'channel_cursors',
-      ]) {
-        for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
-          const when = table === 'turns' && event === 'UPDATE'
-            ? `WHEN OLD.state != 'writing' OR NEW.state != 'writing'
-              OR OLD.activity != NEW.activity OR OLD.artifacts != NEW.artifacts
-              OR OLD.stopped != NEW.stopped OR OLD.question != NEW.question`
-            : ''
-          db.exec(`CREATE TRIGGER IF NOT EXISTS progress_${table}_${event} AFTER ${event} ON ${table} ${when}
-            BEGIN UPDATE progress SET version=version+1; END;`)
-        }
-      }
+      installProgressTriggers(db)
       if ((verifyExisting || outdated.length) && db.pragma('foreign_key_check', { simple: true }) !== undefined)
         throw Error('数据库外键检查失败，原有记录关联不完整')
     }).immediate()

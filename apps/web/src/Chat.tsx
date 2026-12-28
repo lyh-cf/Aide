@@ -8,7 +8,7 @@ import { api, streamingTurn } from './chatApi.js'
 import { useAllMemories } from './Memories.js'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { MAIN_TOPIC_ID, Profile, timelinePageSize as pageSize, Turn } from '@aide/contracts'
+import { MAIN_TOPIC_ID, type ModelInfo, Profile, timelinePageSize as pageSize, Turn } from '@aide/contracts'
 import { formatDayTime } from './time.js'
 import { flash } from './locate.js'
 import { useTimeline } from './useTimeline.js'
@@ -108,7 +108,7 @@ export function Chat({
   const [note, setNote] = useState('')
   const textarea = useRef<HTMLTextAreaElement>(null)
 
-  const { data: page, paging, refetch, load, update, error: timelineError } = useTimeline(topic, onSelectTopic)
+  const { data: page, paging, refetch, load, update, error: timelineError, headError } = useTimeline(topic, onSelectTopic)
 
   const actions = useTurnActions(refetch, agreements, setNote)
   const upload = useComposerUpload(draft, textarea, setNote)
@@ -160,29 +160,19 @@ export function Chat({
     }
   }, [origin, originAvailable])
 
-  // 后台委托开始、结束或又到点执行一次时，把它写入的结果拉进时间线；周期委托两次都成功时只有上次执行时间会变
-  const runSignature = (agreements.data ?? [])
-    .map((d) => `${d.id}:${d.state}:${d.runState ?? ''}:${d.schedule?.lastRun ?? ''}`)
-    .join('|')
-  useEffect(() => {
-    if (runSignature) void refetch()
-  }, [runSignature])
-
   const client = useQueryClient()
   const active = streamingTurn(data ?? [])
   const writing = active?.id
   const generation = active?.generation
-  // 首次读取时就已结束的回答也要刷新模型状态和记忆列表。
+  // 模型最近一次调用的错误只保存在服务端内存中，失败与恢复时单独核对。
   const settled = (data ?? [])
     .filter((t) => t.state !== 'writing')
-    .map((t) => t.id + t.state + (t.failure?.kind ?? ''))
+    .map((t) => t.id + t.generation + t.state + (t.failure?.kind ?? ''))
     .join(',')
   useEffect(() => {
     if (!settled) return
-    void client.invalidateQueries({ queryKey: ['model'] })
-    void client.invalidateQueries({ queryKey: ['memories-all'] })
-    void client.invalidateQueries({ queryKey: ['artifacts'] })
-    void client.invalidateQueries({ queryKey: ['browser-sites'] })
+    if (data?.some(turn => turn.failure) || client.getQueryData<typeof ModelInfo._output>(['model'])?.failure)
+      void client.invalidateQueries({ queryKey: ['model'] })
   }, [settled, client])
 
   useEffect(() => {
@@ -199,12 +189,12 @@ export function Chat({
     }
     events.onerror = () => void refetch()
     return () => events.close()
-  }, [writing, generation, refetch])
+  }, [writing, generation, refetch, update])
 
   async function refreshAfterSend() {
     if (client.getQueryData(['chat', topic]) === undefined)
       await client.cancelQueries({ queryKey: ['chat', topic], exact: true })
-    await Promise.all([refetch(), agreements.refetch()])
+    await refetch()
   }
 
   const latest = data?.at(-1)
@@ -329,9 +319,10 @@ export function Chat({
     >
       <section className="chat">
         {timelineError && <div role="alert" className="timeline-notice">{timelineError}</div>}
-        {page?.staleEarlier && (
+        {(headError || page?.staleEarlier) && (
           <div role="alert" className="timeline-notice">
-            <span>早期对话刷新失败，已保留上次内容</span>
+            {headError && <span>无法刷新对话，请重试</span>}
+            {page?.staleEarlier && <span>早期对话刷新失败，已保留上次内容</span>}
             <button type="button" className="quiet btn-sm" onClick={() => void refetch()}>
               重新刷新对话
             </button>

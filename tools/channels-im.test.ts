@@ -296,7 +296,10 @@ test('收件箱旧库重复升级保留去重键、历史回信和到期时间',
   const home = mkdtempSync(join(tmpdir(), 'aide-inbox-migration-'))
   let db = openDatabase(home)
   try {
-    db.exec(`ALTER TABLE channel_inbound_dedup DROP COLUMN attempts;
+    db.exec(`DROP TRIGGER IF EXISTS progress_channel_inbound_dedup_INSERT;
+      DROP TRIGGER IF EXISTS progress_channel_inbound_dedup_UPDATE;
+      DROP TRIGGER IF EXISTS progress_channel_inbound_dedup_DELETE;
+      ALTER TABLE channel_inbound_dedup DROP COLUMN attempts;
       ALTER TABLE channel_inbound_dedup DROP COLUMN turnGeneration;
       ALTER TABLE channel_inbound_dedup DROP COLUMN retryAt;
       ALTER TABLE channel_inbound_dedup DROP COLUMN lastError;

@@ -18,7 +18,7 @@ import { scheduleRoutes } from './routes/schedules.js'
 import { notificationRoutes } from './routes/notifications.js'
 import { diagnosticsRoutes } from './routes/diagnostics.js'
 import { drainWithin } from './drain.js'
-import { openDatabase } from './database.js'
+import { openDatabase, readProgressSnapshot } from './database.js'
 import { openDelegations } from './modules/delegation/index.js'
 import { openChat } from './modules/chat/index.js'
 import { chatRoutes } from './routes/chat.js'
@@ -57,10 +57,9 @@ const memory = openMemory(db, { embedding: account.embedding })
 const delegations = openDelegations(db, memory)
 const scheduler = openScheduler(db)
 app.route('/api', accountRoutes(account, () => chat.resumeQueued()))
-const cursor = db.prepare('SELECT version FROM progress').pluck()
 app.route(
   '/api/private/progress',
-  progressRoutes(() => Number(cursor.get()), account.valid),
+  progressRoutes(() => readProgressSnapshot(db), account.valid),
 )
 const notifications = openNotifications(db)
 const notificationTimer = setInterval(() => {

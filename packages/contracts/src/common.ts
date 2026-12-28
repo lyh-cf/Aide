@@ -2,6 +2,20 @@ import { z } from 'zod'
 
 export const ServiceStatus = z.object({ status: z.literal('online') })
 
+const counter = z.int().nonnegative()
+export const ProgressSnapshot = z.object({
+  version: counter,
+  chat: counter,
+  delegations: counter,
+  artifacts: counter,
+  memories: counter,
+  notifications: counter,
+  channels: counter,
+  browser: counter,
+})
+export type ProgressSnapshot = z.infer<typeof ProgressSnapshot>
+export type ProgressDomain = Exclude<keyof ProgressSnapshot, 'version'>
+
 export const Credentials = z.strictObject({ password: z.string().min(12).max(256) })
 export const Profile = z.strictObject({
   name: z.string().trim().min(1).max(40),

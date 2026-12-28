@@ -656,8 +656,10 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
   })
 
   async function waitForIdle(): Promise<void> {
-    while (drainingPromise) await drainingPromise
-    await outbox.waitForIdle()
+    do {
+      if (drainingPromise) await drainingPromise
+      await outbox.waitForIdle()
+    } while (drainingPromise)
   }
 
   async function shutdown(timeoutMs = 3000): Promise<void> {

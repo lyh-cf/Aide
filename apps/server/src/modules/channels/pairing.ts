@@ -77,7 +77,7 @@ export function openPairing(
   function bumpProgress() {
     if (!db.open) return
     try {
-      db.prepare('UPDATE progress SET version=version+1').run()
+      db.prepare('UPDATE progress SET version=version+1, channels=channels+1').run()
     } catch {}
   }
 

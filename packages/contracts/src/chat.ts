@@ -200,6 +200,7 @@ export const TimelineQuery = z.strictObject({
 }).refine((input) => input.start === undefined ? input.limit === undefined : input.around === undefined)
 export const TimelinePage = z.object({
   topic: z.number().int().positive().default(MAIN_TOPIC_ID),
+  chatVersion: z.int().nonnegative().optional(),
   total: z.number().int().nonnegative(),
   entries: z.array(z.object({ index: z.number().int().nonnegative(), topicStart: z.boolean(), turn: Turn })),
 })

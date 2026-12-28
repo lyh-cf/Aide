@@ -443,7 +443,9 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
           prevCreated === undefined || (turn.created > 0 && prevCreated > 0 && turn.created - prevCreated >= DAY_GAP_MS)
         return { index, topicStart, turn }
       })
-    return { topic: activeTopic, total, entries }
+    // Read the cursor in the same SQLite snapshot as the newest page.
+    const chatVersion = latest ? Number(db.prepare('SELECT chat FROM progress').pluck().get()) : undefined
+    return { topic: activeTopic, total, entries, chatVersion }
   })
 
   function searchTimeline({ term, skip }: typeof TimelineSearch._output) {
