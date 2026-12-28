@@ -113,7 +113,21 @@ export type LiveDraft = z.infer<typeof LiveDraft>
 export const TurnSourceChannel = z.enum(['web', 'feishu', 'telegram'])
 export type TurnSourceChannel = z.infer<typeof TurnSourceChannel>
 
+export const DeferredCallKind = z.enum(['taint_approval','clarification','browser_takeover'])
+export type DeferredCallKind = z.infer<typeof DeferredCallKind>
+export const DeferredCallStatus = z.enum(['pending','approved','rejected','cancelled','resumed'])
+export type DeferredCallStatus = z.infer<typeof DeferredCallStatus>
+export const DeferredCallCard = z.object({
+  id: z.uuid(), kind: DeferredCallKind, status: DeferredCallStatus, toolName: z.string(),
+  summary: z.string(), uiPayload: z.record(z.string(),z.unknown()),
+})
+export type DeferredCallCard = z.infer<typeof DeferredCallCard>
+export const ResolveDeferredCall = z.strictObject({
+  action: z.enum(['approve','reject']), answer: z.string().trim().min(1).max(4000).optional(),
+})
+export type ResolveDeferredCall = z.infer<typeof ResolveDeferredCall>
 export const Turn = Ask.strip().extend({
+  deferred: DeferredCallCard.nullable().optional(),
   kind: z.enum(['chat', 'proposal', 'task']),
   sourceChannel: TurnSourceChannel.default('web'),
   admissionSeq: z.number().int().nonnegative().optional(),

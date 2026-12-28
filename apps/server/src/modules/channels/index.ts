@@ -195,7 +195,12 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     if (!db.open || shuttingDown || !chat.accepting()) return 'closed'
     const now = nowFn()
     const payload = protectInbound(entry.payload)
-    const inserted = admitIm(db, channel, entry, JSON.stringify(payload), now)
+    const inserted = db.transaction(()=>{
+      if(!admitIm(db,channel,entry,JSON.stringify(payload),now)) return false
+      if(!payload.media.length && chat.correlateDeferred({channel,senderId:entry.senderId,chatId:entry.chatId},payload.text))
+        db.prepare("UPDATE event_inbox SET state='done',finished_at=? WHERE dedupe_key=?").run(now,channel+':'+entry.externalMessageId)
+      return true
+    }).immediate()
     if (inserted) runtime[channel].lastMessageAt = now
     const wake = (added: boolean) => {
       if (!db.open || shuttingDown) return

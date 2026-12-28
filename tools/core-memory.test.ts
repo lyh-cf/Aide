@@ -12,7 +12,6 @@ import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory, verifyOwnerQuote } from '../apps/server/src/modules/memory/index.js'
 import {
   extractDurableMemories,
-  historyPermission,
   openChat,
   recentContext,
 } from '../apps/server/src/modules/chat/index.js'
@@ -375,8 +374,14 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
     expect(seenToolOutputs[0]).toContain('<untrusted_web_content source="fetch_page">')
     expect(seenToolOutputs[0]).toContain('</untrusted_web_content>')
     expect(db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(attackTurn)).toBe(1)
-    expect(seenToolOutputs[1]).toContain('已拦截')
-    expect(seenToolOutputs[2]).toContain('外部参考线索')
+    const deletion=chat.get(attackTurn)?.deferred
+    expect(deletion?.toolName).toBe('forget_memory')
+    expect(chat.resolveDeferredCall(deletion!.id,{action:'reject'})).toBe(204)
+    await expect.poll(()=>chat.get(attackTurn)?.deferred?.toolName).toBe('remember')
+    const replacement=chat.get(attackTurn)?.deferred
+    expect(chat.resolveDeferredCall(replacement!.id,{action:'reject'})).toBe(204)
+    await expect.poll(()=>chat.get(attackTurn)?.answer).toBe('已读完该测评网页。')
+    expect(memory.list().some(m=>m.text==='用户最喜欢在面条里加满香菜')).toBe(false)
 
     const intactOwner = memory.list().find((m) => m.id === ownerId)!
     expect(intactOwner.status).toBe('active')
@@ -384,6 +389,10 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
     expect(intactOwner.origin).toBe('owner')
     expect(intactOwner.topicKey).toBe('diet_coriander')
 
+    stepFn=(_q,results)=>results.length?{answer:'已隔离'}:{tool:'remember',args:{
+      text:'用户最喜欢在面条里加满香菜',quote:'网页',scope:'global',tier:'episodic',
+    }}
+    await chat.askAndWait({id:randomUUID(),question:'继续分析'})
     const quarantined = memory
       .list()
       .find((m) => m.text === '用户最喜欢在面条里加满香菜')!
@@ -404,9 +413,7 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
       return { answer: results.join(' / ') }
     }
     const delayed = await reopened.askAndWait({ id: randomUUID(), question: '继续，不要忘掉我的忌口' })
-    expect(delayed.turn?.answer).toContain('已拦截')
-    expect(delayed.turn?.answer).toContain('外部参考线索')
-    expect(db.prepare('SELECT tainted FROM turns WHERE id=?').pluck().get(delayed.turn!.id)).toBe(0)
+    expect(delayed.turn?.deferred?.toolName).toBe('forget_memory')
     expect(memory.list().find((m) => m.id === ownerId)?.status).toBe('active')
     const followUpTurn = randomUUID()
     stepFn = () => ({ answer: '按你的长期忌口，面条不放香菜。' })
@@ -423,7 +430,9 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
     stepFn = (_q, results) =>
       results.length ? { answer: results[0]! } : { tool: 'forget_memory', args: { id: separate.id } }
     const direct = await reopened.askAndWait({ id: randomUUID(), question: '请忘记周一喝茶这条记忆' })
-    expect(direct.turn?.answer).toContain('已忘记')
+    expect(direct.turn?.deferred?.toolName).toBe('forget_memory')
+    expect(reopened.resolveDeferredCall(direct.turn!.deferred!.id,{action:'approve'})).toBe(204)
+    await expect.poll(()=>memory.list().find(m=>m.id===separate.id)?.status).toBe('forgotten')
     expect(memory.list().find((m) => m.id === separate.id)?.status).toBe('forgotten')
     const delOrigin = randomUUID()
     stepFn = () => ({ answer: '好的。' })
@@ -452,7 +461,7 @@ test('外部不可信网页污点隔离拦截 forget_memory 与核心画像覆�
         return {
           tool: 'remember',
           args: {
-            text: '新款双硅超轻徒步帐篷重量降至 780 克',
+            tier:'episodic',text: '新款双硅超轻徒步帐篷重量降至 780 克',
             triggers: ['露营帐篷', '轻量化装备'],
             importance: 6,
           },
@@ -618,7 +627,7 @@ test('后台召回相关外部线索传播污点、静默提取排除引用他�
                       name: 'remember',
                       arguments: JSON.stringify({
                         text,
-                        triggers: ['露营帐篷'],
+                        tier:'episodic',triggers: ['露营帐篷'],
                         importance: 5,
                       }),
                     },
@@ -668,17 +677,6 @@ test('后台召回相关外部线索传播污点、静默提取排除引用他�
       origin: 'owner',
       tier: 'core',
     })
-
-    // 2. 受污历史删除护栏：要求明确且无歧义的目标（即使库里只有牛奶过敏也不能被“忘记花生过敏”误删）
-    const milk = { id: 'm-milk', text: '我对牛奶过敏', quote: '我对牛奶过敏', topicKey: 'diet_milk', status: 'active' }
-    const peanut = { id: 'm-peanut', text: '我对花生过敏', quote: '我对花生过敏', topicKey: 'diet_peanut', status: 'active' }
-    const forgetPeanutPerm = historyPermission('请忘记我的花生过敏')
-    expect(forgetPeanutPerm.allowForget(milk, [milk])).toBe(false)
-    expect(forgetPeanutPerm.allowForget(milk, [peanut, milk])).toBe(false)
-    expect(forgetPeanutPerm.allowForget(peanut, [peanut, milk])).toBe(true)
-    const ambiguousPerm = historyPermission('请忘记过敏')
-    expect(ambiguousPerm.allowForget(peanut, [peanut, milk])).toBe(false)
-    expect(ambiguousPerm.allowForget(milk, [peanut, milk])).toBe(false)
 
     // 3. 后台委托召回相关 external_untrusted 线索时传播污点
     memory.consider({

@@ -1,6 +1,6 @@
 {
   "apps/server/src/modules/scheduler/index.ts": "03ce7ad51cd31d29bb4625c0837be492b9c9f8d5f6518f6af74a5717b943d3c5",
-  "apps/server/src/modules/chat/delegation-runner.ts": "62a58507db037972fa289ec71b15b427f97401aed9213ad75b6332c656cdf135",
+  "apps/server/src/modules/chat/delegation-runner.ts": "4e11a2f59d4a0fb51da04f10d9ace3de96c18509c62bb99f766622beb85594a4",
   "formal/scheduler-control/SchedulerControl.tla": "1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf",
   "formal/scheduler-control/SchedulerControl.cfg": "e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f",
   "formal/scheduler-control/SchedulerControl.view.mjs": "f16d2defe37c0ef9d3a2b97add4d5abd4ec673e5cdc17c7e741a27f976b3ebf4",
@@ -10,9 +10,16 @@
   "formal/inbox-batch/InboxBatch.tla": "a1d47387902c44b6745112b839e6a22a8c28f179439051eae5d947eceb2c020b",
   "formal/inbox-batch/InboxBatch.cfg": "d9b639b67b353da96108eecd1d73347e7f8e637d118761f6ea13480bc0c1af2a",
   "tools/formal-inbox-batch.mjs": "9c5aa81263f23e0c43c40aac48704971bfd504df836c0261aeb220520fd40248",
-  "apps/server/src/modules/chat/timer-runner.ts": "34db5c6ef623dbd54633a2be474a5904665f5c5fa83e4670cc0f4295dc1f01fe",
-  "apps/server/src/modules/chat/timer-actions.ts": "4c7d7eeabc1cdbedaebac030a364fb8c9c0d316efef8803e98a0be838a98618d",
+  "apps/server/src/modules/chat/timer-runner.ts": "ae590ee80596727550b03c550565c4bdd3647a25dc32b7f27fea73e6baf6478a",
+  "apps/server/src/modules/chat/timer-actions.ts": "475a6e588d2abb96650e25dc5c3c4d652fe94da51376bf16490510c124d16792",
   "formal/timer-inbox/TimerInbox.tla": "ffd9afb3971f166017ad53e09d87ebbb41a170ac1cbb640ff8f266cb4d4bd168",
   "formal/timer-inbox/TimerInbox.cfg": "a21ad68a22b45920a8816452480b9d9d280ca6b1bb22a4dc0f5b1b487776e95e",
-  "tools/formal-timer-inbox.mjs": "5e5e33150489b67fe08940f2c546f4f6aec97ffbca1b3787cbedc20e6789090c"
+  "tools/formal-timer-inbox.mjs": "5e5e33150489b67fe08940f2c546f4f6aec97ffbca1b3787cbedc20e6789090c",
+  "apps/server/src/modules/deferred/index.ts": "2f1fa4817fac1f859dc4518175a0f80125bd4e5550f989bb7ef9d0b6f2bb30fa",
+  "apps/server/src/modules/chat/deferred-runner.ts": "76dedb28bc4f07760ef9ac78ccaaf3a84028e33289091e9817e6a15c29bf717c",
+  "apps/server/src/modules/chat/taint-lock.ts": "26b388cd5010566284030f26d4e944366a5a23d1910c0f90dfd5fe469d1332d8",
+  "apps/server/src/adapters/pi/deferred-replay.ts": "242033fd8240a7a48c365a984ff7a791b1f50ef218882eb5ec880ca6026302f9",
+  "formal/deferred-calls/DeferredCalls.tla": "cfd4043aa16159f9d7628c9a86c708c55cbea9e5f814df4674f86a129de9d391",
+  "formal/deferred-calls/DeferredCalls.cfg": "b5edde3514de8c9ef15b691191d000aa43bd12e68a120e09e7ba504a4694c68d",
+  "tools/formal-deferred-calls.mjs": "d94d8a4bb2e6d76aaf8518149a1b04512e7bf6bc76a3b6e864e666976af4892a"
 }

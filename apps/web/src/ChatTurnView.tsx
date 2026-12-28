@@ -1,3 +1,4 @@
+import { DeferredCallCard } from './DeferredCallCard.js'
 import React, { useState, useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { DeliveryFeedback, FeedbackRating, Turn, Profile } from '@aide/contracts'
@@ -274,7 +275,7 @@ export function ChatTurnView({
         )}
       </div>
 
-      {(prose || t.artifacts.length > 0 || t.state === 'writing' || hasTrajectory || t.clarification || t.partial) && (
+      {(prose || t.artifacts.length > 0 || t.state === 'writing' || hasTrajectory || t.deferred || t.clarification || t.partial) && (
         <div className="turn-assistant-row">
           <span className="assistant-mini-avatar" aria-hidden="true">
             {profile?.avatar ?? '🌿'}
@@ -283,6 +284,8 @@ export function ChatTurnView({
             {hasTrajectory && <CognitiveTrajectory key={t.generation} turn={t}>{preview}</CognitiveTrajectory>}
             {t.activity.length > 0 && <BrowserCards turn={t} />}
             {prose ? <TurnMarkdown text={prose} /> : !hasTrajectory && preview}
+            {t.deferred && <DeferredCallCard key={t.deferred.id} card={t.deferred}
+              activity={t.activity.findLast(a=>a.browser?.sessionId===t.deferred?.uiPayload.sessionId)?.browser} refresh={onSubmitted} />}
             {t.clarification && (
               <ClarificationCard key={t.clarification.id} turn={t} memoryDisabled={memoryDisabled}
                 writing={writing} onSubmitted={onSubmitted} setNote={setNote} />

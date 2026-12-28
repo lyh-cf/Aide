@@ -152,7 +152,11 @@ test('创建当轮已调用 fetch_page 时自动继承初始观察基准（不�
 
   try {
     h.clock.now = Date.parse('2031-02-14T01:00:00Z')
-    await h.askForeground('https://example.com/articles\n帮我关注文章，每天早上向我汇报')
+    const fgTurn = await h.askForeground('https://example.com/articles\n帮我关注文章，每天早上向我汇报')
+    expect(fgTurn.deferred).toMatchObject({ kind: 'taint_approval', status: 'pending', toolName: 'create_delegation' })
+    expect(h.delegations.listScheduled()).toHaveLength(0)
+    expect(h.chat.resolveDeferredCall(fgTurn.deferred!.id, { action: 'approve' })).toBe(204)
+    await expect.poll(() => h.chat.get(fgTurn.id)?.answer, { timeout: 6_000 }).toContain('已设好每天早上 08:00 检查')
 
     // Must NOT create a fake executed task_run at creation time
     const listed = h.delegations.listScheduled()
@@ -617,6 +621,10 @@ test('前台搜索继承成功结果和查询词，忽略失败的抓取与模�
     const id = randomUUID()
     expect(app.chat.ask({ id, question: '搜索并跟进', topic: MAIN_TOPIC_ID }, { sourceChannel: 'telegram' })).toBe(202)
     await expect.poll(() => app.chat.get(id)?.state).toBe('done')
+    const suspended = app.chat.get(id)!
+    expect(suspended.deferred).toMatchObject({ kind: 'taint_approval', status: 'pending', toolName: 'create_delegation' })
+    expect(app.chat.resolveDeferredCall(suspended.deferred!.id, { action: 'approve' })).toBe(204)
+    await expect.poll(() => app.chat.get(id)?.answer).toBe('已设置。')
     const row = app.db.prepare('SELECT initialObservation,initialObservationTainted FROM delegation_revisions')
       .get() as { initialObservation: string; initialObservationTainted: number }
     expect(row.initialObservationTainted).toBe(1)

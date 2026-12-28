@@ -8,7 +8,7 @@ export const stopRememberingPattern =
 
 // A prohibition can veto a new write without authorizing deletion of an existing memory.
 const writeOnly =
-  /(?:禁止|切勿|不可|不许)\s*(?:记住?|记录|保存|保留)|\b(?:never|don’t)\s+(?:remember|save|store|keep)\b|\b(?:never|don['’]t|do\s+not|stop)\s+record(?:ing)?\b/iu
+  /(?:禁止|切勿|不可|不许)\s*(?:写入|记住?|记录|保存|保留)|\b(?:never|don’t)\s+(?:remember|save|store|keep)\b|\b(?:never|don['’]t|do\s+not|stop)\s+record(?:ing)?\b/iu
 const objectBeforeVerb =
   /(?:不要|不用|不必|无需|不需要|不再|(?<![特分])别|禁止|切勿|不可|不许|不想让你?)\s*(?:把|将)([^,，。！？；!?;]+?)(?:写[进入到]?|记[进入到住下录]?|存[进入到储]?|保存|留存|保留|持久化)(?:[进入到在][^,，。！？；!?;]*|下来)?/iu
 const prohibition = new RegExp(objectBeforeVerb.source + '|' + stopRememberingPattern.source + '|' + writeOnly.source, 'iu')

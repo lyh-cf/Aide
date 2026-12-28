@@ -5,7 +5,7 @@ import type { ConverseTool } from '../../adapters/pi/index.js'
 import { cancelTimerPointersInTx } from '../inbox/index.js'
 import { assertSafeModelText } from '../../inference-guard.js'
 import type { ChatRuntime } from './runtime.js'
-import type { TurnTaint } from './tool-guardrails.js'
+import { approval, type TurnTaint } from './taint-lock.js'
 
 const TimerArgs = z.strictObject({
   title: z.string().trim().min(1).max(80),
@@ -15,7 +15,6 @@ const TimerArgs = z.strictObject({
   delay_minutes: z.number().positive().nullish(),
   timezone: FollowupTimer.shape.timezone.default('Asia/Shanghai'),
 }).refine(p => (p.fire_at != null) !== (p.delay_minutes != null))
-const blocked = '已拦截：当前对话已接触外部不可信内容，不能自动创建或取消跟进提醒，请在新消息中直接说明。'
 const live = "status IN ('pending','running','retry')"
 const fields = `id,topic,title,mode,fire_at AS fireAt,timezone,status,memory_disabled AS memoryDisabled,
   on_time AS onTime,attempts,retry_at AS retryAt,result_turn_id AS resultTurnId`
@@ -63,11 +62,10 @@ export function openTimerActions(runtime: ChatRuntime) {
   }
 
   function timerTools(origin: string, taint: TurnTaint, generation = 0): ConverseTool[] {
-    let effectIndex = 0
+
     function authorize() {
       const row = parent.get(origin, generation)
       if (!row || !runtime.accepting()) return '本轮对话已结束。'
-      if (taint.taintedByExternal || taint.history || row.tainted || row.history_tainted) return blocked
       return row
     }
     const createFollowupTimer = db.transaction((args: Record<string, unknown>) => {
@@ -77,21 +75,23 @@ export function openTimerActions(runtime: ChatRuntime) {
       if (!parsed.success) return '请核对标题、内容和时间，仅提供带时区的 fire_at 或相对分钟数 delay_minutes。'
       const { title, prompt, mode, timezone, fire_at, delay_minutes } = parsed.data
       const existing = db.prepare(`SELECT ${fields} FROM timers
-        WHERE origin_turn_id=? AND effect_index=? AND status!='cancelled'`).get(origin, effectIndex)
+        WHERE origin_turn_id=? AND effect_index=? AND status!='cancelled'`).get(origin, taint.timerEffectIndex)
       if (existing) return FollowupTimer.parse(existing)
       const now = chatClock()
       const fireAt = fire_at ?? now + Math.round(delay_minutes! * 60_000)
       const min = options.minTimerDelayMs ?? 60_000
       if (!Number.isSafeInteger(fireAt) || fireAt - now < min || fireAt - now > 365 * 86_400_000)
         return `请将跟进时间设在 ${min / 1000} 秒后至 365 天内。`
-      if (effectIndex >= 3 || db.prepare(`SELECT 1 FROM timers WHERE origin_turn_id=? AND status!='cancelled'
+      if (taint.timerEffectIndex >= 3 || db.prepare(`SELECT 1 FROM timers WHERE origin_turn_id=? AND status!='cancelled'
           LIMIT 1 OFFSET 2`).get(origin)) return '每条消息最多安排 3 个跟进。'
       if (db.prepare(`SELECT 1 FROM timers WHERE ${live} LIMIT 1 OFFSET 19`).get())
         return '已有 20 个跟进正在等待或执行，请先取消不需要的跟进。'
       assertSafeModelText(title + '\n' + prompt, runtime.forbiddenSecrets())
+      if(taint.isPrivilegedLocked()) return approval(taint,{name:'set_followup_timer',title,prompt,mode,timezone,fireAt,
+        index:taint.timerEffectIndex},'安排跟进 '+title,args)
       const value = db.prepare(`INSERT INTO timers(id,topic,origin_turn_id,effect_index,title,prompt,mode,
         fire_at,timezone,tainted,memory_disabled,on_time,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-        RETURNING ${fields}`).get(randomUUID(), row.topic, origin, effectIndex, title, prompt, mode,
+        RETURNING ${fields}`).get(randomUUID(), row.topic, origin, taint.timerEffectIndex, title, prompt, mode,
           fireAt, timezone, row.tainted, row.memoryDisabled, Number(mode === 'remind'), now)
       return FollowupTimer.parse(value)
     })
@@ -114,8 +114,8 @@ export function openTimerActions(runtime: ChatRuntime) {
         async execute(args, signal) {
           signal.throwIfAborted()
           const timer = createFollowupTimer.immediate(args)
-          if (typeof timer === 'string') return timer
-          effectIndex++
+          if (typeof timer === 'string' || 'text' in timer) return timer
+          taint.timerEffectIndex++
           return `已登记「${timer.title}」，${shortDateTime(timer.fireAt, timer.timezone)}（${timer.timezone}），id=${timer.id}。`
         },
       },
@@ -130,7 +130,7 @@ export function openTimerActions(runtime: ChatRuntime) {
             `SELECT ${fields},tainted FROM timers WHERE topic=? AND memory_disabled=? AND ${live} ORDER BY fire_at`)
             .all(row.topic, row.memoryDisabled)
           if (items.some(item => item.tainted)) {
-            taint.taintedByExternal = true
+            taint.mark('list_timers')
             db.prepare('UPDATE turns SET tainted=1 WHERE id=?').run(origin)
           }
           return JSON.stringify(FollowupTimers.parse(items))
@@ -148,9 +148,11 @@ export function openTimerActions(runtime: ChatRuntime) {
             if (typeof row === 'string') return row
             if (!db.prepare('SELECT 1 FROM timers WHERE id=? AND topic=? AND memory_disabled=?')
               .get(id.data, row.topic, row.memoryDisabled)) return '当前话题未找到该跟进。'
+            if(taint.isPrivilegedLocked()) return approval(taint,{name:'cancel_timer',id:id.data,
+              target:db.prepare('SELECT * FROM timers WHERE id=?').get(id.data)},'取消跟进')
             return cancelInTx(id.data, chatClock())
           }).immediate()
-          if (typeof result === 'string') return result
+          if (typeof result !== 'number') return result
           if (result !== 204) return '该跟进已结束。'
           active.get(id.data)?.controller.abort()
           return '已取消跟进。'
@@ -158,7 +160,7 @@ export function openTimerActions(runtime: ChatRuntime) {
       },
     ]
   }
-  return { timerTools, listTimers, cancelTimer, cancelEditedTimersInTx, abortTopicTimers, active }
+  return { cancelInTx, timerTools, listTimers, cancelTimer, cancelEditedTimersInTx, abortTopicTimers, active }
 }
 
 export type TimerActions = ReturnType<typeof openTimerActions>

@@ -65,6 +65,7 @@ export function browserControl(
       }
       const cancel = () => finish(false)
       function finish(ok: boolean) {
+        if(tab.waiting?.finish!==finish) return
         clearTimeout(timer)
         signal?.removeEventListener('abort', cancel)
         tab.waiting = undefined

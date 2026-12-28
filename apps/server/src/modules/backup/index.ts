@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import { Attachment } from '@aide/contracts'
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   closeSync,
   constants,
   copyFileSync,
@@ -40,6 +41,7 @@ function digest(path: string) {
   }
 }
 
+import { verifyDeferred } from '../deferred/index.js'
 const copyRoots = ['attachments', 'artifacts']
 
 function attachments(db: Database.Database) {
@@ -139,6 +141,7 @@ function containedPath(root: string, path: string, allowedRoots: readonly string
   const rel = relative(resolvedRoot, destination)
   if (!rel || rel.startsWith('..') || isAbsolute(rel))
     throw Error('备份清单包含越界路径：' + path)
+  if (/^deferred-blobs\/[a-f0-9]{64}\.bin$/.test(path)) return destination
   const segments = rel.split(sep)
   const first = segments[0]
   if (segments.length < 2 || !first || !allowedRoots.includes(first) || segments.some((seg) => excluded(seg)))
@@ -209,7 +212,7 @@ export function createBackup(db: Database.Database, home: string, target: string
       snapshot.prepare(`UPDATE task_runs SET state='retry',retryAt=COALESCE(retryAt,created),
         lastError=COALESCE(lastError,'备份快照恢复待重试') WHERE state='running'`).run()
       snapshot.prepare("UPDATE browser_sites SET status='needs_login', cookieCount=0 WHERE status='logged_in'").run()
-      verifyJournal(snapshot)
+      files.push(...verifyJournal(snapshot,home))
     }).immediate()
     syncMemoriesEmbeddingsIfNeeded(snapshot)
 
@@ -249,6 +252,7 @@ export function createBackup(db: Database.Database, home: string, target: string
     const destination = join(target, file.path)
     mkdirSync(join(destination, '..'), { recursive: true, mode: 0o700 })
     copyFileSync(join(home, file.path), destination)
+    if(file.path.startsWith('deferred-blobs/')) chmodSync(destination,0o600)
   }
   for (const file of files) {
     const destination = join(target, file.path)
@@ -341,7 +345,7 @@ function verifyTimers(db: Database.Database) {
   }
 }
 
-function verifyJournal(db: Database.Database) {
+function verifyJournal(db: Database.Database,home:string) {
   if (db.prepare("SELECT 1 FROM runs WHERE state='running'").get()) throw Error('快照存在未结算运行')
   verifyTimers(db)
   if (db.prepare(`SELECT 1 FROM sandbox_completions c WHERE NOT EXISTS (
@@ -387,6 +391,7 @@ function verifyJournal(db: Database.Database) {
             e.kind=CASE r.state WHEN 'delivered' THEN 'assistant_final' WHEN 'silent' THEN 'system_notice'
               WHEN 'deferred' THEN 'deferred_wait' ELSE 'run_error' END)`).get())
     throw Error('会话运行或日志引用不完整')
+  return verifyDeferred(db,home)
 }
 
 export function verifyHome(home: string) {
@@ -396,7 +401,7 @@ export function verifyHome(home: string) {
     if (db.pragma('quick_check', { simple: true }) !== 'ok') throw Error('SQLite 快速检查失败')
     db.prepare("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')").run()
     db.prepare("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')").run()
-    verifyJournal(db)
+    verifyJournal(db,home)
     const originals = attachments(db)
     const missingAttachments = originals.filter(file =>
       !matchesOriginal(home, 'attachments', file.id, file.bytes, file.digest))
@@ -475,6 +480,7 @@ function stageBackup(source: string, stage: string) {
     const to = join(stage, file.path)
     mkdirSync(dirname(to), { recursive: true, mode: 0o700 })
     copyFileSync(from, to, constants.COPYFILE_EXCL)
+    if(file.path.startsWith('deferred-blobs/')) chmodSync(to,0o600)
     if (lstatSync(to).size !== file.size || digest(to) !== file.digest)
       throw Error('备份文件校验失败：' + file.path)
   }

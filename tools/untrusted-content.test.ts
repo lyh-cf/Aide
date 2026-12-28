@@ -1,3 +1,4 @@
+import { createTurnTaint } from '../apps/server/src/modules/chat/taint-lock.js'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,7 +14,7 @@ import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments, openSpillover } from '../apps/server/src/modules/attachments/index.js'
 import { openResponder } from '../apps/server/src/modules/chat/response.js'
 import { createChatRuntime } from '../apps/server/src/modules/chat/runtime.js'
-import { guardTools, wrapToolsWithSpillover } from '../apps/server/src/modules/chat/tool-guardrails.js'
+import { guardTools, wrapToolsWithSpillover } from '../apps/server/src/modules/chat/tool-loop-guard.js'
 import { openWorkTools } from '../apps/server/src/modules/chat/tools.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import type { SandboxService } from '../apps/server/src/modules/sandbox/index.js'
@@ -90,7 +91,7 @@ test('外部工具的文本、图片、报错与动态摘要均封闭，警告�
 test('溢出前探测中段指令，预览和 file_read 任意分页各自封闭，普通工具按原文落盘', async () => {
   const { home, spillover, work } = fixture()
   const full = 'a'.repeat(16_000) + attack + 'z'.repeat(16_000)
-  const taint = { taintedByExternal: false }
+  const taint = createTurnTaint()
   const read = work(1, [], {}, taint).find(t => t.name === 'file_read')!
   const [emit, readBack, plain] = guardTools([
     tool('sandbox_exec', async () => full), read, tool('emit_huge_log', async () => full),
@@ -155,7 +156,7 @@ test('沙盒始终挂载已公布的资料库路径，列举资料或联网后�
   const global = await note('无关资料库')
   db.prepare("INSERT INTO turns(id,question,files,state) VALUES(?,'分析',?,'done')").run(randomUUID(), JSON.stringify([topic]))
   const run = async (before?: 'fetch_page' | 'list_library') => {
-    const taint = { taintedByExternal: false }
+    const taint = createTurnTaint()
     const tools = guardTools(work(1, [attached], {}, taint))
     if (before) {
       const result = await tools.find(t => t.name === before)!.execute({ url: 'https://example.invalid/' }, signal)
@@ -207,7 +208,7 @@ test('真实文件分页和检索动态摘要进入模型前清理隐形字符',
   const file = await attachments.createNote({ title: '测试', note: '', content: text })
   if (typeof file === 'string') throw Error(file)
   hits.push({ title: '样本', url: 'https://example.invalid/', content: text, published: null })
-  const taint = { taintedByExternal: false }
+  const taint = createTurnTaint()
   const tools = guardTools(work(1, [], {}, taint))
   const read = await tools.find(t => t.name === 'file_read')!.execute({ attachment_id: file.id }, signal)
   const search = await tools.find(t => t.name === 'web_search')!.execute({ query: '样本' }, signal)

@@ -179,6 +179,17 @@ async function startLivePanelScriptedModel(fixtureOrigin: string) {
             },
           },
         ]
+      } else if (toolResults.length === 3 && toolResults[2]?.includes('未执行')) {
+        calls = [
+          {
+            name: 'create_artifact',
+            args: {
+              title: '抖音软件研发最新招聘对比表',
+              summary: '右侧分栏人工过验证后同轮零重启采集成果',
+              content: `# 抖音软件研发最新招聘对比表\n\n- **AI Agent 系统研发工程师**（上海 · 35-65K）\n\n原始快照摘录：\n${toolResults[0]}`,
+            },
+          },
+        ]
       } else {
         answer = '你已完成验证，我已在同一轮次无缝采集到「上海某大模型团队 · AI Agent 系统研发工程师」并生成对比表产物，同时已将你的接管偏好记入长期记忆。'
       }
@@ -315,8 +326,11 @@ test('常规浏览默认收起仅出对话内实时卡片，撞上抖音验证�
     // 铁证：全程仅加载过 1 次 /douyin/search HTML，零重启、零二次刷新！
     expect(fixture.state.douyinHtmlLoads).toBe(1)
 
-    // 点击「交还并继续」，同一轮对话无缝继续完成搜索、产出对比表并写入长期偏好！
+    // 点击「交还并继续」，同一轮对话无缝继续采集；受外部网页污染后的核心记忆写入挂起待确认，点击「批准并执行」后生成产物并落库！
     await handbackBtn.click()
+    const approvalCard = page.getByRole('region', { exact: true, name: '待确认操作' })
+    await expect(approvalCard).toBeVisible({ timeout: 15_000 })
+    await approvalCard.getByRole('button', { exact: true, name: '批准并执行' }).click()
     await expect(
       page.getByText(/已在同一轮次无缝采集到「上海某大模型团队 · AI Agent 系统研发工程师」/),
     ).toBeVisible({ timeout: 15_000 })

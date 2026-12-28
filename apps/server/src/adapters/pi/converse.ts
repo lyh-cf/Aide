@@ -1,11 +1,11 @@
 import { safeSessionText } from '../../modules/session-log/index.js'
 import type { LiveDraft } from '@aide/contracts'
-import { runAgentLoop, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
+import { runAgentLoop, runAgentLoopContinue, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
 import { validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
 import type { Schema } from '@earendil-works/pi-schema'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { assertSafeModelText, containsSecret, SECRET_TRIPWIRE, SECRET_UNAVAILABLE } from '../../inference-guard.js'
-import { fenceExternal, truncateToolText } from '../../untrusted-content.js'
+import { fenceExternal } from '../../untrusted-content.js'
 import { recognizeImagePart } from '../../modules/attachments/index.js'
 import { providerRound } from './provider-retry.js'
 import { isVisionUnsupportedError } from './failure.js'
@@ -130,6 +130,7 @@ export type ConverseImage = {
 export type ConverseToolResult = {
   text: string
   image?: ConverseImage
+  defer?: ConverseDeferRequest
   terminate?: boolean
 }
 
@@ -190,6 +191,8 @@ function safeArgs(value: unknown, schema: unknown, secrets: readonly string[], d
 }
 
 export type ConverseTask = {
+  resumeFrom?: Resume
+  priorLoop?: Pick<Resume,"phase"|"pendingSteer"|"remainingSoftMs"|"requests"|"workRounds"|"deniedRounds"|"round">
   onSessionEvent?: (event: SessionEvent) => void
   isTainted?: () => boolean
   takeSessionToolText?: () => string | undefined
@@ -221,49 +224,9 @@ export type ConverseTask = {
   trace?: ConverseTrace
 }
 
-/** 工具结果在上下文中保留的总字数；超出时从最早的结果开始替换为占位说明。 */
-export const TOOL_RESULT_BUDGET = 48000
-
-/** 先预留工具结果占位，再按从新到旧的顺序分配正文额度。 */
-export function clearOldToolResults(
-  messages: AgentMessage[],
-  budget = TOOL_RESULT_BUDGET,
-  formats?: WeakMap<object, FitResult>,
-  footers?: WeakMap<object, string>,
-): AgentMessage[] {
-  const results = messages.flatMap((message, index) => {
-    if (message.role !== 'toolResult') return []
-    const body = message.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('\n')
-    const text = body.trim() ? body : '（工具没有返回正文）'
-    const omitted = `[${message.toolName} 结果已移出上下文（原 ${text.length} 字）。缺少依据时请说明，不要重复执行写入操作。]`
-    const footer = footers?.get(message.content) ?? ''
-    return [{ message, index, text, omitted, footer, reserved: Math.min(text.length, omitted.length) }]
-  })
-  const out = [...messages]
-  let free = budget - results.reduce((sum, row) => sum + row.reserved + row.footer.length, 0)
-  if (free < 0) throw Error('工具结果过多，无法保留完整调用记录，请缩小本次任务范围。')
-  let hasLongResult = false
-  for (const row of results.reverse()) {
-    const limit = free + row.reserved
-    let text = row.text
-    if (text.length > limit) {
-      const fit = formats?.get(row.message.content)
-      if (hasLongResult) text = row.omitted
-      else if (fit) {
-        const formatted = fit(limit)
-        text = formatted && formatted.length <= limit ? formatted : row.omitted
-      } else text = truncateToolText(text, limit, row.omitted)
-    }
-    if (text.length > row.reserved) hasLongResult = true
-    free = limit - text.length
-    if (row.footer || text !== textOf(row.message.content)) {
-      const images = text === row.text ? row.message.content.filter(part => part.type === 'image') : []
-      out[row.index] = { ...row.message, content: [{ type: 'text', text: text + row.footer }, ...images] }
-    }
-  }
-  return out
-}
-
+import { TOOL_RESULT_BUDGET, clearOldToolResults } from './tool-budget.js'
+export { TOOL_RESULT_BUDGET, clearOldToolResults }
+import { projectedHash, continuation, wireHash, type Resume, type CapturedDefer, type ConverseDeferRequest } from './deferred-replay.js'
 const emptyUsage = {
   input: 0,
   output: 0,
@@ -290,7 +253,9 @@ function checkContext(context: Context, secrets: readonly string[]) {
 
 export type ConverseResult = {
   text: string
-  stopReason: 'stop' | 'length' | 'toolUse' | 'aborted'
+  deferred?: CapturedDefer
+  actualWirePrefixHash?: string
+  stopReason: 'deferred' | 'stop' | 'length' | 'toolUse' | 'aborted'
 }
 
 const DELIVERY_TOOLS = new Set(['create_artifact', 'update_artifact', 'remember', 'notify_user'])
@@ -301,6 +266,10 @@ export async function converse(task: ConverseTask) {
 }
 
 export async function converseResult(task: ConverseTask): Promise<ConverseResult> {
+  const resume = task.resumeFrom, prior = resume ?? task.priorLoop
+  let suspended: CapturedDefer | null = null
+  let actualWirePrefixHash: string | undefined
+  let batch: ToolCall[] = []
   let lastKnownSecrets: readonly string[] = [task.config.key]
   const credentials = () => {
     const resolved = [...(task.forbiddenSecrets ?? []), task.config.key]
@@ -363,6 +332,17 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       task.onTool({ id, tool: tool.name, args: params, status: 'running' })
       const result = await tool.execute((params ?? {}) as Record<string, unknown>, task.signal)
       if (typeof result === 'object' && result !== null && 'text' in result) {
+        if (result.defer) {
+          const index = batch.findIndex(c => c.id === id)
+          suspended = {
+            ordinal, toolCallId: id, toolName: tool.name, defer: result.defer,
+            cancelledSiblings: batch.slice(index+1).map(c=>({toolCallId:c.id, toolName:c.name})),
+            frozenSystem: resume?.frozenSystem ?? task.system, frozenMessages: [],
+            frozenTools: tools.map(({name,description,parameters})=>({name,description,parameters})),
+            sessionId: resume?.sessionId ?? task.sessionId, round, phase, pendingSteer, workRounds, deniedRounds, requests,
+            remainingSoftMs: Math.max(0, softMs - (Date.now()-started)),
+          }
+        }
         const terminate = Boolean(result.terminate)
         if (terminate) terminated = true
         if (result.image) {
@@ -387,6 +367,15 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       return { content, details: {} }
     },
   }))
+  if (resume) {
+    task.sessionId = resume.sessionId
+    const restored = resume.frozenTools.map(schema => {
+      const tool = tools.find(t=>t.name===schema.name)
+      if (!tool) throw Error('恢复时工具不可用')
+      return {...tool,...schema}
+    })
+    tools.splice(0,tools.length,...restored)
+  }
   const history: AgentMessage[] = task.history.map((item) =>
     item.role === 'user'
       ? {
@@ -417,15 +406,16 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
     delivery: `（Aide 提示）采集预算已用完。仅剩一轮交付，可用工具为 ${deliveryNames.join('、') || '无'}。产物、记忆和提醒判断各限一次，按需同批提交。禁止再采集资料。无需写入时直接给出结论并说明未核实缺口。`,
     final: '（Aide 提示）工具调用次数已用完，工具预算已全部结束。请勿再调用任何工具，直接向用户输出干净的最终结论并列明未核实缺口。未成功的写入不能声称已交付。',
   }
+  const softMs = prior?.remainingSoftMs ?? limits.softMs
   const started = Date.now()
-  let phase: ToolAuthorization['phase'] = 'work'
-  let pendingSteer: keyof typeof steering | null = null
-  let workRounds = 0
-  let deniedRounds = 0
+  let phase: ToolAuthorization['phase'] = prior?.phase ?? 'work'
+  let pendingSteer: keyof typeof steering | null = prior?.pendingSteer ?? null
+  let workRounds = prior?.workRounds ?? 0
+  let deniedRounds = prior?.deniedRounds ?? 0
   let deliverySelection: Promise<void> | undefined
   let terminated = false
-  let requests = 0
-  let round = -1
+  let requests = prior?.requests ?? 0
+  let round = prior?.round ?? -1
   let draft: ConverseDraft
   let thinkingStart = 0
   const blocked = new Map<string, string>()
@@ -484,7 +474,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
     }
     if (phase === 'delivery') {
       pendingSteer = 'final'
-    } else if (phase === 'work' && (++workRounds >= limits.maxTurns || Date.now() - started >= limits.softMs)) {
+    } else if (phase === 'work' && (++workRounds >= limits.maxTurns || Date.now() - started >= softMs)) {
       pendingSteer = 'delivery'
     }
     return [...permits.keys()]
@@ -530,7 +520,9 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   const traced = traceEvents(task.trace)
   let meter = requestUsage()
   try {
-    await runAgentLoop(
+    const loop: typeof runAgentLoop = resume ? (_, ...rest) => runAgentLoopContinue(...rest) : runAgentLoop
+    const initial: AgentMessage[] = resume ? continuation(resume) : [{role:'system',content:task.system,timestamp:0}, ...history]
+    const generated = await loop(
       [
         {
           role: 'user',
@@ -544,15 +536,16 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         },
       ],
       {
-        messages: [{ role: 'system', content: task.system, timestamp: 0 }, ...history],
+        messages: [...initial],
         tools,
       },
       {
         model,
         convertToLlm: (messages) => messages,
-        transformContext: async (messages) => clearOldToolResults(messages, TOOL_RESULT_BUDGET, formats, footers),
+        transformContext: async (messages) => resume && requests===resume.requests ? messages : clearOldToolResults(messages, TOOL_RESULT_BUDGET, formats, footers),
         toolExecution: 'sequential',
         beforeToolCall: async ({ toolCall, args }) => {
+          if (suspended) return { block: true, reason: 'DEFER_SKIP_SENTINEL' }
           if (phase === 'delivery') await (deliverySelection ??= selectDelivery())
           const info = permits.get(toolCall.id)
           if (!info) return { block: true, reason: blocked.get(toolCall.id) ?? budgetDenied }
@@ -570,13 +563,13 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           return [{ role: 'user', timestamp: Date.now(), content: steering[phase] }]
         },
         finishTurn: ({ toolResults }) => {
-          if (terminated || phase === 'final' || requests >= limits.maxTurns + 2) return { action: 'end' }
+          if (suspended || terminated || phase === 'final' || requests >= limits.maxTurns + 2) return { action: 'end' }
           const allDenied = toolResults.length > 0 && toolResults.every(result =>
             !permits.has(result.toolCallId) || denied(textOf(result.content)))
           deniedRounds = allDenied ? deniedRounds + 1 : 0
           if (deniedRounds >= 3) pendingSteer = 'final'
           // The last work tool itself may have exhausted the soft deadline.
-          if (phase === 'work' && !pendingSteer && terminal.stopReason === 'toolUse' && Date.now() - started >= limits.softMs)
+          if (phase === 'work' && !pendingSteer && terminal.stopReason === 'toolUse' && Date.now() - started >= softMs)
             pendingSteer = 'delivery'
           const last = toolResults.at(-1)
           if (last && phase === 'work' && workRounds >= Math.max(6, Math.ceil(limits.maxTurns / 2))) {
@@ -591,6 +584,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           pendingArgs = event.args
         }
         if (event.type === 'tool_execution_end') {
+          if (suspended) return
           if (!startedCalls.has(event.toolCallId)) recordCall(event.toolCallId, event.toolName, pendingArgs, false)
           const text = textOf(event.result?.content)
           let failed = true
@@ -656,6 +650,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           const rawText = textOf(message.content)
           const text = rawText.trim()
           const calls = message.content.filter((c) => c.type === 'toolCall')
+          batch = calls
           const reason = message.stopReason
           const step = { round, thinking: draft.thinking.trim(), thinkingMs: draft.thinkingMs }
           if (calls.length || reason === 'toolUse') {
@@ -702,6 +697,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           }
           if (blockedMedia) throw Error(SECRET_TRIPWIRE)
           checkContext(context, secrets)
+          if(resume) assertSafeModelText(JSON.stringify(resume.frozenTools),secrets)
           traced.begin(model.id, context)
           meter = requestUsage()
           return streamSimple(model, context, {
@@ -719,6 +715,9 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
             ...(phase === 'final' ? { toolChoice: 'none' as const } : {}),
             fetch: async (url, init) => {
               const capturedAt = task.clock?.() ?? Date.now()
+              if (resume && !actualWirePrefixHash && typeof init?.body === 'string')
+                actualWirePrefixHash = wireHash(init.body, resume.toolCallId)
+              if (resume?.frozenPrefixHash && actualWirePrefixHash!==resume.frozenPrefixHash) throw Error('恢复请求前缀已改变')
               const response = await attempt.fetch(url, init)
               if (response.ok && task.sessionId && task.onCacheFork && typeof init?.body === 'string') {
                 task.onCacheFork(new PiCacheFork(task.config, task.sessionId, init.body, capturedAt))
@@ -737,6 +736,13 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         })
       },
     )
+    const capture = suspended as CapturedDefer | null
+    if (capture) {
+      capture.frozenMessages = clearOldToolResults([...initial, ...generated.slice(0,-1-capture.cancelledSiblings.length)], TOOL_RESULT_BUDGET, formats, footers)
+      capture.frozenPrefixHash=await projectedHash(model,capture,Boolean(history.length))
+      return { text:'', stopReason:'deferred', deferred:capture, actualWirePrefixHash }
+    }
+    terminal.actualWirePrefixHash = actualWirePrefixHash
   } finally {
     traced.close()
   }

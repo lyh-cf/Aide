@@ -12,6 +12,7 @@ export type BrowserActionName =
   'open' | 'snapshot' | 'click' | 'type' | 'scroll' | 'screenshot' | 'press' | 'select' | 'wait' | 'extract' | 'request_human_takeover'
 
 export type BrowserActionInput = {
+  deferGate?: boolean
   action: BrowserActionName
   url?: string
   ref?: string
@@ -32,6 +33,7 @@ export type BrowserActionInput = {
 }
 
 export type BrowserActionResult = {
+  handback?: { result:Promise<BrowserActionResult>; cancel:()=>void }
   text: string
   staleRef?: boolean
   observation?: { url: string; text: string; origin: 'external_untrusted' }

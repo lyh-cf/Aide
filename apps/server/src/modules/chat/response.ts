@@ -19,14 +19,10 @@ import { PROMPT_CACHE_TTL_MS } from './compaction.js'
 import { windowStillCurrent, type ParentSources } from './parent-sources.js'
 import { imageTextContext, quarantineMedia } from './recent-context.js'
 import type { createClarifier } from './clarification.js'
-import { clarificationOwnerText } from '../memory/index.js'
 import { splitCitation, turnOutput, WRITING_GENERATION } from './turn-output.js'
 import type { WorkTool } from './tool-context.js'
-import {
-  historyPermission,
-  type TurnTaint,
-  guardTools,
-} from './tool-guardrails.js'
+import type { TurnTaint } from './taint-lock.js'
+import { guardTools } from './tool-loop-guard.js'
 import {
   buildSystemPrompt,
   collectRuntimeCapabilities,
@@ -314,7 +310,7 @@ export function openResponder(runtime: ChatRuntime) {
       await memory.prepareQueryEmbedding(queryForMemory, signal)
     }
     const now = chatClock()
-    const activity: ActivityItem[] = []
+    const activity: ActivityItem[] = JSON.parse(turnTaint?.priorActivityJson || '[]')
     const { system, recalled, snapshot, names, knownCore, frozen, reused } = await resolveStableSystemPrefix({
       topic,
       turnId: id,
@@ -355,14 +351,10 @@ export function openResponder(runtime: ChatRuntime) {
     const hasRecalledExternal = Boolean(recalled.externalEntries?.length || episodic?.externalEntries.length)
     signal.throwIfAborted()
     if (turnTaint && hasRecalledExternal) {
-      for (const entry of [...(recalled.externalEntries ?? []), ...(episodic?.externalEntries ?? [])])
-        turnTaint.urls?.observe(entry.line)
-      if (background) {
-        turnTaint.taintedByExternal = true
-      } else if (foreground) {
-        const question = db.prepare(`UPDATE turns SET tainted=1 WHERE ${WRITING_GENERATION} RETURNING question`)
-          .pluck().get(id, foreground.generation)
-        if (typeof question === 'string') turnTaint.history ??= historyPermission(clarificationOwnerText(db, id) ?? question)
+      if (background) turnTaint.mark('external_memory')
+      else if(foreground) {
+        turnTaint.historyTainted = true
+        db.prepare(`UPDATE turns SET history_tainted=1,tainted=1 WHERE ${WRITING_GENERATION}`).run(id,foreground.generation)
       }
     }
     const updates =
@@ -434,6 +426,7 @@ export function openResponder(runtime: ChatRuntime) {
     let sessionText: string | undefined
     let externalResult = false
     return converseResult({
+      resumeFrom: turnTaint?.resumeFrom, priorLoop:turnTaint?.priorLoop,
       system,
       get forbiddenSecrets() { return secrets.refresh() },
       takeSessionToolText() {
@@ -442,7 +435,7 @@ export function openResponder(runtime: ChatRuntime) {
         externalResult = false
         return raw
       },
-      isTainted: () => Boolean(externalResult || turnTaint?.taintedByExternal || turnTaint?.history || hasRecalledExternal),
+      isTainted: () => Boolean(externalResult || turnTaint?.taintedByExternal || turnTaint?.historyTainted || hasRecalledExternal),
       onSessionEvent: session && logModelEvents(db, session, chatClock, system,
         activeTools.map(({ name, description, parameters }) => ({ name, description, parameters }))),
       reportTools: streamSink?.timer ? ['notify_user']
@@ -453,8 +446,8 @@ export function openResponder(runtime: ChatRuntime) {
         // A raw external tool result belongs only to this turn, even if its source is still readable.
         cacheFork = turnTaint?.taintedByExternal ? undefined : request
       } : undefined,
-      history,
-      prompt: effectivePrompt,
+      history: turnTaint?.freshReceipt ? [] : history,
+      prompt: turnTaint?.freshReceipt || effectivePrompt,
       image: picture?.mode === 'vision' ? { data: picture.jpeg, mimeType: picture.mimeType ?? 'image/jpeg' } : undefined,
       disableVision: disableVision || nonVisionModels.has(config.base + '|' + config.model),
       quarantineMedia: id => quarantineMedia(db, topic, id),
@@ -468,8 +461,8 @@ export function openResponder(runtime: ChatRuntime) {
           sessionText ??= text
           externalResult ||= Boolean(source)
         }
-        if (source) turnTaint?.urls?.observe(text)
-      }),
+
+      }, turnTaint?.repetitions),
       config,
       signal: budget.signal,
       limits: budget.limits,
@@ -517,7 +510,7 @@ export function openResponder(runtime: ChatRuntime) {
         const parent = !turnTaint?.taintedByExternal && cacheFork && {
           request: cacheFork, frozen, memories: [...recalled.entries, ...changes, ...(episodic?.allEntries ?? [])],
         }
-        return { ...result, text: secrets.redact(background ? result.text : text), memories, ...(parent && { parent }) }
+        return { ...result, ...(result.deferred?{memoryIds:[...new Set([...knownCore,...citableIds])]}:{}), text: secrets.redact(background ? result.text : text), memories, ...(parent && { parent }) }
       },
       (cause) => {
         if (cause instanceof Error) {

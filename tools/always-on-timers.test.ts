@@ -169,11 +169,14 @@ test('最小延时、365 天上界与 20 项全局上限生效，取消释放名
 test('同一工具批次先读外部内容，创建与取消均被拦截，后续污染历史继续受限', async () => {
   const f = fixture()
   const id = f.seed()
-  await f.ask([page, set(), cancel(id)])
-  expect(f.toolText()?.match(/已接触外部不可信内容/g)).toHaveLength(2)
+  const first = await f.ask([page, set(), cancel(id)])
+  const card = f.chat.get(first)?.deferred
+  expect(card).toMatchObject({kind:'taint_approval',toolName:'set_followup_timer'})
+  expect(f.chat.resolveDeferredCall(card!.id,{action:'reject'})).toBe(204)
+  await vi.waitFor(()=>expect(f.chat.get(first)?.answer).toBe('已操作'))
   expect(f.chat.listTimers()).toMatchObject([{ id, status: 'pending' }])
-  await f.ask([set('后续')])
-  expect(f.toolText()).toContain('已接触外部不可信内容')
+  const second = await f.ask([set('后续')])
+  expect(f.chat.get(second)?.deferred?.status).toBe('pending')
   expect(f.chat.listTimers()).toHaveLength(1)
 })
 

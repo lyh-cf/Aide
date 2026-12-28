@@ -72,6 +72,7 @@ export type MemoryInputValue = {
   supersedes?: string
 }
 export type ConsiderOptions = {
+  approvalId?: string
   fresh?: boolean
   origin?: MemoryOrigin
   fromCheckpoint?: boolean
@@ -283,7 +284,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     })
   }
 
-  function planWrite(input: MemoryInputValue, callOptions: ConsiderOptions) {
+  function planWrite(input: MemoryInputValue, callOptions: ConsiderOptions, preview = false) {
     const origin: MemoryOrigin = callOptions.origin ?? input.origin ?? 'owner'
     if (origin === 'owner' && input.source !== 'user')
       return MemoryConsiderResult.parse({
@@ -369,7 +370,13 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       ? (db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(input.sourceTurn) as string | undefined)
       : undefined
     if (origin === 'owner' && input.sourceTurn) {
-      if (typeof turnQuestion !== 'string' || !verifyOwnerQuote(turnQuestion, input.quote) ||
+      // Only an exact, claimed decision may authorize the proposal shown on a card.
+      const approved = callOptions.approvalId && db.inTransaction && db.prepare(`
+        SELECT 1 FROM deferred_calls d JOIN event_inbox i ON i.dedupe_key='defer:'||d.id
+        WHERE d.id=? AND d.turn_id=? AND d.tool_name='remember' AND d.kind='taint_approval'
+          AND d.status='approved' AND i.state='claimed' AND d.effect_result_json IS NULL
+          AND json_extract(d.command_json,'$.input')=json(?)`).get(callOptions.approvalId,input.sourceTurn,JSON.stringify(input))
+      if (typeof turnQuestion !== 'string' || (!preview && !approved && !verifyOwnerQuote(turnQuestion, input.quote)) ||
           memoryOptOut(reply?.scopeText ?? turnQuestion)(input.quote, input.text, input.topicKey))
         return MemoryConsiderResult.parse({
           status: 'rejected',
@@ -710,6 +717,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
 
   return {
     list,
+    previewSupersession(input: MemoryInputValue) {
+      const plan = planWrite(input, {}, true)
+      return 'status' in plan ? [] : plan.replacements(clock())?.toSupersede ?? []
+    },
     canConsider,
     consider,
     considerAsync,

@@ -79,8 +79,8 @@ function canonicalArgsJson(args: unknown): string {
   })
 }
 
-export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, check?: CheckResult): ConverseTool[] {
-  const counts = new Map<string, number>()
+export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, check?: CheckResult,
+  counts = new Map<string, number>()): ConverseTool[] {
   let last: { key: string; text: string; count: number } | undefined
   const repeatLimit = 2
   const repeated = '已拦截：相同工具和参数已调用两次。停止重复调用，依据已有结果综合回答或改用其他方案。'

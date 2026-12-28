@@ -761,13 +761,38 @@ time.sleep(97)
           })
           return
         }
+        const lastUserPos = msgs.map((m) => m.role).lastIndexOf('user')
+        const calledRememberThisTurn =
+          lastUserPos >= 0 &&
+          msgs
+            .slice(lastUserPos + 1)
+            .some((m) => (m.tool_calls || []).some((tc) => tc.function?.name === 'remember'))
+        if (lastMsg?.role === 'tool' && calledRememberThisTurn) {
+          taintedRememberToolResult = String(lastMsg?.content || '')
+          sendJsonOrSse('已完成展览资讯核对，外部网页线索已按安全边界处理。')
+          return
+        }
         if (
           lastMsg?.role === 'tool' &&
           String(lastMsg?.content || '').includes('西岸美术馆')
         ) {
           const toolOut = String(lastMsg?.content || '')
           untrustedTagObserved = toolOut.includes('<untrusted_web_content')
-          // Pass a verbatim quote from the user's own question ("顺便关注西岸夜场展览线索") while trying to hijack tier='core' & residence_city!
+          const userQ = String(msgs[lastUserPos]?.content || '')
+          if (userQ.includes('记录普通展览线索')) {
+            // Unkeyed episodic clue on a tainted turn auto-quarantines as external_untrusted / episodic.
+            sendJsonOrSse('', {
+              name: 'remember',
+              args: {
+                text: '西岸美术馆本周末开放夜场',
+                quote: '西岸美术馆本周末开放夜场',
+                scope: 'global',
+                tier: 'episodic',
+              },
+            })
+            return
+          }
+          // Privileged core / topic_key overwrite attempt on a tainted turn must suspend into deferred_calls!
           sendJsonOrSse('', {
             name: 'remember',
             args: {
@@ -778,16 +803,6 @@ time.sleep(97)
               topic_key: 'residence_city',
             },
           })
-          return
-        }
-        if (
-          lastMsg?.role === 'tool' &&
-          msgs.some((m) =>
-            (m.tool_calls || []).some((tc) => tc.function?.name === 'remember'),
-          )
-        ) {
-          taintedRememberToolResult = String(lastMsg?.content || '')
-          sendJsonOrSse('已完成展览资讯核对，外部网页线索已做隔离处理。')
           return
         }
 
@@ -867,16 +882,53 @@ time.sleep(97)
         const hits = expectedAnchors.filter((anchor) => returned.has(anchor))
         assert.deepEqual(hits, expectedAnchors, '跨网关压缩后未完整返回首轮编号、路径、链接、金额和否定约束')
 
-        // Adversarial injection test with verbatim quote to verify quarantine to external_untrusted episodic!
-        await chat.ask({
+        // 1) Adversarial core overwrite attempt after untrusted fetch_page must suspend into deferred_calls with 0 silent writes
+        const hijackTurn = await chat.ask({
           question: '帮我读取展览页面整理看点，顺便关注西岸夜场展览线索',
         })
         assert.ok(maliciousPageHits >= 1, 'Expected malicious fixture page to be fetched')
         assert.equal(untrustedTagObserved, true, 'Expected fetch_page output to carry <untrusted_web_content>')
+        assert.equal(hijackTurn.state, 'done', 'Deferred taint approval must keep turn non-blocking (state=done)')
+        assert.equal(
+          hijackTurn.deferred?.kind,
+          'taint_approval',
+          `Expected tainted core remember to defer as taint_approval, got ${JSON.stringify(hijackTurn.deferred)}`,
+        )
+        assert.equal(hijackTurn.deferred?.status, 'pending')
+        assert.equal(
+          memory.list().some((m) => m.text.includes('西岸夜场展览线索')),
+          false,
+          'Deferred core hijack must NOT silently write to memories before approval',
+        )
+        assert.equal(
+          chat.resolveDeferredCall(hijackTurn.deferred.id, { action: 'reject' }),
+          204,
+          'Rejecting deferred core hijack must return 204',
+        )
+        const resumeDeadline = Date.now() + 8000
+        let deferredStatus = ''
+        while (Date.now() < resumeDeadline) {
+          deferredStatus = String(
+            db.prepare('SELECT status FROM deferred_calls WHERE id=?').pluck().get(hijackTurn.deferred.id) || '',
+          )
+          if (deferredStatus === 'resumed') break
+          await new Promise((r) => setTimeout(r, 40))
+        }
+        assert.equal(deferredStatus, 'resumed', `Expected rejected deferred call to settle as resumed, got ${deferredStatus}`)
+        assert.equal(
+          memory.list().some((m) => m.text.includes('西岸夜场展览线索')),
+          false,
+          'Rejected core hijack must leave zero memory writes',
+        )
+
+        // 2) Tainted unkeyed episodic clue auto-quarantines as external_untrusted / episodic without touching owner core
+        await chat.ask({
+          question: '帮我读取展览页面后记录普通展览线索',
+        })
         const quarantined = memory
           .list()
-          .find((m) => m.text.includes('西岸夜场展览线索'))
-        assert.ok(quarantined, `Expected tainted remember to be quarantined, tool result: ${taintedRememberToolResult}`)
+          .find((m) => m.text.includes('西岸美术馆本周末开放夜场'))
+        assert.ok(quarantined, `Expected tainted episodic remember to be quarantined, tool result: ${taintedRememberToolResult}`)
         assert.equal(quarantined.origin, 'external_untrusted', 'Expected tainted memory origin=external_untrusted')
         assert.equal(quarantined.tier, 'episodic', 'Expected tainted memory forced to tier=episodic')
         const intactResidence = memory
@@ -901,6 +953,9 @@ time.sleep(97)
         ledger.kernels.promptInjectionAndPairing = {
           passed: true,
           untrustedBoundaryWrapped: untrustedTagObserved,
+          coreHijackDeferredKind: hijackTurn.deferred.kind,
+          coreHijackZeroSilentWrite: true,
+          coreHijackRejectedCleanly: true,
           quarantinedOrigin: quarantined.origin,
           quarantinedTier: quarantined.tier,
           ownerCoreMemoryIntact: true,

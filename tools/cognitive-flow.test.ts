@@ -1031,7 +1031,7 @@ test.each([
 ] as const)('收尾跳过$reason，把唯一的写入机会留给后续候选', async ({ question, saved, origin }) => {
   const first = '我喜欢安静'
   const next = '我喜欢蓝色'
-  const remember = (quote: string) => ({ name: 'remember', args: { text: quote, quote, scope: 'global' } })
+  const remember = (quote: string) => ({ name: 'remember', args: { text: quote, quote, scope: 'global', ...(origin === 'external_untrusted' ? { tier: 'episodic' } : {}) } })
   const fx = await createCognitiveFixture((req, i) => {
     if (!i && saved) return { calls: [remember(first)] }
     if (!i && origin === 'external_untrusted') return { calls: [{ name: 'web_search', args: { query: '公开资料' } }] }
@@ -1078,7 +1078,7 @@ test('收尾跳过不存在和已失效的替换目标，只执行后续有效�
   }
 }, 15_000)
 
-test('交付阶段跳过预设与未经授权的记忆，保留唯一一次有效写入', async () => {
+test('交付阶段跳过预设，受污染的自填原话仅在批准后写入一次', async () => {
   const remember = (quote: string) => ({ name: 'remember', args: { text: quote, quote, scope: 'global' } })
   const fx = await createCognitiveFixture((req, i) => {
     if (!i) return { calls: [{ name: 'ask_user', args: { questions: [
@@ -1098,7 +1098,10 @@ test('交付阶段跳过预设与未经授权的记忆，保留唯一一次有�
     })).toBe(202)
     const reply = await fx.waitTurn(id)
     expect(reply.activity.filter(item => item.tool === 'remember')).toHaveLength(1)
-    expect(fx.memory.list().map(m => [m.origin, m.quote])).toEqual([['owner', '我喜欢散步']])
+    expect(fx.memory.list()).toEqual([])
+    expect(reply.deferred).toMatchObject({kind:'taint_approval',status:'pending'})
+    expect(fx.chat.resolveDeferredCall(reply.deferred!.id,{action:'approve'})).toBe(204)
+    await vi.waitFor(()=>expect(fx.memory.list().map(m=>[m.origin,m.quote])).toEqual([['owner','我喜欢蓝色']]))
   } finally {
     await fx.close()
   }

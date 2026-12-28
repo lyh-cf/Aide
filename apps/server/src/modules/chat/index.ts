@@ -1,4 +1,5 @@
-import { advanceGenerationInTx, awaitingImReply, InboxWriteError, recordWebInTx } from '../inbox/index.js'
+import { RATEABLE, pendingReply, pendingRecovery, TURNS, type TurnRow, parseTurn } from './turn-projection.js'
+import { advanceGenerationInTx, InboxWriteError, recordWebInTx } from '../inbox/index.js'
 import { finishCurrentTurnInTx, recoverForegroundInTx } from '../session-log/index.js'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -15,7 +16,6 @@ import {
   Turn,
   TurnSourceChannel,
   timelinePageSize,
-  type ClarificationStatus,
   type CreateTopicInput,
   type SubmitClarification,
   type TimelineQuery,
@@ -23,7 +23,7 @@ import {
   type TimelineMatches,
 } from '@aide/contracts'
 import type { Account } from '../account/index.js'
-import { displayedSelection, redactClarificationCredentials, supersedeParentCard } from '../clarification/index.js'
+import { redactClarificationCredentials, supersedeParentCard } from '../clarification/index.js'
 import { syncTurnSearchIndex, timelineCandidates } from '../history/index.js'
 import { type MemoryService } from '../memory/index.js'
 import { MIN_EPISODIC_RELEVANCE, buildCoreProfileSnapshot, recallEpisodicContext } from './memory-context.js'
@@ -43,12 +43,10 @@ import {
 } from './compaction.js'
 import { archivedImageMarker, recentContext } from './recent-context.js'
 import { extractDurableMemories } from './memory-flush.js'
-import { historyPermission } from './tool-guardrails.js'
 export {
   MIN_EPISODIC_RELEVANCE,
   buildCoreProfileSnapshot,
   extractDurableMemories,
-  historyPermission,
   recallEpisodicContext,
   recentContext,
 }
@@ -91,93 +89,13 @@ export {
 } from './runtime.js'
 export { isNoReplyToken } from './delegation-runner.js'
 export { formatMediaPointer } from './turn-runner.js'
-export { wrapToolsWithSpillover } from './tool-guardrails.js'
+export { wrapToolsWithSpillover } from './tool-loop-guard.js'
 export {
   buildSystemPrompt,
   collectRuntimeCapabilities,
   resolveActiveTools,
   type RuntimeCapabilitySnapshot,
 } from './capability-registry.js'
-
-const RATEABLE = `SELECT d.id FROM delegations d JOIN schedules s ON s.delegation=d.id
-  WHERE d.state IN ('Active','Paused') AND s.status IN ('active','paused')`
-const pendingReply = awaitingImReply('i')
-const pendingRecovery = `u.state='interrupted' AND u.stopped=0 AND EXISTS (
-  SELECT 1 FROM event_inbox i WHERE i.turn_id=u.id AND ${pendingReply})`
-// 每轮对话连同它作为后台交付的评价
-const TURNS = `SELECT u.id, u.topic, u.kind, u.question, u.answer, u.state, u.memoryDisabled, u.created,
-    u.activity, u.stopped, u.failure, u.memories, u.image, u.files, u.artifacts, u.tainted, u.sourceChannel, u.admissionSeq,
-    CASE WHEN ${pendingRecovery} THEN 1 END AS pendingRecovery,
-    r.id IS NOT NULL AS rateable, r.rating, r.note,
-    o.generation, o.seq, o.progress_json, o.draft_json, o.partial,
-    c.id AS clarification_id, c.status AS clarification_status, c.intro, c.questions_json, c.selection_json, c.reply_turn_id,
-    rep.question AS reply_question
-  FROM turns u
-  LEFT JOIN turn_output o ON o.turn_id=u.id
-  LEFT JOIN turn_clarifications c ON c.parent_turn_id=u.id AND c.parent_generation=COALESCE(o.generation,0)
-  LEFT JOIN turns rep ON rep.id=c.reply_turn_id
-  LEFT JOIN task_runs r ON r.turn=u.id AND r.state='succeeded' AND r.delegation IN (${RATEABLE})`
-
-interface TurnRow extends Pick<typeof Turn._output, 'id' | 'topic' | 'kind' | 'question' | 'answer' | 'state' | 'created' | 'sourceChannel'> {
-  memoryDisabled: number
-  activity: string
-  stopped: number
-  failure: string | null
-  memories: string | null
-  image: string | null
-  files: string
-  artifacts: string
-  tainted: number
-  rateable: number
-  rating: typeof DeliveryFeedback._output['rating'] | null
-  note: string | null
-  generation: number | null
-  admissionSeq: number | null
-  pendingRecovery: number | null
-  seq: number | null
-  progress_json: string | null
-  draft_json: string | null
-  partial: string | null
-  clarification_id: string | null
-  clarification_status: ClarificationStatus | null
-  intro: string | null
-  questions_json: string | null
-  selection_json: string | null
-  reply_turn_id: string | null
-  reply_question: string | null
-}
-
-function parseClarification(row: TurnRow) {
-  if (!row.clarification_id) return null
-  if (row.questions_json === null || row.clarification_status === null) throw Error('澄清卡记录不完整')
-  const questions = JSON.parse(row.questions_json)
-  return {
-    id: row.clarification_id,
-    intro: row.intro ?? '',
-    questions,
-    ...displayedSelection(row.clarification_status, questions, JSON.parse(row.selection_json ?? '[]'), row.reply_question),
-    replyTurnId: row.reply_turn_id,
-  }
-}
-
-function parseTurn(row: TurnRow) {
-  const delivery = row.rateable ? { feedback: row.rating ? { rating: row.rating, note: row.note } : null } : null
-  return Turn.parse({
-    ...row,
-    image: row.image ? JSON.parse(row.image) : undefined,
-    files: row.files ? JSON.parse(row.files) : [],
-    artifacts: row.artifacts ? JSON.parse(row.artifacts) : [],
-    generation: row.generation ?? 0,
-    admissionSeq: row.state === 'writing' ? row.admissionSeq ?? undefined : undefined,
-    pendingRecovery: row.pendingRecovery ? true : undefined,
-    seq: row.seq ?? 0,
-    progress: row.progress_json ?? [],
-    draft: row.draft_json ?? null,
-    partial: row.partial ?? null,
-    clarification: parseClarification(row),
-    delivery,
-  })
-}
 
 type ChatServices = ChatOptions & {
   db: Database.Database
@@ -223,8 +141,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   const timerRunner = openTimerRunner(runtime, responder, timers)
   const { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, interruptDelegations, notifyExpired, controlTask } =
     openDelegationRunner(runtime, responder, workTools, backgroundMemoryTool)
-  const { produce, wakeClaims, compactingTopics, triggerTopicCompaction, updateTurnEstimate } =
-    openTurnRunner(runtime, responder, chatTools, controlTask)
+  const { deferred, produce, wakeClaims, compactingTopics, triggerTopicCompaction, updateTurnEstimate } =
+    openTurnRunner(runtime, responder, chatTools, timers, controlTask)
   const recoverRunning = db.transaction(() => {
     for (const id of recoverForegroundInTx(db, chatClock())) updateTurnEstimate(id)
   })
@@ -265,7 +183,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   }
 
   async function waitForTurn(id: string) {
-    const scheduled = turnCompletions.get(id)
+    const scheduled = turnCompletions.get('defer:' + get(id)?.deferred?.id) ?? turnCompletions.get(id)
     if (scheduled) {
       const stopped = await scheduled
       if (stopped) return stopped
@@ -285,6 +203,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   function resumeQueued(resumeTimers = true) {
     if (!db.open || !runtime.accepting()) return
     wakeClaims()
+    deferred.recover()
     const configured = Boolean(model.info().model)
     deferredTopics.clear()
     deferredTurns.clear()
@@ -383,7 +302,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       .prepare('SELECT 1 FROM delegations d JOIN turns t ON t.id=d.origin WHERE t.topic=? LIMIT 1')
       .get(id)
     if (hasDependentDelegation) return 409
-    const writingIds = db.prepare("SELECT id FROM turns WHERE topic=? AND state='writing'").pluck().all(id) as string[]
+    const writingIds = db.prepare("SELECT id FROM turns WHERE topic=?").pluck().all(id) as string[]
     const originals = db.transaction(() => {
       const pending = db.prepare(`SELECT DISTINCT f.value->>'attachmentId'
         FROM sandbox_completions c, json_each(c.payload,'$.outputs') f WHERE c.topic=?`).pluck().all(id) as string[]
@@ -392,8 +311,10 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
         throw Error('话题删除未提交')
       return new Set(pending)
     }).immediate()
+    deferred.collect()
     timers.abortTopicTimers(id)
     for (const turnId of writingIds) {
+      deferred.release(turnId)
       answering.get(turnId)?.stop.abort()
       topicSlotReleases.get(turnId)?.()
     }
@@ -431,6 +352,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       const pinned = db
         .prepare(
           `SELECT rowid FROM turns u WHERE topic=? AND rowid < ? AND (state='writing' OR (${pendingRecovery}) OR
+            id IN (SELECT turn_id FROM deferred_calls WHERE topic=u.topic AND status IN ('pending','approved','rejected')) OR
             id IN (SELECT parent_turn_id FROM turn_clarifications WHERE topic=u.topic AND status='pending'))
         UNION SELECT u.rowid FROM delegations d JOIN turns u ON u.id=d.origin WHERE u.topic=? AND u.rowid < ?`,
         )
@@ -589,7 +511,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       { reply: number; unattended: number }>(`SELECT topic,question,state,kind,image,files,memoryDisabled,unattended,
         EXISTS(SELECT 1 FROM turn_clarifications WHERE reply_turn_id=t.id) AS reply FROM turns t WHERE id=?`).get(id)
     if (!row) return edit === undefined ? 422 : 404
-    if (row.kind !== 'chat' || row.state === 'writing') return 409
+    const resuming=row.state==='writing' && edit!==undefined && deferred.active(id)
+    if (row.kind !== 'chat' || (row.state === 'writing' && !resuming)) return 409
     if (!recovering && awaitingReply.get(id)) return 409
     const input = Ask.safeParse({
       id, topic: row.topic, memoryDisabled: Boolean(row.memoryDisabled),
@@ -607,12 +530,13 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
           tainted=CASE WHEN @preserve AND answer!='' THEN tainted ELSE 0 END,
           history_tainted=CASE WHEN @preserve AND answer!='' THEN history_tainted ELSE 0 END,
           tool_trace='[]', stopped=0, failure=NULL, memories=NULL
-        WHERE id=@id AND kind='chat' AND state IN ('done','interrupted')`)
-        .run({ question: guarded.question, preserve: Number(preserve), id })
+        WHERE id=@id AND kind='chat' AND (state IN ('done','interrupted') OR @resuming=1)`)
+        .run({ question: guarded.question, preserve: Number(preserve), id,resuming:Number(Boolean(resuming)) })
       if (!result.changes) {
         if (recovering) throw Error('通道恢复代次未提交')
         return false
       }
+      deferred.cancel(id)
       restartOutput(id, preserve)
       runtime.recordAdmission(guarded, Boolean(row.unattended), recovering)
       if (edit !== undefined) {
@@ -634,6 +558,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       return true
     }).immediate()
     if (!updated) return 409
+    if(resuming) answering.get(id)?.stop.abort()
+    deferred.release(id)
     if (!recovering) schedule(row.topic, id)
     return 202
   }
@@ -643,9 +569,10 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       .transaction(() => {
         const count = db
           .prepare(`UPDATE turns AS u SET state='interrupted',runPhase='settled',stopped=1,compacted=0
-            WHERE id=? AND kind='chat' AND (state='writing' OR (${pendingRecovery}))`)
+            WHERE id=? AND kind='chat' AND (state='writing' OR (${pendingRecovery}) OR EXISTS(SELECT 1 FROM deferred_calls WHERE turn_id=u.id AND status IN ('pending','approved','rejected')))`)
           .run(id).changes
         if (count) {
+          deferred.cancel(id)
           supersedeParentCard(db, id, chatClock())
           updateTurnEstimate(id)
           finishCurrentTurnInTx(db, id, 'cancelled', chatClock())
@@ -655,6 +582,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       })
       .immediate()
     if (!changed) return 409
+    deferred.release(id)
     const controller = answering.get(id)?.stop
     topicSlotReleases.get(id)?.(get(id))
     controller?.abort()
@@ -686,6 +614,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     get,
     ask,
     waitForTurn,
+    resolveDeferredCall:deferred.resolve, correlateDeferred:deferred.correlate,
     resumeQueued,
     bindInbox: runtime.bindInbox,
     modelConfigured: () => Boolean(model.info().model),

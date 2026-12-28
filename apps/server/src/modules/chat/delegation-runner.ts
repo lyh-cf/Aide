@@ -13,7 +13,7 @@ import { turnUsage } from './turn-output.js'
 import { nextRunFor } from '../scheduler/index.js'
 
 import { type ChatRuntime, type ActivityItem, LIMITS } from './runtime.js'
-import { type TurnTaint } from './tool-guardrails.js'
+import { createTurnTaint } from './taint-lock.js'
 import {
   discardAttemptMemories,
   formatComparisonRecap,
@@ -353,8 +353,9 @@ export function openDelegationRunner(
         .get(run.delegation) as { tainted: number; memoryDisabled: number } | undefined
       const originTainted = Boolean(originMeta?.tainted)
       const originMemoryDisabled = Boolean(originMeta?.memoryDisabled)
-      const taskTaint: TurnTaint = {
-        taintedByExternal: originTainted || Boolean(revRow?.tainted) || Boolean(previous?.tainted),
+      const taskTaint = createTurnTaint()
+      if(originTainted || revRow?.tainted || previous?.tainted) {
+        taskTaint.mark('delegation')
       }
       const observations = createObservationLog()
       const localSnippets: string[] = []
@@ -623,7 +624,7 @@ export function openDelegationRunner(
   function controlTask(
     delegation: string,
     action: 'pause' | 'resume' | 'cancel' | 'stop_future',
-    now = chatClock(),
+    now = chatClock(), after?:VoidFunction[],
   ): 202 | 204 | 409 | null {
     const row = db
       .prepare(
@@ -700,7 +701,11 @@ export function openDelegationRunner(
       })
       .immediate()
     if (status === 202 && (action === 'pause' || action === 'cancel')) {
-      for (const attempt of activeAttempts.values()) if (attempt.delegation === delegation) attempt.controller.abort()
+      const abort=()=>{
+        for (const attempt of activeAttempts.values()) if (attempt.delegation === delegation) attempt.controller.abort()
+      }
+      if(after) after.push(abort)
+      else abort()
     }
     return status
   }

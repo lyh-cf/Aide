@@ -28,6 +28,12 @@ const webLineLimits = new Map(Object.entries({
 }).map(([file, limit]) => [`apps/web/src/${file}`, limit]))
 
 const BANNED_LEGACY_PATHS = [
+  'apps/server/src/modules/chat/tool-guardrails.ts',
+  'apps/server/src/modules/chat/forget-guardrails.ts',
+  'apps/server/src/modules/chat/owner-directive.ts',
+  'apps/server/src/modules/chat/delegation-intent.ts',
+  'apps/server/src/modules/chat/delegation-urls.ts',
+
   'apps/server/src/modules/research',
   'apps/server/src/modules/resources',
   'apps/server/src/modules/materials',
@@ -78,7 +84,7 @@ function bypassesToolGuard(file, content) {
     for (const { propertyName, name } of bindings.elements) {
       const imported = (propertyName ?? name).text
       if (pi && methods.has(imported)) modelCalls.add(name.text)
-      if (['./tool-guardrails.js', './tool-loop-guard.js'].includes(path) && imported === 'guardTools') guards.add(name.text)
+      if (path === './tool-loop-guard.js' && imported === 'guardTools') guards.add(name.text)
     }
   }
   function modelCall(expression) {

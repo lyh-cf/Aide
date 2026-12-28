@@ -10,7 +10,7 @@ import { installTurnSearchIndex } from './modules/history/index.js'
 export type { ProgressSnapshot }
 
 const progressTables = {
-  chat: ['chat_topics', 'turns', 'turn_clarifications', 'turn_output'],
+  chat: ['chat_topics', 'turns', 'turn_clarifications', 'turn_output','deferred_calls'],
   delegations: ['delegations', 'delegation_revisions', 'schedules', 'task_runs', 'delegation_attempts', 'timers'],
   artifacts: ['artifacts', 'artifact_versions', 'artifact_followups', 'attachments'],
   memories: ['memories'],
@@ -212,6 +212,7 @@ function businessTriggers() {
   return triggers.join('\n')
 }
 
+import { deferredSchema } from './database-deferred.js'
 const schema = `
 CREATE TABLE schema_meta(
   id INTEGER PRIMARY KEY CHECK(id=1), schema_version INTEGER NOT NULL
@@ -604,6 +605,7 @@ CREATE TABLE channel_outbox(
 CREATE INDEX channel_outbox_due ON channel_outbox(state,deliverAt);
 CREATE INDEX channel_outbox_lane ON channel_outbox(channel,recipientId)
   WHERE state IN ('pending','retry','sending');
+${deferredSchema}
 ${businessTriggers()}
 `
 const progressSchema = progressTriggers()

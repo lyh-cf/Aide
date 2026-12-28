@@ -72,11 +72,12 @@ export function turnOutput(
   secrets?: ReturnType<typeof trackSecrets>,
 ) {
   const redact = secrets?.redact ?? ((text: string) => text)
-  const steps: TrajectoryStep[] = []
+  const steps: TrajectoryStep[] = JSON.parse(db.prepare('SELECT progress_json FROM turn_output WHERE turn_id=? AND generation=?').pluck().get(id,generation) as string || '[]')
   let current: TrajectoryStep | undefined
   // IDs can repeat in later model requests. Bind each batch to its own slice of the activity log.
   let start = 0
-  let count = 0
+  let count = Number(db.prepare('SELECT json_array_length(activity) FROM turns WHERE id=?').pluck().get(id)??0)
+  for(const step of steps) for(const call of step.toolCalls) if(call.status==='running') call.status='done'
   let ids = new Set<string>()
   let toolDraft = false
   let streamedRound = -1

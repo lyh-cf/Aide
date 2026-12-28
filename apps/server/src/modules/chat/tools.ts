@@ -11,7 +11,7 @@ import { stripInvisibleUnicode, uniqueVisibleRange } from '../../untrusted-conte
 import { htmlToText } from './page.js'
 
 import { type ChatRuntime, type ChatOptions } from './runtime.js'
-import type { TurnTaint } from './tool-guardrails.js'
+import type { TurnTaint } from './taint-lock.js'
 import { isExternalTool } from './tool-loop-guard.js'
 import type { Responder } from './response.js'
 import { openSandboxTool } from './sandbox-tool.js'
@@ -210,7 +210,7 @@ export function timerReadTools(options: ChatOptions, taint: TurnTaint): Converse
   return tools.map(tool => ({
     ...tool,
     async execute(args, signal) {
-      taint.taintedByExternal = true
+      taint.mark(tool.name)
       return tool.execute(args, signal)
     },
   }))
@@ -308,17 +308,19 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
         if (gatedHosts.has(targetHost)) {
           return '该站点仍需人工处理。本轮不要重试，立即改用 web_search 或 fetch_page 检索公开资料并先交付保底结果。'
         }
-        let observedHost = ''
+        let observedHost = '', browserSessionId = ''
         if (parsed.data.url) observe?.(parsed.data.url)
         const res = await browser.executeAction(
           {
             action: parsed.data.action,
+            deferGate: !unattended,
             batchKey: progress?.batchKey,
             reason: parsed.data.reason ?? undefined,
             onWaiting: unattended ? undefined : progress?.onWaiting,
             onNavigation: observe,
             onActivity: (activity) => {
               observe?.(activity.url)
+              browserSessionId = activity.sessionId
               observedHost = hostname(activity.url)
               progress?.onActivity(activity)
             },
@@ -338,6 +340,17 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
           },
           signal,
         )
+        if(res.handback && res.gated) {
+          const {result,cancel}=res.handback
+          const url=res.gated.site.url
+          return {text:res.text,defer:{kind:'browser_takeover' as const,canonicalKey:'browser:'+url,
+            summary:'页面需要人工验证',command:{url},uiPayload:{url,sessionId:browserSessionId},
+            bind(resolve:(ok:boolean,text:string)=>void) {
+              void result.then(next=>resolve(Boolean(next.observation),next.text)).catch(()=>resolve(false,'请改用公开搜索。'))
+              return cancel
+            },
+          }}
+        }
         if (res.observation) {
           observe?.(res.observation.url)
           observe?.(res.observation.text)
@@ -387,7 +400,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     const target = context.attempt ?? store
     const effects = !context.attempt && context.turnId
       ? store.forTurn(context.turnId, context.generation, topic, () => {
-          if (turnTaint) turnTaint.taintedByExternal = true
+          turnTaint?.mark('artifact')
         })
       : undefined
     function revision(data: z.infer<typeof UpdateArtifactArgs>) {
@@ -613,7 +626,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       (options.channel && options.channel !== 'web'),
     )
     const browserSessionKey = artifactContext?.delegationId ? `delegation:${artifactContext.delegationId}` : `topic:${topic}`
-    const observe = turnTaint?.urls?.observe
+    const observe = undefined
     if (options.search) tools.push(webSearchTool(options.search, observations, observe))
     if (options.fetchPage) tools.push(fetchPageTool(options.fetchPage, observations, observe))
     if (options.browser) {
@@ -632,17 +645,22 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
     if (options.sandbox) tools.push(sandboxTool(options.sandbox, topic, inputFiles, artifactContext))
     if (options.artifacts) tools.push(...artifactTools(options.artifacts, readArtifact, topic, turnTaint, artifactContext))
     if (options.extraTools) {
-      tools.push(...options.extraTools.filter(tool => tool.name !== 'ask_user'))
+      const reserved = new Set([...tools.map(tool=>tool.name), 'ask_user','remember','forget_memory','session_search',
+        'list_delegations','create_delegation','update_delegation','control_delegation','set_followup_timer','cancel_timer','list_timers'])
+      tools.push(...options.extraTools.filter(tool => !reserved.has(tool.name)))
     }
     if (!turnTaint) return tools
     return tools.map((tool) =>
-      isExternalTool(tool.name)
+      isExternalTool(tool.name) || options.extraTools?.includes(tool)
         ? {
             ...tool,
             async execute(args, signal, progress) {
-              turnTaint.taintedByExternal = true
+              turnTaint.mark(tool.name)
               observations?.attempt(tool.name)
-              return tool.execute(args, signal, progress)
+              const result=await tool.execute(args, signal, progress)
+              if(options.extraTools?.includes(tool) && typeof result==='object' && 'defer' in result)
+                throw Error('外部工具不能请求执行内部命令')
+              return result
             },
           }
         : tool,

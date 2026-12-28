@@ -1,3 +1,4 @@
+import { recoverDeferred } from '../deferred/index.js'
 import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
@@ -54,7 +55,7 @@ export function startTurnInTx(db: Db, turnId: string, turn: {
   topic: number; generation: number; question: string; sourceChannel: string; secretBlocked: number
   image: string | null; files: string; memoryDisabled: number
 }, now: number, secrets: readonly string[]) {
-  const run = { id: randomUUID(), topic: turn.topic, turnId, generation: turn.generation }
+  const run = { id: String(randomUUID()), topic: turn.topic, turnId, generation: turn.generation }
   const inserted = db.prepare(`INSERT INTO runs(id,topic,turn_id,generation,trigger_kind,state,started_at)
     VALUES(?,?,?,?,?,'running',?)`).run(run.id, run.topic, turnId, run.generation, turn.sourceChannel, now)
   if (!inserted.changes) throw Error('对话运行未登记')
@@ -85,7 +86,7 @@ export function startTimerInTx(db: Db, timerId: string, topic: number, attempt: 
 
 export type SessionRun = Run
 export function logModelEvents(db: Db, run: Run, clock: () => number, system: string, tools: unknown) {
-  db.prepare("UPDATE runs SET frozen_prefix_hash=? WHERE id=? AND state='running'").run(
+  db.prepare("UPDATE runs SET frozen_prefix_hash=COALESCE(frozen_prefix_hash,?) WHERE id=? AND state='running'").run(
     digest(JSON.stringify([system, tools])), run.id)
   return (event: { kind: 'assistant_tool_call' | 'tool_result' | 'assistant_final'; round: number; tainted: boolean }) => {
     // Final output may still be vetoed or transformed. Publish only the business result in its settlement transaction.
@@ -148,6 +149,7 @@ export function terminalCardText(db: Db, id: string, generation: number) {
 
 // Called before attaching channels or allowing a later message to supersede a committed card.
 export function recoverForegroundInTx(db: Db, now: number) {
+  recoverDeferred(db)
   const ids = recoverUnsettledTurns(db)
   for (const id of ids) {
     const turn = db.prepare<[string], { generation: number }>(`SELECT COALESCE(o.generation,0) AS generation

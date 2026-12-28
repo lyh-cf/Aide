@@ -1,3 +1,4 @@
+import { createTurnTaint } from './taint-lock.js'
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { z } from 'zod'
@@ -112,7 +113,8 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
     const session: SessionRun = { id: runId, topic: timer.topic, turnId: null, generation: null }
     const turnId = randomUUID()
     const usage = turnUsage()
-    const taint = { taintedByExternal: Boolean(timer.tainted) }
+    const taint = createTurnTaint()
+    if(timer.tainted) taint.mark('timer')
     const secrets = trackSecrets(runtime.forbiddenSecrets)
     try {
       let text = timer.prompt

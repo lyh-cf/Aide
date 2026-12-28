@@ -500,7 +500,7 @@ test.each(['EOF', 'socket'])('SSE 半途 %s 保留可重试状态，重试后仅
 })
 
 test('同批网页读取后委托写入仍复核权限，金丝雀不外发且后续对话可恢复', async () => {
-  const { home, db, ask, transport } = conversation()
+  const { home, db, chat, ask, transport } = conversation()
   const calls = [
     { name: 'fetch_page', args: { url: 'https://page.invalid/article' } },
     { name: 'create_delegation', args: { title: '巡检', instruction: '每日检查', schedule: 'daily', time_of_day: '08:00' } },
@@ -511,8 +511,12 @@ test('同批网页读取后委托写入仍复核权限，金丝雀不外发且�
   transport.mockResolvedValueOnce(new Response(event({ tool_calls }, 'tool_calls') + 'data: [DONE]\n\n', { headers: streamHeaders }))
     .mockResolvedValueOnce(answer('仅总结网页')).mockResolvedValueOnce(answer('正常'))
   const { turn } = await ask('总结这篇文章')
-  expect(turn?.activity.map(a => a.status)).toEqual(['done', 'error'])
-  expect(String(transport.mock.calls[1]?.[1]?.body)).toContain('已拦截：')
+  expect(turn?.deferred).toMatchObject({ kind: 'taint_approval', status: 'pending', toolName: 'create_delegation' })
+  for (const table of ['delegations', 'delegation_revisions', 'schedules'])
+    expect(db.prepare(`SELECT COUNT(*) FROM ${table}`).pluck().get()).toBe(0)
+  expect(chat.resolveDeferredCall(turn!.deferred!.id, { action: 'reject' })).toBe(204)
+  await expect.poll(() => chat.get(turn!.id)?.answer).toBe('仅总结网页')
+  expect(String(transport.mock.calls[1]?.[1]?.body)).toContain('用户已拒绝该操作')
   for (const table of ['delegations', 'delegation_revisions', 'schedules'])
     expect(db.prepare(`SELECT COUNT(*) FROM ${table}`).pluck().get()).toBe(0)
   const token = readFileSync(join(home, '.canary.secret'), 'utf8').trim()

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -342,7 +343,8 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
   async function executeAction(
     input: BrowserActionInput, signal?: AbortSignal, waitForHuman = true,
   ): Promise<BrowserActionResult> {
-    const key = input.sessionKey ?? 'default'
+    const requested = input.sessionKey ?? 'default'
+    const key = tabs.get(requested)?.waiting && requested.startsWith('topic:') ? requested+':alt:'+randomUUID() : requested
     if (input.action === 'open' && !input.url?.trim()) throw Error('browser open 动作必须提供 url')
     const target = input.url ? await assertAllowedBrowserUrl(input.url.trim()) : undefined
     const outcome = await runInPool<BrowserActionResult | Pause>(async (operation) => {
@@ -415,6 +417,15 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
     }, signal)
     if (!('waiting' in outcome)) return outcome
 
+    if(input.deferGate) {
+      const result=handback(outcome,{...input,onActivity:undefined,onWaiting:undefined})
+        .catch(()=>gateResult(outcome.site,true))
+      const pinned=outcome.tab.waiting
+      return {...gateResult(outcome.site,false),handback:{result,cancel:()=>pinned?.finish(false)}}
+    }
+    return handback(outcome,input,signal)
+  }
+  async function handback(outcome:Pause,input:BrowserActionInput,signal?:AbortSignal) {
     const { waiting, page, tab, site } = outcome
     input.onWaiting?.(true)
     let cleared: boolean

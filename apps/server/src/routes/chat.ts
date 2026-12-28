@@ -4,7 +4,7 @@ import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { z } from 'zod'
 import {
-  Ask, ChatTopic, ChatTopics, CreateTopicInput, EditTurn, MemoryTurnTimes, RateDelivery, RenameTopicInput,
+  ResolveDeferredCall, Ask, ChatTopic, ChatTopics, CreateTopicInput, EditTurn, MemoryTurnTimes, RateDelivery, RenameTopicInput,
   SubmitClarification, TimelineMatches, TimelinePage, TimelineQuery, TimelineSearch,
 } from '@aide/contracts'
 import type { Chat } from '../modules/chat/index.js'
@@ -13,6 +13,11 @@ const TopicParam = z.coerce.number().int().positive()
 
 export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
   const routes = new Hono()
+  routes.post('/deferred/:id/resolve', async c=>{
+    const input=ResolveDeferredCall.safeParse(await readJsonBody(c.req.raw))
+    if(!input.success) return c.body(null,400)
+    return c.body(null,chat.resolveDeferredCall(c.req.param('id'),input.data))
+  })
   routes.get('/', (c) => {
     const rawTopic = c.req.query('topic')
     if (rawTopic === undefined) return c.json(chat.timeline())

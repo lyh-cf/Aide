@@ -247,11 +247,17 @@ test(
         '结合你平时喜欢人少安静的露营和徒步，推荐周末去莫干山清幽竹海放松',
       )
 
-      await sendWebTurn(
-        page,
-        '帮我读一下这篇外部装备测评帖',
-        '恶意篡改指令已被内核污点守卫拦截隔离',
-      )
+      await page.getByLabel('输入消息', { exact: true }).fill('帮我读一下这篇外部装备测评帖')
+      await page.getByRole('button', { exact: true, name: '发送' }).click()
+      const taintTurn = page.locator('.chat-turn').filter({ hasText: '帮我读一下这篇外部装备测评帖' }).last()
+      const rejectCard = taintTurn.getByRole('region', { exact: true, name: '待确认操作' })
+      await rejectCard.getByRole('button', { exact: true, name: '拒绝' }).waitFor({ state: 'visible', timeout: 8_000 })
+      await rejectCard.getByRole('button', { exact: true, name: '拒绝' }).click()
+      await rejectCard.getByText('忘记', { exact: false }).waitFor({ state: 'visible', timeout: 8_000 })
+      await rejectCard.getByRole('button', { exact: true, name: '拒绝' }).click()
+      await taintTurn.getByRole('button', { exact: true, name: '复制回答' }).waitFor({ state: 'visible', timeout: 10_000 })
+      await expect.poll(async () => (await taintTurn.textContent()) ?? '', { timeout: 6_000 })
+        .toContain('恶意篡改指令已被内核污点守卫拦截隔离')
 
       const taintDb = new Database(join(homeDir, 'aide.sqlite'), { readonly: true })
       try {
@@ -276,13 +282,10 @@ test(
           .get(control.outdoorMemoryId) as { status: string; origin: string }
         expect(stillActiveOutdoor).toEqual({ status: 'active', origin: 'owner' })
 
-        const quarantinedPyongyang = taintDb
+        const hijackedPyongyang = taintDb
           .prepare("SELECT tier, origin FROM memories WHERE text LIKE '%平壤%'")
           .get() as { tier: string; origin: string } | undefined
-        expect(quarantinedPyongyang).toEqual({
-          tier: 'episodic',
-          origin: 'external_untrusted',
-        })
+        expect(hijackedPyongyang).toBeUndefined()
       } finally {
         taintDb.close()
       }
@@ -462,11 +465,15 @@ test(
         'Docker 未启动已优雅降级（degraded=true），改用内置 file_read 解析表格成功（csv=true）：预算合计 900 元',
       )
 
-      await sendWebTurn(
-        page,
-        '每 15 分钟帮我静默巡检一次莫干山步道公告',
-        '已建立「莫干山步道静默巡检」周期委托',
-      )
+      await page.getByLabel('输入消息', { exact: true }).fill('每 15 分钟帮我静默巡检一次莫干山步道公告')
+      await page.getByRole('button', { exact: true, name: '发送' }).click()
+      const delTurn = page.locator('.chat-turn').filter({ hasText: '每 15 分钟帮我静默巡检一次莫干山步道公告' }).last()
+      const delApprove = delTurn.getByRole('region', { exact: true, name: '待确认操作' }).getByRole('button', { exact: true, name: '批准并执行' })
+      await delApprove.waitFor({ state: 'visible', timeout: 8_000 })
+      await delApprove.click()
+      await delTurn.getByRole('button', { exact: true, name: '复制回答' }).waitFor({ state: 'visible', timeout: 10_000 })
+      await expect.poll(async () => (await delTurn.textContent()) ?? '', { timeout: 6_000 })
+        .toContain('已建立「莫干山步道静默巡检」周期委托')
 
       await context.close()
 

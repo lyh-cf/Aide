@@ -125,7 +125,8 @@ export function createTimeline(client: QueryClient, topic: number) {
     }
   }
 
-  const options = queryOptions({
+  const options = queryOptions<Snapshot>({
+    refetchInterval: q => q.state.data?.entries.some(e=>e.turn.deferred) ? 1200 : false,
     queryKey: key,
     gcTime: 0,
     queryFn: async ({ signal }): Promise<Snapshot> => {

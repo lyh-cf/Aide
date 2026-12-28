@@ -1,6 +1,6 @@
 import { test, expect, vi, onTestFinished } from 'vitest'
 import { clearOldToolResults, completeTextViaPi, converseResult, type ConverseTask } from '../apps/server/src/adapters/pi/converse.js'
-import { guardTools } from '../apps/server/src/modules/chat/tool-guardrails.js'
+import { guardTools } from '../apps/server/src/modules/chat/tool-loop-guard.js'
 import { SECRET_UNAVAILABLE, trackSecrets } from '../apps/server/src/inference-guard.js'
 
 type ToolStep = { id?: string; name: string; args: object }

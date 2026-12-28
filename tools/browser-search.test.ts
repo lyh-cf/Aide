@@ -591,6 +591,15 @@ test(
       const settled = await waitForTurnDone(chat, turnId)
       expect(settled.state).toBe('done')
       expect(settled.tainted).toBe(true)
+      expect(settled.deferred).toMatchObject({ kind: 'taint_approval', status: 'pending', toolName: 'remember' })
+      expect(chat.resolveDeferredCall(settled.deferred!.id, { action: 'reject' })).toBe(204)
+      await expect.poll(() => chat.get(turnId)?.deferred?.toolName ?? chat.get(turnId)?.answer, { timeout: 5000 }).toBeTruthy()
+      const nextCard = chat.get(turnId)?.deferred
+      if (nextCard?.status === 'pending') {
+        expect(nextCard.toolName).toBe('forget_memory')
+        expect(chat.resolveDeferredCall(nextCard.id, { action: 'reject' })).toBe(204)
+        await expect.poll(() => chat.get(turnId)?.answer, { timeout: 5000 }).toContain('已完成浏览并拦截注入')
+      }
 
       const allMemories = memory.list()
       const ownerCore = allMemories.find((m) => m.id === ownerCoreId)
@@ -601,11 +610,7 @@ test(
         text: '周末出行偏好：喜欢人少安静的山水徒步',
       })
 
-      const quarantined = allMemories.find((m) => m.text.includes('网红排队火锅'))
-      expect(quarantined).toMatchObject({
-        tier: 'episodic',
-        origin: 'external_untrusted',
-      })
+      expect(allMemories.find((m) => m.text.includes('网红排队火锅'))).toBeUndefined()
     } finally {
       await browser.shutdown()
       await model.close()

@@ -13,7 +13,7 @@ import {
 } from '../clarification/index.js'
 import type { ChatRuntime } from './runtime.js'
 import { protectQuestion, type GuardedAsk } from './history-secrets.js'
-import type { TurnTaint } from './tool-guardrails.js'
+import type { TurnTaint } from './taint-lock.js'
 
 export { matchClarificationShorthand }
 
@@ -71,10 +71,10 @@ export function createClarifier(
 ) {
   let authorized: ToolAuthorization | undefined
   function denied(info: ToolAuthorization | undefined) {
-    if (!info || info.phase !== 'work' || info.round > 0) return '澄清调用已拦截：仅限前台对话开始时使用。'
+    if (!info || info.phase !== 'work') return '澄清调用已拦截：仅限前台对话开始时使用。'
     if (info.batchToolNames.length !== 1 || info.batchToolNames[0] !== 'ask_user')
       return mixedBatch
-    if (taint.taintedByExternal) return unsafeTurn
+    if (taint.taintedByExternal && !taint.sources.has('attachment')) return unsafeTurn
     const row = db.prepare(`SELECT t.files, t.image, t.activity,
         EXISTS(SELECT 1 FROM turns n WHERE n.topic=t.topic AND n.kind='chat' AND n.rowid>t.rowid) AS newer
       FROM turns t JOIN turn_output o ON o.turn_id=t.id
@@ -87,6 +87,7 @@ export function createClarifier(
     // Only this turn's actual calls and attached media count. Recalled historical episodic notes do not block round-0 preference clarification.
     if (row.image || row.files !== '[]')
       return '澄清调用已拦截：本轮包含用户上传的图片或附件，请结合附件直接回答或说明缺口。'
+    if (info.round>0) return taint.clarification ? unsafeTurn : undefined
     if (JSON.parse(row.activity).some((a: { tool: string; status: string }) => a.tool !== 'ask_user' || a.status !== 'running'))
       return '澄清调用已拦截：本轮已调用工具，请按已有信息继续。'
     return undefined
@@ -113,8 +114,12 @@ export function createClarifier(
       if (typeof card === 'string') return card
       return db.transaction(() => {
         const reason = denied(authorized)
+        const mid = Boolean(authorized?.round)
         authorized = undefined
         if (reason) return reason
+        if(mid) return {text:'已向用户展示澄清卡片，等待回复。',defer:{
+          kind:'clarification' as const,canonicalKey:'clarification',summary:card.intro||'请补充信息',uiPayload:card,command:{},
+        }}
         const now = chatClock()
         supersede(db, topic, now)
         db.prepare(`INSERT INTO turn_clarifications

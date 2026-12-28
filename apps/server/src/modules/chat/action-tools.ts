@@ -4,28 +4,18 @@ import { MAIN_TOPIC_ID, MediaRef, SchedulePlan, Terms, describeCadence, shortDat
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import { sessionSearchTool } from './session-search-tool.js'
 import { resolveClarificationReply } from '../clarification/index.js'
-import {
-  embedLocalBatchAsync,
-  verifyOwnerQuote,
-  type ConsiderOptions,
-  type MemoryInputValue,
-} from '../memory/index.js'
+import { memoryOptOut, verifyOwnerQuote, type MemoryInputValue } from '../memory/index.js'
+import { directUserSentences } from '../../external-source.js'
+import { stripInvisibleUnicode } from '../../untrusted-content.js'
+import { approval, createTurnTaint, type TurnTaint, backgroundBlocked } from './taint-lock.js'
 import { type ChatRuntime, controlLabels } from './runtime.js'
-import {
-  areMemoryTargetsCompatible,
-  historyPermission,
-  isConsistentOwnerFact,
-  isDirectOwnerQuote,
-  isVerifiedOwnerStatement,
-  type TurnTaint,
-} from './tool-guardrails.js'
 import { isRecurringPlan, type ObservationLog } from './delegation-baseline.js'
-import { delegationPermission } from './delegation-intent.js'
-import { delegationUrlProvenance } from './delegation-urls.js'
-import { canSupersedeForDirective, extractOwnerMemoryDirectives, factIdentity } from './owner-directive.js'
 import type { WorkTools } from './tools.js'
 import type { ParentSources } from './parent-sources.js'
 
+function cleanTerms(value:object) {
+  return JSON.parse(JSON.stringify(value, (_,v)=>typeof v==='string'?stripInvisibleUnicode(v).replace(/[\uFE00-\uFE0F]/gu,''):v))
+}
 const DelegationArgs = z.object({
   title: z.string().trim().min(1).max(80),
   instruction: z.string().trim().min(1).max(4000),
@@ -157,7 +147,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
               .get(),
           )
           if (hasTaintedDelegation) {
-            turnTaint.taintedByExternal = true
+            turnTaint.mark('list_delegations')
             db.prepare('UPDATE turns SET tainted=1 WHERE id=?').run(origin)
           }
           return (
@@ -210,8 +200,8 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         const tasks = delegations.listScheduled()
         const target = tasks.find((d) => d.id === parsed.data.id)
         if (!target) return missingDelegation
-        const { denial } = delegationPermission(db, origin, turnTaint, parsed.data.action, target.terms.goal, tasks)
-        if (denial) throw Error(denial)
+        if(turnTaint.isPrivilegedLocked()) return approval(turnTaint, {name:'control_delegation',...parsed.data,
+          revision:JSON.stringify(target)},controlLabels[parsed.data.action]+target.terms.goal)
         const status = controlTask(parsed.data.id, parsed.data.action)
         const name = `「${target.terms.goal.slice(0, 40)}」`
         if (status === 202 || status === 204) return `已${controlLabels[parsed.data.action]}${name}。`
@@ -221,7 +211,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     return tools
   }
 
-  function updateTool(origin: string, turnTaint: TurnTaint, urls: NonNullable<TurnTaint['urls']>): ConverseTool {
+  function updateTool(origin: string, turnTaint: TurnTaint): ConverseTool {
     return {
       name: 'update_delegation',
       invalidArgsHint: '参数无效：请用 list_delegations 核对 id，只传要改的字段。修改计划时请传 schedule 和对应时间字段。',
@@ -256,8 +246,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         const tasks = delegations.listScheduled()
         const target = tasks.find((d) => d.id === input.id)
         if (!target) return missingDelegation
-        const { tainted, denial } = delegationPermission(db, origin, turnTaint, 'update', target.terms.goal, tasks)
-        if (denial) throw Error(denial)
+        const tainted = turnTaint.isPrivilegedLocked()
         if (!['Active', 'Paused'].includes(target.state))
           return `这项委托当前状态为 ${target.state}，不能修改；需要的话用 create_delegation 新建一项。`
         let plan: typeof SchedulePlan._output | null = null
@@ -276,13 +265,14 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           if (!checked.success) return '计划无效：' + checked.error.issues.map((i) => i.message).join('；')
           plan = checked.data
         }
-        const next = Terms.parse({
+        const next = Terms.parse(cleanTerms({
           ...target.terms,
           goal: input.title ?? target.terms.goal,
           deliverable: input.instruction ?? target.terms.deliverable,
           acceptance: input.acceptance ?? target.terms.acceptance,
-        })
-        if (tainted) urls.assertAllowed(args, next, target)
+        }))
+        if (tainted) return approval(turnTaint,{name:'update_delegation',terms:next,plan,id:target.id,
+          revision:JSON.stringify(target)},'修改委托 '+next.goal,input)
         const termsChanged = JSON.stringify(next) !== JSON.stringify(target.terms)
         if (!termsChanged && !plan) return '没有需要修改的内容。可用 list_delegations 核对现有计划，改时间时请同时传 schedule 和对应时间字段。'
         const result = db
@@ -320,6 +310,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       parameters: {
         type: 'object',
         properties: {
+          tier: {type:'string',enum:['episodic']},
           text: { type: 'string', description: '要沉淀的情景事实或线索，简洁一句话' },
           quote: { type: 'string', description: '来源摘要或原始线索依据' },
           scope: {
@@ -352,6 +343,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         if (!parsed.success) {
           return invalidArgs(parsed.error, '请用 text 简述线索，scope 选 global 或 delegation。')
         }
+        if (turnTaint.isPrivilegedLocked() && ((args.tier && args.tier !== 'episodic') || args.replaces || args.topic_key)) return backgroundBlocked
         if (capped()) return limit
         await store.prepareTextEmbedding(parsed.data.text, parsed.data.triggers)
         signal.throwIfAborted()
@@ -360,7 +352,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         const forcedOrigin = external ? ('external_untrusted' as const) : ('assistant_inferred' as const)
         const now = chatClock()
         const days = parsed.data.ttl_days ?? (external ? 30 : undefined)
-        const importance = parsed.data.importance ?? 5
+        const importance = parsed.data.importance ?? (external?4:5)
         const res = store.consider(
           {
             text: parsed.data.text,
@@ -390,93 +382,34 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     const store = memory!
     const reply = resolveClarificationReply(db, turn)
     const turnQuestion = reply?.ownerText ?? (db.prepare('SELECT question FROM turns WHERE id=?').pluck().get(turn) as string | undefined)
-    const directives = extractOwnerMemoryDirectives(turnQuestion ?? '', reply?.scopeText)
-    const savedFacts = new Map<string, string>()
-    const refused = (reason: string) => `已拦截：${reason}，没有记住。`
-
-    async function prepare(input: z.infer<typeof RememberArgs>) {
-      await store.prepareTextEmbedding(input.text, input.triggers)
-      const active = store.list().filter(m => m.status === 'active')
-      await embedLocalBatchAsync(directives.embeddingInputs(input, active))
-    }
-
-    type MemoryWrite = {
-      key: string
-      contentKey: string
-      memory: MemoryInputValue
-      options?: ConsiderOptions
-    }
-
-    // Build the same candidate for selection and execution. Never reuse a decision across an await.
-    function assess(input: z.infer<typeof RememberArgs>): MemoryWrite | string {
+    const optOut = memoryOptOut(reply?.scopeText ?? turnQuestion ?? '')
+    function assess(input:z.infer<typeof RememberArgs>) {
       const quote = input.quote ?? ''
-      if (directives.exceedsScope(input)) return refused('用户未授权在此范围内保存这条信息')
       const context = reply ? reply.quoteContext(quote) : turnQuestion
-      if (reply && !context)
-        return refused('澄清卡片中的预设选项仅用于本次任务，缺少可核验且允许记住的用户原话')
-      const key = factIdentity(input)
-      const contentKey = factIdentity({ ...input, topic_key: null })
-      const savedId = savedFacts.get(key) ?? savedFacts.get(contentKey)
-      const saved = savedId ? store.list().find(m => m.id === savedId && m.status === 'active' && m.sourceTurn === turn) : undefined
-      if (savedId && !saved) return '没有记住：本轮记录已被修改或不再生效。'
-      if (saved && input.replaces) {
-        if (input.replaces !== saved.supersedes) return refused('替换目标与本轮记录不符')
-        // A retry names the old record, which the first write already superseded.
-        input = { ...input, replaces: null }
+      if(reply && !context) return '已拦截：澄清卡片中的预设选项仅用于本次任务，不能作为个人记忆原话，没有记住。'
+      if(optOut(quote,input.text,input.topic_key ?? undefined)) return '已拦截：用户本轮明确表示不要记录，没有记住。'
+      const directContext = context ? directUserSentences(context).join('\n') : ''
+      const verifiedDirect = Boolean(directContext && quote && verifyOwnerQuote(directContext, quote))
+      const quarantine = turnTaint.isPrivilegedLocked() && input.tier==='episodic' && !input.replaces && !input.topic_key &&
+        (turnTaint.taintedByExternal || !verifiedDirect)
+      const locked = turnTaint.taintedByExternal || (turnTaint.hasAttachment && Boolean(input.replaces)) || quarantine
+      if(!locked && !verifiedDirect)
+        return '已拦截：记住用户本人陈述时必须提供可在本轮原话中逐字核验的 quote，没有记住。'
+      const key = JSON.stringify([input.scope,input.text,input.topic_key])
+      if(turnTaint.savedMemoryKeys.has(key)) return '本轮同一记忆已记录，无需重复写入。'
+      if(quarantine && [...turnTaint.savedMemoryKeys].filter(k=>k.startsWith('external:')).length>=3)
+        return '已拦截：本轮外部线索已达三条。'
+      const memory: MemoryInputValue = {
+        text:input.text, quote:locked && !quarantine && !reply && !verifyOwnerQuote(context ?? '', quote)
+          ? input.text : quote || input.text, sourceTurn:turn, scope:input.scope,
+        exchange:input.scope==='exchange'?turn:undefined,
+        validUntil:input.ttl_days?chatClock()+input.ttl_days*86400000:undefined,
+        triggers:input.triggers ?? undefined, tier:input.tier ?? undefined,
+        topicKey:input.topic_key ?? undefined, supersedes:input.replaces ?? undefined,
+        importance:quarantine?Math.min(input.importance??4,6):input.importance??undefined,
+        source:quarantine?'model':'user', origin:quarantine?'external_untrusted':undefined,
       }
-      if (saved?.origin === 'external_untrusted') return '本轮同一外部参考线索已记录，无需重复写入。'
-      const base = {
-        text: input.text,
-        sourceTurn: turn,
-        scope: input.scope,
-        exchange: input.scope === 'exchange' ? turn : undefined,
-        validUntil: input.ttl_days ? chatClock() + input.ttl_days * 86_400_000 : undefined,
-      }
-      const directive = directives.match(input, store.list, savedId)
-      if (!directive) {
-        const verified = !!context && verifyOwnerQuote(context, quote)
-        if (reply && (!context || !isVerifiedOwnerStatement(context, input.text, quote)))
-          return refused('概括事实或授权与用户原话不符')
-        const history = turnTaint.history && context && context !== turnQuestion ? historyPermission(context) : turnTaint.history
-        if (turnTaint.taintedByExternal || (verified && !isDirectOwnerQuote(context, quote)) ||
-            (history && !history.allowRemember(input, store.list))) {
-          if (saved) return '已拦截：外部线索不能重复写入个人记忆。'
-          return {
-            key,
-            contentKey,
-            memory: {
-              ...base,
-              quote: quote || '外部网页/搜索提取内容',
-              source: 'model',
-              tier: 'episodic',
-              origin: 'external_untrusted',
-              importance: Math.min(input.importance ?? 4, 6),
-              triggers: input.triggers ?? undefined,
-            },
-          }
-        }
-        if (!quote) return '参数无效：记住用户本人陈述时必须提供 quote 原话引用。'
-        if (!verified) return refused('异步候选必须能在用户原话中逐字核验')
-        if (!isConsistentOwnerFact(input.text, quote, input.topic_key, context) ||
-            !areMemoryTargetsCompatible(input, store.list, { allowSharedTopic: !turnTaint.history }))
-          return refused('概括事实、主体归属或替换目标与用户原话不符')
-      }
-      if (saved) return `已记住（${saved.scope === 'global' ? '长期' : '仅当前交流'}）：${saved.text}（本轮同一偏好已记录，无需重复写入）。`
-      return {
-        key,
-        contentKey,
-        memory: {
-          ...base, quote, source: 'user',
-          tier: input.tier ?? undefined,
-          topicKey: input.topic_key ?? undefined,
-          triggers: turnTaint.taintedByExternal ? undefined : input.triggers ?? undefined,
-          importance: input.importance ?? undefined,
-          supersedes: input.replaces ?? undefined,
-        },
-        options: directive || turnTaint.history ? {
-          canSupersede: target => canSupersedeForDirective(input, target, directive?.evidence ?? quote, store.list()),
-        } : undefined,
-      }
+      return {key,memory,approve:locked&&!quarantine}
     }
     return [
       {
@@ -485,10 +418,11 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         async acceptsDelivery(args) {
           const parsed = RememberArgs.safeParse(args)
           if (!parsed.success) return false
-          await prepare(parsed.data)
+          await store.prepareTextEmbedding(parsed.data.text,parsed.data.triggers)
           const decision = assess(parsed.data)
           if (typeof decision === 'string') return false
-          if (!store.canConsider(decision.memory, decision.options)) return false
+          if(decision.approve) return true
+          if (!store.canConsider(decision.memory)) return false
           return decision.memory.origin === 'external_untrusted' ? 'fallback' : true
         },
         label: '记住',
@@ -530,14 +464,16 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         async execute(args, signal) {
           const parsed = RememberArgs.safeParse(args)
           if (!parsed.success) return rememberArgsHint
-          await prepare(parsed.data)
+          await store.prepareTextEmbedding(parsed.data.text,parsed.data.triggers)
           signal.throwIfAborted()
           const decision = assess(parsed.data)
           if (typeof decision === 'string') return decision
-          const result = store.consider(decision.memory, decision.options)
-          if (result.status === 'stored') {
-            savedFacts.set(decision.key, result.memory!.id)
-            savedFacts.set(decision.contentKey, result.memory!.id)
+          if(decision.approve) return approval(turnTaint,{name:'remember',input:decision.memory,
+            targets:store.previewSupersession(decision.memory)},'记住 '+decision.memory.text,parsed.data)
+          const result = store.consider(decision.memory)
+          if(result.status==='stored') {
+            turnTaint.savedMemoryKeys.add(decision.key)
+            if(decision.memory.origin==='external_untrusted') turnTaint.savedMemoryKeys.add('external:'+decision.key)
           }
           if (decision.memory.origin === 'external_untrusted') {
             if (result.status === 'stored') {
@@ -567,26 +503,14 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         async execute(args, signal) {
           const parsed = ForgetArgs.safeParse(args)
           if (!parsed.success) return '记忆 id 无效。' + memoryIdHint
-          if (typeof turnQuestion === 'string') {
-            const toWarm = [turnQuestion]
-            if (!/[\u4e00-\u9fff]/u.test(turnQuestion)) {
-              toWarm.push(...store.list().filter((m) => m.status === 'active').map((m) => `${m.text} ${m.quote}`))
-            }
-            await embedLocalBatchAsync(toWarm)
-          }
           signal.throwIfAborted()
           const items = store.list()
           const item = items.find((m) => m.id === parsed.data.id)
           if (!item) return '找不到这条记忆。' + memoryIdHint
-          const activeItems = items.filter(
-            (m) => m.status === 'active' && (item.origin === 'external_untrusted' || m.origin !== 'external_untrusted'),
-          )
-          const permission = turnTaint.taintedByExternal
-            ? directives
-            : (turnTaint.history ?? historyPermission(turnQuestion ?? ''))
-          if (!permission.allowForget(item, activeItems)) {
-            return '已拦截：用户本轮未明确要求删除或遗忘这条个人记忆。'
-          }
+          if(turnTaint.isPrivilegedLocked()) return approval(turnTaint,{name:'forget_memory',id:item.id,target:item},'忘记 '+item.text)
+          const forgetSource = directUserSentences(reply ? reply.ownerText : (turnQuestion ?? '')).join('\n')
+          if (!/忘|删|移除|清除|去掉|不再记|别再记|算了吧|forget|delete|remove|erase|clear/iu.test(forgetSource))
+            return '已拦截：用户本轮未明确要求删除或遗忘该记忆。'
           return store.forget(parsed.data.id, turn)
             ? `已忘记：${item.text}。之后不会再使用，也不会被自动重新写入。`
             : '这条记忆已经忘记过了。'
@@ -601,19 +525,17 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
     memoryDisabled: boolean,
     topic = MAIN_TOPIC_ID,
     inputFiles?: readonly MediaRef[],
-    turnTaint: TurnTaint = { taintedByExternal: false },
+    turnTaint: TurnTaint = createTurnTaint(),
     unattended = false,
     observations?: ObservationLog,
     sources?: ParentSources,
     generation?: number,
   ): ConverseTool[] {
-    turnTaint.urls ??= delegationUrlProvenance(db, origin)
-    const urls = turnTaint.urls
     const tools: ConverseTool[] = [
       ...workTools(topic, inputFiles, { turnId: origin, generation, unattended, sources, canSearchHistory: !memoryDisabled }, turnTaint, observations),
       ...delegationTools(controlTask, origin, turnTaint, sources),
       ...timers.timerTools(origin, turnTaint, generation),
-      updateTool(origin, turnTaint, urls),
+      updateTool(origin, turnTaint),
     ]
     if (!memoryDisabled) tools.push(sessionSearchTool(runtime, origin, topic, turnTaint, sources))
     if (memory && !memoryDisabled) tools.push(...memoryTools(origin, turnTaint))
@@ -650,8 +572,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       async execute(args) {
         const parsed = DelegationArgs.safeParse(args)
         if (!parsed.success) return invalidArgs(parsed.error, '请核对 title、instruction、schedule 和对应的时间字段。')
-        const { tainted, denial } = delegationPermission(db, origin, turnTaint, 'create')
-        if (denial) throw Error(denial)
+        const tainted = turnTaint.isPrivilegedLocked()
         const now = chatClock()
         const raw = planFor(parsed.data, now)
         if (typeof raw === 'string') return '计划无效：' + raw
@@ -659,15 +580,15 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         if (!plan.success) return '计划无效：' + plan.error.issues.map((i) => i.message).join('；')
         const recurring = isRecurringPlan(plan.data)
         const initialObservation = recurring ? observations?.snapshot() : null
-        const terms = Terms.parse({
+        const terms = Terms.parse(cleanTerms({
           goal: parsed.data.title,
           source: '联网搜索与已授权资料',
           budget: 0,
           deliverable: parsed.data.instruction,
           acceptance: parsed.data.acceptance ?? '引用外部信息附原始链接，找不到可靠依据时如实说明缺口。',
           stop: '用户取消或停止后续执行时停止。',
-        })
-        if (tainted) urls.assertAllowed(args, terms)
+        }))
+        if (tainted) return approval(turnTaint,{name:'create_delegation',terms,plan:plan.data,initialObservation},'建立委托 '+terms.goal,parsed.data)
         const created = delegations.createScheduled(origin, terms, plan.data, now, { tainted, initialObservation })
         if (!created) return '创建失败：本轮已建立过委托，或计划时间无效。请先用 list_delegations 查重，再核对计划时间和时区。'
         const when = new Date(created.nextRun).toLocaleString('zh-CN', { timeZone: plan.data.timezone })
@@ -685,5 +606,5 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
   return { chatTools, backgroundMemoryTool, timers }
 }
 
-type ControlTask = (id: string, action: z.infer<typeof ControlArgs>['action']) => number | null
+type ControlTask = (id: string, action: z.infer<typeof ControlArgs>['action'], now?:number, after?:VoidFunction[]) => number | null
 export type ActionTools = ReturnType<typeof openActionTools>

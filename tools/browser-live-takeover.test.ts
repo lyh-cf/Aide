@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import WebSocket from 'ws'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
@@ -736,12 +736,16 @@ describe('受控浏览器实时分栏接管、验证码识别与同轮记忆防�
     })
 
     try {
-      // 正例（截图 1 复现）：用户明确表达长期偏好 + 同轮先调了 browser -> 必须写入 owner/core，且重复调用只存 1 条！
+      // 同轮外部观察之后必须先确认。
       scenario = 'genuine_same_turn'
-      await chat.askAndWait({
+      const pending = await chat.askAndWait({
         id: randomUUID(),
         question: '你弹弹窗吧我来登，以后类似情况都这样直接弹出来，不用先问我',
       })
+      expect(memory.list().filter(m=>m.origin==='owner' && m.text.includes('接管'))).toHaveLength(0)
+      expect(pending.turn?.deferred).toMatchObject({kind:'taint_approval',status:'pending'})
+      expect(chat.resolveDeferredCall(pending.turn!.deferred!.id,{action:'approve'})).toBe(204)
+      await vi.waitFor(()=>expect(memory.list().some(m=>m.origin==='owner'&&m.text.includes('接管'))).toBe(true))
       const ownerPrefs = memory
         .list()
         .filter((m) => m.status === 'active' && m.origin === 'owner' && m.text.includes('接管'))

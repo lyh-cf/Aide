@@ -1,3 +1,5 @@
+import type { Wait } from '../deferred/index.js'
+import { openDeferredRunner } from './deferred-runner.js'
 import { finishCurrentTurnInTx, finishRunInTx, startTurnInTx, terminalCardText } from '../session-log/index.js'
 import { InboxWriteError } from '../inbox/index.js'
 import { once } from 'node:events'
@@ -28,8 +30,8 @@ import {
 } from './recent-context.js'
 
 import { type ChatRuntime, LIMITS } from './runtime.js'
-import { historyPermission, type TurnTaint } from './tool-guardrails.js'
-import { delegationUrlProvenance } from './delegation-urls.js'
+import { createTurnTaint } from './taint-lock.js'
+
 import { stripInvisibleUnicode } from '../../untrusted-content.js'
 import type { RunTrace } from '../../adapters/langfuse/index.js'
 import type { Responder } from './response.js'
@@ -37,7 +39,6 @@ import { createObservationLog } from './delegation-baseline.js'
 import type { ActionTools } from './action-tools.js'
 import { createClarifier, expandClarification } from './clarification.js'
 import { supersedeParentCard } from '../clarification/index.js'
-import { clarificationOwnerText } from '../memory/index.js'
 import { replayAssistantText, replayTurns } from '../history/index.js'
 import { protectQuestion, redactReplay, redactTopic, type StoredReplay } from './history-secrets.js'
 import { redactTurnOutput, turnUsage, WRITING_GENERATION } from './turn-output.js'
@@ -64,6 +65,7 @@ export function openTurnRunner(
   runtime: ChatRuntime,
   responder: Responder,
   chatTools: ActionTools['chatTools'],
+  timers: ActionTools['timers'],
   controlTask: Parameters<ActionTools['chatTools']>[0],
 ) {
   const { db, options, model, memory, answering, chatClock } = runtime
@@ -266,6 +268,8 @@ export function openTurnRunner(
     const changed = db.prepare(`UPDATE turns SET state='interrupted',runPhase='settled',failure=?
       WHERE ${WRITING_GENERATION}`).run(JSON.stringify(failure), id, generation).changes
     if (!changed) return !db.prepare(`SELECT 1 FROM turns WHERE ${WRITING_GENERATION}`).get(id, generation)
+    const active=db.prepare<[string],Wait>("SELECT * FROM deferred_calls WHERE turn_id=? AND status IN ('approved','rejected')").get(id)
+    if(active) deferred.settle(active,'本次操作未完成。')
     finishCurrentTurnInTx(db, id, 'failed', chatClock())
     supersedeParentCard(db, id, chatClock())
     updateTurnEstimate(id)
@@ -290,10 +294,17 @@ export function openTurnRunner(
     configuration = new AbortController()
   }
 
-  async function produce(id: string, signal: AbortSignal) {
+  const deferred = openDeferredRunner(runtime,controlTask,timers,produce)
+  async function produce(id: string, signal: AbortSignal, wait?:Wait) {
     let current: ReturnType<typeof start>
+    if(wait) {
+      const turn=db.prepare<[string],NonNullable<ReturnType<typeof claim.get>>>(
+        'SELECT topic,memoryDisabled,question,image,files,sourceChannel,unattended,secretBlocked FROM turns WHERE id=?').get(id)
+      if(!turn) return
+      current={...turn,generation:wait.generation,run:{id:wait.run_id,topic:turn.topic,turnId:id,generation:wait.generation}}
+    }
     let attempt = 0
-    while (db.open && !signal.aborted) {
+    while (!wait && db.open && !signal.aborted) {
       try {
         const access = runtime.inbox?.access(id)
         // Credentials can disappear while this slot waits behind an earlier answer.
@@ -343,7 +354,7 @@ export function openTurnRunner(
       const key = currentModelKey()
       const forceText = Boolean(key && nonVisionModels.has(key))
       let picture: Picture | undefined
-      if (input.image) {
+      if (input.image && !wait) {
         const prepared = await options.picture?.(input.image.id, input.image.mode, stop.signal)
         if (stop.signal.aborted) return
         if (!prepared || typeof prepared === 'string') {
@@ -378,18 +389,20 @@ export function openTurnRunner(
       if (stop.signal.aborted || !db.open) return
       const taintedHistory = db
         .prepare(
-          "SELECT 1 FROM turns WHERE topic=? AND rowid<(SELECT rowid FROM turns WHERE id=?) AND (tainted=1 OR history_tainted=1 OR image IS NOT NULL OR files!='[]') AND state!='writing' AND kind IN ('chat','task') LIMIT 1",
+          "SELECT 1 FROM turns WHERE topic=? AND compacted=0 AND rowid<(SELECT rowid FROM turns WHERE id=?) AND (tainted=1 OR history_tainted=1 OR image IS NOT NULL OR files!='[]') AND state!='writing' AND kind IN ('chat','task') LIMIT 1",
         )
         .get(current.topic, input.id)
       const hasAttachmentInput = Boolean(input.image || picture || turnFiles.length > 0)
-      const urls = delegationUrlProvenance(db, input.id)
-      currentPointers.forEach(urls.observe)
-      if (picture?.mode === 'text') urls.observe(picture.text)
-      const turnTaint: TurnTaint = {
-        urls,
-        taintedByExternal: false,
-        history: taintedHistory || hasAttachmentInput
-          ? historyPermission(clarificationOwnerText(db, input.id) ?? input.question) : undefined,
+      const turnTaint = createTurnTaint(Boolean(taintedHistory || hasAttachmentInput), () => {
+        db.prepare(`UPDATE turns SET tainted=1 WHERE ${WRITING_GENERATION}`).run(id,generation)
+      })
+      turnTaint.hasAttachment = hasAttachmentInput
+      if(wait) {
+        await deferred.resume(wait,turnTaint,stop.signal)
+        if(turnTaint.freshReceipt) responder.evictTopicPrefix(current.topic)
+        const prior=JSON.parse(wait.loop_state_json)
+        turnTaint.priorActivityJson=JSON.stringify(JSON.parse(prior.priorActivityJson)
+          .map((a:{status:string})=>a.status==='running'?{...a,status:turnTaint.resumeFrom?.isError?'error':'done'}:a))
       }
       const turnUnattended = Boolean(
         current.unattended ||
@@ -457,7 +470,7 @@ export function openTurnRunner(
             history.messages.map(async (msg) => {
               if (msg.role !== 'user' || !msg.files?.length) return msg
               const pointers = await resolvePointersForFiles(msg.files, safeNames)
-              pointers.forEach(urls.observe)
+
               return {
                 ...msg,
                 content: `${pointers.join('\n')}\n${msg.content}`,
@@ -481,7 +494,7 @@ export function openTurnRunner(
         expandedPrompt = promptForHistory()
       }
       if (history.messages.some(message => message.taintedArtifact))
-        turnTaint.history ??= historyPermission(clarificationOwnerText(db, input.id) ?? input.question)
+        turnTaint.historyTainted = true
       if (input.image) sources.media.add(input.image.id)
       for (const file of turnFiles) sources.media.add(file.id)
       // Pin the revisions read in the same transaction as the rendered messages, before inference.
@@ -489,15 +502,16 @@ export function openTurnRunner(
       revisions.push({ id: input.id, generation })
       const parentWindow = activeWindow(revisions, history.epoch)
       const usage = turnUsage()
+      if(wait) Object.assign(usage.totals,JSON.parse(wait.loop_state_json).priorUsage)
       const recordTurnUsage = (call: ConverseUsage) => {
         if (stop.signal.aborted || !db.open) return
         usage.record(call)
         setUsage.run(usage.totals, input.id, generation)
       }
 
-      if (!db.prepare(`UPDATE turns SET answer='',activity='[]',tainted=?,history_tainted=? WHERE ${WRITING_GENERATION}`).run(
-        Number(turnTaint.taintedByExternal),
-        Number(Boolean(turnTaint.history)),
+      if (!db.prepare(`UPDATE turns SET answer='',activity=?,tainted=?,history_tainted=? WHERE ${WRITING_GENERATION}`).run(
+        turnTaint.priorActivityJson||'[]', Number(turnTaint.taintedByExternal),
+        Number(Boolean(turnTaint.historyTainted)),
         input.id, generation,
       ).changes) return
       if (input.image) {
@@ -529,6 +543,17 @@ export function openTurnRunner(
       )
       if (stop.signal.aborted || !db.open) return
 
+      if(result.deferred) {
+        try {
+          deferred.suspend(result.deferred,id,run.id,generation,current.topic,temporary,turnTaint,usage.totals,
+            revisions,history.epoch,result.memoryIds??[],wait)
+        } catch (error) {
+          result.deferred.defer.bind?.(()=>{})()
+          deferred.collect()
+          throw error
+        }
+        return
+      }
       const settle = db
         .transaction((): boolean => {
           const settled = db.prepare(`SELECT rowid, compacted, artifacts FROM turns WHERE ${WRITING_GENERATION}`)
@@ -559,10 +584,11 @@ export function openTurnRunner(
           if (!committed.changes) throw Error('对话结算未提交')
           const replayAnswer = updateTurnEstimate(input.id, activeMode === 'vision')
           finishRunInTx(db, run, nextState === 'done' ? 'delivered' : 'failed', chatClock(), {
-            text: card || answerText, tainted: Boolean(turnTaint.taintedByExternal || turnTaint.history),
+            text: card || answerText, tainted: Boolean(turnTaint.taintedByExternal || turnTaint.historyTainted),
             reason: nextState === 'done' ? undefined : result.stopReason, secrets: secrets.forSettlement(),
           })
-          runtime.inbox?.snapshotInTx(input.id)
+          if(wait) deferred.settle(wait,answerText||'本次操作未完成。')
+          else runtime.inbox?.snapshotInTx(input.id)
           if (invalidatedArchive) {
             db.prepare('UPDATE turns SET compacted = 0 WHERE topic = ? AND compacted != 0').run(current.topic)
             db.prepare(
@@ -694,5 +720,5 @@ export function openTurnRunner(
     }
   }
 
-  return { produce, wakeClaims, triggerTopicCompaction, compactingTopics, updateTurnEstimate }
+  return { deferred, produce, wakeClaims, triggerTopicCompaction, compactingTopics, updateTurnEstimate }
 }

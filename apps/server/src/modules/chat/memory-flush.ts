@@ -1,8 +1,8 @@
 import { z } from 'zod'
 import { completeTextViaPi } from '../../adapters/pi/index.js'
 import type { MemoryInputValue, MemoryService } from '../memory/index.js'
-import { persistenceRestriction } from './owner-directive.js'
-import { directUserClauses, isSupportedInferredStatement, isVerifiedOwnerStatement } from './tool-guardrails.js'
+import { memoryOptOut, verifyOwnerQuote } from '../memory/index.js'
+import { directUserSentences } from '../../external-source.js'
 
 type Source = { id: string; question: string; scopeText?: string; kind: string; memoryDisabled: number; tainted: number }
 type ModelConfig = { base: string; model: string; key: string }
@@ -27,8 +27,8 @@ export async function extractDurableMemories(
     .map((t) => ({
       turnId: t.id,
       rawQuestion: t.question,
-      restricted: persistenceRestriction(t.scopeText ?? t.question),
-      question: directUserClauses(t.question).join('\n'),
+      restricted: memoryOptOut(t.scopeText ?? t.question),
+      question: [...directUserSentences(t.question)].join('\n'),
     }))
     .filter((t) => t.question.length >= 2)
   if (!sources.length) return []
@@ -90,9 +90,11 @@ export async function extractDurableMemories(
       for (const { parsed } of parsedEntries) {
         const { turnId, quote, text, topicKey } = parsed.data
         const source = batch.find((t) => t.turnId === turnId)
-        if (!source || source.restricted({ quote, text, topic_key: topicKey })) continue
+        if (!source || source.restricted(quote ?? '', text, topicKey)) continue
         if (quote) {
-          if (!isVerifiedOwnerStatement(source.rawQuestion, text, quote)) continue
+          if (!verifyOwnerQuote(source.rawQuestion, quote) || !verifyOwnerQuote(source.question, quote)) continue
+          // A shortened quote cannot establish a new subject in a generated paraphrase.
+          if (!verifyOwnerQuote(quote, text) && !directUserSentences(source.question).some(s=>s.trim().startsWith(quote))) continue
           result.push({
             text: quote,
             quote,
@@ -105,7 +107,7 @@ export async function extractDurableMemories(
           })
           continue
         }
-        if (!isSupportedInferredStatement(source.rawQuestion, text)) continue
+        if (!verifyOwnerQuote(source.rawQuestion, text)) continue
         result.push({
           text,
           quote: text,

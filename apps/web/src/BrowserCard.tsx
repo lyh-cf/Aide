@@ -15,7 +15,7 @@ export function BrowserCards({ turn }: { turn: typeof Turn._output }) {
   }
   return Array.from(latest, ([sessionId, browser]) => (
     <BrowserCard key={sessionId} browser={browser}
-      active={turn.state === 'writing' && turn.sourceChannel === 'web'} />
+      active={(turn.state === 'writing' || turn.deferred?.status === 'pending') && turn.sourceChannel === 'web'} />
   ))
 }
 

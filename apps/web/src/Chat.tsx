@@ -169,6 +169,7 @@ export function Chat({
   const active = streamingTurn(data ?? [])
   const writing = active?.id
   const generation = active?.generation
+  const resumedCall = data?.find(t=>t.id===writing)?.deferred?.id
   // 模型最近一次调用的错误只保存在服务端内存中，失败与恢复时单独核对。
   const settled = (data ?? [])
     .filter((t) => t.state !== 'writing')
@@ -194,7 +195,7 @@ export function Chat({
     }
     events.onerror = () => void refetch()
     return () => events.close()
-  }, [writing, generation, refetch, update])
+  }, [writing, generation, resumedCall, refetch, update])
 
   async function refreshAfterSend() {
     if (client.getQueryData(['chat', topic]) === undefined)

@@ -2,6 +2,7 @@ export {
   converse,
   converseResult,
   type ConverseResult,
+  type ConverseTask,
   type ConverseDraft,
   type ConverseRoundStep,
   type ToolAuthorization,
@@ -18,3 +19,4 @@ export {
   type ModelResult,
 } from './converse.js'
 export { describeModelFailure, isVisionUnsupportedError } from './failure.js'
+export * from './deferred-replay.js'

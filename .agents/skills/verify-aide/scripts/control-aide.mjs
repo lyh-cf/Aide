@@ -1872,6 +1872,29 @@ async function driveChatAndHistory(page, meta) {
   }
 }
 
+async function approveIfDeferred(page, article, expectedLocator, viewport, meta, shotName) {
+  const card = article.getByRole('region', { exact: true, name: '待确认操作' })
+  const outcome = await Promise.race([
+    expectedLocator.waitFor({ timeout: 12000 }).then(() => 'direct'),
+    card.waitFor({ timeout: 12000 }).then(() => 'deferred'),
+  ])
+  if (outcome === 'direct') return { deferred: false, cardBox: null }
+  await card.scrollIntoViewIfNeeded()
+  const cardBox = await assertInViewport(card, viewport, 'deferred-taint-approval-card')
+  await card.getByRole('button', { exact: true, name: '拒绝' }).waitFor()
+  const approveBtn = card.getByRole('button', { exact: true, name: '批准并执行' })
+  await approveBtn.waitFor()
+  if ((await page.getByRole('button', { exact: true, name: '确认委托' }).count()) !== 0) {
+    throw new Error('Unexpected legacy draft confirmation gate appeared alongside deferred card')
+  }
+  if (shotName) {
+    await page.screenshot({ path: join(meta.evidenceDir, shotName) })
+  }
+  await approveBtn.click()
+  await expectedLocator.waitFor({ timeout: 12000 })
+  return { deferred: true, cardBox }
+}
+
 async function driveDelegationAndResearch(page, meta) {
   const viewport = { width: 1280, height: 900 }
   await page.setViewportSize(viewport)
@@ -1901,13 +1924,19 @@ async function driveDelegationAndResearch(page, meta) {
   await page.getByRole('button', { name: '主对话', exact: true }).click()
   const input = page.getByLabel('输入消息', { exact: true })
 
-  // 1. 自然语言直接建立后台委托「模拟早报」（零 $0 草稿阻塞），核对对话内轻量「委托回执」跳转「委托与产物」，暂停/恢复、修改为约定 v2、结束委托与删除
-  await input.fill('每天早上 9 点帮我整理模拟早报')
+  // 1. 自然语言直接建立后台委托「模拟早报」（零 $0 草稿阻塞；若主话题已有外部污点历史则走「待确认操作」批准并继承回执），核对对话内轻量「委托回执」跳转「委托与产物」，暂停/恢复、修改为约定 v2、结束委托与删除
+  const morningPrompt = '每天早上 9 点帮我整理模拟早报'
+  await input.fill(morningPrompt)
   await input.press('Enter')
-  await page
-    .getByText(/已建立并生效：模拟早报.*到 12月31日 23:59 为止/)
-    .first()
-    .waitFor()
+  const morningArticle = page.getByRole('article').filter({ hasText: morningPrompt }).last()
+  const morningDefer = await approveIfDeferred(
+    page,
+    morningArticle,
+    morningArticle.getByText(/已建立并生效：模拟早报.*到 12月31日 23:59 为止/).first(),
+    viewport,
+    meta,
+    'deferred-approval.png',
+  )
   if ((await page.getByRole('button', { exact: true, name: '确认委托' }).count()) !== 0) {
     throw new Error('Unexpected legacy draft confirmation gate appeared')
   }
@@ -1974,9 +2003,17 @@ async function driveDelegationAndResearch(page, meta) {
 
   // 2. 建立「模拟简报」，一键「立即执行」产出《开源模型动态周报》Artifact，在右侧非模态分栏追问与修订生成 v2
   await page.getByRole('button', { name: '主对话', exact: true }).click()
-  await input.fill('每天早上 8 点帮我整理模拟简报')
+  const briefPrompt = '每天早上 8 点帮我整理模拟简报'
+  await input.fill(briefPrompt)
   await input.press('Enter')
-  await page.getByText(/已建立并生效：模拟简报/).first().waitFor()
+  const briefArticle = page.getByRole('article').filter({ hasText: briefPrompt }).last()
+  await approveIfDeferred(
+    page,
+    briefArticle,
+    briefArticle.getByText(/已建立并生效：模拟简报/).first(),
+    viewport,
+    meta,
+  )
 
   await page.getByRole('button', { name: '委托与产物', exact: true }).click()
   const briefCard = page
@@ -2343,6 +2380,8 @@ async function driveDelegationAndResearch(page, meta) {
   })
   return {
     feature: 'delegation-and-research',
+    deferredApprovalCardVerified: morningDefer.deferred,
+    deferredApprovalCardBox: morningDefer.cardBox,
     artifactV2DigestVerified: artifactV2Digest,
     artifactReviseFeedbackBox: reviseFeedbackBox,
     artifactRetainedInLibraryAfterDelegationDelete: true,
@@ -2786,9 +2825,17 @@ async function driveContinuousAndResponsive(page, meta) {
   // 2. 在主对话建立「开源版本巡检」，在「委托与产物」配置固定间隔 60 分钟持续运行计划
   await page.getByRole('button', { name: '主对话', exact: true }).click()
   const input = page.getByLabel('输入消息', { exact: true })
-  await input.fill('每天帮我做开源版本巡检，无新变化时静默')
+  const patrolPrompt = '每天帮我做开源版本巡检，无新变化时静默'
+  await input.fill(patrolPrompt)
   await input.press('Enter')
-  await page.getByText('已建立巡检委托：开源版本巡检。').first().waitFor()
+  const patrolArticle = page.getByRole('article').filter({ hasText: patrolPrompt }).last()
+  await approveIfDeferred(
+    page,
+    patrolArticle,
+    patrolArticle.getByText('已建立巡检委托：开源版本巡检。').first(),
+    viewport,
+    meta,
+  )
 
   await page.getByRole('button', { name: '委托与产物', exact: true }).click()
   const patrolCard = page

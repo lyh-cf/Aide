@@ -5,7 +5,7 @@ import { searchArtifactPointers } from '../artifacts/index.js'
 import { sessionSearch, type SessionSearchInput } from '../history/index.js'
 import { safeSessionSearch } from './history-secrets.js'
 import type { ChatRuntime } from './runtime.js'
-import type { TurnTaint } from './tool-guardrails.js'
+import type { TurnTaint } from './taint-lock.js'
 import type { ParentSources } from './parent-sources.js'
 
 const SessionSearchArgs = z
@@ -109,7 +109,7 @@ export function sessionSearchTool(
           .pluck()
         if (ranked.some(r => 'artifact' in r && Boolean(r.artifact.tainted)) ||
             retrieved.some((item) => Boolean(tainted.get(item.topicId, item.turnId)))) {
-          turnTaint.taintedByExternal = true
+          turnTaint.mark('session_search')
           if (!timer) db.prepare('UPDATE turns SET tainted=1 WHERE id=?').run(origin)
         }
         return { res, ranked, retrieved }
