@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import type { ClarificationAnswerItem, ClarificationQuestion, ClarificationStatus } from '@aide/contracts'
+import { ClarificationState, type ClarificationAnswerItem, type ClarificationQuestion, type ClarificationStatus } from '@aide/contracts'
 import { continuationWithSpans, currentAnchorValues, defaultReply, editedProvenance, optionText } from './provenance.js'
 export { continuationWithSpans }
 
@@ -167,8 +167,17 @@ export function clarificationAnchorInput(question: string, reply: ReturnType<typ
   return redactClarificationCredentials([...confirmed, currentAnchorValues(ownerText)].filter(Boolean).join('\n'))
 }
 
+function replayQuestions(json: string) {
+  try {
+    return ClarificationState.shape.questions.safeParse(JSON.parse(json)).data
+  } catch {
+    return undefined
+  }
+}
+
 export function replayClarificationReply(question: string, questionsJson: string) {
-  const questions: ClarificationQuestion[] = JSON.parse(questionsJson)
+  const questions = replayQuestions(questionsJson)
+  if (!questions) return question
   const code = matchClarificationShorthand(question, questions)
   if (!code) return question
   const selection = code.action === 'skip' ? defaultReply : continuationWithSpans(questions, code.answers).items.join('；')
@@ -176,7 +185,8 @@ export function replayClarificationReply(question: string, questionsJson: string
 }
 
 export function replayClarificationCard(answer: string, questionsJson: string, intro: string) {
-  const questions: ClarificationQuestion[] = JSON.parse(questionsJson)
+  const questions = replayQuestions(questionsJson)
+  if (!questions) return answer
   const prompts = questions.map((q, i) => {
     const choices = q.options.map((o, j) => `${String.fromCharCode(65 + j)}. ${optionText(o)}${o.recommended ? '（推荐）' : ''}`)
     return `${i + 1}. ${q.question}（${choices.join('、')}）`

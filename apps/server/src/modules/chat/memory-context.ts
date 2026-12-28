@@ -1,7 +1,7 @@
 import type { MemoryRecord } from '@aide/contracts'
 import { fenceExternal } from '../../untrusted-content.js'
 import {
-  LOCAL_MODEL_KEY,
+  peekCachedLocalEmbedding,
   embedLocalTextSync,
   mmrSelectWithBudget,
   scoreHybridCandidates,
@@ -44,15 +44,14 @@ function selectRankedEntries(
 ): { selected: { item: Memory; entry: Entry }[]; omitted: boolean } {
   if (!items.length) return { selected: [], omitted: false }
   const queryEmb = options.memoryService ? options.memoryService.resolveQueryEmbeddingSync(query) : embedLocalTextSync(query)
-  const preferKey = queryEmb.kind === 'cloud_dense' ? queryEmb.modelKey : LOCAL_MODEL_KEY
   const ftsScores = options.memoryService?.ftsBoostMap(query, items)
   const renderedMap = new Map<string, Entry>()
   const prepared = items.map((item) => {
     const entry = renderMemoryLine(item, now)
     renderedMap.set(item.id, entry)
     const docEmb = options.memoryService
-      ? options.memoryService.resolveDocumentEmbedding(item, preferKey)
-      : embedLocalTextSync(item.triggers.length ? `${item.text}\n${item.triggers.join(' ')}` : item.text)
+      ? options.memoryService.resolveDocumentEmbedding(item, queryEmb.modelKey)
+      : peekCachedLocalEmbedding(item.triggers.length ? `${item.text}\n${item.triggers.join(' ')}` : item.text)
     return {
       item,
       id: item.id,
@@ -68,13 +67,7 @@ function selectRankedEntries(
   })
 
   const { scored } = scoreHybridCandidates(prepared, query, queryEmb, now)
-  const withLength = scored.map((s, rank) => {
-    const renderedLength = renderedMap.get(s.id)!.line.length
-    // N-gram matches can fall below the semantic threshold. Preserve their score order when
-    // filling spare space, without letting an unfit entry block the entire remaining budget.
-    if (queryEmb.kind !== 'ngram_fallback') return { ...s, renderedLength }
-    return { ...s, renderedLength, inputOrder: renderedLength > options.budgetChars ? scored.length : rank }
-  })
+  const withLength = scored.map(s => ({ ...s, renderedLength: renderedMap.get(s.id)!.line.length }))
   const { selected, omitted } = mmrSelectWithBudget(withLength, {
     budgetChars: options.budgetChars,
     minRelevance: options.minRelevance,

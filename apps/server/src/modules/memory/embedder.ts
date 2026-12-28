@@ -75,7 +75,7 @@ function buildFallbackNgramEmbedding(text: string): ParsedEmbedding {
   }
 }
 
-function decodeNativeBatchItems(native: RawNativeResponse | null, uncachedTexts: readonly string[]): ParsedEmbedding[] {
+function decodeNativeBatchItems(native: RawNativeResponse | null, uncachedTexts: readonly string[], cache: boolean): ParsedEmbedding[] {
   const decoded: ParsedEmbedding[] = new Array(uncachedTexts.length)
   if (native && native.items.length === uncachedTexts.length) {
     const dim = native.dim
@@ -103,13 +103,13 @@ function decodeNativeBatchItems(native: RawNativeResponse | null, uncachedTexts:
         ...(raw.isPlace !== undefined ? { isPlace: raw.isPlace } : {}),
         ...(raw.isPerson !== undefined ? { isPerson: raw.isPerson } : {}),
       }
-      setCachedEmbedding(`${LOCAL_MODEL_KEY}::${uncachedTexts[k]!}`, parsed)
+      if (cache) setCachedEmbedding(`${LOCAL_MODEL_KEY}::${uncachedTexts[k]!}`, parsed)
       decoded[k] = parsed
     }
   } else {
     for (let k = 0; k < uncachedTexts.length; k++) {
       const fallback = buildFallbackNgramEmbedding(uncachedTexts[k]!)
-      if (localAvailability === 'unavailable') {
+      if (cache && localAvailability === 'unavailable') {
         setCachedEmbedding(`${LOCAL_MODEL_KEY}::${uncachedTexts[k]!}`, fallback)
       }
       decoded[k] = fallback
@@ -119,10 +119,12 @@ function decodeNativeBatchItems(native: RawNativeResponse | null, uncachedTexts:
 }
 
 export function peekCachedLocalEmbedding(text: string): ParsedEmbedding | null {
-  return queryEmbeddingCache.get(`${LOCAL_MODEL_KEY}::${text.trim()}`) ?? null
+  const hit = queryEmbeddingCache.get(`${LOCAL_MODEL_KEY}::${text.trim()}`)
+  if (hit?.modelKey === FALLBACK_MODEL_KEY && localAvailability !== 'unavailable') return null
+  return hit ?? null
 }
 
-export async function embedLocalBatchAsync(texts: string[]): Promise<ParsedEmbedding[]> {
+export async function embedLocalBatchAsync(texts: string[], { cache = true } = {}): Promise<ParsedEmbedding[]> {
   if (!texts.length) return []
   const out: (ParsedEmbedding | null)[] = new Array(texts.length).fill(null)
   const uncachedIndices: number[] = []
@@ -130,8 +132,7 @@ export async function embedLocalBatchAsync(texts: string[]): Promise<ParsedEmbed
 
   for (let i = 0; i < texts.length; i++) {
     const trimmed = texts[i]!.trim()
-    const key = `${LOCAL_MODEL_KEY}::${trimmed}`
-    const hit = queryEmbeddingCache.get(key)
+    const hit = peekCachedLocalEmbedding(trimmed)
     if (hit) {
       out[i] = hit
     } else {
@@ -142,7 +143,7 @@ export async function embedLocalBatchAsync(texts: string[]): Promise<ParsedEmbed
 
   if (uncachedTexts.length > 0) {
     const native = await invokeNativeAsync({ texts: uncachedTexts })
-    const decoded = decodeNativeBatchItems(native, uncachedTexts)
+    const decoded = decodeNativeBatchItems(native, uncachedTexts, cache)
     for (let k = 0; k < uncachedIndices.length; k++) {
       out[uncachedIndices[k]!] = decoded[k]!
     }
@@ -164,8 +165,7 @@ export function embedLocalBatchSync(texts: string[]): ParsedEmbedding[] {
 
   for (let i = 0; i < texts.length; i++) {
     const trimmed = texts[i]!.trim()
-    const key = `${LOCAL_MODEL_KEY}::${trimmed}`
-    const hit = queryEmbeddingCache.get(key)
+    const hit = peekCachedLocalEmbedding(trimmed)
     if (hit) {
       out[i] = hit
     } else {
@@ -176,7 +176,7 @@ export function embedLocalBatchSync(texts: string[]): ParsedEmbedding[] {
 
   if (uncachedTexts.length > 0) {
     const native = invokeOneShotSync({ texts: uncachedTexts })
-    const decoded = decodeNativeBatchItems(native, uncachedTexts)
+    const decoded = decodeNativeBatchItems(native, uncachedTexts, true)
     for (let k = 0; k < uncachedIndices.length; k++) {
       out[uncachedIndices[k]!] = decoded[k]!
     }
@@ -239,19 +239,39 @@ export function serializeEmbedding(emb: ParsedEmbedding): Buffer {
   return buf
 }
 
-export function deserializeEmbedding(
+// Scans can validate a stored vector without allocating every dense and token vector.
+function embeddingLayout(
   blob: Buffer | Uint8Array | null | undefined,
   modelKey: string | null,
-): ParsedEmbedding | null {
-  if (!blob || blob.byteLength < 12) return null
+) {
+  if (!(blob instanceof Uint8Array) || blob.byteLength < 12) return null
   const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob.buffer, blob.byteOffset, blob.byteLength)
   if (buf[0] !== 0x41 || buf[1] !== 0x45 || buf[2] !== 1) return null
   const kindByte = buf[3]
   const dim = buf.readUInt16LE(4)
   const tokenCount = buf.readUInt16LE(6)
-  if (dim < 8 || dim > 8192) return null
-  const minExpected = 8 + dim * 4 + (tokenCount > 0 ? tokenCount * 4 + tokenCount + tokenCount * dim * 4 : 0)
-  if (buf.byteLength < minExpected) return null
+  if (dim < 8 || dim > 8192 || !kindByte || kindByte > 3 || (kindByte !== 1 && tokenCount)) return null
+  if (modelKey !== null && kindByte !== (modelKey === LOCAL_MODEL_KEY ? 1 : modelKey === FALLBACK_MODEL_KEY ? 3 : 2))
+    return null
+  let end = 8 + dim * 4 + tokenCount * (5 + dim * 4)
+  for (let i = 0; i < tokenCount; i++) {
+    if (end + 2 > buf.byteLength) return null
+    end += 2 + buf.readUInt16LE(end)
+  }
+  return end === buf.byteLength ? { buf, kindByte, dim, tokenCount } : null
+}
+
+export function validStoredEmbedding(blob: Buffer | null, modelKey: string) {
+  return embeddingLayout(blob, modelKey) !== null
+}
+
+export function deserializeEmbedding(
+  blob: Buffer | Uint8Array | null | undefined,
+  modelKey: string | null,
+): ParsedEmbedding | null {
+  const layout = embeddingLayout(blob, modelKey)
+  if (!layout) return null
+  const { buf, kindByte, dim, tokenCount } = layout
 
   let offset = 8
   const dense = new Float32Array(dim)
@@ -277,10 +297,8 @@ export function deserializeEmbedding(
       offset += 4
     }
     for (let t = 0; t < tokenCount; t++) {
-      if (offset + 2 > buf.byteLength) return null
       const len = buf.readUInt16LE(offset)
       offset += 2
-      if (offset + len > buf.byteLength) return null
       const tokenStr = buf.toString('utf8', offset, offset + len)
       offset += len
       tokens.push({
@@ -321,17 +339,14 @@ export function scoreVectorSimilarity(
   tokenDocFreq?: ReadonlyMap<string, number>,
   corpusSize = 1,
 ): number {
-  if (
-    queryEmb.kind === 'cloud_dense' &&
-    docEmb.kind === 'cloud_dense' &&
-    queryEmb.dim === docEmb.dim &&
-    queryEmb.modelKey === docEmb.modelKey
-  ) {
+  if (queryEmb.kind !== docEmb.kind || queryEmb.modelKey !== docEmb.modelKey || queryEmb.dim !== docEmb.dim)
+    return 0
+  if (queryEmb.kind === 'cloud_dense') {
     const raw = dotFloat32(queryEmb.dense, docEmb.dense)
     return raw <= 0.2 ? 0 : Math.min(1, (raw - 0.2) / 0.8)
   }
 
-  if (queryEmb.kind === 'colbert_local' && docEmb.kind === 'colbert_local' && queryEmb.dim === docEmb.dim) {
+  if (queryEmb.kind === 'colbert_local') {
     if (!queryEmb.tokens.length || !docEmb.tokens.length) return 0
     let weightedSum = 0
     let weightTotal = 0
@@ -373,7 +388,7 @@ export function scoreVectorSimilarity(
     return score
   }
 
-  if (queryEmb.dim === docEmb.dim && queryEmb.dense.length > 0) {
+  if (queryEmb.dense.length > 0) {
     const raw = dotFloat32(queryEmb.dense, docEmb.dense)
     return raw <= 0.15 ? 0 : Math.min(1, (raw - 0.15) / 0.85)
   }
@@ -408,7 +423,7 @@ export function scorePairwiseSimilarity(
   const jaccard = union > 0 ? inter / union : 0
 
   let vecSim = 0
-  if (aEmb && bEmb && aEmb.dim === bEmb.dim && aEmb.kind === bEmb.kind && aEmb.dense.length > 0) {
+  if (aEmb && bEmb && aEmb.dim === bEmb.dim && aEmb.kind === bEmb.kind && aEmb.modelKey === bEmb.modelKey && aEmb.dense.length > 0) {
     vecSim = Math.max(0, dotFloat32(aEmb.dense, bEmb.dense))
   }
   return Math.max(jaccard, vecSim * 0.85)
@@ -589,12 +604,13 @@ export function mmrSelectWithBudget<T>(
   const maxItems = options.limit ?? Infinity
   const positiveFloor = Math.max(minRel, 0.065)
   const positive = scored.filter((c) => c.hybridRelevance >= positiveFloor && c.finalScore > 0)
-  const zeroFill =
-    minRel === 0
-      ? [...scored.filter((c) => !(c.hybridRelevance >= positiveFloor && c.finalScore > 0))].sort(
-          (a, b) => (a.inputOrder ?? 0) - (b.inputOrder ?? 0),
-        )
-      : []
+  const zeroFill = minRel === 0
+    ? scored.filter(c => !(c.hybridRelevance >= positiveFloor && c.finalScore > 0))
+    : []
+  // Without full semantic coverage even the strongest lexical match may be below the floor.
+  const rankedFill = zeroFill.some(c => c.finalScore > 0 && (!c.embedding || c.embedding.kind === 'ngram_fallback'))
+  if (!rankedFill)
+    zeroFill.sort((a, b) => (a.inputOrder ?? 0) - (b.inputOrder ?? 0))
 
   const totalEligible = positive.length + zeroFill.length
   if (totalEligible === 0) {
@@ -607,25 +623,27 @@ export function mmrSelectWithBudget<T>(
 
   if (positive.length > 0) {
     const topScore = Math.max(...positive.map((c) => c.finalScore), 1e-9)
-    const pool = [...positive]
+    // The selected set only grows. Each candidate needs one comparison with the latest addition.
+    const pool = positive.map(candidate => ({ candidate, maxDupSim: 0 }))
     while (pool.length > 0 && chosen.length < maxItems) {
+      const latest = chosen.at(-1)
       let bestIdx = -1
       let bestMmr = -Infinity
 
       for (let i = 0; i < pool.length; i++) {
-        const cand = pool[i]!
+        const entry = pool[i]!
+        const cand = entry.candidate
         const needed = cand.renderedLength + (chosen.length > 0 ? 1 : 0)
         if (usedChars + needed > options.budgetChars) {
           skippedForBudget = true
           continue
         }
         const normRel = cand.finalScore / topScore
-        let maxDupSim = 0
-        for (const prev of chosen) {
-          const sim = scorePairwiseSimilarity(cand.features, cand.embedding, prev.features, prev.embedding)
-          if (sim > maxDupSim) maxDupSim = sim
+        if (latest) {
+          const sim = scorePairwiseSimilarity(cand.features, cand.embedding, latest.features, latest.embedding)
+          entry.maxDupSim = Math.max(entry.maxDupSim, sim)
         }
-        const mmr = chosen.length === 0 ? normRel : lambda * normRel - (1 - lambda) * maxDupSim
+        const mmr = latest ? lambda * normRel - (1 - lambda) * entry.maxDupSim : normRel
         if (mmr > bestMmr) {
           bestMmr = mmr
           bestIdx = i
@@ -633,7 +651,7 @@ export function mmrSelectWithBudget<T>(
       }
 
       if (bestIdx < 0) break
-      const picked = pool.splice(bestIdx, 1)[0]!
+      const picked = pool.splice(bestIdx, 1)[0]!.candidate
       usedChars += picked.renderedLength + (chosen.length > 0 ? 1 : 0)
       chosen.push(picked)
     }
@@ -645,7 +663,9 @@ export function mmrSelectWithBudget<T>(
       const needed = cand.renderedLength + (chosen.length > 0 ? 1 : 0)
       if (usedChars + needed > options.budgetChars) {
         skippedForBudget = true
-        break
+        // With no match, keep a contiguous recent history instead of preferring older short notes.
+        if (!rankedFill) break
+        continue
       }
       usedChars += needed
       chosen.push(cand)

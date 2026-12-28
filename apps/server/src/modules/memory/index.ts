@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { MemoryConsiderResult, MemoryDeletionImpact, MemoryOrigin, MemoryRecord, MemoryTier } from '@aide/contracts'
 import { memoryOptOut } from './consent.js'
-import { cjkBigrams, keywordFeatures } from '../../keywords.js'
+import { keywordFeatures } from '../../keywords.js'
 import { resolveClarificationReply } from '../clarification/index.js'
 import {
   LOCAL_MODEL_KEY,
@@ -139,14 +139,35 @@ export function verifyOwnerQuote(question: string, quote: string): boolean {
   return normalizeSemanticText(question).includes(nq)
 }
 
+const memorySearchRows = `SELECT rowid,id,text,triggers_text,cjk_bigrams(text||char(10)||triggers_text) AS bigrams
+  FROM (SELECT rowid,id,text,COALESCE((
+    SELECT group_concat(value,' ') FROM json_each(CASE WHEN json_valid(triggers) THEN triggers ELSE '[]' END)
+    WHERE type='text' AND typeof(key)='integer'
+  ),'') AS triggers_text FROM memories)`
+const indexMemoryRows = `INSERT INTO memories_fts(rowid,memory_id,text,triggers_text,bigrams) ${memorySearchRows}`
+
+export function reconcileMemorySearchIndex(db: Database.Database) {
+  return db.transaction(() => {
+    const drift = db.prepare(`SELECT 1 FROM (${memorySearchRows}) expected
+      LEFT JOIN memories_fts f ON f.rowid=expected.rowid
+      WHERE f.rowid IS NULL OR (f.memory_id,f.text,f.triggers_text,f.bigrams) IS NOT
+        (expected.id,expected.text,expected.triggers_text,expected.bigrams)
+      UNION ALL
+      SELECT 1 FROM memories_fts f LEFT JOIN memories m ON m.rowid=f.rowid
+      WHERE m.rowid IS NULL LIMIT 1`).get()
+    if (!drift) return false
+    db.exec(`DELETE FROM memories_fts; ${indexMemoryRows}`)
+    return true
+  }).immediate()
+}
+
 export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
   const clock = options.clock ?? Date.now
   let revocationCounter = 0
   const embeddings = openRecall(db, options)
   const {
-    docEmbeddingCache,
-    localFallbackCache,
-    scheduleCloudBackfill,
+    invalidateDocument,
+    enqueueDocument,
     resolveImmediateEmbedding,
     ftsBoostMap,
     modelCandidates,
@@ -176,24 +197,8 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
   }
 
   function syncMemoryFts(id: string) {
-    db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(id)
-    const row = db.prepare('SELECT rowid, id, text, triggers FROM memories WHERE id = ?').get(id) as
-      | { rowid: number; id: string; text: string; triggers: string }
-      | undefined
-    if (!row) return
-    let trigList: string[] = []
-    try {
-      const parsed = JSON.parse(row.triggers)
-      if (Array.isArray(parsed)) trigList = parsed.filter((x): x is string => typeof x === 'string')
-    } catch {}
-    const trigText = trigList.join(' ')
-    db.prepare('INSERT INTO memories_fts(rowid, memory_id, text, triggers_text, bigrams) VALUES (?, ?, ?, ?, ?)').run(
-      row.rowid,
-      row.id,
-      row.text,
-      trigText,
-      cjkBigrams(trigText ? `${row.text}\n${trigText}` : row.text),
-    )
+    db.prepare('DELETE FROM memories_fts WHERE memory_id=?').run(id)
+    db.prepare(indexMemoryRows + ' WHERE id=?').run(id)
   }
 
   const byId = db.prepare<[string], MemoryRow>('SELECT * FROM memories WHERE id=?')
@@ -486,6 +491,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
             id,
             oldItem.id,
           )
+          invalidateDocument(oldItem.id)
           if (oldItem.text.trim().toLowerCase() !== input.text.trim().toLowerCase()) {
             suppress(oldItem.text, 'superseded', spokenAt ?? now)
           }
@@ -545,11 +551,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         reason: '要取代的记忆不存在、已不再生效或与用户授权不符',
       })
 
-    if (immediateEmb.emb) {
-      docEmbeddingCache.set(id, immediateEmb.emb)
-      localFallbackCache.set(id, immediateEmb.emb)
-    }
-    scheduleCloudBackfill(id, composedText)
+    enqueueDocument(id)
     if (stored.replacedCore) bumpRevocation(callOptions.fresh || callOptions.fromCheckpoint ? undefined : input.sourceTurn)
 
     return MemoryConsiderResult.parse({
@@ -572,6 +574,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         return item
       })
       .immediate()
+    if (forgotten) invalidateDocument(id)
     if (isCore(forgotten)) bumpRevocation()
     return Boolean(forgotten)
   }
@@ -590,6 +593,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
             Math.min(next.validUntil ?? now, now),
             next.id,
           )
+          invalidateDocument(next.id)
           suppress(next.text, 'forgotten', now)
         }
         const previous = item.supersedes ? from(item.supersedes) : null
@@ -599,6 +603,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
             id,
             previous.id,
           )
+          invalidateDocument(previous.id)
           suppress(previous.text, 'superseded', now)
         }
         if (item.tier === 'core' && item.origin === 'owner') {
@@ -608,10 +613,11 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
               Math.min(c.validUntil ?? now, now),
               c.id,
             )
+            invalidateDocument(c.id)
             suppress(c.text, 'forgotten', now)
           }
         }
-        db.prepare("UPDATE memories SET status='active',validUntil=expiresAt,supersededBy=NULL WHERE id=?").run(id)
+        db.prepare("UPDATE memories SET status='active',validUntil=expiresAt,supersededBy=NULL,contentRevision=contentRevision+1 WHERE id=?").run(id)
         db.prepare('DELETE FROM memory_suppressions WHERE fingerprint IN (?, ?)').run(
           fingerprint(item.text),
           fingerprint(item.quote || item.text),
@@ -620,6 +626,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         return { item: from(id), changedCore }
       })
       .immediate()
+    if (restored) enqueueDocument(id)
     if (restored?.changedCore) bumpRevocation()
     return restored?.item ?? null
   }
@@ -639,8 +646,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         const now = clock()
         for (const row of rows) {
           suppressEntry(row, 'deleted', now)
-          docEmbeddingCache.delete(row.id)
-          localFallbackCache.delete(row.id)
+          invalidateDocument(row.id)
           db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(row.id)
         }
         if (input.scope === 'global') db.prepare("DELETE FROM memories WHERE scope='global' AND scopeRef IS NULL").run()
@@ -662,8 +668,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         suppressEntry(row, 'deleted', clock())
         db.prepare('DELETE FROM memories_fts WHERE memory_id = ?').run(id)
         db.prepare('DELETE FROM memories WHERE id=?').run(id)
-        docEmbeddingCache.delete(id)
-        localFallbackCache.delete(id)
+        invalidateDocument(id)
         return row
       })
       .immediate()
@@ -748,8 +753,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
         for (const { id } of rolledBack) {
           delFts.run(id)
           delMem.run(id)
-          embeddings.docEmbeddingCache.delete(id)
-          embeddings.localFallbackCache.delete(id)
+          invalidateDocument(id)
         }
         return rolledBack
       }).immediate()

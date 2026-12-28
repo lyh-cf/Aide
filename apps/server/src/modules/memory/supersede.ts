@@ -266,7 +266,7 @@ export function openSupersession(
   syncMemoryFts: (id: string) => void,
   bumpRevocation: () => void,
 ) {
-  const { resolveImmediateEmbedding, docEmbeddingCache, localFallbackCache, scheduleCloudBackfill } = recall
+  const { resolveImmediateEmbedding, invalidateDocument, enqueueDocument } = recall
 
   // Only owner/global records may be core. Check this scope in SQL before comparing.
   function matchingCore(text: string, key: string | null, now: number, except = '', evidenceText = text) {
@@ -297,6 +297,7 @@ export function openSupersession(
     const matches = matchingCore(text, key, now, id)
     for (const other of matches) {
       db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(now, id, other.id)
+      invalidateDocument(other.id)
       if (other.text.trim().toLowerCase() !== text.trim().toLowerCase()) suppress(other.text, 'superseded', now)
     }
     return matches[0]?.id
@@ -333,6 +334,7 @@ export function openSupersession(
         db.prepare(
           "UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=? AND status!='forgotten'",
         ).run(now, next, id)
+        invalidateDocument(id)
         if (old.text.trim().toLowerCase() !== text.trim().toLowerCase()) {
           suppress(old.text, 'superseded', now)
         }
@@ -368,14 +370,10 @@ export function openSupersession(
           immediateNextEmb.modelKey,
         )
         syncMemoryFts(next)
-        if (immediateNextEmb.emb) {
-          docEmbeddingCache.set(next, immediateNextEmb.emb)
-          localFallbackCache.set(next, immediateNextEmb.emb)
-        }
-        scheduleCloudBackfill(next, composedNext)
         return from(next)
       })
       .immediate()
+    if (result) enqueueDocument(result.id)
     if (result?.tier === 'core') bumpRevocation()
     return result
   }
@@ -417,7 +415,7 @@ export function openSupersession(
         db.prepare(
           `UPDATE memories
          SET text = ?, quote = ?, sourceTurn = ?, validFrom = ?, tier = ?, topicKey = ?, supersedes = ?, importance = ?, triggers = ?,
-             validUntil = ?, expiresAt = ?, embedding = ?, embeddingModel = ?
+             validUntil = ?, expiresAt = ?, embedding = ?, embeddingModel = ?, contentRevision = contentRevision + 1
          WHERE id = ? AND status = 'active'`,
         ).run(
           nextText,
@@ -436,17 +434,10 @@ export function openSupersession(
           id,
         )
         syncMemoryFts(id)
-        if (immediateInlineEmb.emb) {
-          docEmbeddingCache.set(id, immediateInlineEmb.emb)
-          localFallbackCache.set(id, immediateInlineEmb.emb)
-        } else {
-          docEmbeddingCache.delete(id)
-          localFallbackCache.delete(id)
-        }
-        scheduleCloudBackfill(id, composedInline)
         return { item: from(id), wasCore: current.tier === 'core' }
       })
       .immediate()
+    if (updated) enqueueDocument(id)
     if (updated?.wasCore) bumpRevocation()
     return updated?.item ?? null
   }
@@ -476,7 +467,7 @@ export function openSupersession(
          SET scope = 'global', scopeRef = NULL, tier = 'core', origin = 'owner',
              source = 'user', sourceTurn = ?, validFrom = ?, topicKey = ?, text = ?, supersedes = ?,
              validUntil = NULL, expiresAt = NULL,
-             embedding = ?, embeddingModel = ?
+             embedding = ?, embeddingModel = ?, contentRevision = contentRevision + 1
          WHERE id = ? AND status = 'active'`,
         ).run(
           nextSourceTurn,
@@ -489,18 +480,13 @@ export function openSupersession(
           id,
         )
         syncMemoryFts(id)
-        if (immediatePromotedEmb.emb) {
-          docEmbeddingCache.set(id, immediatePromotedEmb.emb)
-          localFallbackCache.set(id, immediatePromotedEmb.emb)
-        } else {
-          docEmbeddingCache.delete(id)
-          localFallbackCache.delete(id)
-        }
-        scheduleCloudBackfill(id, composedPromoted)
         return from(id)
       })
       .immediate()
-    if (promoted) bumpRevocation()
+    if (promoted) {
+      enqueueDocument(id)
+      bumpRevocation()
+    }
     return promoted
   }
 

@@ -1,26 +1,19 @@
-import type Database from 'better-sqlite3'
 import { MemoryRecord, type MemoryTier } from '@aide/contracts'
 import { ftsQueryTokens } from '../../keywords.js'
 import {
-  LOCAL_MODEL_KEY,
   cacheCloudQueryEmbedding,
-  deserializeEmbedding,
-  embedLocalBatchAsync,
   embedLocalTextAsync,
   embedLocalTextSync,
   getCachedCloudQueryEmbedding,
   mmrSelectWithBudget,
   peekCachedLocalEmbedding,
   scoreHybridCandidates,
-  serializeEmbedding,
   type HybridScoredItem,
   type ParsedEmbedding,
 } from './embedder.js'
+import { composeEmbeddingText, openDocumentEmbeddings, type CloudEmbedService, type EmbeddingDatabase } from './document-embeddings.js'
 
-export type CloudEmbedService = {
-  connection: () => { base: string; model: string; key: string } | null
-  embed: (texts: string[], signal?: AbortSignal) => Promise<{ modelKey: string; vectors: Float32Array[] } | null>
-}
+export { composeEmbeddingText, type CloudEmbedService }
 
 export type MemoryOptions = {
   clock?: () => number
@@ -43,96 +36,13 @@ export function normalizeTriggers(triggers?: readonly string[] | null): string[]
   return out
 }
 
-export function composeEmbeddingText(text: string, triggers?: readonly string[] | null): string {
-  return triggers && triggers.length ? `${text}\n${triggers.join(' ')}` : text
-}
-
-export function openRecall(db: Database.Database, options: MemoryOptions) {
+export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
   const clock = options.clock ?? Date.now
-  const docEmbeddingCache = new Map<string, ParsedEmbedding>()
-  const localFallbackCache = new Map<string, ParsedEmbedding>()
-  const pendingCloudTasks = new Set<Promise<void>>()
-
-  function scheduleCloudBackfill(id: string, composedText: string) {
-    const cloud = options.embedding
-    if (!cloud?.connection()) return
-    const task = (async () => {
-      try {
-        if (!db.open) return
-        const res = await cloud.embed([composedText])
-        if (!res || !res.vectors[0] || !db.open) return
-        const parsed: ParsedEmbedding = {
-          kind: 'cloud_dense',
-          dim: res.vectors[0].length,
-          dense: res.vectors[0],
-          tokens: [],
-          modelKey: res.modelKey,
-        }
-        const blob = serializeEmbedding(parsed)
-        const updated = db
-          .prepare('UPDATE memories SET embedding = ?, embeddingModel = ? WHERE id = ?')
-          .run(blob, res.modelKey, id).changes
-        if (updated) {
-          docEmbeddingCache.set(id, parsed)
-        }
-      } catch {}
-    })()
-    pendingCloudTasks.add(task)
-    void task.finally(() => pendingCloudTasks.delete(task))
-  }
-
-  function writeLocalEmbeddingSync(id: string, text: string, triggers: readonly string[]): ParsedEmbedding {
-    const composed = composeEmbeddingText(text, triggers)
-    const emb = embedLocalTextSync(composed)
-    const blob = serializeEmbedding(emb)
-    db.prepare('UPDATE memories SET embedding = ?, embeddingModel = ? WHERE id = ?').run(blob, emb.modelKey, id)
-    docEmbeddingCache.set(id, emb)
-    localFallbackCache.set(id, emb)
-    scheduleCloudBackfill(id, composed)
-    return emb
-  }
-
-  function resolveDocumentEmbedding(item: typeof MemoryRecord._output, preferModelKey?: string | null): ParsedEmbedding {
-    const cached = docEmbeddingCache.get(item.id)
-    if (cached && (!preferModelKey || cached.modelKey === preferModelKey)) {
-      return cached
-    }
-    const row = db.prepare('SELECT embedding, embeddingModel FROM memories WHERE id = ?').get(item.id) as
-      | { embedding: Buffer | null; embeddingModel: string | null }
-      | undefined
-    if (row?.embedding) {
-      const parsed = deserializeEmbedding(row.embedding, row.embeddingModel)
-      if (parsed) {
-        docEmbeddingCache.set(item.id, parsed)
-        if (parsed.kind === 'colbert_local') localFallbackCache.set(item.id, parsed)
-        if (!preferModelKey || parsed.modelKey === preferModelKey) return parsed
-      }
-    }
-    if (preferModelKey === LOCAL_MODEL_KEY) {
-      const localCached = localFallbackCache.get(item.id)
-      if (localCached) return localCached
-      const computed = embedLocalTextSync(composeEmbeddingText(item.text, item.triggers))
-      localFallbackCache.set(item.id, computed)
-      if (!row?.embedding) {
-        db.prepare('UPDATE memories SET embedding = ?, embeddingModel = ? WHERE id = ?').run(
-          serializeEmbedding(computed),
-          computed.modelKey,
-          item.id,
-        )
-        docEmbeddingCache.set(item.id, computed)
-      }
-      return computed
-    }
-    return writeLocalEmbeddingSync(item.id, item.text, item.triggers)
-  }
-
-  function resolveActiveCloudModelKey(): string | null {
-    const conn = options.embedding?.connection()
-    return conn ? `cloud:${conn.base}|${conn.model}` : null
-  }
+  const documents = openDocumentEmbeddings(db, options.embedding)
+  const pendingQueries = new Map<string, ReturnType<typeof startQuery>>()
 
   function resolveQueryEmbeddingSync(query: string): ParsedEmbedding {
-    const cloudKey = resolveActiveCloudModelKey()
+    const cloudKey = documents.currentCloudModelKey()
     if (cloudKey) {
       const cachedCloud = getCachedCloudQueryEmbedding(query, cloudKey)
       if (cachedCloud) return cachedCloud
@@ -145,103 +55,68 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
     return embedLocalTextAsync(composeEmbeddingText(text, normalized))
   }
 
-  function resolveImmediateEmbedding(
-    composed: string,
-    tier: MemoryTier,
-  ): { emb: ParsedEmbedding | null; blob: Buffer | null; modelKey: string | null } {
-    const cached = peekCachedLocalEmbedding(composed)
-    const emb = cached ?? (tier === 'episodic' ? embedLocalTextSync(composed) : null)
-    return emb ? { emb, blob: serializeEmbedding(emb), modelKey: emb.modelKey } : { emb: null, blob: null, modelKey: null }
-  }
-
-  async function prepareLocalDocEmbeddings(): Promise<void> {
-    while (db.open) {
-      const missing = db
-        .prepare("SELECT id, text, triggers FROM memories WHERE status = 'active' AND embedding IS NULL LIMIT 64")
-        .all() as { id: string; text: string; triggers: string }[]
-      if (!missing.length) return
-      const composed = missing.map((m) => {
-        let trigs: string[] = []
-        try {
-          const p = JSON.parse(m.triggers)
-          if (Array.isArray(p)) trigs = p.filter((x): x is string => typeof x === 'string')
-        } catch {}
-        return composeEmbeddingText(m.text, trigs)
-      })
-      const batch = await embedLocalBatchAsync(composed)
-      if (!db.open || batch.length !== missing.length) return
-      const stmt = db.prepare('UPDATE memories SET embedding = ?, embeddingModel = ? WHERE id = ?')
-      db.transaction(() => {
-        for (let i = 0; i < missing.length; i++) {
-          const emb = batch[i]!
-          if (!stmt.run(serializeEmbedding(emb), emb.modelKey, missing[i]!.id).changes) continue
-          docEmbeddingCache.set(missing[i]!.id, emb)
-          localFallbackCache.set(missing[i]!.id, emb)
-        }
-      }).immediate()
-      if (missing.length < 64) return
-    }
-  }
-
-  async function prepareQueryEmbedding(query: string, signal?: AbortSignal): Promise<void> {
-    const trimmed = query.trim()
-    if (!trimmed) return
-    const cloud = options.embedding
-    const conn = cloud?.connection()
-    if (cloud && conn) {
-      const cloudKey = `cloud:${conn.base}|${conn.model}`
-      let cloudReady = Boolean(getCachedCloudQueryEmbedding(trimmed, cloudKey))
-      if (!cloudReady) {
-        const qRes = await cloud.embed([trimmed], signal)
-        if (qRes && qRes.vectors[0]) {
-          cacheCloudQueryEmbedding(trimmed, qRes.modelKey, qRes.vectors[0])
-          cloudReady = true
-        }
-      }
-      if (cloudReady) {
-        if (!db.open) return
-        const missing = db
-          .prepare(
-            "SELECT id, text, triggers FROM memories WHERE status = 'active' AND (embeddingModel IS NULL OR embeddingModel != ?) LIMIT 64",
-          )
-          .all(cloudKey) as { id: string; text: string; triggers: string }[]
-        if (!missing.length) return
-        const texts = missing.map((m) => {
-          let trigs: string[] = []
-          try {
-            const p = JSON.parse(m.triggers)
-            if (Array.isArray(p)) trigs = p.filter((x): x is string => typeof x === 'string')
-          } catch {}
-          return composeEmbeddingText(m.text, trigs)
-        })
-        const batch = await cloud.embed(texts, signal)
-        if (!batch || batch.vectors.length !== missing.length || !db.open) return
-        const stmt = db.prepare('UPDATE memories SET embedding = ?, embeddingModel = ? WHERE id = ?')
-        db.transaction(() => {
-          for (let i = 0; i < missing.length; i++) {
-            const vec = batch.vectors[i]!
-            const parsed: ParsedEmbedding = {
-              kind: 'cloud_dense',
-              dim: vec.length,
-              dense: vec,
-              tokens: [],
-              modelKey: batch.modelKey,
-            }
-            if (!stmt.run(serializeEmbedding(parsed), batch.modelKey, missing[i]!.id).changes) continue
-            docEmbeddingCache.set(missing[i]!.id, parsed)
-          }
-        }).immediate()
+  async function loadQuery(text: string, key: string | null, signal: AbortSignal) {
+    if (key && options.embedding) {
+      const result = await options.embedding.embed([text], signal).catch(() => null)
+      if (!db.open || signal.aborted || documents.currentCloudModelKey() !== key) return
+      if (result?.modelKey === key && result.vectors[0]) {
+        cacheCloudQueryEmbedding(text, key, result.vectors[0])
+        documents.scheduleBackfill(key, key)
         return
       }
     }
-    await embedLocalTextAsync(trimmed)
-    await prepareLocalDocEmbeddings()
+    const local = await embedLocalTextAsync(text)
+    if (!signal.aborted) documents.scheduleBackfill(key, local.modelKey)
   }
 
-  async function syncEmbeddings(): Promise<void> {
-    if (pendingCloudTasks.size > 0) {
-      await Promise.allSettled([...pendingCloudTasks])
+  function startQuery(request: string, text: string, key: string | null) {
+    const controller = new AbortController()
+    const waiters = new Set<(error?: unknown) => void>()
+    function finish(error?: unknown) {
+      if (pendingQueries.get(request) !== job) return
+      pendingQueries.delete(request)
+      db.closeSignal?.removeEventListener('abort', cancel)
+      for (const done of waiters) done(error)
+      waiters.clear()
     }
+    function cancel() {
+      finish()
+      controller.abort()
+    }
+    const job = { waiters, cancel }
+    pendingQueries.set(request, job)
+    db.closeSignal?.addEventListener('abort', cancel, { once: true })
+    void loadQuery(text, key, controller.signal).then(() => finish(), finish)
+    return job
+  }
+
+  async function prepareQueryEmbedding(query: string, signal?: AbortSignal): Promise<void> {
+    const text = query.trim()
+    if (!text || signal?.aborted || !db.open) return
+    const key = documents.currentCloudModelKey()
+    const hit = key ? getCachedCloudQueryEmbedding(text, key) : peekCachedLocalEmbedding(text)
+    if (hit) {
+      documents.scheduleBackfill(key, hit.modelKey)
+      return
+    }
+    const request = JSON.stringify([key, text])
+    const job = pendingQueries.get(request) ?? startQuery(request, text, key)
+    if (!db.open) return
+    return new Promise<void>((resolve, reject) => {
+      function done(error?: unknown) {
+        signal?.removeEventListener('abort', leave)
+        if (error !== undefined) reject(error)
+        else resolve()
+      }
+      function leave() {
+        job.waiters.delete(done)
+        done()
+        if (!job.waiters.size) job.cancel()
+      }
+      job.waiters.add(done)
+      if (signal?.aborted) leave()
+      else signal?.addEventListener('abort', leave, { once: true })
+    })
   }
 
   type ModelScope = {
@@ -319,7 +194,7 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
     if (!rawCandidates.length) return { items: [], omitted: false }
 
     const queryEmb = resolveQueryEmbeddingSync(input.query)
-    const preferKey = queryEmb.kind === 'cloud_dense' ? queryEmb.modelKey : LOCAL_MODEL_KEY
+    documents.scheduleRecall(queryEmb.modelKey)
     const ftsScores = ftsBoostMap(input.query, rawCandidates)
 
     const prepared = rawCandidates.map((item) => ({
@@ -330,7 +205,7 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
       tier: item.tier,
       validFrom: item.validFrom,
       importance: item.importance,
-      embedding: resolveDocumentEmbedding(item, preferKey),
+      embedding: documents.resolveDocumentEmbedding(item, queryEmb.modelKey),
       ftsBoost: ftsScores.get(item.id) ?? 0,
       pinnedBoost: item.scope === 'exchange' || item.scope === 'delegation' ? 0.35 : 0,
     }))
@@ -362,19 +237,14 @@ export function openRecall(db: Database.Database, options: MemoryOptions) {
   }
 
   return {
-    docEmbeddingCache,
-    localFallbackCache,
-    scheduleCloudBackfill,
-    resolveImmediateEmbedding,
+    ...documents,
     ftsBoostMap,
     modelCandidates,
     contextForModel,
     recall,
     recallAsync,
-    resolveDocumentEmbedding,
     resolveQueryEmbeddingSync,
     prepareTextEmbedding,
     prepareQueryEmbedding,
-    syncEmbeddings,
   }
 }

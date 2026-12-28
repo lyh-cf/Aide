@@ -1,24 +1,26 @@
 import type Database from 'better-sqlite3'
 import { Attachment } from '@aide/contracts'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   closeSync,
+  constants,
   copyFileSync,
-  openSync,
-  readSync,
-  existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
+  rmdirSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { openDatabase } from '../../database.js'
-import { cjkBigrams } from '../../keywords.js'
 import { recoverUnsettledTurns } from '../clarification/index.js'
-import { rebuildTurnSearchIndex } from '../history/index.js'
 import { embedLocalBatchSync, serializeEmbedding } from '../memory/index.js'
 
 function digest(path: string) {
@@ -50,17 +52,18 @@ function isSecretFileName(name: string) {
 function excluded(name: string) {
   const lower = name.toLowerCase()
   return (
-    name === 'browser-profile' ||
-    name === 'cache' ||
-    name === 'spillover' ||
-    name === 'tmp' ||
-    name === 'temp' ||
-    name === 'uploads' ||
+    lower === 'browser-profile' ||
+    lower === 'cache' ||
+    lower === 'spillover' ||
+    lower === 'tmp' ||
+    lower === 'temp' ||
+    lower === 'uploads' ||
     isSecretFileName(name) ||
     lower.endsWith('.part') ||
     lower.endsWith('.tmp') ||
     lower.endsWith('.sqlite-wal') ||
-    lower.endsWith('.sqlite-shm')
+    lower.endsWith('.sqlite-shm') ||
+    lower.endsWith('.sqlite-journal')
   )
 }
 
@@ -82,6 +85,7 @@ export const BACKUP_EXCLUDED_PATTERNS = [
   '*.tmp',
   'aide.sqlite-wal',
   'aide.sqlite-shm',
+  'aide.sqlite-journal',
   'cache',
   'cache/spillover',
 ] as const
@@ -98,7 +102,8 @@ function pathInfo(path: string) {
 }
 
 function existingDatabaseFile(home: string) {
-  return ['aide.sqlite', 'aide.sqlite-wal', 'aide.sqlite-shm'].find(name => pathInfo(join(home, name)) !== null)
+  return ['aide.sqlite', 'aide.sqlite-wal', 'aide.sqlite-shm', 'aide.sqlite-journal']
+    .find(name => pathInfo(join(home, name)) !== null)
 }
 
 function rejectNestedSymlinks(root: string, destination: string) {
@@ -111,10 +116,10 @@ function rejectNestedSymlinks(root: string, destination: string) {
     const info = pathInfo(current)
     if (!info) break
     if (info.isSymbolicLink())
-      throw Error('恢复目标包含符号链接：' + relative(resolvedRoot, current))
+      throw Error('恢复路径包含符号链接：' + relative(resolvedRoot, current))
   }
   if (pathInfo(destination)?.isSymbolicLink())
-    throw Error('恢复目标包含符号链接：' + rel)
+    throw Error('恢复路径包含符号链接：' + rel)
 }
 
 function containedPath(root: string, path: string, allowedRoots: readonly string[]) {
@@ -123,6 +128,7 @@ function containedPath(root: string, path: string, allowedRoots: readonly string
     !path ||
     path.includes('\0') ||
     path.includes('\\') ||
+    path.split('/').some(segment => !segment || segment === '.' || segment === '..') ||
     isAbsolute(path)
   )
     throw Error('备份清单包含非法路径')
@@ -133,43 +139,16 @@ function containedPath(root: string, path: string, allowedRoots: readonly string
     throw Error('备份清单包含越界路径：' + path)
   const segments = rel.split(sep)
   const first = segments[0]
-  if (!first || !allowedRoots.includes(first) || segments.some((seg) => excluded(seg)))
+  if (segments.length < 2 || !first || !allowedRoots.includes(first) || segments.some((seg) => excluded(seg)))
     throw Error('备份清单包含不允许恢复的路径：' + path)
   return destination
 }
 
-function syncMemoriesFtsIfNeeded(db: Database.Database) {
-  const memCount = Number(db.prepare('SELECT COUNT(*) FROM memories').pluck().get() ?? 0)
-  const ftsCount = Number(db.prepare('SELECT COUNT(*) FROM memories_fts').pluck().get() ?? 0)
-  if (memCount === ftsCount) return
-  db.exec('DELETE FROM memories_fts;')
-  const insert = db.prepare(
-    'INSERT INTO memories_fts(rowid, memory_id, text, triggers_text, bigrams) VALUES (?, ?, ?, ?, ?)',
-  )
-  const rows = db
-    .prepare('SELECT rowid, id, text, triggers FROM memories ORDER BY rowid ASC')
-    .all() as { rowid: number; id: string; text: string; triggers: string }[]
-  for (const row of rows) {
-    let trigList: string[] = []
-    try {
-      const parsed = JSON.parse(row.triggers)
-      if (Array.isArray(parsed)) trigList = parsed.filter((x): x is string => typeof x === 'string')
-    } catch {}
-    const trigText = trigList.join(' ')
-    insert.run(
-      row.rowid,
-      row.id,
-      row.text,
-      trigText,
-      cjkBigrams(trigText ? `${row.text}\n${trigText}` : row.text),
-    )
-  }
-}
-
 function syncMemoriesEmbeddingsIfNeeded(db: Database.Database) {
-  const missing = db
-    .prepare('SELECT id, text, triggers FROM memories WHERE embedding IS NULL ORDER BY rowid ASC')
-    .all() as { id: string; text: string; triggers: string }[]
+  // Offline snapshots also retain vectors for archived records that can later be restored.
+  const missing = db.prepare<[], {
+    id: string; text: string; triggers: string; contentRevision: number; status: string
+  }>('SELECT id,text,triggers,contentRevision,status FROM memories WHERE embedding IS NULL ORDER BY rowid').all()
   if (!missing.length) return
   const composed = missing.map((row) => {
     let trigList: string[] = []
@@ -181,11 +160,13 @@ function syncMemoriesEmbeddingsIfNeeded(db: Database.Database) {
   })
   const batch = embedLocalBatchSync(composed)
   if (batch.length !== missing.length) return
-  const update = db.prepare('UPDATE memories SET embedding = ?, embeddingModel = ? WHERE id = ?')
+  const update = db.prepare(`UPDATE memories SET embedding=?, embeddingModel=?
+    WHERE id=? AND status=? AND contentRevision=? AND text=? AND triggers=? AND embedding IS NULL`)
   db.transaction(() => {
     for (let i = 0; i < missing.length; i++) {
       const emb = batch[i]!
-      update.run(serializeEmbedding(emb), emb.modelKey, missing[i]!.id)
+      const row = missing[i]!
+      update.run(serializeEmbedding(emb), emb.modelKey, row.id, row.status, row.contentRevision, row.text, row.triggers)
     }
   }).immediate()
 }
@@ -219,8 +200,6 @@ export function createBackup(db: Database.Database, home: string, target: string
     snapshot
       .prepare("UPDATE browser_sites SET status='needs_login', cookieCount=0 WHERE status='logged_in'")
       .run()
-    rebuildTurnSearchIndex(snapshot)
-    syncMemoriesFtsIfNeeded(snapshot)
     syncMemoriesEmbeddingsIfNeeded(snapshot)
 
     const attachmentRows = attachments(snapshot)
@@ -240,7 +219,7 @@ export function createBackup(db: Database.Database, home: string, target: string
     for (const ver of artifactVersions) {
       if (ver.attachmentId !== null) {
         const linked = attachmentById.get(ver.attachmentId)
-        if (!linked || linked.digest !== ver.digest)
+        if (!linked || linked.bytes !== ver.size || linked.digest !== ver.digest)
           throw Error('产物关联附件原件不可用')
         continue
       }
@@ -280,36 +259,38 @@ export function createBackup(db: Database.Database, home: string, target: string
   return manifest
 }
 
-export function verifyHome(home: string) {
-  const db = openDatabase(home)
+function matchesOriginal(home: string, root: string, id: string, size: number, expected: string) {
   try {
-    rebuildTurnSearchIndex(db)
-    syncMemoriesFtsIfNeeded(db)
+    if (!id || id.includes('/')) return false
+    const path = containedPath(home, root + '/' + id, copyRoots)
+    rejectNestedSymlinks(home, path)
+    const info = pathInfo(path)
+    return info?.isFile() && info.size === size && digest(path) === expected
+  } catch {
+    return false
+  }
+}
+
+export function verifyHome(home: string) {
+  if (!pathInfo(join(home, 'aide.sqlite'))?.isFile()) throw Error('数据库快照缺失或不是普通文件')
+  const db = openDatabase(home, { verifyExisting: true })
+  try {
+    if (db.pragma('quick_check', { simple: true }) !== 'ok') throw Error('SQLite 快速检查失败')
     db.prepare("INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')").run()
     db.prepare("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')").run()
-    const missingAttachments = attachments(db).filter((file) => {
-      try {
-        return digest(join(home, 'attachments', file.id)) !== file.digest
-      } catch {
-        return true
-      }
-    })
-    const missingArtifacts = (
-      db
-        .prepare(
-          'SELECT id, attachmentId, digest FROM artifact_versions ORDER BY artifactId, version',
-        )
-        .all() as { id: string; attachmentId: string | null; digest: string }[]
-    ).filter((row) => {
-      try {
-        const filePath = row.attachmentId
-          ? join(home, 'attachments', row.attachmentId)
-          : join(home, 'artifacts', row.id)
-        return digest(filePath) !== row.digest
-      } catch {
-        return true
-      }
-    })
+    const originals = attachments(db)
+    const missingAttachments = originals.filter(file =>
+      !matchesOriginal(home, 'attachments', file.id, file.bytes, file.digest))
+    const verified = new Map(originals.map(file => [file.id, file]))
+    for (const file of missingAttachments) verified.delete(file.id)
+    const missingArtifacts = db.prepare<[], {
+      id: string; attachmentId: string | null; digest: string; size: number
+    }>('SELECT id, attachmentId, digest, size FROM artifact_versions ORDER BY artifactId, version').all()
+      .filter(row => {
+        if (row.attachmentId === null) return !matchesOriginal(home, 'artifacts', row.id, row.size, row.digest)
+        const linked = verified.get(row.attachmentId)
+        return !linked || linked.bytes !== row.size || linked.digest !== row.digest
+      })
     const count = (sql: string) => Number(db.prepare(sql).pluck().get())
     return {
       libraryItems: count('SELECT COUNT(*) FROM attachments WHERE in_library=1'),
@@ -335,76 +316,134 @@ export function verifyHome(home: string) {
   }
 }
 
-export function restoreBackup(source: string, targetHome: string) {
-  const existing = existingDatabaseFile(targetHome)
-  if (existing) throw Error(`目标环境已有数据库，拒绝覆盖（${existing}）`)
-  const manifest = JSON.parse(
-    readFileSync(join(source, 'manifest.json'), 'utf8'),
-  ) as {
-    version: number
-    database: { path: string; digest: string }
-    files: BackupFile[]
+function stageBackup(source: string, stage: string) {
+  if (pathInfo(source)?.isSymbolicLink()) throw Error('备份目录包含符号链接')
+  const manifestPath = join(source, 'manifest.json')
+  if (!pathInfo(manifestPath)?.isFile()) throw Error('备份清单缺失或不是普通文件')
+  let manifest: { version: number; database: { path: string; digest: string }; files: BackupFile[] }
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  } catch {
+    throw Error('无法读取备份清单或清单格式无效')
   }
-  if (
-    !manifest ||
-    manifest.version !== 2 ||
-    manifest.database?.path !== 'aide.sqlite' ||
-    typeof manifest.database.digest !== 'string' ||
-    !Array.isArray(manifest.files)
-  )
+  const validDigest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+  if (manifest?.version !== 2 || manifest.database?.path !== 'aide.sqlite' ||
+      !validDigest(manifest.database.digest) || !Array.isArray(manifest.files))
     throw Error('备份清单无效')
-  const sourceDatabase = join(source, 'aide.sqlite')
-  if (!existsSync(sourceDatabase) || !lstatSync(sourceDatabase).isFile())
-    throw Error('数据库快照缺失')
-  if (digest(sourceDatabase) !== manifest.database.digest)
+
+  const database = join(source, 'aide.sqlite')
+  if (!pathInfo(database)?.isFile()) throw Error('数据库快照缺失或不是普通文件')
+  const stagedDb = join(stage, 'aide.sqlite')
+  copyFileSync(database, stagedDb, constants.COPYFILE_EXCL)
+  if (!lstatSync(stagedDb).size || digest(stagedDb) !== manifest.database.digest)
     throw Error('数据库快照校验失败')
 
   const seen = new Set<string>()
-  const entries = manifest.files.map((file) => {
-    if (
-      !file ||
-      typeof file.path !== 'string' ||
-      typeof file.digest !== 'string' ||
-      !/^[0-9a-f]{64}$/i.test(file.digest) ||
-      !Number.isInteger(file.size) ||
-      file.size < 0
-    )
+  for (const file of manifest.files) {
+    if (!file || !validDigest(file.digest) || !Number.isSafeInteger(file.size) || file.size < 0)
       throw Error('备份清单无效')
-    if (seen.has(file.path))
-      throw Error('备份清单包含重复路径：' + file.path)
+    const from = containedPath(source, file.path, copyRoots)
+    if (seen.has(file.path)) throw Error('备份清单包含重复路径：' + file.path)
     seen.add(file.path)
-    const sourceFile = containedPath(source, file.path, copyRoots)
-    const destination = containedPath(targetHome, file.path, copyRoots)
-    if (!existsSync(sourceFile) || !lstatSync(sourceFile).isFile())
-      throw Error('备份文件缺失：' + file.path)
-    rejectNestedSymlinks(targetHome, destination)
-    let sourceDigest: string
-    try {
-      sourceDigest = digest(sourceFile)
-    } catch {
-      throw Error('备份文件缺失或损坏：' + file.path)
-    }
-    if (sourceDigest !== file.digest)
-      throw Error('备份文件校验失败：' + file.path)
-    return { file, sourceFile, destination }
-  })
-
-  mkdirSync(targetHome, { recursive: true, mode: 0o700 })
-  for (const { file, sourceFile, destination } of entries) {
-    mkdirSync(join(destination, '..'), { recursive: true, mode: 0o700 })
-    copyFileSync(sourceFile, destination)
-    if (digest(destination) !== file.digest)
+    rejectNestedSymlinks(source, from)
+    if (!pathInfo(from)?.isFile()) throw Error('备份文件缺失：' + file.path)
+    const to = join(stage, file.path)
+    mkdirSync(dirname(to), { recursive: true, mode: 0o700 })
+    copyFileSync(from, to, constants.COPYFILE_EXCL)
+    if (lstatSync(to).size !== file.size || digest(to) !== file.digest)
       throw Error('备份文件校验失败：' + file.path)
   }
-  const stagedDatabase = join(targetHome, `.aide.sqlite.restore-${randomUUID()}`)
+  return manifest.files
+}
+
+function ensureNoDatabase(home: string) {
+  if (pathInfo(home)?.isSymbolicLink()) throw Error('恢复目标包含符号链接')
+  const existing = existingDatabaseFile(home)
+  if (existing) throw Error(`目标环境已有数据库，拒绝覆盖（${existing}）`)
+}
+
+// A hard link publishes a complete file without replacing a concurrent writer's file.
+// Only undo entries we actually created, never a pre-existing directory or its contents.
+function publishIntoDirectory(stage: string, home: string, files: BackupFile[]) {
+  const identity = (path: string) => lstatSync(path, { bigint: true })
+  const added: { path: string; original: ReturnType<typeof identity> }[] = []
   try {
-    copyFileSync(sourceDatabase, stagedDatabase)
-    if (digest(stagedDatabase) !== manifest.database.digest)
-      throw Error('数据库快照校验失败')
-    renameSync(stagedDatabase, join(targetHome, 'aide.sqlite'))
+    for (const file of files) {
+      const to = join(home, file.path)
+      rejectNestedSymlinks(home, to)
+      const existing = pathInfo(to)
+      if (existing) {
+        // A file still linked to another stage could disappear if that restore rolls back.
+        if (existing.isFile() && existing.nlink === 1 && existing.size === file.size && digest(to) === file.digest) continue
+        throw Error('目标已有文件冲突，拒绝覆盖：' + file.path)
+      }
+      let parent = home
+      for (const part of file.path.split('/').slice(0, -1)) {
+        parent = join(parent, part)
+        if (!pathInfo(parent)) {
+          mkdirSync(parent, { mode: 0o700 })
+          added.push({ path: parent, original: identity(parent) })
+        }
+      }
+      const staged = join(stage, file.path)
+      const original = identity(staged)
+      linkSync(staged, to)
+      added.push({ path: to, original })
+    }
+    ensureNoDatabase(home)
+    linkSync(join(stage, 'aide.sqlite'), join(home, 'aide.sqlite'))
   } catch (error) {
-    rmSync(stagedDatabase, { force: true })
+    for (const { path, original } of added.reverse()) {
+      try {
+        rejectNestedSymlinks(home, path)
+        const current = identity(path)
+        if (current.dev !== original.dev || current.ino !== original.ino) continue
+        if (original.isDirectory()) rmdirSync(path)
+        else unlinkSync(path)
+      } catch (cleanupError) {
+        // Another writer can remove an entry or populate a directory during publication.
+        const code = (cleanupError as NodeJS.ErrnoException).code
+        if (code !== 'ENOENT' && code !== 'ENOTEMPTY') console.warn('无法回滚恢复路径：' + path)
+      }
+    }
     throw error
   }
-  return verifyHome(targetHome)
+}
+
+export function restoreBackup(source: string, targetHome: string) {
+  const home = resolve(targetHome)
+  let stage: string | undefined
+  let phase = '准备恢复目录'
+  try {
+    ensureNoDatabase(home)
+    const stageParent = pathInfo(home) ? home : dirname(home)
+    if (stageParent !== home) mkdirSync(stageParent, { recursive: true, mode: 0o700 })
+    stage = mkdtempSync(join(stageParent, '.aide-restore-stage-'))
+    phase = '复制和校验备份'
+    const files = stageBackup(resolve(source), stage)
+    phase = '校验数据库与原件'
+    const summary = verifyHome(stage)
+    if (summary.missingAttachments.length || summary.missingArtifacts.length)
+      throw Error(`原件缺失或损坏（附件 ${summary.missingAttachments.length} 件，产物 ${summary.missingArtifacts.length} 件）`)
+    if (pathInfo(join(stage, 'aide.sqlite-wal'))?.size) throw Error('数据库更改尚未写回主文件')
+    phase = '发布恢复结果'
+    ensureNoDatabase(home)
+    if (pathInfo(home)) publishIntoDirectory(stage, home, files)
+    else {
+      renameSync(stage, home)
+      stage = undefined
+    }
+    return summary
+  } catch (error) {
+    throw Error(`${phase}失败：${error instanceof Error ? error.message : '未知错误'}`, { cause: error })
+  } finally {
+    if (stage) {
+      try {
+        rmSync(stage, { recursive: true, force: true })
+      } catch {
+        // Publication is already committed, or its original error is propagating.
+        console.warn('恢复暂存目录未能清理：' + stage)
+      }
+    }
+  }
 }

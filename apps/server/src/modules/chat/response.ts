@@ -278,7 +278,7 @@ export function openResponder(runtime: ChatRuntime) {
     id: string,
     prompt: string,
     history: ConverseHistoryMessage[],
-    memoryScope: { exchange: string } | { delegation: string; query: string } | null,
+    memoryScope: { exchange: string; preparedQuery?: string } | { delegation: string; query: string } | null,
     tools: WorkTool[],
     limits: (typeof LIMITS)[keyof typeof LIMITS],
     signal: AbortSignal,
@@ -302,7 +302,7 @@ export function openResponder(runtime: ChatRuntime) {
     const secrets = streamSink?.secrets ?? runtime.answering.get(id)?.secrets ?? trackSecrets(runtime.forbiddenSecrets, config.key)
     const background = streamSink !== undefined
     const queryForMemory = memoryScope && 'query' in memoryScope ? memoryScope.query : prompt
-    if (memory && memoryScope) {
+    if (memory && memoryScope && (!('preparedQuery' in memoryScope) || memoryScope.preparedQuery !== queryForMemory)) {
       await memory.prepareQueryEmbedding(queryForMemory, signal)
     }
     const now = chatClock()

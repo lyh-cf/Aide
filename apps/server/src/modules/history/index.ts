@@ -92,25 +92,40 @@ export function replayAssistantText(row: ReplayText) {
 
 const searchable = `memoryDisabled=0 AND kind IN ('chat','task') AND state!='writing'`
 const outsideFullIndex = `memoryDisabled!=0 OR kind='proposal' OR state!='done'`
-const indexRows = `INSERT INTO turns_fts(rowid,turn_id,question,answer,bigrams)
-  SELECT rowid,id,replayQuestion,CASE WHEN state='done' THEN replayAnswer ELSE '' END,
-    cjk_bigrams(replayQuestion || CASE WHEN state='done' AND replayAnswer!='' THEN char(10)||replayAnswer ELSE '' END)
+const searchRows = `SELECT rowid,id,replayQuestion AS question,
+    CASE WHEN state='done' THEN replayAnswer ELSE '' END AS answer
   FROM ${replayTurns} WHERE ${searchable}`
+const indexRows = `INSERT INTO turns_fts(rowid,turn_id,question,answer,bigrams)
+  SELECT rowid,id,question,answer,cjk_bigrams(question || CASE WHEN answer!='' THEN char(10)||answer ELSE '' END)
+  FROM (${searchRows})`
+// Save the exact projection in the same transaction as each canonical write. Direct FTS edits
+// cannot change this copy, so a clean open compares bytes without re-tokenizing every answer.
+const saveBigrams = `INSERT INTO turn_search_bigrams(turn_id,bigrams) SELECT turn_id,bigrams FROM turns_fts`
+
+export function reconcileTurnSearchIndex(db: Database.Database) {
+  return db.transaction(() => {
+    const drift = db.prepare(`SELECT 1 FROM (${searchRows}) expected
+      LEFT JOIN turns_fts f ON f.rowid=expected.rowid
+      LEFT JOIN turn_search_bigrams b ON b.turn_id=expected.id
+      WHERE f.rowid IS NULL OR b.turn_id IS NULL OR (f.turn_id,f.question,f.answer,f.bigrams) IS NOT
+        (expected.id,expected.question,expected.answer,b.bigrams)
+      UNION ALL
+      SELECT 1 FROM turns_fts f LEFT JOIN turns t ON t.rowid=f.rowid AND ${searchable}
+      WHERE t.rowid IS NULL LIMIT 1`).get()
+    if (!drift) return false
+    rebuildTurnSearchIndex(db)
+    return true
+  }).immediate()
+}
 
 export function installTurnSearchIndex(db: Database.Database) {
   db.function('clarification_reply', { deterministic: true }, replayClarificationReply)
   db.function('clarification_card', { deterministic: true }, replayClarificationCard)
   db.function('timeline_lower', { deterministic: true }, (text: string) => text.toLowerCase())
   db.exec(`CREATE INDEX IF NOT EXISTS turns_timeline_extra ON turns(id) WHERE ${outsideFullIndex}`)
-  const old = db.prepare("SELECT sql FROM sqlite_schema WHERE name='turns_fts_update'").pluck().get() as string | undefined
+  reconcileTurnSearchIndex(db)
   db.exec(`DROP TRIGGER IF EXISTS turns_fts_insert;
     DROP TRIGGER IF EXISTS turns_fts_update;`)
-  // Old databases may have kept an unfinished fragment in turns.answer. Keep only the question searchable.
-  const changedCards = old?.includes(indexRows) ? '' : `OR id IN (
-    SELECT parent_turn_id FROM turn_clarifications UNION SELECT reply_turn_id FROM turn_clarifications)`
-  const affected = `(state='interrupted' ${changedCards})`
-  db.exec(`DELETE FROM turns_fts WHERE rowid IN (SELECT rowid FROM turns WHERE ${affected});
-    ${indexRows} AND ${affected}`)
   for (const [name, event] of [
     ['insert', 'INSERT'],
     ['update', 'UPDATE OF question,answer,kind,state,memoryDisabled'],
@@ -118,7 +133,9 @@ export function installTurnSearchIndex(db: Database.Database) {
     const when = name === 'update' ? "WHEN OLD.state!='writing' OR NEW.state!='writing'" : ''
     db.exec(`CREATE TRIGGER turns_fts_${name} AFTER ${event} ON turns ${when} BEGIN
       DELETE FROM turns_fts WHERE rowid=NEW.rowid;
-      ${indexRows} AND rowid=NEW.rowid;
+      DELETE FROM turn_search_bigrams WHERE turn_id=NEW.id;
+      ${indexRows} WHERE rowid=NEW.rowid;
+      ${saveBigrams} WHERE rowid=NEW.rowid;
     END;`)
   }
 }
@@ -141,14 +158,17 @@ export function timelineCandidates(db: Database.Database, needle: string) {
 export function syncTurnSearchIndex(db: Database.Database, turnId: string) {
   db.transaction(() => {
     db.prepare('DELETE FROM turns_fts WHERE turn_id=?').run(turnId)
-    db.prepare(indexRows + ' AND id=?').run(turnId)
+    db.prepare('DELETE FROM turn_search_bigrams WHERE turn_id=?').run(turnId)
+    db.prepare(indexRows + ' WHERE id=?').run(turnId)
+    db.prepare(saveBigrams + ' WHERE rowid=(SELECT rowid FROM turns WHERE id=?)').run(turnId)
   })()
 }
 
 export function rebuildTurnSearchIndex(db: Database.Database) {
   db.transaction(() => {
-    db.exec('DELETE FROM turns_fts')
+    db.exec('DELETE FROM turns_fts; DELETE FROM turn_search_bigrams')
     db.exec(indexRows)
+    db.exec(saveBigrams)
   })()
 }
 

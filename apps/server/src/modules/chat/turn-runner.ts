@@ -363,9 +363,9 @@ export function openTurnRunner(
         expandClarification(db, input.id, input.question, history.messages)].join('\n')
       let expandedPrompt = promptForHistory()
 
-      const memoryScope = temporary ? null : { exchange: input.id }
+      const memoryScope = temporary ? null : { exchange: input.id, preparedQuery: expandedPrompt }
       if (memory && memoryScope) {
-        await memory.prepareQueryEmbedding(expandedPrompt, stop.signal)
+        await memory.prepareQueryEmbedding(memoryScope.preparedQuery, stop.signal)
       }
       if (stop.signal.aborted || !db.open) return
       const taintedHistory = db

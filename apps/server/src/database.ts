@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { cjkBigrams } from './keywords.js'
+import { reconcileMemorySearchIndex } from './modules/memory/index.js'
 import { installTurnSearchIndex } from './modules/history/index.js'
 
 const turnsTable = `CREATE TABLE IF NOT EXISTS turns(
@@ -122,6 +123,9 @@ CREATE TRIGGER IF NOT EXISTS settle_card_output AFTER UPDATE OF status ON turn_c
 CREATE INDEX IF NOT EXISTS turns_topic_time ON turns(topic,created);
 CREATE INDEX IF NOT EXISTS turns_compacted_active ON turns(topic,compacted);
 CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(turn_id UNINDEXED,question,answer,bigrams);
+CREATE TABLE IF NOT EXISTS turn_search_bigrams(
+  turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE, bigrams TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS turns_fts_delete AFTER DELETE ON turns BEGIN
   DELETE FROM turns_fts WHERE rowid=OLD.rowid;
 END;
@@ -151,6 +155,7 @@ CREATE TABLE IF NOT EXISTS memories(
   origin TEXT NOT NULL CHECK(origin IN ('owner','assistant_inferred','external_untrusted')),
   topicKey TEXT, supersededBy TEXT, importance INTEGER NOT NULL DEFAULT 5,
   triggers TEXT NOT NULL DEFAULT '[]', embedding BLOB, embeddingModel TEXT,
+  contentRevision INTEGER NOT NULL DEFAULT 1,
   CHECK(tier != 'core' OR origin='owner')
 );
 CREATE INDEX IF NOT EXISTS memories_scope ON memories(scope,scopeRef,status);
@@ -315,10 +320,16 @@ const REQUIRED_V2_COLUMNS: readonly [string, string][] = [
   ['chat_topics', 'compacted_through_rowid'],
 ]
 
-function assertCompatibleDatabase(db: Database.Database, home: string) {
+function assertCompatibleDatabase(db: Database.Database, home: string, verifyExisting: boolean) {
   const tables = new Set(
     db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").pluck().all() as string[],
   )
+  if (verifyExisting) {
+    for (const name of ['turns', 'memories', 'attachments', 'artifact_versions']) {
+      if (!tables.has(name)) throw Error(`Aide 数据库缺少核心表「${name}」`)
+    }
+    if (db.pragma('foreign_key_check', { simple: true }) !== undefined) throw Error('数据库外键检查失败')
+  }
   const headerVer = Number(db.pragma('user_version', { simple: true }) ?? 0)
   if (tables.has('schema_meta')) {
     const metaVer = db.prepare('SELECT schema_version FROM schema_meta WHERE id=1').pluck().get()
@@ -365,12 +376,25 @@ function assertCompatibleDatabase(db: Database.Database, home: string) {
   }
 }
 
-export function openDatabase(home: string): Database.Database {
-  mkdirSync(home, { recursive: true, mode: 0o700 })
-  const db = new Database(join(home, 'aide.sqlite'))
+// better-sqlite3 has no close event. Signal only after a successful close, including in CLI and test homes.
+class AideDatabase extends Database {
+  readonly #lifetime = new AbortController()
+
+  get closeSignal() { return this.#lifetime.signal }
+
+  override close() {
+    super.close()
+    this.#lifetime.abort()
+    return this
+  }
+}
+
+export function openDatabase(home: string, { verifyExisting = false } = {}): Database.Database {
+  if (!verifyExisting) mkdirSync(home, { recursive: true, mode: 0o700 })
+  const db = new AideDatabase(join(home, 'aide.sqlite'), { fileMustExist: verifyExisting })
   try {
     db.function('cjk_bigrams', { deterministic: true }, cjkBigrams)
-    assertCompatibleDatabase(db, home)
+    assertCompatibleDatabase(db, home, verifyExisting)
     db.pragma('journal_mode = WAL')
     db.pragma('synchronous = NORMAL')
     db.pragma('busy_timeout = 5000')
@@ -406,6 +430,7 @@ export function openDatabase(home: string): Database.Database {
           input_tokens: 'INTEGER NOT NULL DEFAULT 0', output_tokens: 'INTEGER NOT NULL DEFAULT 0',
           cache_read_tokens: 'INTEGER NOT NULL DEFAULT 0', cache_write_tokens: 'INTEGER NOT NULL DEFAULT 0',
         },
+        memories: { contentRevision: 'INTEGER NOT NULL DEFAULT 1' },
         task_runs: {
           ...cacheColumns, claimed_revision: 'INTEGER', claimed_schedule_version: 'INTEGER', claimed_schedule_plan: 'TEXT',
         },
@@ -549,6 +574,7 @@ export function openDatabase(home: string): Database.Database {
           END;`)
       }
       installTurnSearchIndex(db)
+      reconcileMemorySearchIndex(db)
       // Replace the unconditional trigger on existing databases as well.
       db.exec('DROP TRIGGER IF EXISTS progress_turns_UPDATE')
       for (const table of [
@@ -566,8 +592,8 @@ export function openDatabase(home: string): Database.Database {
             BEGIN UPDATE progress SET version=version+1; END;`)
         }
       }
-      if (outdated.length && db.pragma('foreign_key_check', { simple: true }) !== undefined)
-        throw Error('数据库约束更新失败，原有记录关联不完整')
+      if ((verifyExisting || outdated.length) && db.pragma('foreign_key_check', { simple: true }) !== undefined)
+        throw Error('数据库外键检查失败，原有记录关联不完整')
     }).immediate()
     if (outdated.length) db.exec('PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON')
     return db
