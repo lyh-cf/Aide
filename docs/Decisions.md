@@ -1,6 +1,6 @@
 # Aide 决策索引
 
-> **v2.0 架构基线提示（2026-12-20）**：自 [ADR 165](adr/165.md) 起，项目已清退早期三场景非 LLM 硬编码分支与防御式填表交互，全面转向通用私人助手产品与五大技术内核闭环。现行权威文档：[产品与内核规格 v2.0](Aide-Spec.md) · [重构实施路线图](Aide-Roadmap.md) · [v1 历史归档](archive/v1/README.md)。
+> **现行架构基线提示（2026-12-28）**：自 [ADR 165](adr/165.md) 起项目确立 v2.0 通用私人助手产品与五大内核闭环；自 [ADR 186](adr/186.md) 至 [ADR 192](adr/192.md) 已完成清洁 Schema v3 常驻运行内核六轮垂直切片重构（统一 `event_inbox`、轻量 `timers`、非阻塞 `deferred_calls` 与结构化只读污点锁、索引优先记忆与自动 Dreaming、统一 `outbox` 与结果优先后台体验）。现行权威文档：[产品与内核规格](Aide-Spec.md) · [实施路线图](Aide-Roadmap.md) · [v1 历史归档](archive/v1/README.md)。
 
 [开发规范](../AGENTS.md) · [现行规格 v2.0](Aide-Spec.md) · [实施路线图](Aide-Roadmap.md) · [ADR 模板](adr/template.md) · [实验模板](experiments/template.md) · [阶段 0 复跑](experiments/00.md)
 

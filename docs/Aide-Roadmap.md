@@ -1,6 +1,8 @@
 # Aide v2.0｜旧包袱清退与产品技术双闭环实施路线图
 
-**基线日期：2026-12-20 · 配套规格：[Aide-Spec.md](./Aide-Spec.md) · 总纲决策：[ADR 165](./adr/165.md)**
+**基线日期：2026-12-20（2026-12-28 补录第二阶段常驻运行内核收口）· 配套规格：[Aide-Spec.md](./Aide-Spec.md) · 总纲决策：[ADR 165](./adr/165.md) / [ADR 186](./adr/186.md) · 总对账：[ADR 192](./adr/192.md)**
+
+> **当前实施状态（2026-12-28）**：第一阶段 v2.0 清淤与 M1–M6 已全部完成（[ADR 166](./adr/166.md)–[185](./adr/185.md)）；第二阶段 Schema v3 常驻运行内核深度重构（Slices 1–6）已在 `refactor/always-on-core` 分支全部完成并经宿主机全量门禁与 5 套 TLA+ 验证（[ADR 186](./adr/186.md)–[192](./adr/192.md)）。下文保留第 1–3 节历史实施脉络，并在第 4 节补录常驻内核六轮切片收口记录。
 
 本路线图替代已归档的 v1 开发任务书与票据列表（见 [docs/archive/v1/](./archive/v1/README.md)），明确规定：**必须彻底清退哪些早期实验特判与反直觉交互**、**如何将已有离线实测原型转正接入生产**，以及按 **M1–M6 六个可独立验收的闭环阶段**推进重构。
 
@@ -93,3 +95,18 @@
   2. 验证大文件并发上传、浏览器/容器进程强杀恢复、服务重启后未完委托与 IM 队列幂等接续。
   3. 升级 `backup` / `restore` 工具覆盖新版 `MediaBlob`、双层记忆向量库与 `Artifact`（默认排除 `*.secret` 与 `browser-profile` 敏感 Cookie）。
 - **验收出口**：`npm run verify` 全绿通过，长稳内存、恢复一致性与备份迁移全部达标，作者本人可全天候在桌面 Web 与手机 IM 上将其作为主力私人助手日常使用。
+
+---
+
+## 4. 第二阶段：常驻运行内核深度重构（Schema v3 · Slices 1–6，已完成）
+
+在 M1–M6 跑通产品闭环的基础上，参照 Anthropic *Building always-on agents* 架构原则，以「更深，而非更庞大」为目标，在保持单用户自托管红线（不扩多租户/插件商店、不开放外部 Webhook、沙盒代理零凭据注入）前提下，完成六轮垂直切片重构与形式化收敛（总纲见 [ADR 186](./adr/186.md)，前后指标总对账见 [ADR 192](./adr/192.md)）：
+
+| 切片 | 落地范围与架构演进 | 形式化模型与验收文档 |
+|---|---|---|
+| **Slice 1** | 清洁重建 Schema v3（旧库 fail-closed，保留 `*.secret`）、统一 `event_inbox`（IM 700 ms/1,400 ms 突发合批、Web 0 ms、`source_class` 隔离）、只追加 `runs`/`session_events` 与 v3 备份恢复 | `formal/inbox-batch`（45,025 状态）· [ADR 187](./adr/187.md) |
+| **Slice 2** | 调度器解耦为零 `await` 的 `emitDue()` 指针入箱与消费时原子领取；新增独立轻量 `timers`（零模型 `remind` / 只读 `check`）与 Web「提醒与跟进」面板 | `formal/timer-inbox`（14,417 状态）· [ADR 188](./adr/188.md) |
+| **Slice 3** | 物理删除 5 份旧正则护栏文件（1,661 行）并纳入架构禁单，改用 61 行结构化只读污点锁与非阻塞 `deferred_calls`（统一污点审批、中途澄清、浏览器接管与 IM 4 位确认码，`0600` `deferred-blobs/`） | `formal/deferred-calls`（95,739 状态）· [ADR 189](./adr/189.md) |
+| **Slice 4** | 分层索引优先记忆（≤800 字置顶核心 + 纯计数冻结目录 + 按需 `memory_search`/`memory_read`）、`task_progress` 与 30 天 `reported_items` 账本及全自动两阶段周期 Dreaming | `experiments/always-on-eval` 召回/开销/防投毒评测 · [ADR 190](./adr/190.md) |
+| **Slice 5** | 物理清退 `notification_queue` 与 `channel_outbox`，收敛为单一 `outbox`（按收件人独立并发、`claim_token` 与双重 `unsettled` 重放、无痕隔离、DST 安全免打扰）、运行三终态、结果优先后台视图与默认安静门槛 `0.65` 校准 | `formal/outbox-dispatch`（8,441,478 + 31,101 状态，8/8 破坏守卫）· [ADR 191](./adr/191.md) |
+| **Slice 6** | 跨切片红队审计 14 项缺陷与对称极性核验闭环（历史污点审批、自取代前缀保真、`parentSources` 复核、`origin_generation` 代次隔离、显式 `mark_reported` 优先去重、抽取式合并、写入行数回滚、配对码备份清除与缺模型不烧重试），落地 35 用例混沌收敛套件与 `verify-s6` 60 组零违规验收 | 5 套 TLC 合计 8,628,451 状态 + `tools/always-on-chaos-convergence.test.ts` · [ADR 192](./adr/192.md) |
