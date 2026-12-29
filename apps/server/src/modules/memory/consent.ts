@@ -1,6 +1,7 @@
 import { directUserSentences } from '../../external-source.js'
 import { normalizeSemanticText } from './embedder.js'
-import { substantiveFactTokens } from './facts.js'
+import { numbersMatchEvidence, stripClarificationPrompt } from './evidence.js'
+import { negative, normalizeFactText, substantiveFactTokens } from './facts.js'
 import { candidateSlotKey } from './supersede.js'
 
 export const stopRememberingPattern =
@@ -53,4 +54,63 @@ export function memoryOptOut(scopeText: string) {
         tokens.some(token => words.some(word => token.includes(word) || word.includes(token))))
     })
   }
+}
+
+export type NegotiationTurn = {
+  id: string
+  topic: number
+  generation: number
+  kind: string
+  question: string
+  answer: string
+  tainted: number
+  historyTainted: number
+  memoryDisabled: number
+  secretBlocked: number
+}
+
+export function verifyCrossTurnNegotiation(
+  prevTurn: NegotiationTurn,
+  currTurn: NegotiationTurn & { adjacentToPrev: boolean },
+  proposal: { text: string; userConfirmQuote: string; chosenOptionQuote: string },
+): { ok: true } | { ok: false; reason: string } {
+  if (prevTurn.topic !== currTurn.topic || !currTurn.adjacentToPrev) {
+    return { ok: false, reason: 'not_same_topic_adjacent' }
+  }
+  if (prevTurn.kind !== 'chat' || currTurn.kind !== 'chat') {
+    return { ok: false, reason: 'non_chat_turn' }
+  }
+  if (prevTurn.tainted || prevTurn.historyTainted || currTurn.tainted || currTurn.historyTainted) {
+    return { ok: false, reason: 'tainted_source_blocked' }
+  }
+  if (prevTurn.memoryDisabled || currTurn.memoryDisabled || prevTurn.secretBlocked || currTurn.secretBlocked) {
+    return { ok: false, reason: 'privacy_or_secret_blocked' }
+  }
+  const confirmQ = proposal.userConfirmQuote.trim()
+  const optionQ = proposal.chosenOptionQuote.trim()
+  if (confirmQ.length < 2 || !currTurn.question.includes(confirmQ)) {
+    return { ok: false, reason: 'confirm_quote_not_in_user_turn' }
+  }
+  const cleanPrevAnswer = stripClarificationPrompt(prevTurn.answer)
+  if (optionQ.length < 3 || !cleanPrevAnswer.includes(optionQ)) {
+    return { ok: false, reason: 'option_quote_not_in_prev_clean_answer' }
+  }
+  if (memoryOptOut(currTurn.question)(confirmQ, proposal.text)) {
+    return { ok: false, reason: 'user_opted_out' }
+  }
+  // Explicit user rejection of the proposal ("不接受这个建议" / "不要选方案B") must never register as acceptance.
+  if (negative(confirmQ) || negative(currTurn.question)) {
+    return { ok: false, reason: 'user_rejected_proposal' }
+  }
+  const combined = `${optionQ}\n${currTurn.question}`
+  if (!numbersMatchEvidence(proposal.text, combined)) {
+    return { ok: false, reason: 'numeric_mismatch' }
+  }
+  if (negative(proposal.text) !== negative(optionQ)) {
+    return { ok: false, reason: 'polarity_unverified' }
+  }
+  if (normalizeFactText(proposal.text).length < 2) {
+    return { ok: false, reason: 'empty_fact' }
+  }
+  return { ok: true }
 }

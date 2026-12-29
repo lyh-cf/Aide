@@ -69,6 +69,7 @@ export function memoryRoutes(memory: MemoryService, options: Omit<Parameters<Mem
     await memory.prepareTextEmbedding(body.data.text, body.data.triggers)
     const item = memory.supersede(c.req.param('id'), body.data.text, body.data.quote, {
       topicKey: body.data.topicKey,
+      category: body.data.category,
       triggers: body.data.triggers,
     })
     return item ? c.json(item) : c.body(null, 404)

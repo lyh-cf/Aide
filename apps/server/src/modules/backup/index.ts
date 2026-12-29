@@ -410,6 +410,23 @@ function verifyJournal(db: Database.Database,home:string) {
             e.kind=CASE r.state WHEN 'delivered' THEN 'assistant_final' WHEN 'silent' THEN 'system_notice'
               WHEN 'deferred' THEN 'deferred_wait' ELSE 'run_error' END)`).get())
     throw Error('会话运行或日志引用不完整')
+  if (
+    db.prepare(`SELECT 1 FROM memory_evidence e LEFT JOIN memories m ON m.id=e.memory_id WHERE m.id IS NULL LIMIT 1`).get() ||
+    db.prepare(`SELECT 1 FROM compaction_epochs e LEFT JOIN chat_topics c ON c.id=e.topic
+      WHERE c.id IS NULL OR NOT json_valid(e.state_json) OR NOT json_valid(e.member_ids_json)
+        OR json_type(e.member_ids_json)!='array' OR json_array_length(e.member_ids_json)!=e.member_count
+        OR (e.invalidated_at IS NULL AND EXISTS (
+          SELECT 1 FROM turns t WHERE t.compaction_epoch_id=e.id AND (t.topic!=e.topic OR t.compacted!=1)
+        ))
+      LIMIT 1`).get() ||
+    db.prepare(`SELECT 1 FROM turns t LEFT JOIN compaction_epochs e ON e.id=t.compaction_epoch_id
+      WHERE t.compaction_epoch_id IS NOT NULL AND (e.id IS NULL OR e.topic!=t.topic OR e.invalidated_at IS NOT NULL)
+      LIMIT 1`).get() ||
+    db.prepare(`SELECT 1 FROM tool_result_refs r LEFT JOIN turns t ON t.id=r.turn_id
+      WHERE r.spillover_id='' OR (r.turn_id IS NOT NULL AND (t.id IS NULL OR t.topic!=r.topic))
+      LIMIT 1`).get()
+  )
+    throw Error('记忆证据、检查点代次或工具结果索引引用不完整')
   return verifyDeferred(db,home)
 }
 

@@ -227,3 +227,28 @@ export const TimelineMatches = z.object({
   items: z.array(z.object({ id: z.uuid(), topic: z.number().int().positive().default(MAIN_TOPIC_ID), created: z.number().int(), question: z.string(), answer: z.string() })),
 })
 export const MemoryTurnTimes = z.array(z.object({ id: z.uuid(), created: z.number().int() }))
+export const CompactionEpoch = z.object({
+  id: z.uuid(),
+  topic: z.number().int().positive(),
+  epochNo: z.number().int().positive(),
+  prevEpochId: z.uuid().nullable(),
+  summary: z.string(),
+  memberCount: z.number().int().nonnegative(),
+  throughRowid: z.number().int().nonnegative(),
+  createdAt: z.number().int(),
+})
+export type CompactionEpoch = z.infer<typeof CompactionEpoch>
+export const TopicEpochsResponse = z.object({
+  topic: z.number().int().positive(),
+  compactionCount: z.number().int().nonnegative(),
+  estimatedTokens: z.number().int().nonnegative(),
+  budgetTokens: z.number().int().positive(),
+  activeTurns: z.number().int().nonnegative(),
+  compactedTurns: z.number().int().nonnegative(),
+  epochs: z.array(CompactionEpoch),
+})
+export type TopicEpochsResponse = z.infer<typeof TopicEpochsResponse>
+export const CompactTopicInput = z.strictObject({
+  focus: z.string().trim().max(300).optional(),
+})
+export type CompactTopicInput = z.infer<typeof CompactTopicInput>

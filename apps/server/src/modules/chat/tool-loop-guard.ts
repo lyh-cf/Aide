@@ -21,11 +21,38 @@ class RepeatedCall extends Error {}
 
 type Result = Awaited<ReturnType<ConverseTool['execute']>>
 type CheckResult = (text: string, source?: string) => void
+export type SpilloverReceiptHook = (info: {
+  spilloverId: string
+  toolName: string
+  rawLength: number
+  summary: string
+  tainted: boolean
+}) => string | null
 
-function renderResult(result: Result, spillover?: SpilloverStore, source?: string, check?: CheckResult): Result {
+function renderResult(
+  result: Result,
+  spillover?: SpilloverStore,
+  source?: string,
+  check?: CheckResult,
+  toolName?: string,
+  onSpill?: SpilloverReceiptHook,
+): Result {
   const render = (raw: string) => {
     check?.(raw, source)
-    const text = spillover?.spill(raw).text ?? raw
+    const spilled = spillover?.spill(raw)
+    let text = spilled?.text ?? raw
+    if (spilled?.spilled && spilled.id && onSpill) {
+      const refId = onSpill({
+        spilloverId: spilled.id,
+        toolName: toolName ?? source ?? 'tool',
+        rawLength: raw.length,
+        summary: raw.replace(/\s+/g, ' ').trim().slice(0, 280),
+        tainted: Boolean(source),
+      })
+      if (refId) {
+        text += `\n[跨轮回读索引: result_ref=${refId}（7天内可用 session_search 传入 result_ref="${refId}" 授权回读）]`
+      }
+    }
     return source ? fenceExternal(source, text, raw) : text
   }
   if (typeof result === 'string') return render(result)
@@ -48,7 +75,12 @@ function renderResult(result: Result, spillover?: SpilloverStore, source?: strin
   }
 }
 
-export function wrapToolsWithSpillover(tools: ConverseTool[], spillover?: SpilloverStore, check?: CheckResult): ConverseTool[] {
+export function wrapToolsWithSpillover(
+  tools: ConverseTool[],
+  spillover?: SpilloverStore,
+  check?: CheckResult,
+  onSpill?: SpilloverReceiptHook,
+): ConverseTool[] {
   return tools.map(tool => {
     const external = isExternalTool(tool.name) || tool.name === 'session_search' || tool.name === 'list_delegations' || tool.name === 'list_timers'
     if (!external && !spillover) return tool
@@ -56,7 +88,7 @@ export function wrapToolsWithSpillover(tools: ConverseTool[], spillover?: Spillo
       ...tool,
       async execute(args, signal) {
         try {
-          return renderResult(await tool.execute(args, signal), spillover, external ? tool.name : undefined, check)
+          return renderResult(await tool.execute(args, signal), spillover, external ? tool.name : undefined, check, tool.name, onSpill)
         } catch (error) {
           if (!external || signal.aborted || error instanceof RepeatedCall || isSecretFailure(error)) throw error
           const message = error instanceof Error ? error.message : '无法读取外部资料'
@@ -80,7 +112,7 @@ function canonicalArgsJson(args: unknown): string {
 }
 
 export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, check?: CheckResult,
-  counts = new Map<string, number>()): ConverseTool[] {
+  counts = new Map<string, number>(), onSpill?: SpilloverReceiptHook): ConverseTool[] {
   let last: { key: string; text: string; count: number } | undefined
   const repeatLimit = 2
   const repeated = '已拦截：相同工具和参数已调用两次。停止重复调用，依据已有结果综合回答或改用其他方案。'
@@ -136,5 +168,5 @@ export function guardTools(tools: ConverseTool[], spillover?: SpilloverStore, ch
       return result
     },
   }))
-  return wrapToolsWithSpillover(guarded, spillover, check)
+  return wrapToolsWithSpillover(guarded, spillover, check, onSpill)
 }

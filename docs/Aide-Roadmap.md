@@ -1,8 +1,8 @@
 # Aide v2.0｜旧包袱清退与产品技术双闭环实施路线图
 
-**基线日期：2026-12-20（2026-12-28 补录第二阶段常驻运行内核收口）· 配套规格：[Aide-Spec.md](./Aide-Spec.md) · 总纲决策：[ADR 165](./adr/165.md) / [ADR 186](./adr/186.md) · 总对账：[ADR 192](./adr/192.md)**
+**基线日期：2026-12-20（2026-12-29 补录长期记忆与长上下文深化收口）· 配套规格：[Aide-Spec.md](./Aide-Spec.md) · 总纲决策：[ADR 165](./adr/165.md) / [ADR 186](./adr/186.md) · 验收对账：[ADR 192](./adr/192.md) / [ADR 193](./adr/193.md)**
 
-> **当前实施状态（2026-12-28）**：第一阶段 v2.0 清淤与 M1–M6 已全部完成（[ADR 166](./adr/166.md)–[185](./adr/185.md)）；第二阶段 Schema v3 常驻运行内核深度重构（Slices 1–6）已在 `refactor/always-on-core` 分支全部完成并经宿主机全量门禁与 5 套 TLA+ 验证（[ADR 186](./adr/186.md)–[192](./adr/192.md)）。下文保留第 1–3 节历史实施脉络，并在第 4 节补录常驻内核六轮切片收口记录。
+> **当前实施状态（2026-12-29）**：第一阶段 v2.0 清淤与 M1–M6 已全部完成（[ADR 166](./adr/166.md)–[185](./adr/185.md)）；第二阶段 Schema v3 常驻运行内核重构（Slices 1–6，[ADR 186](./adr/186.md)–[192](./adr/192.md)）与第三轮长期记忆/长上下文深化（Slices A–D + Codex 红队闭环，[ADR 193](./adr/193.md)）均已在宿主机通过全量门禁、5 套 TLA+ 形式化模型与 `verify-aide` 实机验收。下文保留历史实施脉络，并在第 4–5 节记录收口明细。
 
 本路线图替代已归档的 v1 开发任务书与票据列表（见 [docs/archive/v1/](./archive/v1/README.md)），明确规定：**必须彻底清退哪些早期实验特判与反直觉交互**、**如何将已有离线实测原型转正接入生产**，以及按 **M1–M6 六个可独立验收的闭环阶段**推进重构。
 
@@ -110,3 +110,16 @@
 | **Slice 4** | 分层索引优先记忆（≤800 字置顶核心 + 纯计数冻结目录 + 按需 `memory_search`/`memory_read`）、`task_progress` 与 30 天 `reported_items` 账本及全自动两阶段周期 Dreaming | `experiments/always-on-eval` 召回/开销/防投毒评测 · [ADR 190](./adr/190.md) |
 | **Slice 5** | 物理清退 `notification_queue` 与 `channel_outbox`，收敛为单一 `outbox`（按收件人独立并发、`claim_token` 与双重 `unsettled` 重放、无痕隔离、DST 安全免打扰）、运行三终态、结果优先后台视图与默认安静门槛 `0.65` 校准 | `formal/outbox-dispatch`（8,441,478 + 31,101 状态，8/8 破坏守卫）· [ADR 191](./adr/191.md) |
 | **Slice 6** | 跨切片红队审计 14 项缺陷与对称极性核验闭环（历史污点审批、自取代前缀保真、`parentSources` 复核、`origin_generation` 代次隔离、显式 `mark_reported` 优先去重、抽取式合并、写入行数回滚、配对码备份清除与缺模型不烧重试），落地 35 用例混沌收敛套件与 `verify-s6` 60 组零违规验收 | 5 套 TLC 合计 8,628,451 状态 + `tools/always-on-chaos-convergence.test.ts` · [ADR 192](./adr/192.md) |
+
+---
+
+## 5. 长期记忆与长上下文深化（Slices A–D · ADR 193，已完成）
+
+在 Schema v3 五原语底座之上，先建立真实模型纵向失败基线并与 Codex 独立盲写、交叉红队及原型裁决，围绕「长期记忆」与「长上下文」四轮垂直切片落地深化并闭环 Codex `xhigh` 红队审计 8 项 P1 与 12 项 P2（详账见 [ADR 193](./adr/193.md)）：
+
+| 切片 | 核心深化内容 | 验收证据 |
+|---|---|---|
+| **Slice A** | `projectRecentContext` 隔离 `kind='task'`（消除后台污点传染与窗口挤占，仅留一行纯计数提示）；`reported_items` 统一 `topic` 作用域、显式 `event_key` 优先与失败关闭清理；`onRevoke` 区分硬撤销与软取代（后台软增核心 95.5% 缓存命中、0 击穿）；挂起恢复核验 `renderedMemoryIds` 并扩展 `DeferredCalls.tla` 重建上下文模型 | `tools/memory-context-slice-a.test.ts` + `DeferredCalls.tla`（195,517 状态、`MUTATION_EXIT=12`） |
+| **Slice B** | 新增 `memory_evidence`、`compaction_epochs`、`tool_result_refs` 及备份校验；落地 `remember` 写前冲突候查、跨轮协商对称极性与完整数字匹配校验，以及 Dreaming v2（`WITH RECURSIVE` 传递失效、非双槽取代与原始可信情景综合） | `tools/memory-context-slice-b.test.ts` + 真实模型 Dreaming v2（2/2 跨轮协商 + 1 项 3 情景综合） |
+| **Slice C** | `I1_closed_cat` 9 类封闭目录（排除 `external_untrusted`）；`memoryKind` 区分衰减与 `WeakMap` 消除 N+1 读取；按需子进程多语种 ONNX 编码器（空闲退出归零 RSS、4 文件校验、无权重回退 `local:nl300`）；`memory_search` 历史防循环提示 | `tools/memory-context-slice-c.test.ts` + `paraphrase_27` Recall@1 `40.7%→81.5%` / Recall@5 `59.3%→96.3%`、跨语种与远期情景 Recall@5 `0%→100%` |
+| **Slice D** | 版本化多代检查点状态机（四节保留配额、独立数值防误合并、取消不复活、零草稿 URL、统一 `resetTopicArchiveInTx`）；独立本地/ONNX 查询编码混合 + `recent=true` `session_search`；7 天授权 `tool_result_refs` 回读；T2 首次不可变投影；Web 记忆状态筛选/证据链与对话页 `TopicContextBar` | `tools/memory-context-slice-d.test.ts` + `tools/memory-context-redteam-audit.test.ts` + `npm run verify`（1,716 Vitest + 122 E2E + 5 TLC）+ `verify-mc-final`（60/60 零违规） |

@@ -1464,7 +1464,8 @@ async function checkTimelineWindow(page, meta, viewport) {
     const remove = db.prepare('DELETE FROM turns WHERE id=?')
     db.transaction(() => {
       for (const id of ids) if (id) remove.run(id)
-      db.prepare('UPDATE turns SET compacted = 0 WHERE topic = 1').run()
+      db.prepare('DELETE FROM compaction_epochs WHERE topic = 1').run()
+      db.prepare('UPDATE turns SET compacted = 0, compaction_epoch_id = NULL, compacted_generation = NULL WHERE topic = 1').run()
       db.prepare(
         `UPDATE chat_topics
          SET compacted_through_rowid = 0,
@@ -2708,6 +2709,30 @@ async function driveMaterialsAndMemory(page, meta) {
   ).status()
   if (dreamBadStatus !== 400) {
     throw new Error(`POST /api/private/memories/dream expected 400 on unknown field, got ${dreamBadStatus}`)
+  }
+
+  // 核对按状态筛选记忆胶囊（已遗忘 -> 全部）以及话题检查点接口契约
+  const statusFilters = page.getByRole('group', { exact: true, name: '按状态筛选记忆' })
+  await statusFilters.waitFor()
+  await statusFilters.getByRole('button', { name: /^已遗忘/ }).click()
+  await page
+    .getByRole('region', { exact: true, name: '记忆 ' + learned })
+    .getByText(/已遗忘/)
+    .waitFor()
+  await statusFilters.getByRole('button', { name: /^全部/ }).click()
+
+  const epochsResp = await page.request.get(meta.url + '/api/private/chat/topics/1/epochs')
+  if (!epochsResp.ok()) {
+    throw new Error(`GET /api/private/chat/topics/1/epochs failed: ${epochsResp.status()}`)
+  }
+  const compactBadStatus = (
+    await page.request.post(meta.url + '/api/private/chat/topics/1/compact', {
+      headers: { origin: meta.url },
+      data: { unexpected: true },
+    })
+  ).status()
+  if (compactBadStatus !== 400) {
+    throw new Error(`POST /api/private/chat/topics/1/compact expected 400 on unknown field, got ${compactBadStatus}`)
   }
 
   const forgottenHistory = page.getByRole('group', { exact: true, name: '记忆历史' })

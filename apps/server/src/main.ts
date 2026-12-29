@@ -7,7 +7,7 @@ import { openSandbox } from './modules/sandbox/index.js'
 import { sandboxRoutes } from './routes/sandbox.js'
 import { openBrowserPool } from './modules/browser/index.js'
 import { attachBrowserLiveWebSocket, browserRoutes } from './routes/browser.js'
-import { openMemory, recoverInterruptedDreams } from './modules/memory/index.js'
+import { openMemory, recoverInterruptedDreams, shutdownLocalEmbedder, shutdownOnnxEmbedder } from './modules/memory/index.js'
 import { openScheduler } from './modules/scheduler/index.js'
 import { expireDeferred } from './modules/deferred/index.js'
 import { openNotifications } from './modules/notifications/index.js'
@@ -55,7 +55,11 @@ app.get('/api/status', (c) => {
 })
 const db = openDatabase(home)
 const account = openAccount(home, db)
-const memory = openMemory(db, { embedding: account.embedding })
+const memory = openMemory(db, {
+  embedding: account.embedding,
+  home,
+  onnxAutoDownload: process.env.AIDE_ONNX_OFFLINE !== '1',
+})
 recoverInterruptedDreams(db)
 const dreamStop = new AbortController()
 const dreamOptions = {
@@ -197,6 +201,8 @@ async function shutdown() {
   await Promise.allSettled([channels.shutdown(timeoutMs), chat.shutdown(timeoutMs)])
   if ('closeAllConnections' in server) server.closeAllConnections()
   await drainWithin([sandbox.shutdown(), browser.shutdown(), observer.shutdown()], timeoutMs)
+  shutdownLocalEmbedder()
+  shutdownOnnxEmbedder()
   db.close()
 }
 

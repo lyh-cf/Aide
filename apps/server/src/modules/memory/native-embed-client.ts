@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcessByStdio } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
@@ -12,7 +13,7 @@ export type ParsedTokenVector = {
 }
 
 export type ParsedEmbedding = {
-  kind: 'colbert_local' | 'cloud_dense' | 'ngram_fallback'
+  kind: 'colbert_local' | 'cloud_dense' | 'ngram_fallback' | 'onnx_dense'
   dim: number
   dense: Float32Array
   tokens: ParsedTokenVector[]
@@ -20,6 +21,24 @@ export type ParsedEmbedding = {
   latin?: string
   isPlace?: boolean
   isPerson?: boolean
+}
+
+export const ONNX_MODEL_KEY = 'local:minilm-l12-q8'
+const ONNX_REPO_DIR = join('Xenova', 'paraphrase-multilingual-MiniLM-L12-v2')
+const ONNX_REQUIRED_FILES = [
+  join(ONNX_REPO_DIR, 'onnx', 'model_quantized.onnx'),
+  join(ONNX_REPO_DIR, 'config.json'),
+  join(ONNX_REPO_DIR, 'tokenizer.json'),
+  join(ONNX_REPO_DIR, 'tokenizer_config.json'),
+]
+
+export type RawOnnxResponse = {
+  id?: number | null
+  ok: boolean
+  available: boolean
+  dim: number
+  vectors: string[]
+  error?: string
 }
 
 const executablePath = fileURLToPath(new URL('../../../dist/text-embed', import.meta.url))
@@ -272,4 +291,173 @@ export function isLocalSemanticAvailable(): boolean {
   if (localAvailability === 'unavailable') return false
   const pong = invokeOneShotSync({ ping: true })
   return Boolean(pong?.available)
+}
+
+type PendingOnnxJob = {
+  resolve: (parsed: RawOnnxResponse | null) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+let onnxChild: ServeChild | null = null
+let onnxRl: ReadlineInterface | null = null
+let onnxChildDir: string | null = null
+let onnxChildIdleMs = 180_000
+let onnxNextReqId = 0
+let onnxRuntimeUnavailable = false
+const onnxPending = new Map<number, PendingOnnxJob>()
+const onnxDownloadingDirs = new Set<string>()
+
+export function hasLocalOnnxWeights(modelDir?: string | null): boolean {
+  if (!modelDir) return false
+  return ONNX_REQUIRED_FILES.every((rel) => existsSync(join(modelDir, rel)))
+}
+
+export function isOnnxSemanticReady(modelDir?: string | null): boolean {
+  if (onnxRuntimeUnavailable || !modelDir) return false
+  return hasLocalOnnxWeights(modelDir)
+}
+
+export function getOnnxEmbedderPid(): number | null {
+  return onnxChild?.pid ?? null
+}
+
+function drainOnnxQueueWithNull() {
+  for (const job of onnxPending.values()) {
+    clearTimeout(job.timer)
+    job.resolve(null)
+  }
+  onnxPending.clear()
+}
+
+function resolveOnnxWorkerCommand(): { command: string; args: string[] } | null {
+  const isTs = import.meta.url.endsWith('.ts')
+  const workerPath = fileURLToPath(new URL(isTs ? './onnx-embed-worker.ts' : './onnx-embed-worker.js', import.meta.url))
+  if (!existsSync(workerPath)) return null
+  return isTs
+    ? { command: process.execPath, args: ['--import', 'tsx', workerPath] }
+    : { command: process.execPath, args: [workerPath] }
+}
+
+function ensureOnnxChild(modelDir: string, options: { allowDownload?: boolean; idleMs?: number } = {}): ServeChild | null {
+  if (onnxRuntimeUnavailable) return null
+  const idleMs = Math.max(1_000, options.idleMs ?? (Number(process.env.AIDE_ONNX_IDLE_MS) || 180_000))
+  if (onnxChild && onnxChild.exitCode === null && onnxChild.stdin.writable) {
+    if (onnxChildDir === modelDir && onnxChildIdleMs === idleMs) return onnxChild
+    shutdownOnnxEmbedder()
+  }
+  const cmd = resolveOnnxWorkerCommand()
+  if (!cmd) {
+    onnxRuntimeUnavailable = true
+    return null
+  }
+  try {
+    const child = spawn(cmd.command, cmd.args, {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: {
+        ...process.env,
+        AIDE_ONNX_MODEL_DIR: modelDir,
+        AIDE_ONNX_IDLE_MS: String(idleMs),
+        AIDE_ONNX_ALLOW_DOWNLOAD: options.allowDownload ? '1' : '0',
+      },
+    })
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    setChildRef(child, false)
+    const teardown = () => {
+      if (onnxChild === child) {
+        onnxChild = null
+        onnxRl = null
+        onnxChildDir = null
+        drainOnnxQueueWithNull()
+      }
+      rl.close()
+    }
+    child.on('error', teardown)
+    child.on('exit', teardown)
+    child.stdin.on('error', () => {})
+    rl.on('line', (line) => {
+      let raw: RawOnnxResponse | null = null
+      try {
+        raw = JSON.parse(line) as RawOnnxResponse
+      } catch {
+        return
+      }
+      if (typeof raw?.id !== 'number') return
+      const job = onnxPending.get(raw.id)
+      if (job) {
+        onnxPending.delete(raw.id)
+        clearTimeout(job.timer)
+        if (raw.available === false && raw.error && /Cannot find package|ERR_MODULE_NOT_FOUND/i.test(raw.error)) {
+          onnxRuntimeUnavailable = true
+        }
+        job.resolve(raw.ok ? raw : null)
+      }
+      if (onnxPending.size === 0) setChildRef(child, false)
+    })
+    onnxChild = child
+    onnxRl = rl
+    onnxChildDir = modelDir
+    onnxChildIdleMs = idleMs
+    return child
+  } catch {
+    onnxRuntimeUnavailable = true
+    return null
+  }
+}
+
+export async function invokeOnnxAsync(
+  modelDir: string,
+  payload: { ping?: boolean; download?: boolean; texts?: string[] },
+  options: { timeoutMs?: number; allowDownload?: boolean; idleMs?: number } = {},
+): Promise<RawOnnxResponse | null> {
+  const child = ensureOnnxChild(modelDir, { allowDownload: options.allowDownload, idleMs: options.idleMs })
+  if (!child || !child.stdin.writable) return null
+  const reqId = ++onnxNextReqId
+  const timeoutMs = options.timeoutMs ?? (payload.download ? 120_000 : 10_000)
+  return new Promise<RawOnnxResponse | null>((resolve) => {
+    const job: PendingOnnxJob = {
+      resolve,
+      timer: setTimeout(() => {
+        if (!onnxPending.delete(reqId)) return
+        if (onnxChild === child) shutdownOnnxEmbedder()
+        resolve(null)
+      }, timeoutMs),
+    }
+    job.timer.unref?.()
+    onnxPending.set(reqId, job)
+    if (onnxPending.size === 1) setChildRef(child, true)
+    try {
+      child.stdin.write(`${JSON.stringify({ id: reqId, ...payload })}\n`)
+    } catch {
+      onnxPending.delete(reqId)
+      clearTimeout(job.timer)
+      if (onnxPending.size === 0) setChildRef(child, false)
+      resolve(null)
+    }
+  })
+}
+
+export function triggerOnnxModelDownload(modelDir: string): void {
+  if (onnxRuntimeUnavailable || !modelDir || hasLocalOnnxWeights(modelDir) || onnxDownloadingDirs.has(modelDir)) return
+  onnxDownloadingDirs.add(modelDir)
+  void invokeOnnxAsync(modelDir, { download: true }, { allowDownload: true, timeoutMs: 180_000 }).finally(() => {
+    onnxDownloadingDirs.delete(modelDir)
+  })
+}
+
+export function shutdownOnnxEmbedder() {
+  const child = onnxChild
+  onnxChild = null
+  onnxChildDir = null
+  if (onnxRl) {
+    onnxRl.close()
+    onnxRl = null
+  }
+  drainOnnxQueueWithNull()
+  if (child && child.exitCode === null) {
+    setChildRef(child, false)
+    try {
+      child.stdin.end()
+    } catch {}
+    child.kill()
+  }
 }

@@ -1,6 +1,21 @@
 import type Database from 'better-sqlite3'
 import { cjkBigrams, ftsQueryTokens, keywordFeatures } from '../../keywords.js'
 import { replayClarificationCard, replayClarificationReply } from '../clarification/index.js'
+import {
+  FALLBACK_MODEL_KEY,
+  LOCAL_MODEL_KEY,
+  ONNX_MODEL_KEY,
+  deserializeEmbedding,
+  embedLocalBatchAsync,
+  embedLocalTextAsync,
+  embedOnnxBatchAsync,
+  embedOnnxTextAsync,
+  isLocalSemanticAvailable,
+  isOnnxSemanticReady,
+  scoreVectorSimilarity,
+  serializeEmbedding,
+  type ParsedEmbedding,
+} from '../memory/index.js'
 
 export type SessionSearchInput = {
   query?: string | null
@@ -8,8 +23,10 @@ export type SessionSearchInput = {
   currentTopic?: number
   excludeTurnId?: string | null
   aroundTurnId?: string | null
+  recent?: boolean | null
   window?: number | null
   limit?: number | null
+  queryEmbedding?: ParsedEmbedding | null
 }
 
 export type SessionSearchHit = {
@@ -229,8 +246,30 @@ export function sessionSearch(
   }
 
   const rawQuery = input.query?.trim()
-  if (!rawQuery) return { mode: 'query', hits: [], windowTurns: [] }
   const limit = Math.min(20, Math.max(1, Math.trunc(input.limit ?? 8)))
+  if (!rawQuery) {
+    if (!input.recent) return { mode: 'query', hits: [], windowTurns: [] }
+    const recentRows = db
+      .prepare(
+        `SELECT ${fields} ${indexed}
+         WHERE (@topic IS NULL OR t.topic=@topic) AND t.id!=@exclude AND ${temporalGuard}
+           AND t.memoryDisabled=0 AND t.state='done'
+         ORDER BY t.created DESC, t.rowid DESC LIMIT @limit`,
+      )
+      .all({ topic, exclude, originTopic, cutoffRowid, limit }) as Row[]
+    const hits: SessionSearchHit[] = recentRows.map((row) => ({
+      turnId: row.turnId,
+      topicId: row.topicId,
+      topicTitle: redact(row.topicTitle),
+      kind: row.kind,
+      compacted: Boolean(row.compacted),
+      created: row.created,
+      score: 1,
+      questionSnippet: redact(row.question).replace(/\s+/g, ' ').trim().slice(0, 220),
+      answerSnippet: redact(row.answer).replace(/\s+/g, ' ').trim().slice(0, 260),
+    }))
+    return { mode: 'query', hits, windowTurns: [] }
+  }
   const compoundIds = rawQuery.toLowerCase().match(/[a-z0-9]+(?:[_-][a-z0-9]+)+/g) ?? []
   const uniqueCompounds = [...new Set(compoundIds)].slice(0, 4)
   const tokens = ftsQueryTokens(rawQuery)
@@ -280,6 +319,38 @@ export function sessionSearch(
   const normalizedPhrase = normalizeText(rawQuery)
   const rawLower = rawQuery.toLowerCase()
   const singleCompoundOnly = compoundIds.length === 1 && compoundIds[0] === rawLower
+  const semanticById = new Map<string, number>()
+
+  if (input.queryEmbedding && !singleCompoundOnly) {
+    const qEmb = input.queryEmbedding
+    const semFilter = `(@topic IS NULL OR t.topic=@topic) AND t.id!=@exclude AND ${temporalGuard} AND t.kind='chat' AND t.state='done' AND t.memoryDisabled=0 AND t.embedding IS NOT NULL AND t.embeddingModel=@modelKey`
+    const semRows = db
+      .prepare(
+        `SELECT ${fields}, t.embedding AS embBlob, t.embeddingModel AS embModel, t.embeddingRev AS embRev, COALESCE(o.generation,0) AS gen
+         ${indexed} LEFT JOIN turn_output o ON o.turn_id=t.id
+         WHERE ${semFilter}
+         ORDER BY t.rowid DESC LIMIT 256`,
+      )
+      .all({ topic, exclude, originTopic, cutoffRowid, modelKey: qEmb.modelKey }) as (Row & {
+      embBlob: Buffer | null
+      embModel: string | null
+      embRev: number | null
+      gen: number
+    })[]
+    for (const row of semRows) {
+      if (row.embRev !== null && row.embRev !== row.gen) continue
+      const docEmb = deserializeEmbedding(row.embBlob, row.embModel)
+      if (!docEmb) continue
+      const sim = scoreVectorSimilarity(qEmb, docEmb)
+      const minSem = qEmb.kind === 'onnx_dense' ? 0.24 : 0.35
+      if (sim >= minSem) {
+        semanticById.set(row.turnId, sim)
+        if (!candidatesById.has(row.turnId)) {
+          candidatesById.set(row.turnId, { ...row, bm25Score: 0 })
+        }
+      }
+    }
+  }
 
   const scored = [...candidatesById.values()].flatMap((row) => {
     const qLower = row.question.toLowerCase()
@@ -290,7 +361,10 @@ export function sessionSearch(
     }
     const matchedTokens = tokens.filter((tok) => combinedLower.includes(tok)).length
     const coverage = tokens.length > 0 ? matchedTokens / tokens.length : 1
-    let lexical = Math.max(0.1, Number.isFinite(row.bm25Score) ? row.bm25Score : 0.5) + coverage * 10
+    const semSim = semanticById.get(row.turnId) ?? 0
+    let lexical =
+      (row.bm25Score > 0 ? Math.max(0.1, Number.isFinite(row.bm25Score) ? row.bm25Score : 0.5) + coverage * 10 : 0) +
+      semSim * 22
     for (const cid of compoundIds) {
       if (combinedLower.includes(cid)) lexical += 14
     }
@@ -343,4 +417,69 @@ export function sessionSearch(
   }
 
   return { mode: 'query', hits, windowTurns: [] }
+}
+
+// Dedicated local/ONNX query encoder for history semantic search so cloud memory embeddings never desync turn vectors.
+export async function encodeHistoryQueryAsync(
+  query: string,
+  onnxModelDir?: string | null,
+): Promise<ParsedEmbedding | null> {
+  const trimmed = query.trim()
+  if (!trimmed) return null
+  if (onnxModelDir && isOnnxSemanticReady(onnxModelDir)) {
+    const onnx = await embedOnnxTextAsync(trimmed, onnxModelDir)
+    if (onnx) return onnx
+  }
+  return embedLocalTextAsync(trimmed)
+}
+
+// Lazily backfill rebuildable semantic embeddings on clean non-incognito chat turns for hybrid session_search.
+export async function backfillTurnEmbeddingsAsync(
+  db: Database.Database,
+  options: {
+    onnxModelDir?: string | null
+    scope?: 'topic' | 'all' | null
+    currentTopic?: number
+    limit?: number
+  } = {},
+): Promise<number> {
+  if (!db.open) return 0
+  const useOnnx = Boolean(options.onnxModelDir && isOnnxSemanticReady(options.onnxModelDir))
+  const targetModel = useOnnx
+    ? ONNX_MODEL_KEY
+    : isLocalSemanticAvailable()
+      ? LOCAL_MODEL_KEY
+      : FALLBACK_MODEL_KEY
+  const topic = options.scope === 'topic' ? (options.currentTopic ?? null) : null
+  const limit = Math.min(64, Math.max(1, options.limit ?? 48))
+  const pending = db
+    .prepare(
+      `SELECT t.id, t.question, t.answer, COALESCE(o.generation, 0) AS gen
+       FROM turns t LEFT JOIN turn_output o ON o.turn_id = t.id
+       WHERE t.kind = 'chat' AND t.state = 'done' AND t.memoryDisabled = 0
+         AND (@topic IS NULL OR t.topic = @topic)
+         AND (t.embedding IS NULL OR t.embeddingModel IS NOT @targetModel OR t.embeddingRev IS NOT COALESCE(o.generation, 0))
+       ORDER BY t.rowid DESC LIMIT @limit`,
+    )
+    .all({ topic, targetModel, limit }) as { id: string; question: string; answer: string; gen: number }[]
+  if (!pending.length) return 0
+  const texts = pending.map((r) => `${r.question.slice(0, 600)}\n${r.answer.slice(0, 600)}`.trim())
+  const vectors = useOnnx
+    ? await embedOnnxBatchAsync(texts, options.onnxModelDir!, { cache: false })
+    : await embedLocalBatchAsync(texts, { cache: false })
+  if (!db.open || !vectors || vectors.length !== pending.length) return 0
+  const update = db.prepare(
+    `UPDATE turns SET embedding = ?, embeddingModel = ?, embeddingRev = ?
+     WHERE id = ? AND memoryDisabled = 0 AND state = 'done'
+       AND COALESCE((SELECT generation FROM turn_output WHERE turn_id = turns.id), 0) = ?`,
+  )
+  let saved = 0
+  db.transaction(() => {
+    for (let i = 0; i < pending.length; i++) {
+      const row = pending[i]!
+      const emb = vectors[i]!
+      saved += update.run(serializeEmbedding(emb), emb.modelKey, row.gen, row.id, row.gen).changes
+    }
+  }).immediate()
+  return saved
 }

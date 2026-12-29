@@ -520,7 +520,9 @@ test('上百轮压缩时两批记忆与摘要贴近归档末尾，首轮锚点�
   expect(prompts.slice(0, 2).map(body => JSON.parse(body).map((row: { turnId: string }) => row.turnId)))
     .toEqual([archived.slice(-64, -32), archived.slice(-32)])
   expect(prompts[2]).toContain(archived.at(-1))
-  expect(prompts[2]).not.toContain(ids[0])
+  // Stratified head + mid + tail digest preserves earliest turn while omitting bulk middle noise
+  expect(prompts[2]).toContain(ids[0])
+  expect(prompts[2]).not.toContain(ids[30])
   expect(checkpoint?.checkpointSummary).toContain('https://archive.invalid/first')
   expect(sessionSearch(db, { aroundTurnId: ids[0] }).windowTurns[0]).toMatchObject({ question: first, compacted: true })
   expect(chat.searchTimeline({ term: '原件', skip: 0 }).items[0]?.id).toBe(ids[0])
@@ -660,7 +662,8 @@ test.each(['forget', 'removeOne'] as const)('本话题 remember 保持系统字�
   expect(system).not.toContain(old.text)
   expect(memory.list().find(m => m.id === old.id)?.status).toBe('superseded')
   expect(memory[operation](old.id)).toBe(true)
-  expect(chat.prefixCacheSize()).toBe(0)
+  // Topic 1 (which rendered old.id) is evicted immediately; unrelated side topic (which only ever rendered args.text) stays warm.
+  expect(chat.prefixCacheSize()).toBe(1)
   await ask('继续')
   const next = String(transport.mock.calls.at(-1)?.[1]?.body)
   expect(next).not.toContain(old.text)

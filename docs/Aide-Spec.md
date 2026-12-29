@@ -1,6 +1,6 @@
 # Aide v2.0｜通用私人助手产品交互与技术内核规格书
 
-**设计基线 v2.0（常驻运行内核 Schema v3）· 2026-12-28 修订 · 现行唯一产品与架构权威基线（替代 [v1 归档基线](./archive/v1/README.md)，依据 [ADR 165](./adr/165.md) 与 [ADR 186](./adr/186.md)–[ADR 192](./adr/192.md)）**
+**设计基线 v2.0（常驻运行内核 Schema v3）· 2026-12-29 修订 · 现行唯一产品与架构权威基线（替代 [v1 归档基线](./archive/v1/README.md)，依据 [ADR 165](./adr/165.md) 与 [ADR 186](./adr/186.md)–[ADR 193](./adr/193.md)）**
 
 [产品定位与原则](#1-产品定位与核心设计原则) · [能力边界](#2-能力边界对比-hermes--openclaw-的精确切口) · [产品信息架构与交互规范](#3-产品信息架构与交互规范ui--ux-闭环) · [五大核心技术架构](#4-五大核心技术架构technical-kernel-闭环) · [统一领域模型](#5-统一领域模型与持久化边界) · [质量与验收标准](#6-端到端闭环验收标准)
 
@@ -33,7 +33,7 @@ Aide 运行在用户自己的设备上，连接用户自己配置的模型凭证
 | **多模态与资料输入** | 支持图片、视频（MP4/WebM）、音频、PDF、Office（DOCX/XLSX/PPTX）、CSV/JSON、Markdown 与代码大文件（单文件上限 256 MiB，上传与拆解内存平稳） | 不做音视频生成/剪辑工作站；不做多用户共享网盘体系 |
 | **外部世界感知（浏览器）** | 内置受控持久化浏览器 + 免配置默认搜索引擎；支持动态网页与小红书、Bilibili 等个人站点扫码登录态采集与远程降级 | **严禁自动执行外部不可逆写操作**（不自动下单付款、发帖评论、代发邮件）；**严禁破解或绕过任何验证码/人机校验** |
 | **执行环境（Sandbox）** | 内置受控 Linux 容器沙盒（Docker / OrbStack），处理大文件、表格、文档与音视频并产出图表与报告 | **严禁开放宿主机裸 Shell 与 `$HOME` 读写**；**`sandbox/proxy.ts` 保持纯 SSRF 防火墙，严禁向容器出网注入用户凭据**；缺容器运行时优雅降级，绝不回退宿主机裸跑脚本；不做 IDE 插件 |
-| **上下文与长期记忆** | 网关无关的无感上下文压缩（`compact`）+ 同事务 FTS5 全文回查；分层索引优先记忆（800 字置顶核心 + 纯计数冻结目录 + 按需混合检索）+ `task_progress`/`reported_items` 账本 + 全自动周期 Dreaming + 结构化只读污点锁 | 不依赖单厂商有状态 Thread 接口；不做聊天流记忆审问弹窗；禁止外部网页或模型推断静默篡改 `owner` 核心画像；禁止再引入正则护栏特判 |
+| **上下文与长期记忆** | 网关无关的多代抗腐化无感压缩（`compact` / `compaction_epochs`）+ 混合语义与 `recent=true` `session_search`；分层索引优先记忆（800 字置顶核心 + 封闭类目冻结目录 `I1_closed_cat` + 按需子进程多语种 ONNX 混合检索）+ 证据链 `memory_evidence` + Dreaming v2 + `task_progress`/`reported_items` 账本 + 结构化只读污点锁 | 不依赖单厂商有状态 Thread 接口；不做聊天流记忆审问弹窗；禁止外部网页或模型推断静默篡改 `owner` 核心画像；禁止再引入正则护栏特判 |
 | **主动性、轻跟进与委托** | 支持独立轻量跟进提醒（零模型 `remind` / 只读 `check`）、一次性异步委托、周期主动巡检（`NO_REPLY` + 默认安静门槛校准 + 跨运行 `reported_items` 去重）与非阻塞 `deferred_calls` 人工确认 | **不做无订阅依据的 24×7 无目标自主游荡心跳**；不开放外部 Webhook 入站端点 |
 | **触达与交互入口** | 响应式 Web 主工作台 + 免公网 IP 的**飞书机器人（官方长连接）**与 **Telegram Bot（长轮询）**双向互通，经统一 `event_inbox` 与 `outbox` 协同 | 不堆砌 20+ 聊天平台矩阵、不做多 Bot 群聊/人格市场、不做插件商店、不做多 Agent 看板与多租户 |
 
@@ -54,7 +54,7 @@ Web 端采用**左侧可折叠导航栏 + 单层统一顶栏 + 中央工作区 +
    - **产物库（Artifacts）**：集中沉淀所有由后台委托或对话沙盒生成的版本化正式成果；删除来源委托后产物仍持久保留。
 4. **「资料与记忆（Library & Memory）」**
    - **统一资料库**：上传（≤256 MiB）、新建与编辑 Markdown 笔记、无损下载与受引用保护（HTTP 409）的删除。
-   - **分层个人记忆面板**：分栏展示「核心画像（标出 `/ 800 字` 预算与 `.dream-status` + `立即整理记忆` 按钮）」与「情景与外部线索」，支持单条新增、编辑、提升为核心画像、设置有效截止日、纠偏、遗忘、撤销与单条物理删除。
+   - **分层个人记忆面板**：分栏展示「核心画像（标出 `/ 800 字` 预算与 `.dream-status` + `立即整理记忆` 按钮）」与「情景与外部线索」，支持状态筛选胶囊（`全部`/`生效中`/`已取代`/`已过期`/`已遗忘`）、类目徽标、来源证据链折叠、`持久留存 / 30天自然衰减` 区分提示，以及单条新增、编辑、提升为核心画像、设置有效截止日、纠偏、遗忘、撤销与单条物理删除。
    - **受控浏览器登录态**：集中管理小红书、Bilibili、知乎、GitHub 及自定义站点登录态，支持一键在右侧实时浏览器分栏扫码登录或清除站点 Cookie。
 5. **底部「设置（Settings）」**
    - 九项目录锚点：连接模型、助手身份、双向消息通道（6 位动态配对码 + 飞书/Telegram 表单）、联网搜索（免配置默认 + 可选 Tavily）、语义向量（本机默认 + 可选云端）、容器沙盒状态检测、备份与恢复说明、通知与免打扰（含 `默认安静门槛` 预设芯片 `宽松 0.45` / `平衡 0.65` / `严格安静 0.80`），以及脱敏运行诊断（展示运行三终态 `runOutcomes`、分渠道投递 `outboxBySurface`、记忆整理与账本计数 `dreaming`、缓存命中率与 WAL 概况）。
@@ -86,24 +86,23 @@ Web 端采用**左侧可折叠导航栏 + 单层统一顶栏 + 中央工作区 +
    - **文档与超大输出溢出（`file_read` / Spillover）**：PDF、Office、CSV/TSV、JSON、Markdown 与代码通过 `file_read` 分页读取或只读挂载至沙盒 `/inputs`；单次工具输出超 `30,000` 字符自动完整落盘 `~/.aide/cache/spillover/`，上下文仅保留预览与指针。
 
 ### 4.2 内核二：网关无关的无感上下文压缩（`compact`）与同事务全文回查
-1. **Prompt Cache 前缀稳定与真实用量锚点**：会话周期内系统提示（含冻结的 800 字核心画像与纯计数记忆目录）与工具 Schema 保持字节级稳定；记录供应商真实 `prompt_tokens` 锚点并叠加保守增量估算，同时按轮次与尝试分账记录缓存读写 Token。
-2. **两级无感压缩与缓存分支复用（[ADR 179](./adr/179.md)）**：先按缓存 TTL 卸载早期大体积旧工具输出；活跃上下文达 75%（85% 前台兜底）或空闲时在后台静默刷记忆并生成滚动检查点摘要（5 分钟内优先复用父前缀缓存，强制保留目标、约束与 URL/路径/版本号/金额/确认码等精确锚点，严格对齐 `tool_call`/`tool_result` 边界）。
-3. **同话题原地归档与 `session_search`**：折叠消息在 SQLite 标记 `compacted = 1` 完整保留并同事务维护 FTS5 + 中文双字全文索引（开库自动对账修复索引漂移），模型按需调用 `session_search` 跨压缩代际检索或按 `around_turn_id` 展开原文。
+1. **Prompt Cache 前缀稳定与真实用量锚点**：会话周期内系统提示（含冻结的 800 字核心画像与封闭类目记忆目录 `I1_closed_cat`）与工具 Schema 保持字节级稳定；记录供应商真实 `prompt_tokens` 锚点并叠加保守增量估算，同时按轮次与尝试分账记录缓存读写 Token。
+2. **多代抗腐化结构化压缩与缓存分支复用（[ADR 179](./adr/179.md) / [193](./adr/193.md)）**：轮内工具结果采用 T2 不可变首次投影（生产默认沿用 `48,000` 字符总预算，已冻结结果不原地改写以保持轮内 KV Cache 前缀字节稳定并保留图像块，仅在预算耗尽时回退 `clearOldToolResults`），超长输出同步登记 7 天有效 `tool_result_refs` 授权回读索引；活跃上下文达 75%（85% 前台兜底）或通过对话页 `.conversation-scroll` 内轻量 `TopicContextBar` 带聚焦引导（`focus`）手动触发时，在后台静默刷记忆并生成持久化 `compaction_epochs` 检查点（状态化显式增改撤修订、独立数值约束不误合并、取消末项不复活、四节保留配额 `20%/40%/25%/15%`、代次导航索引、零助手草稿 URL、分层首中尾抽样；编辑、停止与异常结算统一调用 `resetTopicArchiveInTx` 失效旧代次与成员绑定）。
+3. **同话题原地归档与混合语义 `session_search`**：折叠消息在 SQLite 标记 `compacted = 1` 与 `compaction_epoch_id` 完整保留并同事务维护 FTS5 + 双字索引与独立本地/ONNX 懒回填语义向量（编辑清空防漂移，无本地模型时写入 `fallback:ngram256` 防重复扫描），后台 `kind='task'` 默认不进入前台短期上下文亦不传染前台污点锁，仅以一行纯计数提示引导按需回查；模型按需调用 `session_search` 进行跨压缩代际 FTS + 独立本地语义混合检索、按 `recent=true` 纯时间倒序浏览跨话题近况与后台交付、按 `around_turn_id` 展开原文或按 `result_ref` 在 7 天内授权回读历史工具溢出输出。
 
-### 4.3 内核三：分层索引优先记忆、跨运行账本、全自动 Dreaming 与结构化污点锁
-1. **分层索引优先记忆（[ADR 190](./adr/190.md)）**：
-   - **置顶核心画像（≤800 字冻结预算）**：仅置顶安全禁忌、高重要度（`>=8`）、姓名与常住地等核心条目，按 `snapshotCoreRevisions` 避免超额画像动态反复溢出；偏好变更通过 `topic_key` 或 `replaces` 原位取代，旧条目保留 `supersededBy` 历史链。
-   - **冻结纯计数目录 + 按需混合语义检索**：系统提示只注入纯计数 `记忆目录`（零自由文本标题，阻断目录注入），取消每轮自动倾倒 4,000 字情景记忆与无谓查询向量。模型按需调用 `memory_search` / `memory_read` 并行融合 FTS5/双字与本地多语嵌入器（查询向量延迟生成，支持可选云端覆盖）及 MMR 去重，读取 `external_untrusted` 自动套 `<untrusted_memory_content>` 围栏并锁定写权限。
-2. **跨运行状态账本**：
+### 4.3 内核三：分层索引优先记忆、证据链与 Dreaming v2、跨运行账本及结构化污点锁
+1. **分层索引优先记忆与多语种语义检索引擎（[ADR 190](./adr/190.md) / [193](./adr/193.md)）**：
+   - **置顶核心画像（≤800 字冻结预算）与缓存纪律**：仅置顶安全禁忌、高重要度（`>=8`）、姓名与常住地等核心条目；纯新增与后台非撤销软取代保持前台热前缀不击穿，通过增量提示送达，仅硬撤销（遗忘/删除/过期/无痕/设置变更）立即驱逐受影响前缀与含对应 `renderedMemoryIds` 的挂起快照。
+   - **封闭类目冻结目录（`I1_closed_cat`）+ 按需混合语义检索**：系统提示仅注入服务端固定类目计数 `记忆目录`（零自由文本、零主题键、严格排除 `external_untrusted`）。模型按需调用 `memory_search` / `memory_read`（支持 `category`/`alt_queries`/`include_history` 与无活跃命中时的历史防循环提示），结合 FTS5 + 本地按需子进程多语种 ONNX 编码器（`paraphrase-multilingual-MiniLM-L12-v2-q8`，空闲 3 分钟自动退出实现 0 MiB 稳态内存，无权重无缝回退 `local:nl300`，`supersede.ts` 实体槽核验始终解耦直连 `local:nl300`）、校准线性 + `memoryKind` 区分有界新鲜度打分与 MMR 去重，消除 N+1 SQLite 读。
+2. **证据链、冲突检测与 Dreaming v2（[ADR 193](./adr/193.md)）**：
+   - 写入校验完整数字单元匹配 `numbersMatchEvidence` 阻断数值篡改，前台 `remember` 写入前对高重叠核心记忆返回候选冲突引导 `replaces` / `allow_coexist`，并在 `memory_evidence` 记录 `owner_statement` / `assistant_proposal` / `owner_acceptance` / `synthesis_support` 证据溯源。
+   - Dreaming v2 Phase A 确定性过期失效并通过 `WITH RECURSIVE` 传递式 SQL 即时隐藏失去直接或间接支撑的综合记忆；Phase B 支持非双槽核心取代、同话题相邻干净轮跨轮协商（校验对称极性拒绝负向回复与完整数字匹配），以及仅基于原始可信情景（`>=2` 条）归纳为 `assistant_inferred` 持久规律（保留原始情景，任一支撑情景遗忘或编辑即刻失效）。
+3. **跨运行状态账本**：
    - **`task_progress`**：按 `delegation`/`topic`/`global` 作用域持久化跨运行任务进度，支持乐观锁 `expected_revision`、粘性污点传播与防污染轮次覆盖 `owner` 进度锁。
-   - **`reported_items`**：30 天滚动已告知账本，支持 URL 规范化去追踪参数与凭据参数拦截；周期巡检在交付事务内原子认领，显式调用 `mark_reported` 时严格仅认领暂存键（未暂存时才回退 URL/标题），全部命中自动降级为 `duplicate_reported` 静默，防止改写标题绕过去重。
-3. **全自动两阶段周期 Dreaming（[ADR 190](./adr/190.md) / [192](./adr/192.md)）**：
-   - 空闲（默认每 6 小时）或手动触发，第一阶段确定性清理过期与精确重复项并保留更紧期限与取代链；第二阶段推理期间不持写锁、遇前台繁忙自动让行，情景合并严格抽取式（只保留候选用词并核对实质词重叠），核心更新逐句核验原话、极性、版本与 `memory_suppressions`，严格排除 `external_untrusted`、污点、历史污点、凭据阻断与无痕轮次；写入均校验 `.changes === 1`，失败整事务回滚并将统计回退至已提交阶段，启动与备份自动结算中断整理。
-4. **结构化只读污点锁与非阻塞 `deferred_calls`（[ADR 189](./adr/189.md) / [192](./adr/192.md)）**：
-   - 物理删除 5 份旧正则护栏文件（1,661 行）并纳入 `check-architecture.mjs` 禁单，以 61 行单调污点账本（`taint-lock.ts`）区分外部污点、外部历史污点（`externalHistoryTainted`）与本轮直传附件：
-     - 干净轮次自动执行（`remember` 强制校验用户直述句引文与分句对称极性 `factGroundedInQuote`；`forget_memory` 仅做纯澄清预设结构性拦截，无关键词正则）；
-     - 一旦接触外部内容或污点历史，后台无人值守硬拦截，前台高权限修改统一挂起为 `deferred_calls(kind='taint_approval')`（无主题无取代的普通情景线索隔离为 `external_untrusted` 上限 3 条）；仅无外部污点的本轮直传图片且不覆盖已有记忆、引文一致时允许直接新增。
-   - 挂起冻结 `(frozen_system, frozen_tools, frozen_messages)` 并计算 `frozen_prefix_hash`，图像外置至 `0600` 的 `<home>/deferred-blobs/`；单消费者按 `claim_attempt` 与 `effect_result_json IS NULL` 双重围栏实现副作用提交后崩溃零重放；恢复前合并并复核 `parentSources`（跨话题检索、媒体、产物 `currentVersion`/`head`）与 `memoryRevisions`（批准自取代核心目标豁免缓存失效以保留原冻结前缀，批准遗忘或外部变更则强制重建上下文）。
+   - **`reported_items`**：30 天滚动已告知账本（支持 `delegation`/`topic`/`global` 作用域，跟进检查与前台 `reported_check` 共享 `topic` 作用域，优先显式 `source_url`/`event_key` 去重，`remind`/`on_time` 旁路，去重后复核外部读取失败防误计静默），`claim()` 校验过期清理成功与写入 `.changes === 1` 失败关闭。
+4. **结构化只读污点锁与非阻塞 `deferred_calls`（[ADR 189](./adr/189.md) / [192](./adr/192.md) / [193](./adr/193.md)）**：
+   - 物理删除 5 份旧正则护栏文件（1,661 行）并纳入 `check-architecture.mjs` 禁单，以单调污点账本（`taint-lock.ts`）按实际投影上下文精确计算污点（修复后台任务误传染与编辑已归档轮次漏检）。
+   - 挂起冻结 `(frozen_system, frozen_tools, frozen_messages)` 并持久化 `renderedMemoryIds`、`memoryRevisions` 与 `parentSources`，若冻结前缀内任一核心记忆在挂起期间被遗忘、删除或过期，则恢复前强制撤销冻结前缀、绝不重放旧文本（已由 `DeferredCalls.tla` `NoReplayOfRevokedFrozenMemory` 形式化证明）。
 
 ### 4.4 内核四：受控浏览器与容器 Sandbox 执行环境
 1. **受控持久化浏览器（`~/.aide/browser-profile`）**：单实例 `--headless=new` 持久化 Chromium 上下文（`1280×800` 视口、并发上限 2、空闲 5 分钟休眠、CDP Fetch 请求与响应双阶段阻断私网与元数据 3xx 重定向、崩溃标签页自动恢复）。单一 `browser` 工具返回紧凑 ARIA 语义快照与 `[ref=eN]` 引用，桌面接管纳入非阻塞 `deferred_calls(kind='browser_takeover')` 并支持 `:alt:<uuid>` 并发标签隔离，远程无人值守自动降级免登录公开搜索。
@@ -122,13 +121,13 @@ Web 端采用**左侧可折叠导航栏 + 单层统一顶栏 + 中央工作区 +
 
 | 持久化表 / 目录 | 核心职责与单一事实来源 |
 |---|---|
-| **`chat_topics` & `turns`（+ `turns_fts`）** | 主对话（`id=1`）与独立话题容器、压缩检查点锚点、可见消息时间线、无痕与污点标记、同事务 FTS5 全文索引 |
+| **`chat_topics`、`turns`（+ `turns_fts`）、`compaction_epochs` & `tool_result_refs`** | 主对话（`id=1`）与独立话题容器、多代结构化压缩检查点代次与成员绑定、可见消息时间线、无痕与污点标记、同事务 FTS5 全文索引、懒回填语义向量及 7 天授权工具输出回读索引 |
 | **`event_inbox`** | Web、飞书、Telegram、到期定时指针、沙盒完成与待确认恢复的统一持久准入队列（合批、`source_class` 隔离、回执与退避） |
 | **`runs` & `session_events`** | 前台轮次、后台委托与跟进运行的统一执行记录及只追加过程日志（触发器禁改删、512 KiB 安全截断与摘要） |
 | **`timers`** | 独立轻量跟进提醒（`remind`/`check`、`origin_generation` 代次隔离、3 次重试上限与话题级联清理） |
-| **`deferred_calls` & `deferred-blobs/`** | 非阻塞人工确认、中途澄清与浏览器接管的冻结快照、单消费者 `claim_attempt`、副作用幂等回执与 `0600` 外置图像块 |
+| **`deferred_calls` & `deferred-blobs/`** | 非阻塞人工确认、中途澄清与浏览器接管的冻结快照（含 `renderedMemoryIds` 硬撤销复核）、单消费者 `claim_attempt`、副作用幂等回执与 `0600` 外置图像块 |
 | **`attachments` & `artifacts`（+ versions/followups）** | 磁盘内容寻址媒体与统一资料库（`in_library`）及版本化正式交付物与追问历史 |
-| **`memories`（+ `memories_fts`）、`task_progress`、`reported_items`、`dream_runs`** | 分层核心/情景记忆与取代链、跨运行进度账本、30 天已告知去重账本及自动整理运行与处理水位 |
+| **`memories`（+ `memories_fts`）、`memory_evidence`、`task_progress`、`reported_items`、`dream_runs`** | 分层核心/情景记忆与取代链、来源证据溯源、跨运行进度账本、30 天已告知去重账本（含 `topic` 作用域）及 Dreaming v2 运行与处理水位 |
 | **`delegations`、`schedules`、`task_runs`** | 异步委托定义、版本化修订、计划版本与 3 次上限执行尝试（`attempts < 3` 硬守卫） |
 | **`outbox` & `inbox_notifications`** | Web / 飞书 / Telegram 统一可靠出站队列与站内通知视图（含免打扰与默认安静门槛偏好） |
 

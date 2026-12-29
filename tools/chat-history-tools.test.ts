@@ -778,7 +778,7 @@ test('重试旧轮不能覆盖较新的待答卡，按多选简码回复时保�
   }
 })
 
-test('发给模型的历史标出每轮时间与后台交付，系统提示要求先按字面理解、改数据前意思要明确', async () => {
+test('发给模型的历史标出每轮时间并隔离后台交付正文，系统提示要求先按字面理解、改数据前意思要明确', async () => {
   const app = await fixture(() => [{ answer: () => '3' }])
   try {
     const at = Date.now() - 5 * 3600_000
@@ -794,9 +794,9 @@ test('发给模型的历史标出每轮时间与后台交付，系统提示要�
     expect(String(system!.content)).toContain('只在用户本轮明确要求、或明确同意你提出的具体操作时才做')
     expect(history.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
       expect.stringMatching(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）能每天推送新闻吗$/),
-      expect.stringMatching(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}，后台委托到点执行，这不是用户发来的消息）委托「早报」$/),
-      expect.stringMatching(/^\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n\n1\+2$/),
+      expect.stringMatching(/^\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n最近后台交付 1 项（正文未自动载入主对话；仅当用户明确询问或追问后台交付时再用 session_search 查看，无关请求直接忽略）。\n\n1\+2$/),
     ])
+    expect(JSON.stringify(history)).not.toContain('今天的早报')
   } finally {
     app.close()
   }

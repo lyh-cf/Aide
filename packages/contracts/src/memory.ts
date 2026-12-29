@@ -5,6 +5,27 @@ export const MemoryTier = z.enum(['core', 'episodic'])
 export type MemoryTier = z.infer<typeof MemoryTier>
 export const MemoryOrigin = z.enum(['owner', 'assistant_inferred', 'external_untrusted'])
 export type MemoryOrigin = z.infer<typeof MemoryOrigin>
+export const MemoryCategory = z.enum([
+  'travel', 'comms', 'schedule', 'diet', 'work', 'learning', 'lifestyle', 'device_home', 'other',
+])
+export type MemoryCategory = z.infer<typeof MemoryCategory>
+export const MemoryKind = z.enum(['durable', 'ephemeral'])
+export type MemoryKind = z.infer<typeof MemoryKind>
+export const MemoryEvidenceRole = z.enum([
+  'owner_statement', 'assistant_proposal', 'owner_acceptance', 'synthesis_support',
+])
+export type MemoryEvidenceRole = z.infer<typeof MemoryEvidenceRole>
+export const MemoryEvidenceRecord = z.object({
+  id: z.uuid(),
+  memoryId: z.uuid(),
+  sourceKind: z.enum(['turn', 'memory']),
+  sourceId: z.string(),
+  sourceRev: z.number().int(),
+  role: MemoryEvidenceRole,
+  quote: z.string(),
+  createdAt: z.number().int(),
+})
+export type MemoryEvidenceRecord = z.infer<typeof MemoryEvidenceRecord>
 
 export const MemoryInput = z.strictObject({
   text: z.string().trim().min(1).max(2000),
@@ -12,6 +33,8 @@ export const MemoryInput = z.strictObject({
   scope: MemoryScope.optional(),
   tier: MemoryTier.optional(),
   origin: MemoryOrigin.optional(),
+  category: MemoryCategory.optional(),
+  memoryKind: MemoryKind.optional(),
   topicKey: z.string().trim().min(1).max(120).optional(),
   importance: z.number().int().min(1).max(10).optional(),
   triggers: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
@@ -29,6 +52,8 @@ export const MemoryRecord = z.object({
   scopeRef: z.string().nullable(),
   tier: MemoryTier.default('core'),
   origin: MemoryOrigin.default('owner'),
+  category: MemoryCategory.default('other'),
+  memoryKind: MemoryKind.default('durable'),
   topicKey: z.string().nullable().default(null),
   supersededBy: z.uuid().nullable().default(null),
   importance: z.coerce.number().int().min(1).max(10).default(5),
@@ -51,6 +76,7 @@ export const MemoryRecord = z.object({
   // 最近一次在对话里被忘掉的那一轮；恢复后仍保留
   forgottenTurn: z.string().nullable().default(null),
   created: z.number().int(),
+  evidence: MemoryEvidenceRecord.array().optional(),
 })
 export const Memories = MemoryRecord.array()
 export const MemoryConsiderResult = z.object({
@@ -62,17 +88,20 @@ export const MemorySupersede = z.strictObject({
   text: z.string().trim().min(1).max(2000),
   quote: z.string().trim().min(1).max(4000),
   topicKey: z.string().trim().min(1).max(120).optional(),
+  category: MemoryCategory.optional(),
   triggers: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
 })
 export const MemoryInlineUpdate = z.strictObject({
   text: z.string().trim().min(1).max(2000),
   topicKey: z.string().trim().max(120).nullable().optional(),
+  category: MemoryCategory.optional(),
   importance: z.number().int().min(1).max(10).optional(),
   validUntil: z.number().int().nullable().optional(),
   triggers: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
 })
 export const MemoryPromoteInput = z.strictObject({
   topicKey: z.string().trim().min(1).max(120).optional(),
+  category: MemoryCategory.optional(),
   text: z.string().trim().min(1).max(2000).optional(),
 })
 export const MemoryScopeTarget = z

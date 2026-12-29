@@ -429,7 +429,7 @@ test.each(['web', 'telegram', 'feishu'] as const)('%s 简码续答继承无痕�
   }
 })
 
-test('后台长消息挤出无痕父轮时，简码续答仍带原任务与引言', async () => {
+test('后续长对话挤出无痕父轮时，简码续答仍带原任务与引言', async () => {
   const fx = await createCognitiveFixture((_, i) => i ? { answer: '完成' } : { calls: [routeCard] })
   vi.stubEnv('AIDE_TOPIC_CONTEXT_TOKENS', '500')
   try {
@@ -437,6 +437,9 @@ test('后台长消息挤出无痕父轮时，简码续答仍带原任务与引�
     await fx.chat.askAndWait({ id: randomUUID(), question, memoryDisabled: true })
     fx.db.prepare("INSERT INTO turns(id,kind,state,question,answer) VALUES(?,'task','done','日报',?)")
       .run(randomUUID(), '后台交付'.repeat(200))
+    expect(JSON.stringify(recentContext(fx.db, 1))).toContain(question)
+    fx.db.prepare("INSERT INTO turns(id,kind,state,question,answer) VALUES(?,'chat','done','插播长讨论',?)")
+      .run(randomUUID(), '补充讨论'.repeat(200))
     expect(JSON.stringify(recentContext(fx.db, 1))).not.toContain(question)
     await fx.ask('1B')
     const request = fx.gateway.requests.at(-1)!

@@ -120,7 +120,7 @@ export function windowStillCurrent({ db }: ChatRuntime, topic: number, count: nu
   const epoch = db.prepare('SELECT compaction_count FROM chat_topics WHERE id=?').pluck().get(topic)
   if (typeof epoch !== 'number') return false
   const rows = db.prepare(`SELECT t.id,o.generation FROM turns t LEFT JOIN turn_output o ON o.turn_id=t.id
-    WHERE t.topic=? AND t.compacted=0 AND t.state!='writing' AND t.kind IN ('chat','task')
+    WHERE t.topic=? AND t.compacted=0 AND t.state!='writing' AND t.kind='chat'
       AND t.rowid>(SELECT compacted_through_rowid FROM chat_topics WHERE id=t.topic)
     ORDER BY t.rowid LIMIT ?`).all(topic, count) as Revision[]
   return activeWindow(rows, epoch) === window

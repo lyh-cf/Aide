@@ -214,6 +214,7 @@ export type ConverseTask = {
   config: { model: string; key: string; base: string }
   signal: AbortSignal
   limits?: { maxTurns: number; softMs: number }
+  toolBudgetChars?: number
   onText?: (delta: string) => void
   onDraft?: (draft: ConverseDraft | null) => void
   onRoundStep?: (step: ConverseRoundStep) => void
@@ -224,8 +225,8 @@ export type ConverseTask = {
   trace?: ConverseTrace
 }
 
-import { TOOL_RESULT_BUDGET, clearOldToolResults } from './tool-budget.js'
-export { TOOL_RESULT_BUDGET, clearOldToolResults }
+import { TOOL_RESULT_BUDGET, applyImmutableToolProjection, clearOldToolResults, resolveTurnToolBudgetChars } from './tool-budget.js'
+export { TOOL_RESULT_BUDGET, applyImmutableToolProjection, clearOldToolResults, resolveTurnToolBudgetChars }
 import { projectedHash, continuation, wireHash, type Resume, type CapturedDefer, type ConverseDeferRequest } from './deferred-replay.js'
 const emptyUsage = {
   input: 0,
@@ -311,6 +312,8 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   }
   const formats = new WeakMap<object, FitResult>()
   const footers = new WeakMap<object, string>()
+  const projectedToolResults = new WeakMap<object, AgentMessage>()
+  const turnToolBudgetChars = task.toolBudgetChars ?? TOOL_RESULT_BUDGET
   // Pi passes the original argument object to prepareArguments before its own schema rejection.
   const invalidArgs = new WeakSet<object>()
   const tools: AgentTool<Schema>[] = task.tools.map((tool) => ({
@@ -542,7 +545,10 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       {
         model,
         convertToLlm: (messages) => messages,
-        transformContext: async (messages) => resume && requests===resume.requests ? messages : clearOldToolResults(messages, TOOL_RESULT_BUDGET, formats, footers),
+        transformContext: async (messages) =>
+          resume && requests === resume.requests
+            ? messages
+            : applyImmutableToolProjection(messages, projectedToolResults, { maxTurnChars: turnToolBudgetChars, formats, footers }),
         toolExecution: 'sequential',
         beforeToolCall: async ({ toolCall, args }) => {
           if (suspended) return { block: true, reason: 'DEFER_SKIP_SENTINEL' }
@@ -738,7 +744,11 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
     )
     const capture = suspended as CapturedDefer | null
     if (capture) {
-      capture.frozenMessages = clearOldToolResults([...initial, ...generated.slice(0,-1-capture.cancelledSiblings.length)], TOOL_RESULT_BUDGET, formats, footers)
+      capture.frozenMessages = applyImmutableToolProjection(
+        [...initial, ...generated.slice(0, -1 - capture.cancelledSiblings.length)],
+        projectedToolResults,
+        { maxTurnChars: turnToolBudgetChars, formats, footers },
+      )
       capture.frozenPrefixHash=await projectedHash(model,capture,Boolean(history.length))
       return { text:'', stopReason:'deferred', deferred:capture, actualWirePrefixHash }
     }

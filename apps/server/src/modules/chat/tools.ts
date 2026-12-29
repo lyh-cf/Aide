@@ -3,7 +3,8 @@ import { describeFileRead } from './capability-registry.js'
 import { z } from 'zod'
 import { isRasterImage, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
 import { visibleArtifact, type ArtifactService } from '../artifacts/index.js'
-import { DEFAULT_FILE_READ_LIMIT, MAX_FILE_READ_LIMIT, type AttachmentService } from '../attachments/index.js'
+import { DEFAULT_FILE_READ_LIMIT, MAX_FILE_READ_LIMIT, normalizeSpilloverId, type AttachmentService } from '../attachments/index.js'
+import { redactSecrets } from '../../inference-guard.js'
 import { detectPageGate, type BrowserService } from '../browser/index.js'
 import { assertSourceResponse, type SearchService } from '../search/index.js'
 import { type ConverseTool } from '../../adapters/pi/index.js'
@@ -519,7 +520,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       : text
   }
 
-  function fileReadTool(read: ReturnType<typeof artifactAccess>, context?: ArtifactToolContext,
+  function fileReadTool(read: ReturnType<typeof artifactAccess>, topic: number, context?: ArtifactToolContext,
     store?: AttachmentService, access?: MediaAccess): ConverseTool {
     return {
       name: 'file_read',
@@ -545,6 +546,56 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
         if (!parsed.success) throw Error(fileArgsHint)
         const target = parsed.data.attachment_id
         if (target.startsWith('spillover:')) {
+          const spillId = normalizeSpilloverId(target)
+          if (spillId) {
+            const ref = db
+              .prepare(
+                `SELECT r.topic, r.turn_id, r.generation, r.memory_disabled, r.expires_at, r.summary, r.tool_name, r.char_count,
+                        t.id AS live_turn, t.memoryDisabled AS turn_memory_disabled, COALESCE(o.generation, 0) AS live_generation
+                 FROM tool_result_refs r
+                 LEFT JOIN turns t ON t.id = r.turn_id
+                 LEFT JOIN turn_output o ON o.turn_id = r.turn_id
+                 WHERE r.spillover_id = ?
+                 ORDER BY r.rowid DESC LIMIT 1`,
+              )
+              .get(spillId) as
+              | {
+                  topic: number
+                  turn_id: string | null
+                  generation: number
+                  memory_disabled: number
+                  expires_at: number
+                  summary: string
+                  tool_name: string
+                  char_count: number
+                  live_turn: string | null
+                  turn_memory_disabled: number | null
+                  live_generation: number | null
+                }
+              | undefined
+            if (ref) {
+              const now = runtime.chatClock()
+              const sameTurn = Boolean(context?.turnId && ref.turn_id === context.turnId)
+              if (ref.expires_at <= now) {
+                throw Error(`溢出文件 ${target} 已超过 7 天保留期，请重新读取来源。`)
+              }
+              if (ref.topic !== topic) {
+                throw Error(`溢出文件 ${target} 属于其他话题，禁止跨话题读取。`)
+              }
+              if ((ref.memory_disabled === 1 || ref.turn_memory_disabled === 1) && !sameTurn) {
+                throw Error(`溢出文件 ${target} 属于其他无痕对话，禁止跨轮读取。`)
+              }
+              if (ref.turn_id !== null && (ref.live_turn === null || ref.live_generation !== ref.generation)) {
+                throw Error(`溢出文件 ${target} 对应的原轮次已编辑或删除，已失效。`)
+              }
+              const page = responder.spilloverStore?.read(target, parsed.data.offset ?? 0, parsed.data.limit)
+              const secrets = (context?.turnId ? runtime.answering.get(context.turnId)?.secrets.refresh() : undefined) ?? runtime.forbiddenSecrets()
+              if (!page) {
+                return `该工具溢出原文已随本地缓存清理或备份恢复被移除，当前仅保留摘要（tool=${ref.tool_name}，原 ${ref.char_count} 字）：\n${redactSecrets(ref.summary, secrets)}`
+              }
+              return redactSecrets(page, secrets)
+            }
+          }
           const page = responder.spilloverStore?.read(target, parsed.data.offset ?? 0, parsed.data.limit)
           if (!page) throw Error(`溢出文件 ${target} 不存在或已清理，请核对原工具回执中的 spillover: 编号。已过期时重新读取来源。`)
           return page
@@ -637,11 +688,11 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       const access = mediaAccess(db, store, topic, artifactContext)
       tools.push(
         libraryTool(store, access, artifactContext?.sources),
-        fileReadTool(readArtifact, artifactContext, store, access),
+        fileReadTool(readArtifact, topic, artifactContext, store, access),
         inspectMediaTool(store, access),
         inspectMediaTool(store, access, true),
       )
-    } else if (options.artifacts || options.spillover) tools.push(fileReadTool(readArtifact, artifactContext))
+    } else if (options.artifacts || options.spillover) tools.push(fileReadTool(readArtifact, topic, artifactContext))
     if (options.sandbox) tools.push(sandboxTool(options.sandbox, topic, inputFiles, artifactContext))
     if (options.artifacts) tools.push(...artifactTools(options.artifacts, readArtifact, topic, turnTaint, artifactContext))
     if (options.extraTools) {

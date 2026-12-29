@@ -1,23 +1,39 @@
-import { MemoryRecord, type MemoryOrigin, type MemoryTier } from '@aide/contracts'
+import { join } from 'node:path'
+import { MemoryRecord, type MemoryCategory, type MemoryOrigin, type MemoryTier } from '@aide/contracts'
 import { ftsQueryTokens } from '../../keywords.js'
 import {
   cacheCloudQueryEmbedding,
   embedLocalTextAsync,
   embedLocalTextSync,
+  embedOnnxTextAsync,
   getCachedCloudQueryEmbedding,
+  isOnnxSemanticReady,
   mmrSelectWithBudget,
+  ONNX_MODEL_KEY,
   peekCachedLocalEmbedding,
+  peekCachedOnnxEmbedding,
   scoreHybridCandidates,
+  triggerOnnxModelDownload,
   type HybridScoredItem,
   type ParsedEmbedding,
 } from './embedder.js'
-import { composeEmbeddingText, openDocumentEmbeddings, type CloudEmbedService, type EmbeddingDatabase } from './document-embeddings.js'
+import { STALE_SYNTHESIS_SQL } from './evidence.js'
+import {
+  composeEmbeddingText,
+  openDocumentEmbeddings,
+  type CloudEmbedService,
+  type DocumentSnapshot,
+  type EmbeddingDatabase,
+} from './document-embeddings.js'
 
 export { composeEmbeddingText, type CloudEmbedService }
 
 export type MemoryOptions = {
   clock?: () => number
   embedding?: CloudEmbedService
+  home?: string
+  onnxModelDir?: string
+  onnxAutoDownload?: boolean
 }
 
 export function normalizeTriggers(triggers?: readonly string[] | null): string[] {
@@ -38,7 +54,11 @@ export function normalizeTriggers(triggers?: readonly string[] | null): string[]
 
 export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
   const clock = options.clock ?? Date.now
-  const documents = openDocumentEmbeddings(db, options.embedding)
+  const onnxDir =
+    options.onnxModelDir ??
+    process.env.AIDE_ONNX_MODEL_DIR ??
+    (options.home ? join(options.home, 'models') : null)
+  const documents = openDocumentEmbeddings(db, options.embedding, onnxDir)
   const pendingQueries = new Map<string, ReturnType<typeof startQuery>>()
 
   function resolveQueryEmbeddingSync(query: string): ParsedEmbedding {
@@ -47,12 +67,21 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
       const cachedCloud = getCachedCloudQueryEmbedding(query, cloudKey)
       if (cachedCloud) return cachedCloud
     }
+    if (onnxDir && isOnnxSemanticReady(onnxDir)) {
+      const cachedOnnx = peekCachedOnnxEmbedding(query)
+      if (cachedOnnx) return cachedOnnx
+    }
     return embedLocalTextSync(query)
   }
 
   async function prepareTextEmbedding(text: string, triggers?: readonly string[] | null): Promise<ParsedEmbedding> {
     const normalized = normalizeTriggers(triggers)
-    return embedLocalTextAsync(composeEmbeddingText(text, normalized))
+    const composed = composeEmbeddingText(text, normalized)
+    if (!documents.currentCloudModelKey() && onnxDir && isOnnxSemanticReady(onnxDir)) {
+      const onnx = await embedOnnxTextAsync(composed, onnxDir)
+      if (onnx) return onnx
+    }
+    return embedLocalTextAsync(composed)
   }
 
   async function loadQuery(text: string, key: string | null, signal: AbortSignal) {
@@ -63,6 +92,17 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
         cacheCloudQueryEmbedding(text, key, result.vectors[0])
         documents.scheduleBackfill(key, key)
         return
+      }
+    }
+    if (onnxDir) {
+      if (isOnnxSemanticReady(onnxDir)) {
+        const onnx = await embedOnnxTextAsync(text, onnxDir)
+        if (onnx && !signal.aborted) {
+          documents.scheduleBackfill(key, ONNX_MODEL_KEY)
+          return
+        }
+      } else if (options.onnxAutoDownload && !key) {
+        triggerOnnxModelDownload(onnxDir)
       }
     }
     const local = await embedLocalTextAsync(text)
@@ -94,12 +134,17 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     const text = query.trim()
     if (!text || signal?.aborted || !db.open) return
     const key = documents.currentCloudModelKey()
-    const hit = key ? getCachedCloudQueryEmbedding(text, key) : peekCachedLocalEmbedding(text)
+    const preferOnnx = !key && Boolean(onnxDir && isOnnxSemanticReady(onnxDir))
+    const hit = key
+      ? getCachedCloudQueryEmbedding(text, key)
+      : preferOnnx
+        ? peekCachedOnnxEmbedding(text)
+        : peekCachedLocalEmbedding(text)
     if (hit) {
       documents.scheduleBackfill(key, hit.modelKey)
       return
     }
-    const request = JSON.stringify([key, text])
+    const request = JSON.stringify([key, preferOnnx ? ONNX_MODEL_KEY : 'local', text])
     const job = pendingQueries.get(request) ?? startQuery(request, text, key)
     if (!db.open) return
     return new Promise<void>((resolve, reject) => {
@@ -125,23 +170,54 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     at?: number
     tier?: MemoryTier
     origin?: MemoryOrigin
+    category?: MemoryCategory
+    includeHistory?: boolean
   }
+
+  type CandidateRawRow = DocumentSnapshot & { contentRevision: number }
 
   function* modelCandidates(input: ModelScope = {}, ids?: readonly string[]) {
     const at = input.at ?? clock()
+    const statusSql = input.includeHistory
+      ? `m.status IN ('active','expired','superseded') AND m.validFrom<=?`
+      : `m.status='active' AND m.validFrom<=? AND (m.validUntil IS NULL OR m.validUntil>?)`
+    const timeParams = input.includeHistory ? [at] : [at, at]
     const rows = db
       .prepare(
-        `SELECT m.* FROM memories m
-         WHERE (${ids ? 'm.id IN (SELECT value FROM json_each(?))' : '1'}) AND m.status='active' AND m.validFrom<=? AND (m.validUntil IS NULL OR m.validUntil>?)
+        `SELECT m.rowid, m.* FROM memories m
+         WHERE (${ids ? 'm.id IN (SELECT value FROM json_each(?))' : '1'}) AND ${statusSql}
            AND (m.scope='global' OR (m.scope='delegation' AND m.scopeRef=?) OR (m.scope='exchange' AND m.scopeRef=?))
-           AND (? IS NULL OR m.tier=?) AND (? IS NULL OR m.origin=?)
+           AND (? IS NULL OR m.tier=?) AND (? IS NULL OR m.origin=?) AND (? IS NULL OR m.category=?)
            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.id=m.sourceTurn AND t.memoryDisabled=1)
+           AND NOT ${STALE_SYNTHESIS_SQL}
          ORDER BY CASE m.scope WHEN 'exchange' THEN 0 WHEN 'delegation' THEN 1 ELSE 2 END, m.created DESC, m.rowid DESC`,
       )
-      .iterate(...(ids ? [JSON.stringify(ids)] : []), at, at, input.delegation ?? null, input.exchange ?? null, input.tier ?? null, input.tier ?? null, input.origin ?? null, input.origin ?? null)
-    for (const row of rows) {
-      const item = MemoryRecord.parse(row)
-      yield { ...item, contentRevision: (row as { contentRevision: number }).contentRevision }
+      .iterate(
+        ...(ids ? [JSON.stringify(ids)] : []),
+        ...timeParams,
+        input.delegation ?? null,
+        input.exchange ?? null,
+        input.tier ?? null,
+        input.tier ?? null,
+        input.origin ?? null,
+        input.origin ?? null,
+        input.category ?? null,
+        input.category ?? null,
+      )
+    for (const raw of rows) {
+      const snap = raw as CandidateRawRow
+      const item = MemoryRecord.parse(raw)
+      const enriched = { ...item, contentRevision: snap.contentRevision }
+      documents.attachDocumentSnapshot(enriched, {
+        rowid: snap.rowid,
+        id: snap.id,
+        contentRevision: snap.contentRevision,
+        text: snap.text,
+        triggers: snap.triggers,
+        embedding: snap.embedding,
+        embeddingModel: snap.embeddingModel,
+      })
+      yield enriched
     }
   }
 
@@ -168,10 +244,53 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     return map
   }
 
+  function scoreCandidatesAcrossQueries<T extends typeof MemoryRecord._output & { contentRevision: number }>(
+    rawCandidates: readonly T[],
+    queries: readonly string[],
+    now: number,
+  ) {
+    const primaryQuery = queries[0]!
+    const primaryEmb = resolveQueryEmbeddingSync(primaryQuery)
+    documents.scheduleRecall(primaryEmb.modelKey)
+    const combinedFts = new Map<string, number>()
+    const bestById = new Map<string, ReturnType<typeof scoreHybridCandidates<T>>['scored'][number]>()
+
+    for (const q of queries) {
+      const qEmb = q === primaryQuery ? primaryEmb : resolveQueryEmbeddingSync(q)
+      const ftsScores = ftsBoostMap(q, rawCandidates)
+      for (const [id, score] of ftsScores) {
+        if (score > (combinedFts.get(id) ?? 0)) combinedFts.set(id, score)
+      }
+      const prepared = rawCandidates.map((item) => ({
+        item,
+        id: item.id,
+        text: item.text,
+        triggers: item.triggers,
+        tier: item.tier,
+        memoryKind: item.memoryKind,
+        validFrom: item.validFrom,
+        importance: item.importance,
+        embedding: documents.resolveDocumentEmbedding(item, qEmb.modelKey),
+        ftsBoost: ftsScores.get(item.id) ?? 0,
+        pinnedBoost: item.scope === 'exchange' || item.scope === 'delegation' ? 0.35 : 0,
+      }))
+      const { scored } = scoreHybridCandidates(prepared, q, qEmb, now)
+      for (const entry of scored) {
+        const prev = bestById.get(entry.id)
+        if (!prev || entry.finalScore > prev.finalScore) bestById.set(entry.id, entry)
+      }
+    }
+    const merged = [...bestById.values()].sort((a, b) => b.finalScore - a.finalScore)
+    return { scored: merged, ftsScores: combinedFts }
+  }
+
   function recall(input: {
     query: string
+    altQueries?: readonly string[]
     tier?: MemoryTier
     origin?: MemoryOrigin
+    category?: MemoryCategory
+    includeHistory?: boolean
     delegation?: string
     exchange?: string
     at?: number
@@ -190,29 +309,18 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
         delegation: input.delegation,
         exchange: input.exchange,
         at: now,
-        tier: input.tier, origin: input.origin,
+        tier: input.tier,
+        origin: input.origin,
+        category: input.category,
+        includeHistory: input.includeHistory,
       }),
     ]
     if (!rawCandidates.length) return { items: [], omitted: false }
 
-    const queryEmb = resolveQueryEmbeddingSync(input.query)
-    documents.scheduleRecall(queryEmb.modelKey)
-    const ftsScores = ftsBoostMap(input.query, rawCandidates)
+    const queries = [input.query, ...(input.altQueries ?? [])].map(q => q.trim()).filter(Boolean).slice(0, 4)
+    if (!queries.length) return { items: [], omitted: false }
+    const { scored, ftsScores } = scoreCandidatesAcrossQueries(rawCandidates, queries, now)
 
-    const prepared = rawCandidates.map((item) => ({
-      item,
-      id: item.id,
-      text: item.text,
-      triggers: item.triggers,
-      tier: item.tier,
-      validFrom: item.validFrom,
-      importance: item.importance,
-      embedding: documents.resolveDocumentEmbedding(item, queryEmb.modelKey),
-      ftsBoost: ftsScores.get(item.id) ?? 0,
-      pinnedBoost: item.scope === 'exchange' || item.scope === 'delegation' ? 0.35 : 0,
-    }))
-
-    const { scored } = scoreHybridCandidates(prepared, input.query, queryEmb, now)
     const withLengths = scored.map((entry) => ({
       ...entry,
       renderedLength: input.renderLength ? input.renderLength(entry.item) : entry.item.text.length,
@@ -227,11 +335,54 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
 
     if (!selected.length && input.minRelevance && ftsScores.size) {
       const exact = mmrSelectWithBudget(withLengths.filter(row => ftsScores.has(row.item.id)), {
-        budgetChars: input.budgetChars ?? 4000, limit: input.limit, minRelevance: 0, lambda: input.mmrLambda ?? 0.75,
+        budgetChars: input.budgetChars ?? 4000,
+        limit: input.limit,
+        minRelevance: 0,
+        lambda: input.mmrLambda ?? 0.75,
       })
       return { items: exact.selected, omitted }
     }
     return { items: selected, omitted }
+  }
+
+  // Checks ONLY non-forgotten historical rows (`expired` / `superseded`) without leaking untrusted text,
+  // so `memory_search` can inform the model when an expired/superseded record exists and prevent retry loops.
+  function recallHistoricalHint(input: {
+    query: string
+    altQueries?: readonly string[]
+    tier?: MemoryTier
+    origin?: MemoryOrigin
+    category?: MemoryCategory
+    delegation?: string
+    exchange?: string
+    at?: number
+    minRelevance?: number
+  }): { count: number; oldestAt: number | null; newestAt: number | null } {
+    const now = input.at ?? clock()
+    const historicalOnly = [
+      ...modelCandidates({
+        delegation: input.delegation,
+        exchange: input.exchange,
+        at: now,
+        tier: input.tier,
+        origin: input.origin,
+        category: input.category,
+        includeHistory: true,
+      }),
+    ].filter(m => m.status === 'expired' || m.status === 'superseded' || (m.validUntil !== null && m.validUntil <= now))
+    if (!historicalOnly.length) return { count: 0, oldestAt: null, newestAt: null }
+    const queries = [input.query, ...(input.altQueries ?? [])].map(q => q.trim()).filter(Boolean).slice(0, 4)
+    if (!queries.length) return { count: 0, oldestAt: null, newestAt: null }
+    const { scored, ftsScores } = scoreCandidatesAcrossQueries(historicalOnly, queries, now)
+    const threshold = input.minRelevance ?? 0.04
+    const matched = scored.filter(s => s.hybridRelevance >= threshold || ftsScores.has(s.item.id))
+    if (!matched.length) return { count: 0, oldestAt: null, newestAt: null }
+    const dates = matched.map(m => m.item.validUntil ?? m.item.expiresAt ?? m.item.validFrom)
+    return {
+      count: matched.length,
+      oldestAt: Math.min(...dates),
+      newestAt: Math.max(...dates),
+    }
   }
 
   function contextForModel(input: ModelScope = {}) {
@@ -240,7 +391,8 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
   }
 
   async function recallAsync(input: Parameters<typeof recall>[0]) {
-    await prepareQueryEmbedding(input.query)
+    const queries = [input.query, ...(input.altQueries ?? [])].map(q => q.trim()).filter(Boolean).slice(0, 4)
+    await Promise.all(queries.map(q => prepareQueryEmbedding(q)))
     return recall(input)
   }
 
@@ -254,6 +406,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     contextForModel,
     recall,
     recallAsync,
+    recallHistoricalHint,
     resolveQueryEmbeddingSync,
     prepareTextEmbedding,
     prepareQueryEmbedding,

@@ -1,5 +1,6 @@
 import { outboxSchema } from './database-outbox.js'
 import { memoryStateSchema } from './database-memory-state.js'
+import { contextMemorySchema } from './database-context-memory.js'
 import { awaitingImReply, isHumanIm } from './modules/inbox/index.js'
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
@@ -120,6 +121,8 @@ const turnsTable = `CREATE TABLE turns(
   sourceChannel TEXT NOT NULL DEFAULT 'web' CHECK(sourceChannel IN ('web','feishu','telegram')),
   runPhase TEXT NOT NULL DEFAULT 'settled' CHECK(runPhase IN ('queued','running','settled')),
   admissionSeq INTEGER, secretBlocked INTEGER NOT NULL DEFAULT 0, unattended INTEGER NOT NULL DEFAULT 0,
+  compaction_epoch_id TEXT, compacted_generation INTEGER,
+  embedding BLOB, embeddingModel TEXT, embeddingRev INTEGER NOT NULL DEFAULT 0,
   CHECK(kind!='task' OR state='done')
 );
 `
@@ -316,6 +319,8 @@ CREATE TABLE memories(
   topicKey TEXT, supersededBy TEXT, importance INTEGER NOT NULL DEFAULT 5,
   triggers TEXT NOT NULL DEFAULT '[]', embedding BLOB, embeddingModel TEXT,
   contentRevision INTEGER NOT NULL DEFAULT 1,
+  category TEXT NOT NULL DEFAULT 'other' CHECK(category IN ('travel','comms','schedule','diet','work','learning','lifestyle','device_home','other')),
+  memoryKind TEXT NOT NULL DEFAULT 'durable' CHECK(memoryKind IN ('durable','ephemeral')),
   CHECK(tier != 'core' OR origin='owner')
 );
 CREATE INDEX memories_scope ON memories(scope,scopeRef,status);
@@ -576,6 +581,7 @@ WHEN OLD.status='running' AND NEW.status IN ('cancelled','retry','failed')
   SELECT RAISE(ABORT,'missing timer settlement') WHERE changes()!=1;
 END;
 ${memoryStateSchema}
+${contextMemorySchema}
 CREATE TABLE channel_cursors(channel TEXT PRIMARY KEY, cursor TEXT NOT NULL, updatedAt INTEGER NOT NULL);
 ${deferredSchema}
 ${businessTriggers()}

@@ -86,7 +86,7 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
   }
   function suspend(capture: CapturedDefer, turn: string, run: string, generation: number, topic: number, disabled: boolean,
     lock: TurnTaint, usage: object, revisions: Revision[], epoch: number, memoryRevisions: { id: string; contentRevision: number }[],
-    sources: ParentSources, previous?: Wait) {
+    sources: ParentSources, previous?: Wait, renderedMemoryIds: string[] = []) {
     const { defer, frozenMessages, frozenSystem, frozenTools, cancelledSiblings, sessionId, ...loop } = capture
     // A second suspension can still contain results retrieved before the first one.
     const prefix = previous && lock.resumeFrom ? JSON.parse(previous.sources_json) : undefined
@@ -94,6 +94,7 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     if (prefix) {
       const prior: typeof memoryRevisions = prefix.memoryRevisions ?? []
       memoryRevisions = [...prior, ...memoryRevisions.filter(item => !prior.some(old => old.id === item.id))]
+      renderedMemoryIds = [...new Set([...(prefix.renderedMemoryIds ?? []), ...renderedMemoryIds])]
     }
     const config = model.connection()!
     const id = randomUUID(), now = clock()
@@ -123,7 +124,7 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)`).run(
         id, topic, run, turn, generation, loop.round, loop.ordinal, defer.kind, loop.toolCallId, loop.toolName, defer.canonicalKey,
         json(defer.command), defer.summary, json(defer.uiPayload), frozenSystem, json(frozenTools), messages, json(cancelledSiblings),
-        json(state), json(binding), json({ parentSources, memoryIds: memoryRevisions.map(r => r.id), memoryRevisions, topicCompactionCount: epoch, turnRevisions: revisions }), hash,
+        json(state), json(binding), json({ parentSources, memoryIds: memoryRevisions.map(r => r.id), renderedMemoryIds, memoryRevisions, topicCompactionCount: epoch, turnRevisions: revisions }), hash,
         Number(lock.isPrivilegedLocked()), Number(disabled), origin ? json(origin) : null, code, now)
       if (!db.prepare("UPDATE runs SET state='deferred',frozen_prefix_hash=? WHERE id=? AND state='running'").run(hash, run).changes)
         throw Error('挂起运行失败')
@@ -236,11 +237,45 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     const sources = JSON.parse(row.sources_json)
     const ownSuperseded = new Set(command.name === 'remember' && result.applied
       ? (command.targets as { id?: string }[]).flatMap(t => typeof t.id === 'string' ? [t.id] : []) : [])
-    const visible = memory?.visibleByIds(sources.memoryIds, { exchange: row.turn_id, at: clock() }) ?? []
-    const revoked = sources.memoryIds.some((id: string) =>
-      !(ownSuperseded.has(id) && db.prepare("SELECT 1 FROM memories WHERE id=? AND status='superseded'").get(id)) &&
-      !visible.some(m => m.id === id &&
-        sources.memoryRevisions?.some((r: { id: string; contentRevision: number }) => r.id === id && r.contentRevision === m.contentRevision)))
+    const now = clock()
+    const visible = memory?.visibleByIds(sources.memoryIds, { exchange: row.turn_id, at: now }) ?? []
+    const renderedIds: string[] = Array.isArray(sources.renderedMemoryIds) ? sources.renderedMemoryIds : []
+    const renderedSet = new Set(renderedIds)
+    const softSupersededIds: string[] = []
+    const revokedEvidence = sources.memoryIds.some((id: string) => {
+      if (ownSuperseded.has(id) && db.prepare("SELECT 1 FROM memories WHERE id=? AND status='superseded'").get(id)) return false
+      const expected = sources.memoryRevisions?.find((r: { id: string; contentRevision: number; status?: string }) => r.id === id)
+      if (renderedSet.has(id)) {
+        const liveRow = db
+          .prepare<[string], { status: string; contentRevision: number; expiresAt: number | null }>(
+            'SELECT status, contentRevision, expiresAt FROM memories WHERE id=?',
+          )
+          .get(id)
+        if (!liveRow) return true
+        if (liveRow.status === 'superseded') {
+          softSupersededIds.push(id)
+          return false
+        }
+        if (liveRow.status !== 'active' || (liveRow.expiresAt !== null && liveRow.expiresAt <= now)) return true
+        return expected !== undefined && liveRow.contentRevision !== expected.contentRevision
+      }
+      if (expected?.status && expected.status !== 'active') {
+        const liveRow = db
+          .prepare<[string], { status: string; contentRevision: number }>('SELECT status, contentRevision FROM memories WHERE id=?')
+          .get(id)
+        return !liveRow || liveRow.status === 'forgotten' || liveRow.contentRevision !== expected.contentRevision
+      }
+      return !visible.some(m => m.id === id && expected && expected.contentRevision === m.contentRevision)
+    })
+    // Also verify every memory physically rendered inside frozen_system was not forgotten, deleted, or expired.
+    const revokedRendered = renderedIds.some((id: string) => {
+      if (ownSuperseded.has(id) && db.prepare("SELECT 1 FROM memories WHERE id=? AND status='superseded'").get(id)) return false
+      const m = db.prepare<[string], { status: string; expiresAt: number | null }>('SELECT status,expiresAt FROM memories WHERE id=?').get(id)
+      if (!m || m.status === 'forgotten' || m.status === 'expired' || (m.expiresAt !== null && m.expiresAt <= now)) return true
+      if (m.status === 'superseded' && !softSupersededIds.includes(id)) softSupersededIds.push(id)
+      return false
+    })
+    const revoked = revokedEvidence || revokedRendered
     const stale = sources.turnRevisions.some((r: Revision) => r.generation !== null &&
       db.prepare('SELECT generation FROM turn_output WHERE turn_id=?').pluck().get(r.id) !== r.generation)
     const compacted = db.prepare('SELECT compaction_count FROM chat_topics WHERE id=?').pluck().get(row.topic) !== sources.topicCompactionCount
@@ -257,10 +292,13 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
       lock.freshReceipt = result.applied && command.name === 'forget_memory' ? forgotten : '已处理确认请求，请仅根据当前授权信息回复。'
       return
     }
+    const softUpdateNote = softSupersededIds.length
+      ? `\n[注意：系统提示中的以下旧记忆已被更新取代，请忽略旧值并按需调用 memory_search 核对最新内容：${softSupersededIds.map(sid => `id=${sid}`).join('、')}]`
+      : ''
     lock.resumeFrom = {
       ...state, sessionId: binding.sessionId, frozenMessages: restoreImages(row.frozen_messages_json, cache.read),
       frozenSystem: row.frozen_system, frozenTools: JSON.parse(row.frozen_tools_json), cancelledSiblings: JSON.parse(row.cancelled_siblings_json),
-      toolResultText: result.text, isError: !result.applied
+      toolResultText: result.text + softUpdateNote, isError: !result.applied
     }
 
   }

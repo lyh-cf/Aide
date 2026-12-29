@@ -19,7 +19,7 @@ CREATE TABLE task_progress(
  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(scope,scope_ref,task_key)
 );
 CREATE TABLE reported_items(
- id TEXT PRIMARY KEY, scope TEXT NOT NULL CHECK(scope IN ('delegation','timer','global')), scope_ref TEXT NOT NULL,
+ id TEXT PRIMARY KEY, scope TEXT NOT NULL CHECK(scope IN ('delegation','timer','topic','global')), scope_ref TEXT NOT NULL,
  dedupe_fingerprint TEXT NOT NULL, canonical_key TEXT NOT NULL, topic INTEGER REFERENCES chat_topics(id) ON DELETE CASCADE,
  title TEXT NOT NULL, summary TEXT NOT NULL, source_url TEXT, tainted INTEGER NOT NULL CHECK(tainted IN (0,1)),
  source_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL, turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
@@ -33,6 +33,7 @@ CREATE TRIGGER forget_delegation_state AFTER DELETE ON delegations BEGIN
 END;
 CREATE TRIGGER forget_topic_state AFTER DELETE ON chat_topics BEGIN
  DELETE FROM task_progress WHERE scope='topic' AND scope_ref=CAST(OLD.id AS TEXT);
+ DELETE FROM reported_items WHERE scope='topic' AND scope_ref=CAST(OLD.id AS TEXT);
 END;
 CREATE TRIGGER forget_timer_state AFTER DELETE ON timers BEGIN
  DELETE FROM reported_items WHERE scope='timer' AND scope_ref=OLD.id;

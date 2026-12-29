@@ -53,11 +53,13 @@ test('长摘要的推理输出有独立余量，输入保留最靠近活跃窗�
   expect(prompt).toContain('末尾约束要保留')
   expect(prompt).not.toMatch(/[\uD800-\uDFFF]/u)
   expect(prompt).toContain('结尾 64')
-  expect(prompt).not.toContain(turns[0]!.id)
+  // Stratified head + mid + tail digest preserves earliest turn and drops excess middle noise
+  expect(prompt).toContain(turns[0]!.id)
+  expect(prompt).not.toContain(turns[15]!.id)
   expect(summary).toContain('合并整理')
 })
 
-test('静默刷记忆忽略未知主题键，保留核验通过的原话，仍拒绝伪造事实和受污来源', async () => {
+test('静默刷记忆保留规范化主题键与核验通过的原话，仍拒绝伪造事实和受污来源', async () => {
   const quote = '我对花生过敏'
   const turn = { id: randomUUID(), question: quote, kind: 'chat', memoryDisabled: 0, tainted: 0 }
   const other = { ...turn, id: randomUUID(), tainted: 1 }
@@ -68,7 +70,7 @@ test('静默刷记忆忽略未知主题键，保留核验通过的原话，仍�
   ] }))
   const items = await extractDurableMemories(auxiliaryModel, [turn, other])
   expect(request().max_tokens ?? request().max_completion_tokens).toBe(4096)
-  expect(items).toEqual([{ quote, text: quote, sourceTurn: turn.id, tier: 'core', scope: 'global', source: 'user', origin: 'owner' }])
+  expect(items).toEqual([{ quote, text: quote, sourceTurn: turn.id, tier: 'core', scope: 'global', source: 'user', origin: 'owner', topicKey: 'food:peanut' }])
 })
 
 type Step =

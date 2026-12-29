@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { openTimerActions } from './timer-actions.js'
-import { MAIN_TOPIC_ID, MediaRef, SchedulePlan, Terms, describeCadence, shortDateTime } from '@aide/contracts'
+import { MAIN_TOPIC_ID, MediaRef, MemoryCategory, SchedulePlan, Terms, describeCadence, shortDateTime } from '@aide/contracts'
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import { sessionSearchTool } from './session-search-tool.js'
 import { resolveClarificationReply } from '../clarification/index.js'
@@ -84,11 +84,13 @@ const RememberArgs = z.object({
   quote: z.string().trim().min(1).max(4000).optional(),
   scope: z.enum(['global', 'exchange']).default('global'),
   tier: z.enum(['core', 'episodic']).nullish(),
+  category: MemoryCategory.nullish(),
   topic_key: z.string().trim().min(1).max(120).nullish(),
   triggers: z.array(z.string().trim().min(1).max(80)).max(16).nullish(),
   importance: z.number().int().min(1).max(10).nullish(),
   ttl_days: z.number().int().min(1).max(365).nullish(),
   replaces: z.uuid().nullish(),
+  allow_coexist: z.boolean().optional(),
 })
 
 const BackgroundRememberArgs = z.object({
@@ -390,7 +392,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       if(optOut(quote,input.text,input.topic_key ?? undefined)) return '已拦截：用户本轮明确表示不要记录，没有记住。'
       const directContext = context ? directUserSentences(context).join('\n') : ''
       const verifiedDirect = Boolean(directContext && quote && verifyOwnerQuote(directContext, quote))
-      const key = JSON.stringify([input.scope, input.text, input.topic_key])
+      const key = JSON.stringify([input.scope, input.text, input.topic_key ?? null, input.replaces ?? null])
       if (turnTaint.savedMemoryKeys.has(key)) return '本轮同一记忆已记录，无需重复写入。'
       const candidate: MemoryInputValue = {
         text: input.text, quote: verifiedDirect || reply ? quote : input.text,
@@ -398,6 +400,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         exchange: input.scope === 'exchange' ? turn : undefined,
         validUntil: input.ttl_days ? chatClock() + input.ttl_days * 86400000 : undefined,
         triggers: input.triggers ?? undefined, tier: input.tier ?? undefined,
+        category: input.category ?? undefined,
         topicKey: input.topic_key ?? undefined, supersedes: input.replaces ?? undefined,
         importance: input.importance ?? undefined,
       }
@@ -414,9 +417,13 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           return '已拦截：本轮外部线索已达三条。'
         const memory: MemoryInputValue = { ...candidate, quote: quote || input.text,
           source: 'model', origin: 'external_untrusted', importance: Math.min(input.importance ?? 4, 6) }
-        return { key, memory, approve: false, superseding }
+        return { key, memory, approve: false, superseding, conflicts: [] as { id: string; text: string; topicKey: string | null }[] }
       }
-      return { key, memory: candidate, approve: locked, superseding }
+      const conflicts = !locked && candidate.scope === 'global' && (candidate.tier ?? 'core') === 'core' &&
+        !input.replaces && !input.allow_coexist && !superseding.length
+        ? store.findConflictCandidates(input.text, input.category ?? undefined)
+        : []
+      return { key, memory: candidate, approve: locked, superseding, conflicts }
     }
     return [
       {
@@ -450,6 +457,11 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
               enum: ['core', 'episodic'],
               description: '长期身份与稳定偏好填 core（默认），短期动态、近期计划或外部线索填 episodic',
             },
+            category: {
+              type: 'string',
+              enum: ['travel', 'comms', 'schedule', 'diet', 'work', 'learning', 'lifestyle', 'device_home', 'other'],
+              description: '可选记忆分类（不填时自动归类）',
+            },
             topic_key: {
               type: 'string',
               description: '核心画像的主题键（如 residence_city、commute_mode），同主题新偏好会自动原位取代旧条目',
@@ -465,6 +477,10 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
               type: 'string',
               description: '用户更正或更新某条已有记忆时，填那条记忆的 id；旧记忆标为已取代并保留历史',
             },
+            allow_coexist: {
+              type: 'boolean',
+              description: '当系统提示与现有核心记忆重叠、但确认两条偏好需要同时保留时设为 true',
+            },
           },
           required: ['text', 'quote', 'scope'],
         },
@@ -475,6 +491,10 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           signal.throwIfAborted()
           const decision = assess(parsed.data)
           if (typeof decision === 'string') return decision
+          if (decision.conflicts.length) {
+            const list = decision.conflicts.map(c => `- id=${c.id}｜${c.text}`).join('\n')
+            return `检测到可能与现有核心记忆重叠或冲突的条目，暂未写入：\n${list}\n如果这是更新/覆盖上述某条偏好，请重新调用 remember 并传入 replaces="<对应id>"；如果确实需要同时保留，请重新调用 remember 并传入 allow_coexist=true。`
+          }
           if(decision.approve) return approval(turnTaint,{name:'remember',input:decision.memory,
             targets:decision.superseding},'记住 '+decision.memory.text,parsed.data)
           const result = store.consider(decision.memory)

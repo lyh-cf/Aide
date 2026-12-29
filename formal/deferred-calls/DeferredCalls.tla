@@ -42,6 +42,7 @@ VARIABLES
   \* Target revision fence & attempt fencing for competing/stale workers
   targetRev,             \* 1 or 2 (concurrent external modification)
   expectedRev,           \* 1 or 2 (captured in frozen command_json)
+  frozenMemoryRevoked,   \* TRUE if a core memory rendered in frozen prefix was forgotten/deleted/expired
   claimAttempt,          \* 0..MaxAttempts
   liveWorkers,           \* SUBSET (1..MaxAttempts): active/stale resume workers
 
@@ -55,15 +56,16 @@ VARIABLES
   siblingLeakBug,
   prefixDriftBug,
   staleRevBug,
+  revokedMemoryReplayBug,
   claimAfterShutdownBug
 
 vars == <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
           tainted, batchLatched, siblingExecuted,
           deferRound, deferStatus, deferGen, frozenHash, inboxResumeState,
           effectExecutedCount, effectReceiptSaved,
-          targetRev, expectedRev, claimAttempt, liveWorkers, shutdown,
+          targetRev, expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
           doubleEffectBug, staleResumeBug, silentTaintedBug, siblingLeakBug,
-          prefixDriftBug, staleRevBug, claimAfterShutdownBug>>
+          prefixDriftBug, staleRevBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 Init ==
   /\ turnGen = 0
@@ -83,6 +85,7 @@ Init ==
   /\ effectReceiptSaved = FALSE
   /\ targetRev = 1
   /\ expectedRev = 1
+  /\ frozenMemoryRevoked = FALSE
   /\ claimAttempt = 0
   /\ liveWorkers = {}
   /\ shutdown = FALSE
@@ -92,6 +95,7 @@ Init ==
   /\ siblingLeakBug = FALSE
   /\ prefixDriftBug = FALSE
   /\ staleRevBug = FALSE
+  /\ revokedMemoryReplayBug = FALSE
   /\ claimAfterShutdownBug = FALSE
 
 \* --- External exposure taints the run monotonically ---
@@ -104,10 +108,10 @@ TouchExternalUntrusted ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  batchLatched, siblingExecuted, deferRound, deferStatus, deferGen,
                  frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
                  liveWorkers, shutdown, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Clean turn privileged mutation auto-executes; tainted turn MUST defer ---
 
@@ -120,10 +124,10 @@ CleanPrivilegedAutoExecute ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
                  liveWorkers, shutdown, doubleEffectBug, staleResumeBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Tool returns { defer }: latch batch & suspend atomically (releases worker!) ---
 
@@ -147,10 +151,10 @@ SuspendDeferredCall ==
   /\ workerBusy' = FALSE
   /\ liveWorkers' = {}
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted,
-                 siblingExecuted, targetRev, claimAttempt, shutdown,
+                 siblingExecuted, targetRev, frozenMemoryRevoked, claimAttempt, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Trailing sibling in the same assistant batch MUST be blocked by batchLatched ---
 
@@ -162,10 +166,10 @@ TryExecuteTrailingSibling ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, deferRound, deferStatus, deferGen,
                  frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
                  liveWorkers, shutdown, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- While pending/deferred, topic FIFO worker is FREE for other turns/IM/timers ---
 
@@ -176,10 +180,10 @@ OtherEventProgress ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, tainted,
                  batchLatched, siblingExecuted, deferRound, deferStatus, deferGen,
                  frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
                  liveWorkers, shutdown, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Concurrent target modification (e.g. user edited delegation/memory elsewhere) ---
 
@@ -189,10 +193,24 @@ ConcurrentTargetMutated ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, expectedRev, claimAttempt, liveWorkers,
+                 effectReceiptSaved, expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers,
                  shutdown, doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
+
+\* --- Concurrent hard revocation (forget/delete/expire) of a core memory rendered in frozen prefix ---
+
+RevokeFrozenMemory ==
+  /\ ~frozenMemoryRevoked
+  /\ deferStatus \in {"pending", "approved", "rejected"}
+  /\ frozenMemoryRevoked' = TRUE
+  /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
+                 tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
+                 deferGen, frozenHash, inboxResumeState, effectExecutedCount,
+                 effectReceiptSaved, targetRev, expectedRev, claimAttempt, liveWorkers,
+                 shutdown, doubleEffectBug, staleResumeBug, silentTaintedBug,
+                 siblingLeakBug, prefixDriftBug, staleRevBug,
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- User resolves pending deferred call (Approve or Reject, first commit wins) ---
 
@@ -206,10 +224,10 @@ ResolveApprove ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferGen,
                  frozenHash, effectExecutedCount, effectReceiptSaved, targetRev,
-                 expectedRev, claimAttempt, liveWorkers, shutdown,
+                 expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 ResolveReject ==
   /\ ~shutdown
@@ -221,10 +239,10 @@ ResolveReject ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferGen,
                  frozenHash, effectExecutedCount, effectReceiptSaved, targetRev,
-                 expectedRev, claimAttempt, liveWorkers, shutdown,
+                 expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Edit/Restart parent turn OR Stop/Delete topic invalidates active wait ---
 
@@ -241,9 +259,9 @@ EditParentTurn ==
   /\ UNCHANGED <<turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferGen, frozenHash,
                  effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
-                 claimAttempt, liveWorkers, shutdown, doubleEffectBug,
+                 frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown, doubleEffectBug,
                  staleResumeBug, silentTaintedBug, siblingLeakBug,
-                 prefixDriftBug, staleRevBug, claimAfterShutdownBug>>
+                 prefixDriftBug, staleRevBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 StopOrDeleteTurn ==
   /\ ~turnCancelled
@@ -257,9 +275,9 @@ StopOrDeleteTurn ==
   /\ UNCHANGED <<turnGen, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferGen, frozenHash,
                  effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
-                 claimAttempt, liveWorkers, shutdown, doubleEffectBug,
+                 frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown, doubleEffectBug,
                  staleResumeBug, silentTaintedBug, siblingLeakBug,
-                 prefixDriftBug, staleRevBug, claimAfterShutdownBug>>
+                 prefixDriftBug, staleRevBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Single durable resume consumer claims inbox row + increments claimAttempt ---
 
@@ -283,8 +301,8 @@ ClaimDeferredResume ==
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted,
                  siblingExecuted, deferRound, deferStatus, deferGen, frozenHash,
                  effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
-                 shutdown, doubleEffectBug, silentTaintedBug, siblingLeakBug,
-                 prefixDriftBug, staleRevBug>>
+                 frozenMemoryRevoked, shutdown, doubleEffectBug, silentTaintedBug, siblingLeakBug,
+                 prefixDriftBug, staleRevBug, revokedMemoryReplayBug>>
 
 \* --- Atomic effect execution tx (fenced by claimAttempt, effectReceiptSaved=FALSE, targetRev) ---
 
@@ -306,8 +324,8 @@ ExecuteApprovedEffect(w) ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, targetRev, expectedRev,
-                 claimAttempt, liveWorkers, shutdown, siblingLeakBug,
-                 prefixDriftBug, claimAfterShutdownBug>>
+                 frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown, siblingLeakBug,
+                 prefixDriftBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- If targetRev changed concurrently, record conflict receipt without mutating target ---
 
@@ -324,10 +342,10 @@ RecordConflictReceipt(w) ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 targetRev, expectedRev, claimAttempt, liveWorkers, shutdown,
+                 targetRev, expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Rejected call saves refusal receipt (0 domain mutations!) ---
 
@@ -343,12 +361,12 @@ RecordRejectedReceipt(w) ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 targetRev, expectedRev, claimAttempt, liveWorkers, shutdown,
+                 targetRev, expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
-\* --- Resume inference completes & settles (uses exact frozenHash; may also trigger a 2nd defer!) ---
+\* --- Resume inference completes & settles (guards ~frozenMemoryRevoked so forgotten/deleted core never replays!) ---
 
 FinishResumedRun(w) ==
   /\ w \in liveWorkers
@@ -358,6 +376,7 @@ FinishResumedRun(w) ==
   /\ deferStatus \in {"approved", "rejected"}
   /\ runState = "running"
   /\ effectReceiptSaved
+  /\ ~frozenMemoryRevoked
   /\ frozenHash = deferRound
   /\ deferStatus' = "resumed"
   /\ inboxResumeState' = "done"
@@ -366,11 +385,60 @@ FinishResumedRun(w) ==
   /\ liveWorkers' = liveWorkers \ {w}
   /\ staleResumeBug' = (staleResumeBug \/ (w # claimAttempt) \/ turnCancelled \/ (deferGen # turnGen))
   /\ prefixDriftBug' = (prefixDriftBug \/ (frozenHash # deferRound))
+  /\ revokedMemoryReplayBug' = (revokedMemoryReplayBug \/ frozenMemoryRevoked)
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferGen, frozenHash,
                  effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
-                 claimAttempt, shutdown, doubleEffectBug, silentTaintedBug,
+                 frozenMemoryRevoked, claimAttempt, shutdown, doubleEffectBug, silentTaintedBug,
                  siblingLeakBug, staleRevBug, claimAfterShutdownBug>>
+
+\* --- If a frozen rendered memory was revoked, drop frozen prefix and finish/re-defer with rebuilt fresh context ---
+
+ResumeFreshContextOnRevokedMemory(w) ==
+  /\ w \in liveWorkers
+  /\ w = claimAttempt
+  /\ ~turnCancelled
+  /\ deferGen = turnGen
+  /\ deferStatus \in {"approved", "rejected"}
+  /\ runState = "running"
+  /\ effectReceiptSaved
+  /\ frozenMemoryRevoked
+  /\ frozenHash' = 0
+  /\ frozenMemoryRevoked' = FALSE
+  /\ deferStatus' = "resumed"
+  /\ inboxResumeState' = "done"
+  /\ runState' = "delivered"
+  /\ workerBusy' = FALSE
+  /\ liveWorkers' = liveWorkers \ {w}
+  /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted, batchLatched,
+                 siblingExecuted, deferRound, deferGen,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 claimAttempt, shutdown, doubleEffectBug, staleResumeBug,
+                 silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
+
+ResumeFreshContextTriggersSecondDefer(w) ==
+  /\ w \in liveWorkers
+  /\ w = claimAttempt
+  /\ ~shutdown
+  /\ ~turnCancelled
+  /\ deferGen = turnGen
+  /\ deferStatus \in {"approved", "rejected"}
+  /\ runState = "running"
+  /\ effectReceiptSaved
+  /\ frozenMemoryRevoked
+  /\ deferRound < MaxRounds
+  /\ frozenHash' = 0
+  /\ frozenMemoryRevoked' = FALSE
+  /\ deferStatus' = "resumed"
+  /\ inboxResumeState' = "done"
+  /\ liveWorkers' = liveWorkers \ {w}
+  /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
+                 tainted, batchLatched, siblingExecuted, deferRound, deferGen,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 claimAttempt, shutdown, doubleEffectBug, staleResumeBug,
+                 silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 ResumeTriggersSecondDefer(w) ==
   /\ w \in liveWorkers
@@ -381,15 +449,17 @@ ResumeTriggersSecondDefer(w) ==
   /\ deferStatus \in {"approved", "rejected"}
   /\ runState = "running"
   /\ effectReceiptSaved
+  /\ ~frozenMemoryRevoked
   /\ deferRound < MaxRounds
   /\ deferStatus' = "resumed"
   /\ inboxResumeState' = "done"
   /\ liveWorkers' = liveWorkers \ {w}
+  /\ revokedMemoryReplayBug' = (revokedMemoryReplayBug \/ frozenMemoryRevoked)
   \* Note: worker stays busy so next step SuspendDeferredCall can atomically open deferRound+1
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferGen,
                  frozenHash, effectExecutedCount, effectReceiptSaved, targetRev,
-                 expectedRev, claimAttempt, shutdown, doubleEffectBug,
+                 expectedRev, frozenMemoryRevoked, claimAttempt, shutdown, doubleEffectBug,
                  staleResumeBug, silentTaintedBug, siblingLeakBug,
                  prefixDriftBug, staleRevBug, claimAfterShutdownBug>>
 
@@ -406,9 +476,9 @@ CrashDuringResume ==
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferStatus, deferGen, frozenHash,
                  effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
-                 claimAttempt, liveWorkers, shutdown, doubleEffectBug,
+                 frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown, doubleEffectBug,
                  staleResumeBug, silentTaintedBug, siblingLeakBug,
-                 prefixDriftBug, staleRevBug, claimAfterShutdownBug>>
+                 prefixDriftBug, staleRevBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Stale worker callback wakes up late after crash/cancel/edit -> rejected cleanly ---
 
@@ -419,10 +489,10 @@ StaleWorkerCallbackRejected(w) ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
                  shutdown, doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 \* --- Graceful shutdown preserves pending waits, stops new admissions/claims ---
 
@@ -437,9 +507,9 @@ Shutdown ==
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferStatus, deferGen, frozenHash,
                  effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
-                 claimAttempt, liveWorkers, doubleEffectBug, staleResumeBug,
+                 frozenMemoryRevoked, claimAttempt, liveWorkers, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
-                 claimAfterShutdownBug>>
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
 
 Done == UNCHANGED vars
 
@@ -450,6 +520,7 @@ Next ==
   \/ TryExecuteTrailingSibling
   \/ OtherEventProgress
   \/ ConcurrentTargetMutated
+  \/ RevokeFrozenMemory
   \/ ResolveApprove
   \/ ResolveReject
   \/ EditParentTurn
@@ -459,6 +530,8 @@ Next ==
   \/ \E w \in 1..MaxAttempts : RecordConflictReceipt(w)
   \/ \E w \in 1..MaxAttempts : RecordRejectedReceipt(w)
   \/ \E w \in 1..MaxAttempts : FinishResumedRun(w)
+  \/ \E w \in 1..MaxAttempts : ResumeFreshContextOnRevokedMemory(w)
+  \/ \E w \in 1..MaxAttempts : ResumeFreshContextTriggersSecondDefer(w)
   \/ \E w \in 1..MaxAttempts : ResumeTriggersSecondDefer(w)
   \/ CrashDuringResume
   \/ \E w \in 1..MaxAttempts : StaleWorkerCallbackRejected(w)
@@ -491,6 +564,9 @@ NoWorkerBlockWhilePending ==
 
 NoStaleTargetRevisionMutation ==
   ~staleRevBug
+
+NoReplayOfRevokedFrozenMemory ==
+  ~revokedMemoryReplayBug
 
 NoClaimAfterShutdown ==
   ~claimAfterShutdownBug

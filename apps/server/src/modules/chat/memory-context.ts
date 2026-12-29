@@ -1,6 +1,8 @@
-import type { MemoryRecord } from '@aide/contracts'
+import type { MemoryCategory, MemoryRecord } from '@aide/contracts'
 import { fenceExternal } from '../../untrusted-content.js'
 import {
+  MEMORY_CATEGORY_LABELS,
+  inferMemoryCategory,
   peekCachedLocalEmbedding,
   embedLocalTextSync,
   mmrSelectWithBudget,
@@ -26,8 +28,14 @@ export function renderMemoryLine(item: Memory, now: number): Entry {
       : item.origin === 'assistant_inferred'
         ? '情景归纳'
         : scopeLabels[item.scope]
-  const ttlNote = item.expiresAt !== null && item.expiresAt > now ? `｜有效至 ${shanghaiDay.format(item.expiresAt)}` : ''
-  const line = `- id=${item.id}｜${originLabel}｜记于 ${shanghaiDay.format(item.validFrom)}${ttlNote}｜${item.text}`
+  const statusTag =
+    item.status === 'superseded'
+      ? `｜[已于 ${shanghaiDay.format(item.validUntil ?? item.created)} 被取代]`
+      : item.status === 'expired' || (item.validUntil !== null && item.validUntil <= now)
+        ? `｜[已过期 ${shanghaiDay.format(item.validUntil ?? item.expiresAt ?? item.created)}]`
+        : ''
+  const ttlNote = !statusTag && item.expiresAt !== null && item.expiresAt > now ? `｜有效至 ${shanghaiDay.format(item.expiresAt)}` : ''
+  const line = `- id=${item.id}｜${originLabel}｜记于 ${shanghaiDay.format(item.validFrom)}${ttlNote}${statusTag}｜${item.text}`
   return { id: item.id, line }
 }
 
@@ -58,6 +66,7 @@ function selectRankedEntries(
       text: item.text,
       triggers: item.triggers,
       tier: item.tier,
+      memoryKind: item.memoryKind,
       validFrom: item.validFrom,
       importance: item.importance,
       embedding: docEmb,
@@ -265,9 +274,38 @@ export function memoryContext(
   }
 }
 
+const CATEGORY_ORDER: readonly MemoryCategory[] = [
+  'travel',
+  'comms',
+  'schedule',
+  'diet',
+  'work',
+  'learning',
+  'lifestyle',
+  'device_home',
+  'other',
+]
+
+// Server-controlled closed-category directory (I1_closed_cat): zero free-text, zero topicKey,
+// strictly excludes external_untrusted rows from category counts.
 export function buildMemoryDirectory(items: Memory[], rendered: Set<string>, progress: number, reported: number) {
   const core = items.filter(m => m.tier === 'core')
+  const unpinnedCore = core.filter(m => !rendered.has(m.id))
   const episodes = items.filter(m => m.tier === 'episodic')
   const external = episodes.filter(m => m.origin === 'external_untrusted').length
-  return `记忆目录：核心 ${core.length} 条，另有 ${core.filter(m => !rendered.has(m.id)).length} 条未置顶，可用 memory_search 检索。情景 ${episodes.length} 条（可信 ${episodes.length - external}，外部线索 ${external}）。进行中任务 ${progress}，近30天已报告 ${reported}。`
+  const searchableTrusted = [
+    ...unpinnedCore.filter(m => m.origin !== 'external_untrusted'),
+    ...episodes.filter(m => m.origin !== 'external_untrusted'),
+  ]
+  const counts = new Map<MemoryCategory, number>()
+  for (const item of searchableTrusted) {
+    const cat = item.category ?? inferMemoryCategory(item.text, item.topicKey)
+    counts.set(cat, (counts.get(cat) ?? 0) + 1)
+  }
+  const catSummary = CATEGORY_ORDER
+    .filter(cat => (counts.get(cat) ?? 0) > 0)
+    .map(cat => `${MEMORY_CATEGORY_LABELS[cat]} ${counts.get(cat)}`)
+    .join('、')
+  const catNote = catSummary ? `未置顶与情景类目分布：${catSummary}。` : ''
+  return `记忆目录：核心 ${core.length} 条，另有 ${unpinnedCore.length} 条未置顶，可用 memory_search 检索。情景 ${episodes.length} 条（可信 ${episodes.length - external}，外部线索 ${external}）。${catNote}进行中任务 ${progress}，近30天已报告 ${reported}。`
 }

@@ -155,7 +155,7 @@ test('双层记忆界面分组展示核心画像与情景外部线索，支持�
     const episodicRegion = page.getByRole('region', { exact: true, name: '情景与外部线索' })
     await expect(episodicRegion).toBeVisible()
     const epCard = episodicRegion.getByRole('region', { exact: true, name: '记忆 下个月打算去千岛湖徒步露营' })
-    await expect(epCard).toContainText('30天自然衰减')
+    await expect(epCard).toContainText('持久留存')
     await expect(epCard).toContainText('情景记录')
 
     const db = openDatabase(server.dir)
@@ -177,6 +177,7 @@ test('双层记忆界面分组展示核心画像与情景外部线索，支持�
     const reloadedEpisodic = page.getByRole('region', { exact: true, name: '情景与外部线索' })
     const extCard = reloadedEpisodic.getByRole('region', { exact: true, name: '记忆 下个月打算去千岛湖徒步露营' })
     await expect(extCard).toContainText('外部线索')
+    await expect(extCard).toContainText('30天自然衰减')
     await expect(extCard).toContainText('来自外部网页或搜索线索（隔离存储）')
 
     await extCard.getByRole('button', { exact: true, name: '提升为核心画像' }).click()

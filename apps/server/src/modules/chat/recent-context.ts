@@ -39,6 +39,24 @@ export type RecentMessage = {
   image?: { id: string; mode: 'text' | 'vision' }
   files?: MediaRef[]
   taintedArtifact?: boolean
+  taintedSource?: boolean
+  externalTainted?: boolean
+}
+
+export type RecentContextProjection = {
+  messages: RecentMessage[]
+  taint: { locked: boolean; external: boolean }
+  recentTaskCount: number
+}
+
+export function projectionTaint(messages: readonly RecentMessage[]) {
+  let locked = false
+  let external = false
+  for (const msg of messages) {
+    if (msg.taintedSource || msg.taintedArtifact) locked = true
+    if (msg.externalTainted || msg.taintedArtifact) external = true
+  }
+  return { locked, external }
 }
 
 const clock = (ms: number) =>
@@ -173,9 +191,10 @@ function retireMedia(db: Database.Database, topic: number, cutoff: number, raw: 
 }
 
 // No id means the latest settled history, including the turn that launched a background job.
-export function recentContext(
+// Background task turns stay in timeline UI and session_search, never silently polluting foreground chat messages or taint.
+export function projectRecentContext(
   db: Database.Database, topic: number, id?: string, secrets: readonly string[] = [], sources?: ReadSources,
-): RecentMessage[] {
+): RecentContextProjection {
   const selfRow =
     id === undefined
       ? undefined
@@ -183,12 +202,12 @@ export function recentContext(
           | { rowid: number; compacted: number }
           | undefined)
   const cutoff = id === undefined ? Number.MAX_SAFE_INTEGER : selfRow?.rowid
-  if (cutoff === undefined) return []
+  if (cutoff === undefined) return { messages: [], taint: { locked: false, external: false }, recentTaskCount: 0 }
   redactTopic(db, topic, secrets)
   const meta = db
     .prepare('SELECT checkpoint_summary, compacted_through_rowid, retired_media_ids FROM chat_topics WHERE id=?')
     .get(topic) as { checkpoint_summary: string; compacted_through_rowid: number; retired_media_ids: string } | undefined
-  if (!meta) return []
+  if (!meta) return { messages: [], taint: { locked: false, external: false }, recentTaskCount: 0 }
   const retired = retireMedia(db, topic, cutoff, meta.retired_media_ids)
   const floor = cutoff > meta.compacted_through_rowid ? meta.compacted_through_rowid : 0
   const messages: RecentMessage[] = []
@@ -204,20 +223,33 @@ export function recentContext(
   const rows = db
     .prepare(
       `SELECT t.id,t.generation,t.question,t.kind,t.topic,t.created,t.state,t.stopped,t.image,t.files,t.artifacts,t.answer,t.failure,
-          t.partial,t.replayQuestion,t.replayAnswer FROM ${replayTurns} t
+          t.tainted,t.history_tainted,t.partial,t.replayQuestion,t.replayAnswer FROM ${replayTurns} t
         WHERE t.topic=? AND t.rowid>? AND t.rowid<? AND (?=0 OR t.compacted=0)
-          AND t.kind IN ('chat','task') AND t.state!='writing' ORDER BY t.rowid` +
+          AND t.kind='chat' AND t.state!='writing' ORDER BY t.rowid` +
         (replay ? ' DESC LIMIT 20' : ''),
     )
-    .all(topic, floor, cutoff, floor) as (StoredReplay & { generation: number | null; image: string | null })[]
+    .all(topic, floor, cutoff, floor) as (StoredReplay & {
+      generation: number | null; image: string | null; tainted: number; history_tainted: number
+    })[]
+  const recentTaskCount = Number(
+    db.prepare(
+      `SELECT COUNT(*) FROM turns WHERE topic=? AND rowid>? AND rowid<? AND kind='task' AND state='done' AND memoryDisabled=0`,
+    ).pluck().get(topic, floor, cutoff) ?? 0,
+  )
   const metadata = db.prepare('SELECT name,type FROM attachments WHERE id=?')
   const pointers = linkedArtifacts(db, rows.map(row => row.id), topic, cutoff)
   for (const row of rows) {
     redactReplay(db, row, secrets)
     const t = Turn.parse({ ...row, image: row.image ? JSON.parse(row.image) : undefined })
-    const source = t.kind === 'task' ? '，后台委托到点执行，这不是用户发来的消息' : ''
-    const user: RecentMessage = { turnId: t.id, generation: row.generation, role: 'user',
-      content: '（' + clock(t.created) + source + '）' + row.replayQuestion }
+    const hasRowMedia = Boolean(row.image) || t.files.length > 0
+    const rowLocked = Boolean(row.tainted || row.history_tainted || hasRowMedia)
+    const rowExternal = Boolean(row.tainted || (row.history_tainted && !hasRowMedia))
+    const user: RecentMessage = {
+      turnId: t.id, generation: row.generation, role: 'user',
+      content: '（' + clock(t.created) + '）' + row.replayQuestion,
+      ...(rowLocked ? { taintedSource: true } : {}),
+      ...(rowExternal ? { externalTainted: true } : {}),
+    }
     const archived = new Set<string>()
     if (t.failure?.message === SECRET_TRIPWIRE) {
       t.image = undefined
@@ -293,5 +325,11 @@ export function recentContext(
       }
     }
   }
-  return messages
+  return { messages, taint: projectionTaint(messages), recentTaskCount }
+}
+
+export function recentContext(
+  db: Database.Database, topic: number, id?: string, secrets: readonly string[] = [], sources?: ReadSources,
+): RecentMessage[] {
+  return projectRecentContext(db, topic, id, secrets, sources).messages
 }

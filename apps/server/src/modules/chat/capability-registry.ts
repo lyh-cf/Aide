@@ -256,7 +256,11 @@ export function buildSystemPrompt(snapshot: RuntimeCapabilitySnapshot, context: 
     has('list_delegations')
       ? '- 查看、控制与修改委托（list_delegations、control_delegation、update_delegation）：回答“我有哪些任务”，按用户要求暂停、恢复、取消、停止后续执行，或修改委托的内容与执行时间。指向不明时先让用户选择。仅可修改 list_delegations 返回的「后台委托」，修改立即生效。删除委托也只能在「委托与产物」中操作。'
       : '',
-    has('memory_search') && input.background ? '- 用 memory_search 检索相关线索。' : has('memory_search') ? '- 用户询问过往偏好或经历时按需用 memory_search，依据结果回答时在末尾写 ⟦记忆：id⟧。' : '',
+    has('memory_search') && input.background
+      ? '- 用 memory_search 检索相关线索。'
+      : has('memory_search')
+        ? '- 个人记忆检索（memory_search）：涉及用户个人偏好、过往经历或记忆目录未置顶类目时按需调用，纯通用技术或百科问答无需调用；依据结果作答时在末尾写 ⟦记忆：id⟧。'
+        : '',
     has('memory_read') ? '- 用 memory_read 核对指定记忆。' : '',
     has('task_progress_read') ? '- 用 task_progress_read 查看进度，reported_check 查询已报告事项。' : '',
     has('task_progress_update') ? '- 用 task_progress_update 保存跨轮任务进度。' : '',

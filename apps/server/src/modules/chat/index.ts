@@ -35,12 +35,14 @@ import {
   PROMPT_CACHE_TTL_MS,
   estimateTextTokens,
   estimateTurnTokens,
+  listTopicEpochs,
   parseCheckpointSections,
   readTopicCompactionState,
   resolveTopicContextBudget,
   type CompactionRunResult,
   type TopicCompactionState,
 } from './compaction.js'
+import { invalidateCompactionEpochsInTx, resetTopicArchiveInTx } from './checkpoint-state.js'
 import { archivedImageMarker, recentContext } from './recent-context.js'
 import { extractDurableMemories } from './memory-flush.js'
 export {
@@ -553,10 +555,12 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
         db.prepare(`UPDATE turn_output SET seq=seq+1 WHERE (turn_id,generation) IN (
           SELECT parent_turn_id,parent_generation FROM turn_clarifications WHERE reply_turn_id=?)`).run(id)
       }
+      db.prepare('UPDATE turns SET embedding=NULL,embeddingModel=NULL,embeddingRev=0 WHERE id=?').run(id)
       db.prepare('UPDATE chat_topics SET anchor_turn_id=NULL,anchor_prompt_tokens=0 WHERE anchor_turn_id=?').run(id)
       const archived = db.prepare(`SELECT 1 FROM turns t JOIN chat_topics c ON c.id=t.topic
         WHERE t.id=? AND (t.compacted=1 OR t.rowid<=c.compacted_through_rowid)`).get(id)
       if (archived) {
+        invalidateCompactionEpochsInTx(db, row.topic, chatClock())
         db.prepare('UPDATE turns SET compacted=1 WHERE id=?').run(id)
         db.prepare('UPDATE turns SET compacted=0 WHERE topic=? AND id!=? AND compacted!=0').run(row.topic, id)
         db.prepare(`UPDATE chat_topics SET compacted_through_rowid=0,checkpoint_summary='',checkpoint_anchors='[]',
@@ -575,11 +579,18 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   function stop(id: string) {
     const changed = db
       .transaction(() => {
+        const archived = db
+          .prepare(
+            `SELECT t.topic FROM turns t JOIN chat_topics c ON c.id=t.topic
+             WHERE t.id=? AND (t.compacted=1 OR t.compaction_epoch_id IS NOT NULL OR t.rowid<=c.compacted_through_rowid)`,
+          )
+          .get(id) as { topic: number } | undefined
         const count = db
           .prepare(`UPDATE turns AS u SET state='interrupted',runPhase='settled',stopped=1,compacted=0
             WHERE id=? AND kind='chat' AND (state='writing' OR (${pendingRecovery}) OR EXISTS(SELECT 1 FROM deferred_calls WHERE turn_id=u.id AND status IN ('pending','approved','rejected')))`)
           .run(id).changes
         if (count) {
+          if (archived) resetTopicArchiveInTx(db, archived.topic, chatClock())
           deferred.cancel(id)
           supersedeParentCard(db, id, chatClock())
           updateTurnEstimate(id)
@@ -656,6 +667,19 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     topicStatus(topic = MAIN_TOPIC_ID) {
       return readTopicCompactionState(db, topic, resolveTopicContextBudget(options.compactionBudget))
     },
+    topicEpochs(topic = MAIN_TOPIC_ID) {
+      const status = readTopicCompactionState(db, topic, resolveTopicContextBudget(options.compactionBudget))
+      if (!status) return null
+      return {
+        topic: status.topicId,
+        compactionCount: status.compactionCount,
+        estimatedTokens: status.estimatedTokens,
+        budgetTokens: status.budgetTokens,
+        activeTurns: status.activeTurns,
+        compactedTurns: status.compactedTurns,
+        epochs: listTopicEpochs(db, topic),
+      }
+    },
     prefixCacheSize: () => responder.cachedTopicPrefixCount(),
     async waitForCompaction(topic?: number) {
       if (topic !== undefined) {
@@ -664,8 +688,11 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       }
       await Promise.all([...compactingTopics.values()])
     },
-    compactTopic(topic = MAIN_TOPIC_ID) {
-      return triggerTopicCompaction(topic)
+    compactTopic(topic = MAIN_TOPIC_ID, focusHint?: string) {
+      return triggerTopicCompaction(topic, focusHint ? { focusHint } : {})
+    },
+    compactTopicStrict(topic = MAIN_TOPIC_ID, focusHint?: string) {
+      return triggerTopicCompaction(topic, { ...(focusHint ? { focusHint } : {}), propagateError: true })
     },
     /** 用户评价一次后台交付，null 清除评价；只有还会再执行的委托的成功交付可以评价。 */
     rateDelivery(id: string, feedback: z.infer<typeof DeliveryFeedback> | null) {

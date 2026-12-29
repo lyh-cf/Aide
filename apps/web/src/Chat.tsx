@@ -16,6 +16,7 @@ import { GetToKnow } from './GetToKnow.js'
 import type { Activity } from './agreementStatus.js'
 import { AwayBrief } from './AwayBrief.js'
 import { BrowserHandoffBanner } from './BrowserProfiles.js'
+import { TopicContextBar } from './TopicContextBar.js'
 function focusElement(id: string) {
   const el = document.getElementById(id)
   if (!el) return
@@ -338,6 +339,7 @@ export function Chat({
         <BrowserHandoffBanner />
 
         <div className="conversation-scroll" ref={thread} onScroll={measureAway}>
+          <TopicContextBar topic={topic} disabled={Boolean(writing || sending)} />
           {!modelConnected && (
             <div className="onboarding-banner">
               <div>

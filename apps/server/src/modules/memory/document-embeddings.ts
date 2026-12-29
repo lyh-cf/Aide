@@ -5,9 +5,13 @@ import {
   deserializeEmbedding,
   embedLocalBatchAsync,
   embedLocalTextSync,
+  embedOnnxBatchAsync,
   FALLBACK_MODEL_KEY,
+  isOnnxSemanticReady,
   LOCAL_MODEL_KEY,
+  ONNX_MODEL_KEY,
   peekCachedLocalEmbedding,
+  peekCachedOnnxEmbedding,
   serializeEmbedding,
   validStoredEmbedding,
   type ParsedEmbedding,
@@ -23,7 +27,7 @@ export function composeEmbeddingText(text: string, triggers?: readonly string[] 
 }
 
 export type EmbeddingDatabase = Database.Database & { readonly closeSignal?: AbortSignal }
-type DocumentSnapshot = {
+export type DocumentSnapshot = {
   rowid: number
   id: string
   contentRevision: number
@@ -57,14 +61,23 @@ function matchesModel(row: DocumentSnapshot, key: string) {
   return row.embeddingModel === key && validStoredEmbedding(row.embedding, key)
 }
 
-export function openDocumentEmbeddings(db: EmbeddingDatabase, cloud?: CloudEmbedService) {
+export function openDocumentEmbeddings(
+  db: EmbeddingDatabase,
+  cloud?: CloudEmbedService,
+  onnxModelDir?: string | null,
+) {
   const docEmbeddingCache = new Map<string, Cached>()
   const localFallbackCache = new Map<string, Cached>()
+  const rowSnapshots = new WeakMap<object, DocumentSnapshot>()
   const read = db.prepare<[string], DocumentSnapshot>(`SELECT ${fields} FROM memories WHERE id=? AND status='active'`)
   const page = db.prepare<[number, number, number], DocumentSnapshot>(`SELECT ${fields} FROM memories
     WHERE rowid>? AND rowid<=? AND status='active' ORDER BY rowid LIMIT ?`)
   const update = db.prepare(`UPDATE memories SET embedding=?, embeddingModel=? WHERE ${unchanged}`)
   const current = db.prepare(`SELECT 1 FROM memories WHERE ${unchanged}`)
+
+  function attachDocumentSnapshot(item: object, row: DocumentSnapshot) {
+    rowSnapshots.set(item, row)
+  }
 
   function currentCloudModelKey() {
     const conn = cloud?.connection()
@@ -72,22 +85,40 @@ export function openDocumentEmbeddings(db: EmbeddingDatabase, cloud?: CloudEmbed
   }
 
   function resolveImmediateEmbedding(text: string, tier: MemoryTier) {
-    const emb = peekCachedLocalEmbedding(text) ??
+    const onnxHit = onnxModelDir && !currentCloudModelKey() && isOnnxSemanticReady(onnxModelDir)
+      ? peekCachedOnnxEmbedding(text)
+      : null
+    const emb =
+      onnxHit ??
+      peekCachedLocalEmbedding(text) ??
       (tier === 'episodic' && !currentCloudModelKey() ? embedLocalTextSync(text) : null)
     return { blob: emb ? serializeEmbedding(emb) : null, modelKey: emb?.modelKey ?? null }
   }
 
   // Foreground ranking is read-only. A missing or incompatible vector contributes no semantic score.
   function resolveDocumentEmbedding(item: typeof MemoryRecord._output, preferModelKey?: string | null) {
-    const row = read.get(item.id)
+    const row = rowSnapshots.get(item) ?? read.get(item.id)
     if (!row) return null
     const key = preferModelKey ?? currentCloudModelKey() ??
-      (row.embeddingModel === FALLBACK_MODEL_KEY ? FALLBACK_MODEL_KEY : LOCAL_MODEL_KEY)
+      (row.embeddingModel === ONNX_MODEL_KEY
+        ? ONNX_MODEL_KEY
+        : row.embeddingModel === FALLBACK_MODEL_KEY
+          ? FALLBACK_MODEL_KEY
+          : LOCAL_MODEL_KEY)
     if (row.embeddingModel === key) {
       const hit = cachedVector(docEmbeddingCache, row, key)
       if (hit && validStoredEmbedding(row.embedding, key)) return hit
       const stored = deserializeEmbedding(row.embedding, key)
-      if (stored) return stored
+      if (stored) {
+        cacheVector(docEmbeddingCache, row, stored)
+        return stored
+      }
+    }
+    if (key === ONNX_MODEL_KEY) {
+      const fallback = cachedVector(localFallbackCache, row, key)
+      if (fallback) return fallback
+      const cached = peekCachedOnnxEmbedding(composeEmbeddingText(row.text, JSON.parse(row.triggers)))
+      if (cached?.modelKey === key) return cached
     }
     if (key === LOCAL_MODEL_KEY || key === FALLBACK_MODEL_KEY) {
       const fallback = cachedVector(localFallbackCache, row, key)
@@ -144,6 +175,10 @@ export function openDocumentEmbeddings(db: EmbeddingDatabase, cloud?: CloudEmbed
       vectors = result.vectors.map(dense => ({
         kind: 'cloud_dense', dim: dense.length, dense, tokens: [], modelKey: result.modelKey,
       }))
+    } else if (model === ONNX_MODEL_KEY && onnxModelDir) {
+      const onnxVectors = await embedOnnxBatchAsync(texts, onnxModelDir, { cache: false })
+      if (!onnxVectors || onnxVectors.length !== rows.length) return
+      vectors = onnxVectors
     } else {
       // Document inference may read the query cache, but never publishes unfenced text into it.
       vectors = await embedLocalBatchAsync(texts, { cache: false })
@@ -262,7 +297,7 @@ export function openDocumentEmbeddings(db: EmbeddingDatabase, cloud?: CloudEmbed
 
   function scheduleBackfill(provider: string | null, model: string) {
     if (!db.open || currentCloudModelKey() !== provider) return
-    if (model !== provider && model !== LOCAL_MODEL_KEY && model !== FALLBACK_MODEL_KEY) return
+    if (model !== provider && model !== ONNX_MODEL_KEY && model !== LOCAL_MODEL_KEY && model !== FALLBACK_MODEL_KEY) return
     if (active && active.provider !== provider) active.controller.abort()
     if (active?.model === model && !active.controller.signal.aborted) return
     scan = { provider, model }
@@ -282,7 +317,7 @@ export function openDocumentEmbeddings(db: EmbeddingDatabase, cloud?: CloudEmbed
   }
 
   return {
-    currentCloudModelKey, enqueueDocument, invalidateDocument, scheduleBackfill, scheduleRecall, syncEmbeddings,
-    resolveImmediateEmbedding, resolveDocumentEmbedding,
+    attachDocumentSnapshot, currentCloudModelKey, enqueueDocument, invalidateDocument, scheduleBackfill, scheduleRecall,
+    syncEmbeddings, resolveImmediateEmbedding, resolveDocumentEmbedding,
   }
 }

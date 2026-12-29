@@ -4,8 +4,8 @@ import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { z } from 'zod'
 import {
-  ResolveDeferredCall, Ask, ChatTopic, ChatTopics, CreateTopicInput, EditTurn, MemoryTurnTimes, RateDelivery, RenameTopicInput,
-  SubmitClarification, TimelineMatches, TimelinePage, TimelineQuery, TimelineSearch,
+  ResolveDeferredCall, Ask, ChatTopic, ChatTopics, CompactTopicInput, CreateTopicInput, EditTurn, MemoryTurnTimes, RateDelivery, RenameTopicInput,
+  SubmitClarification, TimelineMatches, TimelinePage, TimelineQuery, TimelineSearch, TopicEpochsResponse,
 } from '@aide/contracts'
 import type { Chat } from '../modules/chat/index.js'
 
@@ -43,6 +43,31 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     const id = TopicParam.safeParse(c.req.param('topic'))
     if (!id.success) return c.body(null, 400)
     return c.body(null, chat.deleteTopic(id.data))
+  })
+  routes.get('/topics/:topic/epochs', (c) => {
+    const id = TopicParam.safeParse(c.req.param('topic'))
+    if (!id.success) return c.body(null, 400)
+    const epochs = chat.topicEpochs(id.data)
+    return epochs ? c.json(TopicEpochsResponse.parse(epochs)) : c.body(null, 404)
+  })
+  routes.post('/topics/:topic/compact', async (c) => {
+    const id = TopicParam.safeParse(c.req.param('topic'))
+    if (!id.success) return c.body(null, 400)
+    const input = CompactTopicInput.safeParse(await readJsonBody(c.req.raw))
+    if (!input.success) return c.body(null, 400)
+    let result
+    try {
+      result = await chat.compactTopicStrict(id.data, input.data.focus)
+    } catch {
+      return c.json({ error: '压缩执行失败，请稍后重试' }, 500)
+    }
+    const epochs = chat.topicEpochs(id.data)
+    if (!epochs) return c.body(null, 404)
+    return c.json({
+      compacted: Boolean(result),
+      reason: result ? 'compacted' : 'insufficient_turns',
+      ...TopicEpochsResponse.parse(epochs),
+    })
   })
   routes.get('/page', (c) => {
     const query = TimelineQuery.safeParse(c.req.query())

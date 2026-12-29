@@ -35,8 +35,8 @@ export function openLedgers(db: Database.Database, binding: Binding, refresh: ()
   const { delegation, timer, topic, sourceRun } = binding
   const progressScope = delegation ? 'delegation' : 'topic'
   const progressRef = delegation ?? String(topic)
-  const reportScope = delegation ? 'delegation' : timer ? 'timer' : 'global'
-  const reportRef = delegation ?? timer ?? ''
+  const reportScope = delegation ? 'delegation' : 'topic'
+  const reportRef = delegation ?? String(topic)
   const staged = new Map<string, Report>()
   function validate(item: Report) {
     const key = canonicalKey(item.key)
@@ -51,15 +51,17 @@ export function openLedgers(db: Database.Database, binding: Binding, refresh: ()
       WHERE ((scope=? AND scope_ref=?) OR scope='global')
       AND CASE WHEN ? IS NULL THEN status IN ('active','blocked') ELSE task_key=? END
       ORDER BY updated_at DESC LIMIT 20`).all(progressScope, progressRef, taskKey ?? null, taskKey ?? null) as
-      { title: string; summary: string; tainted: number; revision: number }[]
+      { scope: string; task_key: string; title: string; status: string; summary: string; state_json: string; tainted: number; revision: number }[]
   }
   function reports(keys?: string[], query = '', limit = 5) {
-    return db.prepare(`SELECT title,summary,canonical_key,source_url,tainted FROM reported_items
-      WHERE ((scope=? AND scope_ref=?) OR scope='global') AND (expires_at IS NULL OR expires_at>?)
+    const now = clock()
+    return db.prepare(`SELECT title,summary,canonical_key,source_url,tainted,reported_at FROM reported_items
+      WHERE ((scope=? AND scope_ref=?) OR (? IS NOT NULL AND scope='timer' AND scope_ref=?) OR scope='global')
+      AND reported_at>=? AND (expires_at IS NULL OR expires_at>?)
       AND (? IS NULL OR canonical_key IN (SELECT value FROM json_each(?)))
       AND instr(lower(title||summary||canonical_key),lower(?))>0 ORDER BY reported_at DESC LIMIT ?`)
-      .all(reportScope, reportRef, clock(), keys ? 1 : null, JSON.stringify(keys?.map(k => canonicalKey(k)) ?? []), query, limit) as
-      { title: string; summary: string; tainted: number }[]
+      .all(reportScope, reportRef, timer ?? null, timer ?? '', now - 30 * 86400000, now, keys ? 1 : null, JSON.stringify(keys?.map(k => canonicalKey(k)) ?? []), query, limit) as
+      { title: string; summary: string; canonical_key: string; source_url: string | null; tainted: number; reported_at: number }[]
   }
   return {
     read, reports,
@@ -99,10 +101,18 @@ export function openLedgers(db: Database.Database, binding: Binding, refresh: ()
         const hash = fingerprint(key)
         db.prepare('DELETE FROM reported_items WHERE scope=? AND scope_ref=? AND dedupe_fingerprint=? AND expires_at<=?')
           .run(reportScope, reportRef, hash, at)
-        inserted += db.prepare(`INSERT OR IGNORE INTO reported_items(id,scope,scope_ref,dedupe_fingerprint,canonical_key,topic,
+        const staleRemaining = db.prepare('SELECT 1 FROM reported_items WHERE scope=? AND scope_ref=? AND dedupe_fingerprint=? AND expires_at<=?')
+          .get(reportScope, reportRef, hash, at)
+        if (staleRemaining) throw Error('过期报告去重记录未清理')
+        const existing = db.prepare('SELECT 1 FROM reported_items WHERE scope=? AND scope_ref=? AND dedupe_fingerprint=?')
+          .get(reportScope, reportRef, hash)
+        if (existing) continue
+        if (db.prepare(`INSERT INTO reported_items(id,scope,scope_ref,dedupe_fingerprint,canonical_key,topic,
           title,summary,source_url,tainted,source_run_id,reported_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
           .run(randomUUID(), reportScope, reportRef, hash, key, topic, item.title, item.summary ?? '', source_url, Number(tainted),
-            sourceRun ?? null, at, at + 30 * 86400000).changes
+            sourceRun ?? null, at, at + 30 * 86400000).changes !== 1)
+          throw Error('报告去重记录未提交')
+        inserted++
       }
       return inserted
     },

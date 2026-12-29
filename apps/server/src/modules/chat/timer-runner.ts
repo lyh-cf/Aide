@@ -1,6 +1,6 @@
 import { evaluateQuietGate, notificationDecision } from '../outbox/index.js'
-import { openLedgers } from '../memory/index.js'
-import { memoryRetrievalTools } from './memory-retrieval-tools.js'
+import { canonicalKey, openLedgers } from '../memory/index.js'
+import { ledgerRecap, memoryRetrievalTools } from './memory-retrieval-tools.js'
 import { createTurnTaint } from './taint-lock.js'
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
@@ -90,19 +90,33 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
     const secrets = trackSecrets(runtime.forbiddenSecrets)
     try {
       let text = timer.prompt
+      let readToolError = false
       const ledger = openLedgers(db, { topic: timer.topic, timer: id, sourceRun: session.id }, secrets.refresh, chatClock)
       const outcome = notificationDecision()
       if (timer.mode === 'check') {
-        const tools = timerReadTools(options, taint)
+        const rawReadTools = timerReadTools(options, taint)
+        const tools = rawReadTools.map(tool => ({
+          ...tool,
+          async execute(args: Record<string, unknown>, toolSignal: AbortSignal) {
+            try { return await tool.execute(args, toolSignal) }
+            catch (err) { readToolError = true; throw err }
+          },
+        }))
         if (!timer.memory_disabled) tools.push(sessionSearchTool(runtime, turnId, timer.topic, taint, undefined, 'timer'))
         if (!timer.memory_disabled && runtime.memory) tools.push(...memoryRetrievalTools(runtime.memory, ledger,
           { exchange: timer.origin_turn_id ?? turnId }, taint, chatClock, 'timer'))
         tools.push({
           name: 'notify_user', label: '判断是否提醒', ...outcome,
-          description: '未达到条件时传 should_notify=false 或答 NO_REPLY。用 significance 表示重要性，并在最终答复中写明结果。',
+          description: '未达到条件时传 should_notify=false 或答 NO_REPLY。用 significance 表示重要性，有稳定链接或事件标识时附 source_url 或 event_key 用于跨跟进去重，并在最终答复中写明结果。',
         })
+        const recap = timer.memory_disabled ? '' : ledgerRecap(ledger, taint)
+        const checkPrompt = [
+          `现在执行一次跟进「${timer.title}」。用户不在场，只读核查，不要提问。未达到通知条件时只回复 NO_REPLY。`,
+          recap,
+          timer.prompt,
+        ].filter(Boolean).join('\n')
         const result = await responder.respond(
-          turnId, `现在执行一次跟进「${timer.title}」。用户不在场，只读核查，不要提问。未达到通知条件时只回复 NO_REPLY。\n${timer.prompt}`,
+          turnId, checkPrompt,
           [], timer.memory_disabled ? null : { exchange: timer.origin_turn_id ?? turnId },
           tools, LIMITS.task, signal, u => {
             if (!valid()) return
@@ -123,7 +137,9 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
         explicitDeclined: outcome.declined(), explicitNotify: !!outcome.chosen(), significance: outcome.chosen()?.significance,
         effectiveThreshold: notifications.preferences().quietThreshold,
       })
-      const silent = !gate.deliver
+      // Anthropic #003: do not mistake a failed external source read for a quiet day.
+      if (!gate.deliver && readToolError) throw Error('跟进外部来源读取失败')
+      let silent = !gate.deliver
       if (!silent && !text.trim()) throw Error('模型没有给出跟进结果')
       if (!valid()) return false
       const now = Math.max(chatClock(), at)
@@ -131,10 +147,33 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
       const answer = secrets.redact(text)
       const question = secrets.redact(timer.title)
       const tainted = taint.taintedByExternal || Boolean(session.tainted)
+      const chosen = outcome.chosen()
+      const rawAnswerUrl = answer.match(/https?:\/\/[^\s)）>]+/)?.[0]
+      const safeUrl = (u?: string) => {
+        if (!u) return undefined
+        try { return canonicalKey(u, true) } catch { return undefined }
+      }
+      const explicitUrl = safeUrl(chosen?.source_url)
+      const fallbackUrl = safeUrl(rawAnswerUrl)
+      const explicitEventKey = chosen?.event_key?.trim() || undefined
+      const reportUrl = explicitUrl ?? fallbackUrl
+      const reportKey = explicitUrl ?? explicitEventKey ?? fallbackUrl ?? chosen?.headline ?? answer.trim().slice(0, 200)
       const delivery = db.transaction((): MainDeliveryEvent | null => {
         if (!valid()) throw Error('跟进状态已改变')
+        if (!silent && !timer.memory_disabled && timer.mode === 'check') {
+          const inserted = ledger.claim(now, tainted, {
+            key: reportKey,
+            title: (chosen?.headline || question).slice(0, 70),
+            ...(reportUrl ? { source_url: reportUrl } : {}),
+          })
+          if (!timer.on_time && inserted === 0) {
+            gate.reason = 'duplicate_reported'
+            silent = true
+          }
+        }
+        // Re-check after dedupe: a run with external read failures must never settle as silent done.
+        if (silent && readToolError) throw Error('跟进外部来源读取失败')
         if (!silent) {
-          if (!timer.memory_disabled && timer.mode === 'check') ledger.claim(now, tainted, { key: answer.trim().slice(0, 512), title: question.slice(0, 70) })
           const t = usage.totals
           const result = db.prepare(`INSERT INTO turns(id,topic,kind,state,question,answer,created,
             memoryDisabled,tainted,prompt_tokens,completion_tokens,total_tokens,estimated_tokens,

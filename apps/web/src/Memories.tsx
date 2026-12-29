@@ -22,6 +22,25 @@ const statusLabel: Record<MemoryItem['status'], string> = {
   forgotten: '已遗忘',
 }
 
+const categoryLabels: Record<string, string> = {
+  travel: '出行与住宿',
+  comms: '沟通与写作',
+  schedule: '日程与时间约束',
+  diet: '饮食与健康',
+  work: '工作与技术',
+  learning: '学习与成长',
+  lifestyle: '个人生活',
+  device_home: '设备与家庭',
+  other: '其他',
+}
+
+const evidenceRoleLabels: Record<string, string> = {
+  owner_statement: '主人陈述',
+  assistant_proposal: '助手方案',
+  owner_acceptance: '主人采纳',
+  synthesis_support: '综合支撑',
+}
+
 const CORE_BUDGET_CHARS = 800
 
 const TOPIC_KEY_LABELS: Record<string, string> = {
@@ -110,6 +129,7 @@ export function Memories() {
   const [until, setUntil] = useState('')
   const [selectedTier, setSelectedTier] = useState<'core' | 'episodic'>('core')
   const [delegationId, setDelegationId] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'superseded' | 'expired' | 'forgotten'>('all')
   const [note, setNote] = useState('')
   const [toast, setToast] = useState<{ text: string; undo?: string } | null>(null)
   useEffect(() => {
@@ -185,7 +205,12 @@ export function Memories() {
   const episodicActive = active.filter((item) => item.tier === 'episodic')
   const coreCharsUsed = coreActive.reduce((sum, item) => sum + item.text.length, 0)
   const history = memories.filter((item) => item.status !== 'active')
+  const filteredHistory = statusFilter === 'all' || statusFilter === 'active'
+    ? history
+    : history.filter((item) => item.status === statusFilter)
   const expired = history.filter((item) => item.status === 'expired').length
+  const supersededCount = history.filter((item) => item.status === 'superseded').length
+  const forgottenCount = history.filter((item) => item.status === 'forgotten').length
   const undo = toast?.undo ? memories.find((item) => item.id === toast.undo) : undefined
 
   function provenanceBadge(item: MemoryItem) {
@@ -218,9 +243,12 @@ export function Memories() {
         ? delegations.data?.find((d) => d.id === item.scopeRef)
         : undefined
     const topicLabel = item.tier === 'core' ? formatTopicKeyLabel(item.topicKey) : null
+    const catLabel = item.category ? categoryLabels[item.category] : null
     const decayHint =
       item.tier === 'episodic' && item.status === 'active' && item.validUntil === null
-        ? ' · 30天自然衰减'
+        ? item.memoryKind === 'durable' && item.origin !== 'external_untrusted'
+          ? ' · 持久留存'
+          : ' · 30天自然衰减'
         : ''
     const isEditingInline =
       editingMode?.id === item.id && editingMode.kind === 'inline' && item.status === 'active'
@@ -249,7 +277,10 @@ export function Memories() {
             {decayHint}
             {topicLabel ? ` · 主题：${topicLabel}` : ''}
           </small>
-          <div className="memory-badges">{provenanceBadge(item)}</div>
+          <div className="memory-badges">
+            {catLabel && <span className="status-badge badge-muted">{catLabel}</span>}
+            {provenanceBadge(item)}
+          </div>
         </div>
         <h3>{item.text}</h3>
         {item.quote.trim() !== item.text.trim() && <div>原话：{item.quote}</div>}
@@ -289,6 +320,20 @@ export function Memories() {
         )}
         {next && (
           <small className="meta-line">已被「{next.text}」取代</small>
+        )}
+        {item.evidence && item.evidence.length > 0 && (
+          <details className="memory-evidence-details">
+            <summary>来源证据（{item.evidence.length} 条）</summary>
+            <ul>
+              {item.evidence.map((ev) => (
+                <li key={ev.id}>
+                  <small className="meta-line">
+                    [{evidenceRoleLabels[ev.role] ?? ev.role}] {ev.quote}
+                  </small>
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
         {isEditingInline ? (
           <form
@@ -545,7 +590,29 @@ export function Memories() {
         </div>
       </form>
 
-      {active.length > 0 && (
+      {memories.length > 0 && (
+        <div className="filter-pills" role="group" aria-label="按状态筛选记忆">
+          {([
+            ['all', `全部 (${memories.length})`],
+            ['active', `生效中 (${active.length})`],
+            ['superseded', `已取代 (${supersededCount})`],
+            ['expired', `已过期 (${expired})`],
+            ['forgotten', `已遗忘 (${forgottenCount})`],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={statusFilter === key ? 'preset-chip active' : 'quiet preset-chip'}
+              aria-pressed={statusFilter === key}
+              onClick={() => setStatusFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {(statusFilter === 'all' || statusFilter === 'active') && active.length > 0 && (
         <section className="memory-tier-group" aria-label="核心画像">
           <div className="memory-tier-header">
             <h3>核心画像（长期身份与偏好）</h3>
@@ -563,25 +630,39 @@ export function Memories() {
         </section>
       )}
 
-      {episodicActive.length > 0 && (
+      {(statusFilter === 'all' || statusFilter === 'active') && episodicActive.length > 0 && (
         <section className="memory-tier-group" aria-label="情景与外部线索">
           <div className="memory-tier-header">
             <h3>情景与外部线索</h3>
             <small className="meta-line">
-              {episodicActive.length} 条生效 · 按需混合语义召回与 30 天衰减
+              {episodicActive.length} 条生效 · 按需混合语义召回（持久事实留存，限时线索自然衰减）
             </small>
           </div>
           {episodicActive.map(memoryCard)}
         </section>
       )}
 
-      {history.length > 0 && (
+      {statusFilter === 'all' && history.length > 0 && (
         <details className="memory-history" aria-label="记忆历史">
           <summary>
             历史：{history.length} 条{expired ? `，其中 ${expired} 条已过期` : '已取代或已遗忘'}
           </summary>
           {history.map(memoryCard)}
         </details>
+      )}
+
+      {statusFilter !== 'all' && statusFilter !== 'active' && (
+        <section className="memory-tier-group" aria-label={'筛选记忆 ' + statusLabel[statusFilter]}>
+          <div className="memory-tier-header">
+            <h3>{statusLabel[statusFilter]}</h3>
+            <small className="meta-line">{filteredHistory.length} 条记录</small>
+          </div>
+          {filteredHistory.length > 0 ? (
+            filteredHistory.map(memoryCard)
+          ) : (
+            <small className="meta-line">当前状态下暂无记录。</small>
+          )}
+        </section>
       )}
 
       {toast && (

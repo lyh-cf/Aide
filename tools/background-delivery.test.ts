@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { describeCadence } from '@aide/contracts'
 import { openDatabase } from '../apps/server/src/database.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
+import { sessionSearch } from '../apps/server/src/modules/history/index.js'
 import { fixture, terms, oneShot, taskRuns, taskNotices } from './background-fixture.js'
 
 test('巡检健康 v3 多次重开保留行序、尝试、外键和交付约束', () => {
@@ -399,9 +400,14 @@ test('后台交付可以评价：下一次执行在上次交付之后带上最�
     expect(app.chat.ask({ id, question: '这几天的简报你觉得怎么样' })).toBe(202)
     for (let i = 0; i < 200 && app.chat.get(id)?.state === 'writing'; i++) await new Promise((r) => setTimeout(r, 10))
     const history = JSON.stringify(app.model.requests.at(-1)!.messages)
-    expect(history).toContain('第 1 次简报')
+    expect(history).toContain('最近后台交付 4 项')
+    expect(history).not.toContain('第 1 次简报')
     expect(history).not.toContain('太长了')
     expect(history).not.toContain('那次交付的评价')
+    const searched = JSON.stringify(sessionSearch(app.db, { query: '第 1 次简报', currentTopic: 1 }))
+    expect(searched).toContain('第 1 次简报')
+    expect(searched).not.toContain('太长了')
+    expect(searched).not.toContain('那次交付的评价')
   } finally {
     app.close()
   }
@@ -563,7 +569,7 @@ test('只改结束时间时保留原来的执行规律，卡片上的执行规�
   }
 })
 
-test('隔了很久的后台交付仍汇入置顶主对话（不静默切话题）：用户紧接着在主对话回复时模型同时看到主对话前文与这次交付', async () => {
+test('隔了很久的后台交付仍汇入置顶主对话（不静默切话题）：主对话保留前文并提示通过 session_search 按需查看交付', async () => {
   const app = await fixture(() => [{ answer: () => '要点：一、二。' }])
   try {
     const created = daily(app, '开源模型简报', '列出过去一天开源大模型的重要动态')
@@ -580,9 +586,10 @@ test('隔了很久的后台交付仍汇入置顶主对话（不静默切话题�
     const users = app.model.requests.at(-1)!.messages.filter((m) => m.role === 'user').map((m) => String(m.content))
     expect(users).toEqual([
       expect.stringContaining(origin.question),
-      expect.stringContaining('委托「开源模型简报」'),
-      expect.stringMatching(/^\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n\n第二条展开说说$/),
+      expect.stringMatching(/^\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n最近后台交付 1 项（正文未自动载入主对话；仅当用户明确询问或追问后台交付时再用 session_search 查看，无关请求直接忽略）。\n\n第二条展开说说$/),
     ])
+    const searched = sessionSearch(app.db, { query: '开源模型简报', currentTopic: 1 })
+    expect(JSON.stringify(searched)).toContain('要点：一、二。')
   } finally {
     app.close()
   }

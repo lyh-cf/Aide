@@ -1,7 +1,10 @@
 import { keywordFeatures } from '../../keywords.js'
 import {
+  ONNX_MODEL_KEY,
   invokeNativeAsync,
   invokeOneShotSync,
+  invokeOnnxAsync,
+  isOnnxSemanticReady,
   localAvailability,
   queryEmbeddingCache,
   setCachedEmbedding,
@@ -10,11 +13,17 @@ import {
   type RawNativeResponse,
 } from './native-embed-client.js'
 export {
+  ONNX_MODEL_KEY,
   clearQueryEmbeddingCache,
   getLocalEmbedderPid,
+  getOnnxEmbedderPid,
+  hasLocalOnnxWeights,
   invokeNativeAsyncForTest,
   isLocalSemanticAvailable,
+  isOnnxSemanticReady,
   shutdownLocalEmbedder,
+  shutdownOnnxEmbedder,
+  triggerOnnxModelDownload,
   warmLocalSemanticAsync,
   cacheCloudQueryEmbedding,
   getCachedCloudQueryEmbedding,
@@ -124,6 +133,57 @@ export function peekCachedLocalEmbedding(text: string): ParsedEmbedding | null {
   return hit ?? null
 }
 
+export function peekCachedOnnxEmbedding(text: string): ParsedEmbedding | null {
+  return queryEmbeddingCache.get(`${ONNX_MODEL_KEY}::${text.trim()}`) ?? null
+}
+
+export async function embedOnnxBatchAsync(
+  texts: string[],
+  modelDir: string,
+  { cache = true, idleMs }: { cache?: boolean; idleMs?: number } = {},
+): Promise<ParsedEmbedding[] | null> {
+  if (!texts.length) return []
+  if (!isOnnxSemanticReady(modelDir)) return null
+  const out: (ParsedEmbedding | null)[] = new Array(texts.length).fill(null)
+  const uncachedIndices: number[] = []
+  const uncachedTexts: string[] = []
+  for (let i = 0; i < texts.length; i++) {
+    const trimmed = texts[i]!.trim()
+    const hit = peekCachedOnnxEmbedding(trimmed)
+    if (hit) out[i] = hit
+    else {
+      uncachedIndices.push(i)
+      uncachedTexts.push(trimmed)
+    }
+  }
+  if (uncachedTexts.length > 0) {
+    const raw = await invokeOnnxAsync(modelDir, { texts: uncachedTexts }, { idleMs })
+    if (!raw || raw.vectors.length !== uncachedTexts.length) return null
+    for (let k = 0; k < uncachedTexts.length; k++) {
+      const dense = base64ToFloat32(raw.vectors[k]!, raw.dim)
+      const parsed: ParsedEmbedding = {
+        kind: 'onnx_dense',
+        dim: raw.dim,
+        dense,
+        tokens: [],
+        modelKey: ONNX_MODEL_KEY,
+      }
+      if (cache) setCachedEmbedding(`${ONNX_MODEL_KEY}::${uncachedTexts[k]!}`, parsed)
+      out[uncachedIndices[k]!] = parsed
+    }
+  }
+  return out as ParsedEmbedding[]
+}
+
+export async function embedOnnxTextAsync(
+  text: string,
+  modelDir: string,
+  options?: { cache?: boolean; idleMs?: number },
+): Promise<ParsedEmbedding | null> {
+  const batch = await embedOnnxBatchAsync([text], modelDir, options)
+  return batch?.[0] ?? null
+}
+
 export async function embedLocalBatchAsync(texts: string[], { cache = true } = {}): Promise<ParsedEmbedding[]> {
   if (!texts.length) return []
   const out: (ParsedEmbedding | null)[] = new Array(texts.length).fill(null)
@@ -190,7 +250,8 @@ export function embedLocalTextSync(text: string): ParsedEmbedding {
 }
 
 export function serializeEmbedding(emb: ParsedEmbedding): Buffer {
-  const kindByte = emb.kind === 'colbert_local' ? 1 : emb.kind === 'cloud_dense' ? 2 : 3
+  const kindByte =
+    emb.kind === 'colbert_local' ? 1 : emb.kind === 'cloud_dense' ? 2 : emb.kind === 'onnx_dense' ? 4 : 3
   const dim = emb.dim
   const tokenCount = emb.kind === 'colbert_local' ? emb.tokens.length : 0
   const tokenBufs = tokenCount > 0 ? emb.tokens.map((t) => Buffer.from(t.token, 'utf8')) : []
@@ -250,9 +311,10 @@ function embeddingLayout(
   const kindByte = buf[3]
   const dim = buf.readUInt16LE(4)
   const tokenCount = buf.readUInt16LE(6)
-  if (dim < 8 || dim > 8192 || !kindByte || kindByte > 3 || (kindByte !== 1 && tokenCount)) return null
-  if (modelKey !== null && kindByte !== (modelKey === LOCAL_MODEL_KEY ? 1 : modelKey === FALLBACK_MODEL_KEY ? 3 : 2))
-    return null
+  if (dim < 8 || dim > 8192 || !kindByte || kindByte > 4 || (kindByte !== 1 && tokenCount)) return null
+  const expectedKind =
+    modelKey === LOCAL_MODEL_KEY ? 1 : modelKey === FALLBACK_MODEL_KEY ? 3 : modelKey === ONNX_MODEL_KEY ? 4 : 2
+  if (modelKey !== null && kindByte !== expectedKind) return null
   let end = 8 + dim * 4 + tokenCount * (5 + dim * 4)
   for (let i = 0; i < tokenCount; i++) {
     if (end + 2 > buf.byteLength) return null
@@ -310,10 +372,17 @@ export function deserializeEmbedding(
     }
   }
 
-  const kind: ParsedEmbedding['kind'] = kindByte === 1 ? 'colbert_local' : kindByte === 2 ? 'cloud_dense' : 'ngram_fallback'
+  const kind: ParsedEmbedding['kind'] =
+    kindByte === 1 ? 'colbert_local' : kindByte === 2 ? 'cloud_dense' : kindByte === 4 ? 'onnx_dense' : 'ngram_fallback'
   const resolvedKey =
     modelKey ??
-    (kind === 'colbert_local' ? LOCAL_MODEL_KEY : kind === 'ngram_fallback' ? FALLBACK_MODEL_KEY : 'cloud:unknown')
+    (kind === 'colbert_local'
+      ? LOCAL_MODEL_KEY
+      : kind === 'onnx_dense'
+        ? ONNX_MODEL_KEY
+        : kind === 'ngram_fallback'
+          ? FALLBACK_MODEL_KEY
+          : 'cloud:unknown')
 
   return {
     kind,
@@ -344,6 +413,10 @@ export function scoreVectorSimilarity(
   if (queryEmb.kind === 'cloud_dense') {
     const raw = dotFloat32(queryEmb.dense, docEmb.dense)
     return raw <= 0.2 ? 0 : Math.min(1, (raw - 0.2) / 0.8)
+  }
+  if (queryEmb.kind === 'onnx_dense') {
+    const raw = dotFloat32(queryEmb.dense, docEmb.dense)
+    return raw <= 0.22 ? 0 : Math.min(1, (raw - 0.22) / 0.78)
   }
 
   if (queryEmb.kind === 'colbert_local') {
@@ -435,6 +508,7 @@ export type HybridCandidateInput<T> = {
   text: string
   triggers: readonly string[]
   tier: 'core' | 'episodic'
+  memoryKind?: 'durable' | 'ephemeral'
   validFrom: number
   importance: number
   embedding: ParsedEmbedding | null
@@ -557,10 +631,17 @@ export function scoreHybridCandidates<T>(
         (c.pinnedBoost ?? 0),
     )
 
-    const recencyDecay = computeRecencyDecay(c.validFrom, now, c.tier)
+    const kind = c.memoryKind ?? (c.tier === 'core' ? 'durable' : 'ephemeral')
+    const ageDays = Math.max(0, now - c.validFrom) / DAY_MS
+    const recencyDecay = kind === 'durable' ? 1.0 : computeRecencyDecay(c.validFrom, now, c.tier)
     const clampedImp = Math.min(10, Math.max(1, Math.round(c.importance || 5)))
-    const importanceFactor = clampedImp / 5
-    const finalScore = hybridRelevance * recencyDecay * importanceFactor
+    const importanceFactor = kind === 'durable' ? 0.85 + 0.03 * clampedImp : clampedImp / 5
+    const recencyBoost =
+      kind === 'durable' && hybridRelevance > 0
+        ? (c.tier === 'core' ? 0.01 * Math.pow(2, -ageDays / 180) : 0.04 * Math.pow(2, -ageDays / 90))
+        : 0
+    const finalScore =
+      hybridRelevance > 0 ? hybridRelevance * recencyDecay * importanceFactor + recencyBoost : 0
 
     return {
       item: c.item,
@@ -602,7 +683,7 @@ export function mmrSelectWithBudget<T>(
   const lambda = options.lambda ?? 0.75
   const minRel = options.minRelevance ?? 0
   const maxItems = options.limit ?? Infinity
-  const positiveFloor = Math.max(minRel, 0.065)
+  const positiveFloor = minRel > 0 ? minRel : 0.065
   const positive = scored.filter((c) => c.hybridRelevance >= positiveFloor && c.finalScore > 0)
   const zeroFill = minRel === 0
     ? scored.filter(c => !(c.hybridRelevance >= positiveFloor && c.finalScore > 0))

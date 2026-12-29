@@ -25,10 +25,12 @@ import {
   runStage2TopicCompaction,
   type CompactionRunResult,
 } from './compaction.js'
+import { resetTopicArchiveInTx } from './checkpoint-state.js'
 import {
   ARCHIVED_REPLAY_MAX_BYTES,
   isArchivedReplayTurn,
-  recentContext,
+  projectRecentContext,
+  projectionTaint,
   resolveRecentImages,
 } from './recent-context.js'
 
@@ -76,7 +78,7 @@ export function openTurnRunner(
   const checkpoint = db.prepare('SELECT compaction_count,compacted_through_rowid FROM chat_topics WHERE id=?')
   const readCheckpoint = (topic: number) => checkpoint.get(topic) as { compaction_count: number; compacted_through_rowid: number }
   const recent = db.transaction((topic: number, id: string, secrets: readonly string[], sources: ParentSources) => ({
-    messages: recentContext(db, topic, id, secrets, sources),
+    ...projectRecentContext(db, topic, id, secrets, sources),
     epoch: readCheckpoint(topic).compaction_count,
   }))
   const compactingTopics = new Map<number, Promise<CompactionRunResult | null>>()
@@ -121,6 +123,8 @@ export function openTurnRunner(
       toolsTokens?: number
       excludeTurnId?: string | null
       memoryDisabled?: boolean
+      focusHint?: string
+      propagateError?: boolean
     } = {},
   ): Promise<CompactionRunResult | null> {
     const existing = compactingTopics.get(topic)
@@ -131,7 +135,7 @@ export function openTurnRunner(
     }
     const budgetTokens = params.budgetTokens ?? resolveTopicContextBudget(options.compactionBudget)
     const tailBudgetTokens = params.tailBudgetTokens ?? resolveTailTokenBudget(budgetTokens, options.compactionTailTokens)
-    const job = runStage2TopicCompaction({
+    const rawJob = runStage2TopicCompaction({
       db,
       topic,
       budgetTokens,
@@ -139,6 +143,7 @@ export function openTurnRunner(
       systemTokens: params.systemTokens,
       toolsTokens: params.toolsTokens,
       memory,
+      focusHint: params.focusHint,
       get modelConfig() { return model.connection() },
       onCheckpointAttempt: options.onCheckpointAttempt,
       forbiddenSecrets: runtime.forbiddenSecrets,
@@ -148,22 +153,27 @@ export function openTurnRunner(
         if (params.memoryDisabled && !last.memoryDisabled) return
         return responder.compactionParent(topic, Boolean(last.memoryDisabled), activeWindow(turns, epoch), last.id, turns.length)
       },
+    }).then(result => {
+      if (result) responder.discardParents(topic)
+      return result
     })
-      .then(result => {
-        if (result) responder.discardParents(topic)
-        return result
-      })
+    const safeJob = rawJob
       .catch(cause => {
         repairBlockedHistory(topic, cause)
         return null
       })
       .finally(() => {
-        if (compactingTopics.get(topic) === job) {
+        if (compactingTopics.get(topic) === safeJob) {
           compactingTopics.delete(topic)
         }
       })
-    compactingTopics.set(topic, job)
-    return job
+    compactingTopics.set(topic, safeJob)
+    return params.propagateError
+      ? rawJob.catch(cause => {
+          repairBlockedHistory(topic, cause)
+          throw cause
+        })
+      : safeJob
   }
 
   function currentModelKey() {
@@ -387,17 +397,12 @@ export function openTurnRunner(
 
       const memoryScope = temporary ? null : { exchange: input.id }
       if (stop.signal.aborted || !db.open) return
-      const taintedHistory = db.prepare<[number, string], { locked: number | null; external: number | null }>(`
-        SELECT max(tainted=1 OR history_tainted=1 OR image IS NOT NULL OR files!='[]') AS locked,
-          max(tainted=1 OR (history_tainted=1 AND image IS NULL AND files='[]')) AS external
-        FROM turns WHERE topic=? AND compacted=0 AND rowid<(SELECT rowid FROM turns WHERE id=?)
-          AND state!='writing' AND kind IN ('chat','task')`).get(current.topic, input.id)!
       const hasAttachmentInput = Boolean(input.image || picture || turnFiles.length > 0)
-      const turnTaint = createTurnTaint(Boolean(taintedHistory.locked || hasAttachmentInput), () => {
+      const turnTaint = createTurnTaint(Boolean(history.taint.locked || hasAttachmentInput), () => {
         db.prepare(`UPDATE turns SET tainted=1 WHERE ${WRITING_GENERATION}`).run(id,generation)
       })
       turnTaint.hasAttachment = hasAttachmentInput
-      turnTaint.externalHistoryTainted = Boolean(taintedHistory.external)
+      turnTaint.externalHistoryTainted = Boolean(history.taint.external)
       if(wait) {
         await deferred.resume(wait,turnTaint,stop.signal)
         if(turnTaint.freshReceipt) responder.evictTopicPrefix(current.topic)
@@ -498,7 +503,11 @@ export function openTurnRunner(
         history.messages = history.messages.slice(history.messages.length - messages.length)
         expandedPrompt = promptForHistory()
       }
-      if (history.messages.some(message => message.taintedArtifact)) {
+      const projectedTaint = projectionTaint(history.messages)
+      if (!wait) {
+        turnTaint.historyTainted = Boolean(projectedTaint.locked || hasAttachmentInput)
+        turnTaint.externalHistoryTainted = projectedTaint.external
+      } else if (projectedTaint.external) {
         turnTaint.historyTainted = true
         turnTaint.externalHistoryTainted = true
       }
@@ -525,6 +534,9 @@ export function openTurnRunner(
         db.prepare('UPDATE turn_output SET partial=NULL,seq=seq+1 WHERE turn_id=? AND generation=? AND partial IS NOT NULL')
           .run(input.id, generation)
       }
+      const recentTaskNote = !temporary && history.recentTaskCount > 0
+        ? `最近后台交付 ${history.recentTaskCount} 项（正文未自动载入主对话；仅当用户明确询问或追问后台交付时再用 session_search 查看，无关请求直接忽略）。`
+        : undefined
       // Pi owns both image downgrade and transport retries inside a single response budget.
       const result = await respond(
         input.id,
@@ -548,13 +560,14 @@ export function openTurnRunner(
         foreground,
         run,
         retrieved,
+        recentTaskNote,
       )
       if (stop.signal.aborted || !db.open) return
 
       if(result.deferred) {
         try {
           deferred.suspend(result.deferred,id,run.id,generation,current.topic,temporary,turnTaint,usage.totals,
-            revisions, history.epoch, result.memoryRevisions ?? [], sources, wait)
+            revisions, history.epoch, result.memoryRevisions ?? [], sources, wait, result.renderedMemoryIds ?? [])
         } catch (error) {
           result.deferred.defer.bind?.(()=>{})()
           deferred.collect()
@@ -598,16 +611,7 @@ export function openTurnRunner(
           if(wait) deferred.settle(wait,answerText||'本次操作未完成。')
           else runtime.inbox?.snapshotInTx(input.id)
           if (invalidatedArchive) {
-            db.prepare('UPDATE turns SET compacted = 0 WHERE topic = ? AND compacted != 0').run(current.topic)
-            db.prepare(
-              `UPDATE chat_topics
-               SET compacted_through_rowid = 0,
-                   checkpoint_summary = '',
-                   checkpoint_anchors = '[]',
-                   anchor_turn_id = NULL,
-                   anchor_prompt_tokens = 0
-               WHERE id = ?`,
-            ).run(current.topic)
+            resetTopicArchiveInTx(db, current.topic, chatClock())
           }
 
           const settledNow = chatClock()
@@ -687,26 +691,17 @@ export function openTurnRunner(
       if (answering.get(id)?.stop === stop) answering.delete(id)
       if (db.open) {
         db.transaction(() => {
-          const row = db.prepare(`SELECT t.rowid, compacted FROM turns t JOIN turn_output o ON o.turn_id=t.id
+          const row = db.prepare(`SELECT t.rowid, compacted, compaction_epoch_id FROM turns t JOIN turn_output o ON o.turn_id=t.id
             WHERE t.id=? AND o.generation=?`).get(id, generation) as
-            | { rowid: number; compacted: number }
+            | { rowid: number; compacted: number; compaction_epoch_id: string | null }
             | undefined
           const compactedThrough = (
             db.prepare('SELECT compacted_through_rowid FROM chat_topics WHERE id=?').pluck().get(current.topic) as
               | number
               | undefined
           ) ?? 0
-          if (row && (row.compacted === 1 || (compactedThrough > 0 && row.rowid <= compactedThrough))) {
-            db.prepare('UPDATE turns SET compacted = 0 WHERE topic = ? AND compacted != 0').run(current.topic)
-            db.prepare(
-              `UPDATE chat_topics
-               SET compacted_through_rowid = 0,
-                   checkpoint_summary = '',
-                   checkpoint_anchors = '[]',
-                   anchor_turn_id = NULL,
-                   anchor_prompt_tokens = 0
-               WHERE id = ?`,
-            ).run(current.topic)
+          if (row && (row.compacted === 1 || row.compaction_epoch_id !== null || (compactedThrough > 0 && row.rowid <= compactedThrough))) {
+            resetTopicArchiveInTx(db, current.topic, chatClock())
           }
         }).immediate()
       }

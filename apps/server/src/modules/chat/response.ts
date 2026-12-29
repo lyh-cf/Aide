@@ -6,6 +6,7 @@ import { openSpillover, type Picture } from '../attachments/index.js'
 import {
   converseResult,
   describeModelFailure,
+  TOOL_RESULT_BUDGET,
   type ConverseHistoryMessage,
   type ConverseUsage,
   type PiCacheFork,
@@ -195,10 +196,27 @@ export function openResponder(runtime: ChatRuntime) {
     }
   }
 
-  memory?.onRevoke((sourceTurn) => {
-    // In-chat corrections travel in the dynamic message until this topic's next checkpoint.
-    const frozen = sourceTurn && db.prepare('SELECT topic FROM turns WHERE id=?').pluck().get(sourceTurn)
-    for (const key of topicPrefixCache.keys()) if (key !== `${frozen}:memory`) topicPrefixCache.delete(key)
+  memory?.onRevoke((event) => {
+    if (event.kind === 'add') return
+    const affected = new Set(event.ids)
+    const hasMatch = (ids: Set<string>) => !affected.size || [...affected].some(id => ids.has(id))
+    if (event.kind === 'soft_supersede') {
+      const originTopic = event.sourceTurn && db.prepare('SELECT topic FROM turns WHERE id=?').pluck().get(event.sourceTurn)
+      for (const [key, entry] of topicPrefixCache.entries()) {
+        if (!hasMatch(entry.renderedCoreIds)) continue
+        // In-chat correction keeps the origin topic warm and refreshes sibling topics.
+        // Background supersession (Anthropic #020 / 5a-2) keeps warm prefixes intact and delivers delta via user message.
+        if (originTopic !== undefined && key !== `${originTopic}:memory`) {
+          topicPrefixCache.delete(key)
+        } else {
+          delete entry.parent
+        }
+      }
+      return
+    }
+    for (const [key, entry] of topicPrefixCache.entries()) {
+      if (event.global || hasMatch(entry.renderedCoreIds)) topicPrefixCache.delete(key)
+    }
   })
 
   function evictTopicPrefix(topicId?: number) {
@@ -268,13 +286,15 @@ export function openResponder(runtime: ChatRuntime) {
       : buildCoreProfileSnapshot(candidates, query, input.now, memory)
     const snapshotCoreRevisions = new Map(items.filter(m => m.tier === "core" && m.origin === "owner").map(m => [m.id, m.contentRevision]))
     const renderedCoreIds = new Set(recalled.entries.map((entry) => entry.id))
+    const reportScope = input.memoryScope && 'delegation' in input.memoryScope ? 'delegation' : 'topic'
+    const reportRef = input.memoryScope && 'delegation' in input.memoryScope ? input.memoryScope.delegation : String(input.topic)
     const system = buildSystemPrompt(snapshot, {
       ...context,
       directory: input.memoryScope && memory ? buildMemoryDirectory(items, renderedCoreIds,
         Number(db.prepare("SELECT count(*) FROM task_progress WHERE status IN ('active','blocked') AND (scope='global' OR (scope=? AND scope_ref=?))")
-          .pluck().get('delegation' in input.memoryScope ? 'delegation' : 'topic', 'delegation' in input.memoryScope ? input.memoryScope.delegation : String(input.topic))),
-        Number(db.prepare('SELECT count(*) FROM reported_items WHERE reported_at>=? AND (expires_at IS NULL OR expires_at>?)')
-          .pluck().get(input.now - 30 * 86400000, input.now))) : '',
+          .pluck().get(reportScope, reportRef)),
+        Number(db.prepare("SELECT count(*) FROM reported_items WHERE (scope='global' OR (scope=? AND scope_ref=?)) AND reported_at>=? AND (expires_at IS NULL OR expires_at>?)")
+          .pluck().get(reportScope, reportRef, input.now - 30 * 86400000, input.now))) : '',
       memories: recalled,
     })
     if (cacheable) {
@@ -314,6 +334,7 @@ export function openResponder(runtime: ChatRuntime) {
     foreground?: ReturnType<typeof createClarifier>,
     session?: SessionRun,
     retrieved = new Map<string, Memory & { contentRevision: number }>(),
+    recentTaskNote?: string,
   ) {
     const config = model.connection()
     if (!config) throw Error('模型未配置')
@@ -386,7 +407,7 @@ export function openResponder(runtime: ChatRuntime) {
       sourceChannel: snapshot.sourceChannel,
       background,
       frozen,
-      episodic: updates,
+      episodic: [updates, recentTaskNote].filter(Boolean).join('\n'),
     })
     const effectivePrompt = [turnContext, basePrompt].filter(Boolean).join('\n\n')
     const staleSet = new Set(staleFrozenIds)
@@ -472,11 +493,42 @@ export function openResponder(runtime: ChatRuntime) {
           sessionText ??= text
           externalResult ||= Boolean(source)
         }
-
-      }, turnTaint?.repetitions),
+      }, turnTaint?.repetitions, (spillInfo) => {
+        if (!db.open) return null
+        const refId = randomUUID()
+        const createdAt = chatClock()
+        const expiresAt = createdAt + 7 * 86_400_000
+        const refGeneration = foreground?.generation ?? 0
+        const turnExists = Boolean(db.prepare('SELECT 1 FROM turns WHERE id=?').get(id))
+        const res = db
+          .prepare(
+            `INSERT INTO tool_result_refs(
+               id, run_id, topic, turn_id, generation, event_seq, tool_name, spillover_id,
+               summary, char_count, memory_disabled, tainted, created_at, expires_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          )
+          .run(
+            refId,
+            session?.id ?? null,
+            topic,
+            turnExists ? id : null,
+            refGeneration,
+            0,
+            spillInfo.toolName,
+            spillInfo.spilloverId,
+            secrets.redact(spillInfo.summary),
+            spillInfo.rawLength,
+            memoryScope ? 0 : 1,
+            spillInfo.tainted || turnTaint?.taintedByExternal ? 1 : 0,
+            createdAt,
+            expiresAt,
+          )
+        return res.changes === 1 ? refId : null
+      }),
       config,
       signal: budget.signal,
       limits: budget.limits,
+      toolBudgetChars: TOOL_RESULT_BUDGET,
       onUsage,
       trace,
       onText: streamSink?.onText,
@@ -515,9 +567,13 @@ export function openResponder(runtime: ChatRuntime) {
       (result) => {
         secrets.forSettlement()
         if (!signal.aborted) model.report(null)
+        const evidenceStatus = new Map<string, string>()
         for (const item of retrieved.values()) {
           citableIds.add(item.id)
-          if (!evidence.has(item.id)) evidence.set(item.id, item.contentRevision)
+          if (!evidence.has(item.id)) {
+            evidence.set(item.id, item.contentRevision)
+            if (item.status !== 'active') evidenceStatus.set(item.id, item.status)
+          }
         }
         const { text, ids } = splitCitation(result.text)
         const memories = [...citableIds].filter((cid) => ids.includes(cid))
@@ -525,7 +581,20 @@ export function openResponder(runtime: ChatRuntime) {
         const parent = !turnTaint?.taintedByExternal && cacheFork && {
           request: cacheFork, frozen, memories: [...recalled.entries, ...changes, ...[...retrieved.values()].map(m => renderMemoryLine(m, now))],
         }
-        return { ...result, ...(result.deferred ? { memoryRevisions: [...evidence].map(([id, contentRevision]) => ({ id, contentRevision })) } : {}), text: secrets.redact(background ? result.text : text), memories, ...(parent && { parent }) }
+        return {
+          ...result,
+          ...(result.deferred ? {
+            memoryRevisions: [...evidence].map(([id, contentRevision]) => ({
+              id,
+              contentRevision,
+              ...(evidenceStatus.has(id) ? { status: evidenceStatus.get(id) } : {}),
+            })),
+            renderedMemoryIds: [...renderedCoreIds],
+          } : {}),
+          text: secrets.redact(background ? result.text : text),
+          memories,
+          ...(parent && { parent }),
+        }
       },
       (cause) => {
         if (cause instanceof Error) {

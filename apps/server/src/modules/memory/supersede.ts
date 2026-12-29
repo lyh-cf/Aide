@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
-import { MemoryRecord, type MemoryInlineUpdate, type MemoryTier } from '@aide/contracts'
+import { MemoryRecord, type MemoryCategory, type MemoryInlineUpdate, type MemoryTier } from '@aide/contracts'
 import { embedLocalBatchSync, type ParsedTokenVector } from './embedder.js'
+import { inferMemoryCategory, numbersMatchEvidence, parseMemoryCategory } from './evidence.js'
 import { factTokens, negative, normalizeFactText, substantiveFactTokens } from './facts.js'
 import { composeEmbeddingText, normalizeTriggers, type openRecall } from './recall.js'
 
@@ -279,6 +280,7 @@ export function factGroundedInQuote(text: string, quote: string, context?: strin
   const tokens = substantiveFactTokens(text)
   const supports = (clause: string) => {
     if (negative(clause) !== negText) return false
+    if (!numbersMatchEvidence(text, clause)) return false
     const norm = normalizeFactText(clause)
     if (slot === 'slot:residence_city') {
       const [entity] = slotEmbeddingInputs(text)
@@ -297,13 +299,20 @@ export function factGroundedInQuote(text: string, quote: string, context?: strin
   return pool.length > 1 && pool.every(c => negative(c) === negText) && supports(pool.join(''))
 }
 
+export type MemoryRevokeEvent = {
+  kind: 'hard_revoke' | 'soft_supersede' | 'add'
+  ids: string[]
+  sourceTurn?: string
+  global?: boolean
+}
+
 export function openSupersession(
   db: Database.Database,
   recall: ReturnType<typeof openRecall>,
   from: (id: string) => typeof MemoryRecord._output | null,
   suppress: (text: string, reason: string, at: number) => void,
   syncMemoryFts: (id: string) => void,
-  bumpRevocation: () => void,
+  bumpRevocation: (event?: MemoryRevokeEvent) => void,
 ) {
   const { resolveImmediateEmbedding, invalidateDocument, enqueueDocument } = recall
 
@@ -335,14 +344,15 @@ export function openSupersession(
   function replaceMatches(id: string, text: string, key: string | null, now: number) {
     const matches = matchingCore(text, key, now, id)
     for (const other of matches) {
-      db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(now, id, other.id)
+      if (db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(now, id, other.id).changes !== 1)
+        throw Error('记忆取代未提交')
       invalidateDocument(other.id)
       if (other.text.trim().toLowerCase() !== text.trim().toLowerCase()) suppress(other.text, 'superseded', now)
     }
-    return matches[0]?.id
+    return { primaryId: matches[0]?.id, replacedIds: matches.map(m => m.id) }
   }
 
-  function supersede(id: string, text: string, quote: string, extra: { topicKey?: string; triggers?: string[] } = {}) {
+  function supersede(id: string, text: string, quote: string, extra: { topicKey?: string; category?: MemoryCategory; triggers?: string[] } = {}) {
     const triggers = extra.triggers ? normalizeTriggers(extra.triggers) : null
     const result = db
       .transaction(() => {
@@ -370,22 +380,23 @@ export function openSupersession(
             ? (isTemporaryStayText(`${text}\n${quote}`) ? safeRequested : canonicalSlotKey(safeRequested, text))
             : safeRequested
 
-        db.prepare(
+        if (db.prepare(
           "UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=? AND status!='forgotten'",
-        ).run(now, next, id)
+        ).run(now, next, id).changes !== 1) throw Error('记忆取代未提交')
         invalidateDocument(id)
         if (old.text.trim().toLowerCase() !== text.trim().toLowerCase()) {
           suppress(old.text, 'superseded', now)
         }
 
-        if (old.tier === 'core' && old.origin === 'owner') replaceMatches(next, text, nextTopicKey, now)
+        const matched = old.tier === 'core' && old.origin === 'owner' ? replaceMatches(next, text, nextTopicKey, now) : { primaryId: undefined, replacedIds: [] }
 
-        db.prepare(
+        const nextCategory = parseMemoryCategory(extra.category) ?? (old.category !== 'other' ? old.category : inferMemoryCategory(text, nextTopicKey))
+        if (db.prepare(
           `INSERT INTO memories(
           id,scope,scopeRef,tier,origin,topicKey,supersededBy,importance,triggers,
           text,quote,source,status,supersedes,validFrom,validUntil,expiresAt,
-          created,embedding,embeddingModel
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          created,embedding,embeddingModel,category,memoryKind
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         ).run(
           next,
           old.scope,
@@ -407,14 +418,16 @@ export function openSupersession(
           now,
           immediateNextEmb.blob,
           immediateNextEmb.modelKey,
-        )
+          nextCategory,
+          old.memoryKind,
+        ).changes !== 1) throw Error('记忆写入未提交')
         syncMemoryFts(next)
-        return from(next)
+        return { item: from(next), replacedIds: [id, ...matched.replacedIds] }
       })
       .immediate()
-    if (result) enqueueDocument(result.id)
-    if (result?.tier === 'core') bumpRevocation()
-    return result
+    if (result?.item) enqueueDocument(result.item.id)
+    if (result?.item?.tier === 'core') bumpRevocation({ kind: 'hard_revoke', ids: result.replacedIds, global: true })
+    return result?.item ?? null
   }
 
   function updateInline(id: string, input: typeof MemoryInlineUpdate._output) {
@@ -443,18 +456,19 @@ export function openSupersession(
         if (textChanged && current.text.trim().toLowerCase() !== nextText.trim().toLowerCase()) {
           suppress(current.text, 'superseded', now)
         }
-        const supersededPriorId =
-          nextTier === 'core' ? (replaceMatches(id, nextText, nextTopicKey, now) ?? current.supersedes) : current.supersedes
+        const matched = nextTier === 'core' ? replaceMatches(id, nextText, nextTopicKey, now) : { primaryId: undefined, replacedIds: [] }
+        const supersededPriorId = matched.primaryId ?? current.supersedes
         const composedInline = composeEmbeddingText(nextText, nextTriggers)
         const immediateInlineEmb = resolveImmediateEmbedding(composedInline, nextTier)
         const nextSourceTurn = textChanged ? null : current.sourceTurn
         const nextQuote = textChanged || (current.sourceTurn === null && current.quote === current.text) ? nextText : current.quote
         const nextValidFrom = textChanged ? Math.max(now, current.validFrom + 1) : current.validFrom
 
-        db.prepare(
+        const nextCategory = parseMemoryCategory(input.category) ?? (current.category !== 'other' && !textChanged ? current.category : inferMemoryCategory(nextText, nextTopicKey))
+        if (db.prepare(
           `UPDATE memories
          SET text = ?, quote = ?, sourceTurn = ?, validFrom = ?, tier = ?, topicKey = ?, supersedes = ?, importance = ?, triggers = ?,
-             validUntil = ?, expiresAt = ?, embedding = ?, embeddingModel = ?, contentRevision = contentRevision + 1
+             validUntil = ?, expiresAt = ?, embedding = ?, embeddingModel = ?, category = ?, contentRevision = contentRevision + 1
          WHERE id = ? AND status = 'active'`,
         ).run(
           nextText,
@@ -470,18 +484,19 @@ export function openSupersession(
           nextExpiresAt,
           immediateInlineEmb.blob,
           immediateInlineEmb.modelKey,
+          nextCategory,
           id,
-        )
+        ).changes !== 1) throw Error('记忆更新未提交')
         syncMemoryFts(id)
-        return { item: from(id), wasCore: current.tier === 'core' }
+        return { item: from(id), wasCore: current.tier === 'core', affectedIds: [id, ...matched.replacedIds] }
       })
       .immediate()
     if (updated) enqueueDocument(id)
-    if (updated?.wasCore) bumpRevocation()
+    if (updated?.wasCore) bumpRevocation({ kind: 'hard_revoke', ids: updated.affectedIds, global: true })
     return updated?.item ?? null
   }
 
-  function promote(id: string, input: { topicKey?: string; text?: string } = {}) {
+  function promote(id: string, input: { topicKey?: string; category?: MemoryCategory; text?: string } = {}) {
     const promoted = db
       .transaction(() => {
         const current = from(id)
@@ -497,15 +512,17 @@ export function openSupersession(
         const textChanged = nextText !== current.text
         const nextSourceTurn = textChanged ? null : current.sourceTurn
         const nextValidFrom = Math.max(now, current.validFrom + 1)
-        const supersededPriorId = replaceMatches(id, nextText, nextTopicKey, now) ?? current.supersedes
+        const matched = replaceMatches(id, nextText, nextTopicKey, now)
+        const supersededPriorId = matched.primaryId ?? current.supersedes
         const composedPromoted = composeEmbeddingText(nextText, current.triggers)
         const immediatePromotedEmb = resolveImmediateEmbedding(composedPromoted, 'core')
 
-        db.prepare(
+        const nextCategory = parseMemoryCategory(input.category) ?? (current.category !== 'other' && !textChanged ? current.category : inferMemoryCategory(nextText, nextTopicKey))
+        if (db.prepare(
           `UPDATE memories
          SET scope = 'global', scopeRef = NULL, tier = 'core', origin = 'owner',
              source = 'user', sourceTurn = ?, validFrom = ?, topicKey = ?, text = ?, supersedes = ?,
-             validUntil = NULL, expiresAt = NULL,
+             validUntil = NULL, expiresAt = NULL, category = ?, memoryKind = 'durable',
              embedding = ?, embeddingModel = ?, contentRevision = contentRevision + 1
          WHERE id = ? AND status = 'active'`,
         ).run(
@@ -514,19 +531,20 @@ export function openSupersession(
           nextTopicKey,
           nextText,
           supersededPriorId,
+          nextCategory,
           immediatePromotedEmb.blob,
           immediatePromotedEmb.modelKey,
           id,
-        )
+        ).changes !== 1) throw Error('记忆提升未提交')
         syncMemoryFts(id)
-        return from(id)
+        return { item: from(id), affectedIds: [id, ...matched.replacedIds] }
       })
       .immediate()
-    if (promoted) {
+    if (promoted?.item) {
       enqueueDocument(id)
-      bumpRevocation()
+      bumpRevocation({ kind: 'hard_revoke', ids: promoted.affectedIds, global: true })
     }
-    return promoted
+    return promoted?.item ?? null
   }
 
   return { supersede, updateInline, promote, matchingCore }
