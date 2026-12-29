@@ -241,8 +241,10 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     // The reply itself did not change, but its projected question just lost the previous card.
     if (reply && reply.state !== 'writing') {
       syncTurnSearchIndex(db, reply.id)
+      options.retrieval?.invalidateSource('history', reply.id)
       updateTurnEstimate(reply.id)
     }
+    options.retrieval?.invalidateSource('history', id)
   }
 
   const timeline = (topic?: number) =>

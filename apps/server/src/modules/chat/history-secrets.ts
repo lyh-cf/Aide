@@ -35,11 +35,12 @@ export function protectQuestion(input: GuardedAsk, secrets: readonly string[]): 
 
 export type StoredReplay = ReplayText & { id: string; question: string; answer: string }
 
-export function redactReplay(db: Database.Database, row: StoredReplay, secrets: readonly string[]) {
-  if (!secrets.length) return
+export function redactReplay(db: Database.Database, row: StoredReplay, secrets: readonly string[]): boolean {
+  if (!secrets.length) return false
   const question = redactField(row.question, secrets, 16000)
   const answer = redactSecrets(row.answer, secrets)
   const partial = row.partial && redactSecrets(row.partial, secrets)
+  const changed = question !== row.question || answer !== row.answer || partial !== row.partial
   if (question !== row.question || answer !== row.answer) {
     db.prepare("UPDATE turns SET question=?,answer=?,estimated_tokens=0 WHERE id=? AND state!='writing'")
       .run(question, answer, row.id)
@@ -50,17 +51,24 @@ export function redactReplay(db: Database.Database, row: StoredReplay, secrets: 
   row.replayQuestion = row.replayQuestion === row.question ? question : redactSecrets(row.replayQuestion, secrets)
   row.replayAnswer = row.replayAnswer === row.answer ? answer : redactSecrets(row.replayAnswer, secrets)
   Object.assign(row, { question, answer, partial })
+  return changed
 }
 
-function repairSources(db: Database.Database, ids: string[], secrets: readonly string[]) {
+function repairSources(
+  db: Database.Database,
+  ids: string[],
+  secrets: readonly string[],
+  onRedacted?: (turnId: string) => void,
+) {
   const rows = db.prepare(`SELECT t.id,t.question,t.answer,t.replayQuestion,t.replayAnswer,t.state,t.stopped,t.partial,
       f.question IS NOT t.replayQuestion OR f.answer IS NOT CASE WHEN t.state='done' THEN t.replayAnswer ELSE '' END AS stale
     FROM ${replayTurns} t LEFT JOIN turns_fts f ON f.rowid=t.rowid
     WHERE t.id IN (SELECT value FROM json_each(?)) AND t.state!='writing'`)
     .all(JSON.stringify(ids)) as (StoredReplay & { stale: number })[]
   for (const row of rows) {
-    redactReplay(db, row, secrets)
-    if (row.stale) syncTurnSearchIndex(db, row.id)
+    const mutated = redactReplay(db, row, secrets)
+    if (mutated) onRedacted?.(row.id)
+    if (row.stale || mutated) syncTurnSearchIndex(db, row.id)
   }
 }
 
@@ -99,13 +107,18 @@ function redactClarifications(db: Database.Database, topic: number, secrets: rea
   }
 }
 
-export function safeSessionSearch(db: Database.Database, input: SessionSearchInput, secrets: readonly string[]) {
+export function safeSessionSearch(
+  db: Database.Database,
+  input: SessionSearchInput,
+  secrets: readonly string[],
+  onRedacted?: (turnId: string) => void,
+) {
   return db.transaction(() => {
     const result = sessionSearch(db, input, text => redactSecrets(text, secrets))
     const rows = result.mode === 'window' ? result.windowTurns : result.hits
     if (secrets.length && rows.length) {
       for (const topic of new Set(rows.map(row => row.topicId))) redactTopic(db, topic, secrets)
-      repairSources(db, rows.map(row => row.turnId), secrets)
+      repairSources(db, rows.map(row => row.turnId), secrets, onRedacted)
     }
     return result
   })()

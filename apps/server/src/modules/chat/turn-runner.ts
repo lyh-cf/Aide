@@ -46,6 +46,7 @@ import { createClarifier, expandClarification } from './clarification.js'
 import { supersedeParentCard } from '../clarification/index.js'
 import { replayAssistantText, replayTurns } from '../history/index.js'
 import { protectQuestion, redactReplay, redactTopic, type StoredReplay } from './history-secrets.js'
+import { syncHistoryChunksToRetrieval } from './history-search-sync.js'
 import { redactTurnOutput, turnUsage, WRITING_GENERATION } from './turn-output.js'
 import { activeWindow, ParentSources } from './parent-sources.js'
 
@@ -94,10 +95,14 @@ export function openTurnRunner(
     if (!db.open || !(cause instanceof Error) || cause.message !== SECRET_TRIPWIRE) return
     responder.discardParents(topic)
     const secrets = tracked.forSettlement()
+    const redactedIds: string[] = []
     db.transaction(() => {
       redactTopic(db, topic, secrets)
-      for (const row of loadActiveTopicTurns(db, topic)) redactReplay(db, row, secrets)
+      for (const row of loadActiveTopicTurns(db, topic)) {
+        if (redactReplay(db, row, secrets)) redactedIds.push(row.id)
+      }
     })()
+    for (const redactedId of redactedIds) options.retrieval?.invalidateSource('history', redactedId)
   }
 
   // Run after the state update, in its transaction. The settlement trigger has now saved any partial text.
@@ -105,7 +110,7 @@ export function openTurnRunner(
     const row = settledText.get(id) as StoredReplay & { imageMode: string | null; fileCount: number }
     const secrets = answering.get(id)?.secrets ?? trackSecrets(runtime.forbiddenSecrets)
     const known = secrets.forSettlement()
-    redactReplay(db, row, known)
+    if (redactReplay(db, row, known)) options.retrieval?.invalidateSource('history', id)
     redactTurnOutput(db, id, known)
     const answer = replayAssistantText(row)
     setEstimate.run(estimateTurnTokens({
@@ -425,7 +430,8 @@ export function openTurnRunner(
       const retrieved = new Map<string, Memory & { contentRevision: number }>()
       if (memory && memoryScope) activeTools.push(...memoryRetrievalTools(memory,
         openLedgers(db, { topic: current.topic, sourceRun: run.id }, secrets.refresh, chatClock), memoryScope,
-        turnTaint, chatClock, 'foreground', item => { if (!retrieved.has(item.id)) retrieved.set(item.id, item) }))
+        turnTaint, chatClock, 'foreground', item => { if (!retrieved.has(item.id)) retrieved.set(item.id, item) },
+        options.rerankMemories))
       const { system: stableSystem } = await resolveStableSystemPrefix({
         topic: current.topic,
         prompt: expandedPrompt,
@@ -656,6 +662,13 @@ export function openTurnRunner(
       }
 
       if (settledDone && db.open) {
+        if (!temporary && options.retrieval) {
+          options.retrieval.invalidateSource('history', input.id)
+          try {
+            syncHistoryChunksToRetrieval(db, options.retrieval, secrets.forSettlement(), { topic: current.topic, maxTurns: 12 })
+            void options.retrieval.backfillVectors('history', { maxChunks: 4 }).catch(() => 0)
+          } catch {}
+        }
         const postEstimate = computeTopicContextEstimate(db, {
           topic: current.topic,
           systemTokens,

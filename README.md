@@ -2,7 +2,7 @@
 
 单用户、自托管、面向真实日常高频使用的通用私人助手（Personal Agent）。
 
-[产品与技术内核规格书 v2.0](docs/Aide-Spec.md) · [实施路线图](docs/Aide-Roadmap.md) · [常驻内核总纲 ADR 186](docs/adr/186.md) · [重构总对账 ADR 192](docs/adr/192.md) · [记忆与上下文深化 ADR 193](docs/adr/193.md) · [架构决策索引](docs/Decisions.md) · [v1 历史归档](docs/archive/v1/README.md)
+[产品与技术内核规格书 v2.0](docs/Aide-Spec.md) · [实施路线图](docs/Aide-Roadmap.md) · [常驻内核总纲 ADR 186](docs/adr/186.md) · [重构总对账 ADR 192](docs/adr/192.md) · [记忆与上下文深化 ADR 193](docs/adr/193.md) · [Linux 检索与召回升级 ADR 194](docs/adr/194.md) · [架构决策索引](docs/Decisions.md) · [v1 历史归档](docs/archive/v1/README.md)
 
 Aide 遵循「默认直觉畅通，护栏退居后台」与「单 Key 开箱闭环」原则，保持单用户自托管边界（不扩多租户、不开放外部 Webhook 入站、沙盒代理零凭据注入）。用户只需配置 1 个主对话模型密钥，即可在桌面响应式 Web 工作台与手机端飞书 / Telegram 私聊之间双向协同，开箱使用原生多模态视觉、256 MiB 大文档与音视频拆解、Docker / OrbStack 隔离容器沙盒、无感上下文压缩与全文回查、分层索引优先记忆与自动整理、非阻塞人工确认与结构化只读污点锁、受控持久化浏览器、免配置联网搜索、轻量跟进提醒以及默认安静的主动巡检。
 
@@ -10,7 +10,7 @@ Aide 遵循「默认直觉畅通，护栏退居后台」与「单 Key 开箱闭�
 
 ## 环境与快速启动
 
-在项目根目录使用 **Node.js >= 22.19.0**（推荐 `22.23.2`）与 **npm 10**；macOS 主机编译本机辅助组件需要系统 Swift 编译器，音视频关键帧拆解使用系统 `ffmpeg`，容器沙盒按需连接本机 OrbStack 或 Docker，运行 TLA+ 形式化检查需要 Java 11 或更高版本。
+在项目根目录使用 **Node.js >= 22.19.0**（推荐 `22.23.2`）与 **npm 10**；推荐 Linux 云服务器最低配置 **2 vCPU / 2 GiB RAM**（无 Swift 亦可完整运行全套跨平台记忆、历史、资料库检索与实体槽校验）；macOS 主机按需编译本机辅助组件需要系统 Swift 编译器，音视频关键帧拆解使用系统 `ffmpeg`，容器沙盒按需连接本机 OrbStack 或 Docker，运行 TLA+ 形式化检查需要 Java 11 或更高版本。
 
 ```sh
 # 1. 安装依赖与浏览器内核
@@ -50,7 +50,7 @@ npm run service -- install
 - `AIDE_HOME`：指定私有数据目录（默认 `~/.aide`，切勿指向 Web 静态目录或公共目录）。
 - `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`：需要经代理访问外网模型、网页与搜索接口时配置。
 - `AIDE_DREAM_INTERVAL_MS`：后台空闲记忆整理（Dreaming）的调度周期，默认 6 小时。
-- `AIDE_ONNX_MODEL_DIR` / `AIDE_ONNX_IDLE_MS` / `AIDE_ONNX_AUTO_DOWNLOAD` / `AIDE_ONNX_MIRROR_HOST`：本地按需子进程多语种 ONNX 语义向量缓存目录（默认 `~/.aide/models`）、空闲自动退出时长（默认 `180000` ms，退出后稳态内存归零）、是否后台静默拉取权重与国内镜像回退地址。
+- `AIDE_ONNX_MODEL_DIR` / `AIDE_ONNX_IDLE_MS` / `AIDE_ONNX_OFFLINE` / `AIDE_ONNX_MIRROR_HOST`：本地按需子进程 ONNX 语义向量缓存目录（默认 `~/.aide/models`，跨平台默认模型 `Xenova/bge-base-zh-v1.5` q8 768 维，同时兼容已有 MiniLM 权重）、空闲自动退出时长（默认 `180000` ms，退出后稳态内存归零）、禁用后台自动下载开关（`AIDE_ONNX_OFFLINE=1`）与国内镜像回退地址。
 
 ---
 
@@ -60,7 +60,7 @@ npm run service -- install
 2. 在「设置 → 连接模型」填入兼容 OpenAI Chat Completions 协议的服务地址与密钥（支持一键填入 OpenAI、DeepSeek、OpenRouter、SiliconFlow、Ollama 本地预设或自定义 `https://` / 本机回环地址），选择或输入模型名称后点击「验证并保存」。
 3. 首次保存单个主模型密钥后自动进入「主对话」并完整解锁全部核心功能。你也可在「设置」中按需配置：
    - **助手身份与回答要求**：自定义助手名称、头像、称呼与长期输出准则；
-   - **可选云端 Embedding 模型**：覆盖默认的本机零配置多语语义向量底座；
+   - **检索与精排（可选云端 Embedding / Reranker / STT）**：默认本地 `bge-base-zh-v1.5-q8` + 门控 RRF 零数据离机运行；可按语料分别授权（记忆/历史/资料库，无痕永不外发）接入云端 `/embeddings` 与通用 `/rerank` 精排接口，Linux 无本地离线语音转写时可选配云端 Whisper 兼容 `/audio/transcriptions` 接口；
    - **可选 Tavily 搜索密钥**：为默认免配置搜索引擎提供高速 API 增强。
 
 ---
@@ -80,8 +80,9 @@ Aide 在清洁重建的 SQLite Schema v3 之上将常驻运行内核收敛为五
      - 干净轮次直接自动执行（`remember` 须满足用户直述句逐字引文与对称极性事实一致性 `factGroundedInQuote` 校验）；
      - 一旦当轮或同话题未压缩历史接触外部不可信内容，高权限操作（核心记忆写入/取代、遗忘记忆、委托增改控、跟进增删）在前台自动挂起为非阻塞「待确认操作」卡片（IM 下发 4 位十六进制确认码，支持 `同意/拒绝/回复 #XXXX`），后台无人值守运行直接硬拦截；无主题无取代的普通外部情景线索自动隔离为 `external_untrusted`。
    - 统一承载污点审批、中途澄清（`round > 0`）与受控浏览器接管三类挂起。挂起期间立即释放话题 Worker，不阻塞同话题后续对话；内联图像剥离至 `0600` 权限的 `<home>/deferred-blobs/`，恢复时核验来源快照（检索轮次、媒体、产物、记忆版本与 `renderedMemoryIds` 硬撤销检查）并复用冻结前缀，确保仅轮换 API 密钥或后台软取代时线缆前缀字节完全一致、已撤销记忆永不重放且崩溃零重复执行。
-4. **分层索引优先记忆、证据链与 Dreaming v2 及跨运行账本（[ADR 190](docs/adr/190.md) / [ADR 193](docs/adr/193.md)）**
-   - 前台系统提示固定注入不超过 800 字的高优先核心画像与会话内冻结的 9 类封闭枚举 `记忆目录`（`I1_closed_cat`，零自由文本且严格排除 `external_untrusted`）；后台 `kind='task'` 交付默认不自动载入前台短期上下文（仅附一行纯计数提示引导按需 `session_search`）。模型按需调用 `memory_search` / `memory_read`（支持 `category`、`alt_queries`、`include_history` 与历史防循环提示），结合按需子进程多语种 ONNX 编码器（`paraphrase-multilingual-MiniLM-L12-v2-q8`，空闲退出归零 RSS，无权重回退 `local:nl300`）与 `memoryKind` 区分衰减进行混合语义检索。
+4. **分层索引优先记忆、跨平台检索与 Dreaming v2（[ADR 190](docs/adr/190.md) / [ADR 193](docs/adr/193.md) / [ADR 194](docs/adr/194.md)）**
+   - 前台系统提示固定注入不超过 800 字的高优先核心画像与会话内冻结的 9 类封闭枚举 `记忆目录`（`I1_closed_cat`，零自由文本且严格排除 `external_untrusted`）；后台 `kind='task'` 交付默认不自动载入前台短期上下文（仅附一行纯计数提示引导按需 `session_search`）。模型按需调用 `memory_search` / `memory_read`（支持 `category`、`alt_queries`、`include_history` 与历史防循环提示），结合按需子进程 `bge-base-zh-v1.5-q8`（768 维，并发=1 优先级队列，沙盒繁忙时暂停后台回填，空闲退出归零 RSS；缺模型诚实降级 `lexical_only`，绝不以哈希假向量参与投票）、模型无关 2 通道门控 RRF 与 `memoryKind` 区分衰减进行混合语义检索，并内置跨平台版本化城市/人名三态 fail-closed 槽位校验，Linux 零误取代。
+   - 可重建派生缓存 `~/.aide/cache/retrieval/index.sqlite`（按语料独立 FTS5 与连续 Float32 精确扫描，备份恢复自动清理重建）以 420/80 滑窗与确定性 C2 上下文前缀覆盖超 256 轮/超 1,200 字长尾历史与个人资料库多文档片段检索（`list_library(query)` + `file_read(offset)`，受 `external_untrusted` 污点硬锁与 Canonical Domain Veto 实时核验）。
    - 前台 `remember` 支持写前冲突候查与 `memory_evidence` 证据血缘落盘；跨运行工作进度持久化于 `task_progress`（带乐观版本与粘性污点锁），30 天已告知条目持久化于 `reported_items`（`topic` 作用域跨跟进与前台 `reported_check` 共享，显式 `source_url`/`event_key` 优先去重，读取失败不误计静默）。
    - 后台空闲（默认每 6 小时）或手动点击「立即整理记忆」触发 Dreaming v2：Phase A 确定性清理过期项并通过传递式失效隐藏失去支撑的综合结论；Phase B 支持非双槽核心取代（带修订与时间 TOCTOU 护栏）、同话题相邻干净轮跨轮协商（校验对称极性与完整数字匹配）、严格抽取式情景合并及仅基于原始可信情景（≥ 2 条）的 `assistant_inferred` 规律综合，拒绝 `external_untrusted` 与污点轮次改写核心画像。
 5. **统一多端发件箱（`outbox`）、运行三终态与结果优先后台体验**

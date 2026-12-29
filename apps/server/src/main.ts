@@ -37,6 +37,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { openAccount, collectForbiddenSecrets } from './modules/account/index.js'
 import { accountRoutes } from './routes/account.js'
+import { createRetrievalWiring } from './retrieval-wiring.js'
 import { useEnvProxy } from './proxy.js'
 import { openObserver } from './adapters/langfuse/index.js'
 
@@ -55,8 +56,9 @@ app.get('/api/status', (c) => {
 })
 const db = openDatabase(home)
 const account = openAccount(home, db)
+const retrievalWiring = createRetrievalWiring({ home, db, account })
 const memory = openMemory(db, {
-  embedding: account.embedding,
+  embedding: retrievalWiring.memoryCloudEmbedding,
   home,
   onnxAutoDownload: process.env.AIDE_ONNX_OFFLINE !== '1',
 })
@@ -74,7 +76,17 @@ const dreamTimer = setInterval(() => {
 dreamTimer.unref()
 const delegations = openDelegations(db, memory)
 const scheduler = openScheduler(db)
-app.route('/api', accountRoutes(account, () => chat.resumeQueued()))
+let attachmentsHandle: ReturnType<typeof openAttachments> | null = null
+app.route(
+  '/api',
+  accountRoutes(
+    account,
+    () => chat.resumeQueued(),
+    () => {
+      if (attachmentsHandle) retrievalWiring.kickoffBackfill(attachmentsHandle)
+    },
+  ),
+)
 app.route(
   '/api/private/progress',
   progressRoutes(() => readProgressSnapshot(db), account.valid),
@@ -88,7 +100,13 @@ const notificationTimer = setInterval(() => {
 }, 1000)
 notificationTimer.unref()
 const diagnostics = openDiagnostics(db)
-const attachments = openAttachments(db, home)
+const attachments = openAttachments(db, home, {
+  getSttConfig: () => account.stt.connection(),
+  onLibraryChange: (event) => {
+    if (attachmentsHandle) retrievalWiring.handleLibraryChange(attachmentsHandle, event)
+  },
+})
+attachmentsHandle = attachments
 app.route('/api/private/attachments', attachmentRoutes(attachments, account.valid))
 const artifacts = openArtifacts(db, home, {
   model: account.model,
@@ -97,6 +115,7 @@ const artifacts = openArtifacts(db, home, {
 })
 app.route('/api/private/artifacts', artifactRoutes(artifacts, account.valid))
 const sandbox = openSandbox(db, home, attachments)
+retrievalWiring.bindSandbox(sandbox)
 app.route('/api/private/sandbox', sandboxRoutes(sandbox))
 const browser = openBrowserPool(db, home)
 app.route('/api/private/browser', browserRoutes(browser))
@@ -119,6 +138,8 @@ const chat = openChat(
     channelsOverview: () => channelsHandle?.overview() ?? null,
     picture: attachments.picture,
     attachments,
+    retrieval: retrievalWiring.retrieval,
+    rerankMemories: retrievalWiring.rerankMemories,
     sandbox,
     browser,
     artifacts,
@@ -156,6 +177,7 @@ const channels = openChannels(db, home, chat, {
 channelsHandle = channels
 app.route('/api/private/channels', channelRoutes(channels))
 expireDeferred(db, Date.now())
+retrievalWiring.kickoffBackfill(attachments)
 void channels.startup().catch(() => console.error('消息通道启动失败'))
 // 所有处理器注册完成后再启动调度，避免首轮扫描时处理器尚未就绪
 void scheduler.startup().catch(() => console.error('调度启动失败'))
@@ -201,6 +223,7 @@ async function shutdown() {
   await Promise.allSettled([channels.shutdown(timeoutMs), chat.shutdown(timeoutMs)])
   if ('closeAllConnections' in server) server.closeAllConnections()
   await drainWithin([sandbox.shutdown(), browser.shutdown(), observer.shutdown()], timeoutMs)
+  retrievalWiring.close()
   shutdownLocalEmbedder()
   shutdownOnnxEmbedder()
   db.close()

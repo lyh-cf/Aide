@@ -153,10 +153,10 @@ function containedPath(root: string, path: string, allowedRoots: readonly string
 }
 
 function syncMemoriesEmbeddingsIfNeeded(db: Database.Database) {
-  // Offline snapshots also retain vectors for archived records that can later be restored.
+  // Only backfill non-forgotten memories when a real native local encoder is available (never write hash fallback vectors on Linux).
   const missing = db.prepare<[], {
     id: string; text: string; triggers: string; contentRevision: number; status: string
-  }>('SELECT id,text,triggers,contentRevision,status FROM memories WHERE embedding IS NULL ORDER BY rowid').all()
+  }>("SELECT id,text,triggers,contentRevision,status FROM memories WHERE status!='forgotten' AND embedding IS NULL ORDER BY rowid").all()
   if (!missing.length) return
   const composed = missing.map((row) => {
     let trigList: string[] = []
@@ -167,7 +167,7 @@ function syncMemoriesEmbeddingsIfNeeded(db: Database.Database) {
     return trigList.length ? `${row.text}\n${trigList.join(' ')}` : row.text
   })
   const batch = embedLocalBatchSync(composed)
-  if (batch.length !== missing.length) return
+  if (batch.length !== missing.length || batch.some((emb) => emb.kind === 'ngram_fallback')) return
   const update = db.prepare(`UPDATE memories SET embedding=?, embeddingModel=?
     WHERE id=? AND status=? AND contentRevision=? AND text=? AND triggers=? AND embedding IS NULL`)
   db.transaction(() => {
@@ -601,6 +601,15 @@ export function restoreBackup(source: string, targetHome: string) {
     else {
       renameSync(stage, home)
       stage = undefined
+    }
+    // Discard any pre-existing rebuildable retrieval cache in the target directory without aborting a committed publish.
+    const retrievalCache = join(home, 'cache', 'retrieval')
+    if (pathInfo(retrievalCache)) {
+      try {
+        rmSync(retrievalCache, { recursive: true, force: true })
+      } catch {
+        console.warn('恢复后未能清理旧检索缓存目录：' + retrievalCache)
+      }
     }
     return summary
   } catch (error) {

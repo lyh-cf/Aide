@@ -1,6 +1,6 @@
 # Aide v2.0｜通用私人助手产品交互与技术内核规格书
 
-**设计基线 v2.0（常驻运行内核 Schema v3）· 2026-12-29 修订 · 现行唯一产品与架构权威基线（替代 [v1 归档基线](./archive/v1/README.md)，依据 [ADR 165](./adr/165.md) 与 [ADR 186](./adr/186.md)–[ADR 193](./adr/193.md)）**
+**设计基线 v2.0（常驻运行内核 Schema v3）· 2026-12-29 修订 · 现行唯一产品与架构权威基线（替代 [v1 归档基线](./archive/v1/README.md)，依据 [ADR 165](./adr/165.md) 与 [ADR 186](./adr/186.md)–[ADR 194](./adr/194.md)）**
 
 [产品定位与原则](#1-产品定位与核心设计原则) · [能力边界](#2-能力边界对比-hermes--openclaw-的精确切口) · [产品信息架构与交互规范](#3-产品信息架构与交互规范ui--ux-闭环) · [五大核心技术架构](#4-五大核心技术架构technical-kernel-闭环) · [统一领域模型](#5-统一领域模型与持久化边界) · [质量与验收标准](#6-端到端闭环验收标准)
 
@@ -33,7 +33,7 @@ Aide 运行在用户自己的设备上，连接用户自己配置的模型凭证
 | **多模态与资料输入** | 支持图片、视频（MP4/WebM）、音频、PDF、Office（DOCX/XLSX/PPTX）、CSV/JSON、Markdown 与代码大文件（单文件上限 256 MiB，上传与拆解内存平稳） | 不做音视频生成/剪辑工作站；不做多用户共享网盘体系 |
 | **外部世界感知（浏览器）** | 内置受控持久化浏览器 + 免配置默认搜索引擎；支持动态网页与小红书、Bilibili 等个人站点扫码登录态采集与远程降级 | **严禁自动执行外部不可逆写操作**（不自动下单付款、发帖评论、代发邮件）；**严禁破解或绕过任何验证码/人机校验** |
 | **执行环境（Sandbox）** | 内置受控 Linux 容器沙盒（Docker / OrbStack），处理大文件、表格、文档与音视频并产出图表与报告 | **严禁开放宿主机裸 Shell 与 `$HOME` 读写**；**`sandbox/proxy.ts` 保持纯 SSRF 防火墙，严禁向容器出网注入用户凭据**；缺容器运行时优雅降级，绝不回退宿主机裸跑脚本；不做 IDE 插件 |
-| **上下文与长期记忆** | 网关无关的多代抗腐化无感压缩（`compact` / `compaction_epochs`）+ 混合语义与 `recent=true` `session_search`；分层索引优先记忆（800 字置顶核心 + 封闭类目冻结目录 `I1_closed_cat` + 按需子进程多语种 ONNX 混合检索）+ 证据链 `memory_evidence` + Dreaming v2 + `task_progress`/`reported_items` 账本 + 结构化只读污点锁 | 不依赖单厂商有状态 Thread 接口；不做聊天流记忆审问弹窗；禁止外部网页或模型推断静默篡改 `owner` 核心画像；禁止再引入正则护栏特判 |
+| **上下文与长期记忆** | 网关无关的多代抗腐化无感压缩（`compact` / `compaction_epochs`）+ 跨 256 轮/长尾切片混合 `session_search` 与多文档 `list_library(query)` 片段定位；分层索引优先记忆（800 字置顶核心 + 封闭类目冻结目录 `I1_closed_cat` + 跨平台 `bge-base-zh-v1.5-q8` 门控 RRF + 跨平台三态 fail-closed 槽位校验）+ 证据链 `memory_evidence` + Dreaming v2 + `task_progress`/`reported_items` 账本 + 结构化只读污点锁 + 可选云端 `/embeddings` 与 `/rerank`（分语料显式同意、超时 fail-open） | 不依赖单厂商有状态 Thread 接口；不做聊天流记忆审问弹窗；禁止外部网页或模型推断静默篡改 `owner` 核心画像；禁止再引入正则护栏特判；绝不伪造哈希向量参与语义投票 |
 | **主动性、轻跟进与委托** | 支持独立轻量跟进提醒（零模型 `remind` / 只读 `check`）、一次性异步委托、周期主动巡检（`NO_REPLY` + 默认安静门槛校准 + 跨运行 `reported_items` 去重）与非阻塞 `deferred_calls` 人工确认 | **不做无订阅依据的 24×7 无目标自主游荡心跳**；不开放外部 Webhook 入站端点 |
 | **触达与交互入口** | 响应式 Web 主工作台 + 免公网 IP 的**飞书机器人（官方长连接）**与 **Telegram Bot（长轮询）**双向互通，经统一 `event_inbox` 与 `outbox` 协同 | 不堆砌 20+ 聊天平台矩阵、不做多 Bot 群聊/人格市场、不做插件商店、不做多 Agent 看板与多租户 |
 
@@ -57,7 +57,7 @@ Web 端采用**左侧可折叠导航栏 + 单层统一顶栏 + 中央工作区 +
    - **分层个人记忆面板**：分栏展示「核心画像（标出 `/ 800 字` 预算与 `.dream-status` + `立即整理记忆` 按钮）」与「情景与外部线索」，支持状态筛选胶囊（`全部`/`生效中`/`已取代`/`已过期`/`已遗忘`）、类目徽标、来源证据链折叠、`持久留存 / 30天自然衰减` 区分提示，以及单条新增、编辑、提升为核心画像、设置有效截止日、纠偏、遗忘、撤销与单条物理删除。
    - **受控浏览器登录态**：集中管理小红书、Bilibili、知乎、GitHub 及自定义站点登录态，支持一键在右侧实时浏览器分栏扫码登录或清除站点 Cookie。
 5. **底部「设置（Settings）」**
-   - 九项目录锚点：连接模型、助手身份、双向消息通道（6 位动态配对码 + 飞书/Telegram 表单）、联网搜索（免配置默认 + 可选 Tavily）、语义向量（本机默认 + 可选云端）、容器沙盒状态检测、备份与恢复说明、通知与免打扰（含 `默认安静门槛` 预设芯片 `宽松 0.45` / `平衡 0.65` / `严格安静 0.80`），以及脱敏运行诊断（展示运行三终态 `runOutcomes`、分渠道投递 `outboxBySurface`、记忆整理与账本计数 `dreaming`、缓存命中率与 WAL 概况）。
+   - 九项目录锚点：连接模型、助手身份、双向消息通道（6 位动态配对码 + 飞书/Telegram 表单）、联网搜索（免配置默认 + 可选 Tavily）、检索与精排（如实状态徽标、三语料覆盖率、本机默认 `bge-base-zh-v1.5-q8` + 可选云端 `/embeddings` 与分语料外发同意 + 折叠 `/rerank` 精排与 Cloud STT + 遗忘/删除边界说明）、容器沙盒状态检测、备份与恢复说明、通知与免打扰（含 `默认安静门槛` 预设芯片 `宽松 0.45` / `平衡 0.65` / `严格安静 0.80`），以及脱敏运行诊断（展示运行三终态 `runOutcomes`、分渠道投递 `outboxBySurface`、记忆整理与账本计数 `dreaming`、缓存命中率与 WAL 概况）。
 
 ### 3.2 对话输入区与消息流交互规范
 - **统一全能输入区**：单一 `+ 添加` 按钮、全窗口拖拽与剪贴板粘贴；选中文件/媒体后展示清爽预览胶囊，按回车立即发出。
@@ -82,18 +82,18 @@ Web 端采用**左侧可折叠导航栏 + 单层统一顶栏 + 中央工作区 +
 1. **流式分块落盘与内容寻址**：所有来自 Web 或飞书/Telegram 的附件（单文件上限 **256 MiB**）流式落盘并计算 SHA-256，内存 `messages[]` 与 SQLite 严禁内联大文件原始字节，一律持轻量 `MediaRef` 指针；>100 MiB 上传与拆解时 Node RSS 峰值增量控制在几十 MiB 级。
 2. **多模态分级消费**：
    - **图像（默认原生视觉 + 最近 3 轮保留 + 无视觉回退）**：缩放后直传大模型多模态接口并完整保留全部工具与记忆；同一话题内最近 **3 轮**（`ACTIVE_MEDIA_TURNS = 3`）媒体在后续追问中保持可见，更早媒体自动归档为文本指针以保护 Prompt Cache（编辑归档轮次重放受 `64 KiB` 预算约束）；纯文本模型返回 HTTP 400/415/422 时同轮自动回退本机 Vision 识字重试。
-   - **音视频按需拆解（`inspect_media`）**：入库快速读取容器头分辨率与时长；模型调用 `inspect_media`（支持 `start_sec`）由隔离 `ffmpeg` 抽取 3×3 关键帧拼图并提取 16 kHz 单声道音轨转写。
-   - **文档与超大输出溢出（`file_read` / Spillover）**：PDF、Office、CSV/TSV、JSON、Markdown 与代码通过 `file_read` 分页读取或只读挂载至沙盒 `/inputs`；单次工具输出超 `30,000` 字符自动完整落盘 `~/.aide/cache/spillover/`，上下文仅保留预览与指针。
+   - **音视频按需拆解（`inspect_media`）**：入库快速读取容器头分辨率与时长；模型调用 `inspect_media`（支持 `start_sec`）由隔离 `ffmpeg` 抽取 3×3 关键帧拼图并提取 16 kHz 单声道音轨转写；在 Linux 等无本地离线语音转写环境时以结构化状态区分无音轨、音轨提取失败与转写不可用（绝不将提取失败误报为「静音媒体」），并支持在设置页选配云端 Whisper 兼容 `/audio/transcriptions` 接口。
+   - **文档与资料库片段检索（`list_library(query)` / `file_read` / Spillover）**：PDF、Office、CSV/TSV、JSON、Markdown 与代码支持后台惰性确定性 C2 上下文滑窗切块（420/80 字，受单文件 ≤2 MiB / ≤500 块与资料库总计 ≤20,000 块硬上限保护，超限标 `partial`），通过 `list_library(query)` 直接语义+词面定位跨文档相关段落及精确偏移（带 `external_untrusted` 污点锁与 Canonical Domain Veto 实时核验），再用 `file_read(offset)` 跳读完整条款或只读挂载至沙盒 `/inputs`；单次工具输出超 `30,000` 字符自动完整落盘 `~/.aide/cache/spillover/`，上下文仅保留预览与指针。
 
 ### 4.2 内核二：网关无关的无感上下文压缩（`compact`）与同事务全文回查
 1. **Prompt Cache 前缀稳定与真实用量锚点**：会话周期内系统提示（含冻结的 800 字核心画像与封闭类目记忆目录 `I1_closed_cat`）与工具 Schema 保持字节级稳定；记录供应商真实 `prompt_tokens` 锚点并叠加保守增量估算，同时按轮次与尝试分账记录缓存读写 Token。
 2. **多代抗腐化结构化压缩与缓存分支复用（[ADR 179](./adr/179.md) / [193](./adr/193.md)）**：轮内工具结果采用 T2 不可变首次投影（生产默认沿用 `48,000` 字符总预算，已冻结结果不原地改写以保持轮内 KV Cache 前缀字节稳定并保留图像块，仅在预算耗尽时回退 `clearOldToolResults`），超长输出同步登记 7 天有效 `tool_result_refs` 授权回读索引；活跃上下文达 75%（85% 前台兜底）或通过对话页 `.conversation-scroll` 内轻量 `TopicContextBar` 带聚焦引导（`focus`）手动触发时，在后台静默刷记忆并生成持久化 `compaction_epochs` 检查点（状态化显式增改撤修订、独立数值约束不误合并、取消末项不复活、四节保留配额 `20%/40%/25%/15%`、代次导航索引、零助手草稿 URL、分层首中尾抽样；编辑、停止与异常结算统一调用 `resetTopicArchiveInTx` 失效旧代次与成员绑定）。
-3. **同话题原地归档与混合语义 `session_search`**：折叠消息在 SQLite 标记 `compacted = 1` 与 `compaction_epoch_id` 完整保留并同事务维护 FTS5 + 双字索引与独立本地/ONNX 懒回填语义向量（编辑清空防漂移，无本地模型时写入 `fallback:ngram256` 防重复扫描），后台 `kind='task'` 默认不进入前台短期上下文亦不传染前台污点锁，仅以一行纯计数提示引导按需回查；模型按需调用 `session_search` 进行跨压缩代际 FTS + 独立本地语义混合检索、按 `recent=true` 纯时间倒序浏览跨话题近况与后台交付、按 `around_turn_id` 展开原文或按 `result_ref` 在 7 天内授权回读历史工具溢出输出。
+3. **同话题原地归档与无盲区切片 `session_search`（[ADR 194](./adr/194.md)）**：折叠消息在 SQLite 标记 `compacted = 1` 与 `compaction_epoch_id` 完整保留并同事务维护 FTS5；同时在可重建派生索引 `~/.aide/cache/retrieval/index.sqlite`（与权威主库隔离，备份恢复自动清理重建）中按 420/80 滑窗与零额外 Token 的确定性 C2 元数据前缀索引历史问答全文（彻底消除早期 `LIMIT 256` 与 `.slice(0, 600)` 长回答尾部盲区），所有候选须通过 Canonical Domain Veto 核验状态、无痕边界、时间截止、代次与脱敏摘要；后台 `kind='task'` 默认不进入前台短期上下文亦不传染前台污点锁，仅以一行纯计数提示引导按需回查；模型按需调用 `session_search` 进行跨话题/归档混合检索、按 `recent=true` 纯时间倒序浏览、按 `around_turn_id`（支持 `offset` 读取超 12,000 字尾部）展开原文，或按 `result_ref` 在 7 天内授权回读历史工具溢出输出。
 
 ### 4.3 内核三：分层索引优先记忆、证据链与 Dreaming v2、跨运行账本及结构化污点锁
 1. **分层索引优先记忆与多语种语义检索引擎（[ADR 190](./adr/190.md) / [193](./adr/193.md)）**：
    - **置顶核心画像（≤800 字冻结预算）与缓存纪律**：仅置顶安全禁忌、高重要度（`>=8`）、姓名与常住地等核心条目；纯新增与后台非撤销软取代保持前台热前缀不击穿，通过增量提示送达，仅硬撤销（遗忘/删除/过期/无痕/设置变更）立即驱逐受影响前缀与含对应 `renderedMemoryIds` 的挂起快照。
-   - **封闭类目冻结目录（`I1_closed_cat`）+ 按需混合语义检索**：系统提示仅注入服务端固定类目计数 `记忆目录`（零自由文本、零主题键、严格排除 `external_untrusted`）。模型按需调用 `memory_search` / `memory_read`（支持 `category`/`alt_queries`/`include_history` 与无活跃命中时的历史防循环提示），结合 FTS5 + 本地按需子进程多语种 ONNX 编码器（`paraphrase-multilingual-MiniLM-L12-v2-q8`，空闲 3 分钟自动退出实现 0 MiB 稳态内存，无权重无缝回退 `local:nl300`，`supersede.ts` 实体槽核验始终解耦直连 `local:nl300`）、校准线性 + `memoryKind` 区分有界新鲜度打分与 MMR 去重，消除 N+1 SQLite 读。
+   - **封闭类目冻结目录（`I1_closed_cat`）+ 面向 Linux 2C2G 的跨平台混合检索引擎（[ADR 194](./adr/194.md)）**：系统提示仅注入服务端固定类目计数 `记忆目录`（零自由文本、零主题键、严格排除 `external_untrusted`）。模型按需调用 `memory_search` / `memory_read`（支持 `category`/`alt_queries`/`include_history` 与无活跃命中时的历史防循环提示），结合词级中文分词 BM25 + 2-gram 兜底 + 精确编号与按需子进程 ONNX 编码器（Linux/跨平台默认 `bge-base-zh-v1.5-q8` 768 维 CLS + 查询指令前缀，并发=1 优先级队列且在沙盒运行时暂停后台回填，空闲 3 分钟自动退出实现 0 MiB 稳态内存；彻底撤销 `fallback:ngram256` 语义投票，缺模型诚实降级 `lexical_only`），以模型无关的 2 通道门控 RRF + `memoryKind` 区分衰减与 MMR 去重融合打分（作用域置顶加权与相关性准入解耦）。支持按语料显式授权（`memory` 默认开、`history`/`library` 独立勾选，无痕对话永不外发）接入云端 `/embeddings` 与 `/rerank` 精排接口（超时/故障 fail-open 回退一阶段粗排，未精排时附保守拒答校准提示）；跨平台城市/人名实体槽校验内置紧凑版本化词典与三态 fail-closed 机制（消除 Linux 无 Apple NaturalLanguage 时的误取代）。
 2. **证据链、冲突检测与 Dreaming v2（[ADR 193](./adr/193.md)）**：
    - 写入校验完整数字单元匹配 `numbersMatchEvidence` 阻断数值篡改，前台 `remember` 写入前对高重叠核心记忆返回候选冲突引导 `replaces` / `allow_coexist`，并在 `memory_evidence` 记录 `owner_statement` / `assistant_proposal` / `owner_acceptance` / `synthesis_support` 证据溯源。
    - Dreaming v2 Phase A 确定性过期失效并通过 `WITH RECURSIVE` 传递式 SQL 即时隐藏失去直接或间接支撑的综合记忆；Phase B 支持非双槽核心取代、同话题相邻干净轮跨轮协商（校验对称极性拒绝负向回复与完整数字匹配），以及仅基于原始可信情景（`>=2` 条）归纳为 `assistant_inferred` 持久规律（保留原始情景，任一支撑情景遗忘或编辑即刻失效）。

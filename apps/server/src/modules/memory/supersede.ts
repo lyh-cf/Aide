@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { MemoryRecord, type MemoryCategory, type MemoryInlineUpdate, type MemoryTier } from '@aide/contracts'
 import { embedLocalBatchSync, type ParsedTokenVector } from './embedder.js'
+import { verifyCityEntity, verifyEnNameEntity, verifyZhNameMeta, type EntityVerdict } from './city-gazetteer.js'
 import { inferMemoryCategory, numbersMatchEvidence, parseMemoryCategory } from './evidence.js'
 import { factTokens, negative, normalizeFactText, substantiveFactTokens } from './facts.js'
 import { composeEmbeddingText, normalizeTriggers, type openRecall } from './recall.js'
@@ -10,27 +11,28 @@ import { composeEmbeddingText, normalizeTriggers, type openRecall } from './reca
 // Context-dependent preferences (reply language, reply length, commute mode, work locations, timezones) can coexist
 // across situations ("工作时用中文" + "旅行时用英文") and must only supersede when an explicit topicKey or supersedes id matches.
 const chinesePermanentCityTarget =
-  String.raw`(?!(?:[一二三四五六七八九十百千万两几]+\s*(?:个|套|栋|间|座|处|层|楼|室|号|平|天|周|星期|礼拜|年|月)|(?:这|那|哪|每|某)(?:里|儿|边|个|套|栋|处|座)?|自己|我的?|父母的?|爸妈的?|家里的?|朋友的?|公司的?|学校的?))(?![\u4e00-\u9fff]{1,8}(?:区|县|镇|乡|村|街道|街|路|大道|巷|弄|胡同|园区|小区|社区|院|楼|层|室|栋|房|屋|群|间|馆|店|厅|吧|组|部|司|台|网|圈)(?:定居|常住|常驻|长期生活)?了?[。.\s]*$)(?![\u4e00-\u9fff]{0,8}(?:的|房子|房屋|屋子|住宅|楼房|平房|农村|乡下|胡同|弄堂|巷子|街区|社区))([\u4e00-\u9fff]{2,8}(?:市)?)`
+  String.raw`(?!(?:[一二三四五六七八九十百千万两几]+\s*(?:个|套|栋|间|座|处|层|楼|室|号|平|天|周|星期|礼拜|年|月)|(?:这|那|哪|每|某)(?:里|儿|边|个|套|栋|处|座)?|自己|我的?|父母的?|爸妈的?|家里的?|朋友的?|公司的?|学校的?))(?![\u4e00-\u9fff]{1,8}(?:区|县|镇|乡|村|街道|街|路|大道|巷|弄|胡同|园区|小区|社区|院|楼|层|室|栋|房|屋|群|间|馆|店|厅|吧|组|部|司|台|网|圈)(?:定居|常住|常驻|长期生活)?了?[。.\s]*$)(?![\u4e00-\u9fff]{0,8}(?:的|房子|房屋|屋子|住宅|楼房|平房|农村|乡下|胡同|弄堂|巷子|街区|社区))([\u4e00-\u9fff]{2,8}?(?:市)?)`
 const residenceCityFrame = new RegExp(
   `^(?:用户的?|我的|本人的?|用户|我|本人)(?:自己|目前|现在|长期|一直|刚|已经|以后|今后|上个?月|最近)?(?:(?:(?:常驻(?:城市|地)?|常住(?:城市|地)?)(?:是|为|在|于|更新为|改为|：|:)|常驻(?:在|于)?\\s*|常住(?:在|于)?\\s*|长期生活在\\s*|定居(?:在|于)?\\s*|搬家(?:到|去|至)\\s*)${chinesePermanentCityTarget}(?:了)?|搬(?:到|去|至)\\s*${chinesePermanentCityTarget}(?:定居|常住|常驻|长期生活)(?:了)?)[。.\s]*$`,
   'u',
 )
-const cityTargetCache = new Map<string, boolean>()
+const cityTargetCache = new Map<string, EntityVerdict>()
 
-function isVerifiedGeographicCity(rawTarget: string): boolean {
+export function verifyResidenceCityVerdict(rawTarget: string): EntityVerdict {
   const target = rawTarget.trim()
   const cached = cityTargetCache.get(target)
   if (cached !== undefined) return cached
-  const decide = (): boolean => {
-    if (target.endsWith('市') && target.length >= 3) return true
-    const [emb] = embedLocalBatchSync([target])
-    if (emb?.kind === 'colbert_local') return Boolean(emb.isPlace)
-    return true
-  }
-  const result = decide()
+  const [emb] = embedLocalBatchSync([target])
+  const nativeIsPlace = emb?.kind === 'colbert_local' ? Boolean(emb.isPlace) : null
+  const result = verifyCityEntity(target, nativeIsPlace)
   if (cityTargetCache.size >= 512) cityTargetCache.clear()
   cityTargetCache.set(target, result)
   return result
+}
+
+function isVerifiedGeographicCity(rawTarget: string): boolean {
+  // Three-state fail-closed: 'unknown' and 'rejected' never auto-supersede core residence slot.
+  return verifyResidenceCityVerdict(rawTarget) === 'verified'
 }
 
 const zhEquativeNameFrame = /^(?:我的|用户的?|本人的?)名字(?:是|叫|为)\s*(.+?)[。.\s]*$/u
@@ -89,16 +91,8 @@ function isStructuredChinesePersonalName(rawTarget: string): boolean {
     }
     if (/^(?:父母|爸妈|爸爸|妈妈|爷爷|奶奶|外公|外婆|家人|老师|朋友|自己)/u.test(target)) return false
     const metaTokens = getMetaConceptTokens()
-    if (metaTokens.length > 0) {
-      const [emb] = embedLocalBatchSync([target])
-      for (const tk of emb?.tokens ?? []) {
-        if (tk.token.length < 2) continue
-        for (const mt of metaTokens) {
-          if (tokenDot(tk.vec, mt.vec) >= 0.84) return false
-        }
-      }
-    }
-    return true
+    const nativeTokens = metaTokens.length > 0 ? (embedLocalBatchSync([target])[0]?.tokens ?? null) : null
+    return verifyZhNameMeta(target, words, nativeTokens, metaTokens) === 'verified'
   }
   const result = decide()
   if (nameTargetCache.size >= 512) nameTargetCache.clear()
@@ -108,11 +102,11 @@ function isStructuredChinesePersonalName(rawTarget: string): boolean {
 
 function isStructuredLatinPersonalName(rawTarget: string): boolean {
   const { target } = unquoteNameTarget(rawTarget)
-  if (!/^[A-Z][A-Za-z'-]{1,20}(?:\s+[A-Z][A-Za-z'-]{1,20}){0,2}$/u.test(target)) return false
   const cached = nameTargetCache.get(`en:${target}`)
   if (cached !== undefined) return cached
   const [emb] = embedLocalBatchSync([target])
-  const result = emb?.kind === 'colbert_local' ? Boolean(emb.isPerson) : true
+  const nativeIsPerson = emb?.kind === 'colbert_local' ? Boolean(emb.isPerson) : null
+  const result = verifyEnNameEntity(target, nativeIsPerson) === 'verified'
   if (nameTargetCache.size >= 512) nameTargetCache.clear()
   nameTargetCache.set(`en:${target}`, result)
   return result

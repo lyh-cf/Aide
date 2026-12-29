@@ -315,6 +315,28 @@ const server = createServer(async (req, res) => {
     )
     return
   }
+  if (expectedKey && req.method === 'POST' && pathname.endsWith('/rerank')) {
+    if (req.headers.authorization !== expectedKey) {
+      res.writeHead(401)
+      res.end('invalid key')
+      return
+    }
+    req.setEncoding('utf8')
+    let rrRaw = ''
+    for await (const part of req) rrRaw += part
+    const rrBody = JSON.parse(rrRaw || '{}')
+    const docs = Array.isArray(rrBody.documents) ? rrBody.documents : []
+    res.setHeader('content-type', 'application/json')
+    res.end(
+      JSON.stringify({
+        results: docs.map((_, index) => ({
+          index,
+          relevance_score: Math.max(0.05, 0.92 - index * 0.12),
+        })),
+      }),
+    )
+    return
+  }
   if (!expectedKey || !pathname.endsWith('/chat/completions')) {
     res.writeHead(404)
     res.end('not found')
@@ -1220,14 +1242,14 @@ async function driveAccountAndModel(page, meta) {
     throw new Error(`Expected search.secret mode 0600, got ${searchMode.toString(8)}`)
   }
 
-  // 记忆语义向量（#settings-embedding）与容器沙盒（#settings-sandbox）
+  // 检索与精排（#settings-embedding）与容器沙盒（#settings-sandbox）
   const embCard = page.locator('#settings-embedding')
   await embCard.scrollIntoViewIfNeeded()
   const embAlready = (
     await (await page.request.get(meta.url + '/api/private/embedding')).json()
   ).configured
   if (!embAlready) {
-    await embCard.getByText('默认就绪 · 本机免配置语义向量').waitFor()
+    await embCard.locator('.status-badge').first().getByText(/本机语义向量就绪|纯词面降级|本机模型加载中/).waitFor()
   }
   await embCard.getByLabel('复用主模型服务的地址与密钥', { exact: true }).check()
   await embCard.getByLabel('Embedding 模型标识', { exact: true }).fill('text-embedding-3-small')
@@ -1243,8 +1265,23 @@ async function driveAccountAndModel(page, meta) {
     throw new Error(`Expected embedding.secret mode 0600, got ${embeddingMode.toString(8)}`)
   }
   await embCard.getByRole('button', { exact: true, name: '切回本机语义向量' }).click()
-  await embCard.getByText('已切回本机免配置语义向量').waitFor()
-  await embCard.getByText('默认就绪 · 本机免配置语义向量').waitFor()
+  await embCard.getByText('已切回本机语义向量').waitFor()
+  await embCard.locator('.status-badge').first().getByText(/本机语义向量就绪|纯词面降级|本机模型加载中/).waitFor()
+
+  // 折叠精排（Reranker）面板：验证启用云端 /rerank、0600 凭据落盘与关闭恢复
+  const rerankPanel = embCard.locator('details.retrieval-subpanel').first()
+  await rerankPanel.locator('summary').click()
+  await rerankPanel.getByLabel('精排复用主模型服务的地址与密钥', { exact: true }).check()
+  await rerankPanel.getByLabel('Rerank 模型标识', { exact: true }).fill('BAAI/bge-reranker-v2-m3')
+  await rerankPanel.getByRole('button', { exact: true, name: '验证并启用精排' }).click()
+  await rerankPanel.getByText('云端精排已验证并启用').waitFor()
+  const rerankMode = statSync(join(meta.home, 'rerank.secret')).mode & 0o777
+  if (rerankMode !== 0o600) {
+    throw new Error(`Expected rerank.secret mode 0600, got ${rerankMode.toString(8)}`)
+  }
+  await rerankPanel.getByRole('button', { exact: true, name: '关闭精排' }).click()
+  await rerankPanel.getByText('已关闭云端精排').waitFor()
+  await rerankPanel.locator('summary').click()
 
   const sandboxCard = page.locator('#settings-sandbox')
   await sandboxCard.scrollIntoViewIfNeeded()

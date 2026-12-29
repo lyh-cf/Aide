@@ -7,6 +7,7 @@ import type { ArtifactService } from '../artifacts/index.js'
 import { type AttachmentService, type SpilloverStore } from '../attachments/index.js'
 import { type MemoryService } from '../memory/index.js'
 import type { BrowserService } from '../browser/index.js'
+import type { RetrievalService } from '../retrieval/index.js'
 import type { SandboxService } from '../sandbox/index.js'
 import type { SearchService } from '../search/index.js'
 import { type ConverseTool } from '../../adapters/pi/index.js'
@@ -15,6 +16,12 @@ import type { trackSecrets } from '../../inference-guard.js'
 import { drainWithin } from '../../drain.js'
 import type { GuardedAsk } from './history-secrets.js'
 import type { CheckpointAttempt } from './checkpoint-request.js'
+
+export type MemoryRerankFn = (
+  query: string,
+  documents: string[],
+  signal?: AbortSignal,
+) => Promise<{ ok: true; scores: number[]; threshold: number } | { ok: false; fallback: true }>
 
 export type ActivityItem = typeof ToolActivity._output & { id: string }
 export type HealthAlert = { delegation?: string; dedupeKey: string; title: string; body: string }
@@ -67,6 +74,8 @@ export type ChatOptions = {
   onMainDelivery?: (delivery: MainDeliveryEvent) => void | Promise<void>
   picture?: AttachmentService['picture']
   attachments?: AttachmentService
+  retrieval?: RetrievalService
+  rerankMemories?: MemoryRerankFn
   sandbox?: SandboxService
   browser?: Pick<BrowserService, 'overview' | 'executeAction'> & Partial<Pick<BrowserService, 'endBatch'>>
   unattended?: boolean

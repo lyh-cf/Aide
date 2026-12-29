@@ -16,6 +16,7 @@ import type { TurnTaint } from './taint-lock.js'
 import { isExternalTool } from './tool-loop-guard.js'
 import type { Responder } from './response.js'
 import { openSandboxTool } from './sandbox-tool.js'
+import { createLibraryTool } from './library-search-tool.js'
 import type { ObservationLog } from './delegation-baseline.js'
 import { artifactScope, type ArtifactToolContext, type WorkTool } from './tool-context.js'
 
@@ -117,27 +118,17 @@ function fetchPageTool(fetchPage: NonNullable<ChatOptions['fetchPage']>, observa
   }
 }
 
-function libraryTool(store: Pick<AttachmentService, 'listLibrary'>, access: MediaAccess, sources?: ArtifactToolContext['sources']): ConverseTool {
-  return {
-    name: 'list_library',
-    label: '查看资料库',
-    description: '列出用户保存的资料和笔记。用返回的 attachment_id 调用 file_read 分页阅读，音视频用 inspect_media。',
-    parameters: { type: 'object', properties: {} },
-    async execute() {
-      const { paths } = access.inputs()
-      const files = store.listLibrary().map(({ id, name, title, note, bytes, type }) => ({
-        attachment_id: id,
-        name,
-        title,
-        note,
-        bytes,
-        type,
-        sandboxPath: paths.get(id),
-      }))
-      for (const file of files) sources?.media.add(file.attachment_id)
-      return files.length ? JSON.stringify(files) : '资料库暂无文件。'
-    },
-  }
+function libraryTool(
+  store: Pick<AttachmentService, 'listLibrary' | 'extractPlainText' | 'verifiedPath'>,
+  access: MediaAccess,
+  options: {
+    db?: ChatRuntime['db']
+    retrieval?: ChatOptions['retrieval']
+    sources?: ArtifactToolContext['sources']
+    incognito?: boolean
+  },
+): ConverseTool {
+  return createLibraryTool(store, access, options)
 }
 
 function webSearchTool(search: SearchService, observations?: ObservationLog, observe?: ObserveExternal): ConverseTool {
@@ -687,7 +678,12 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
       const store = options.attachments
       const access = mediaAccess(db, store, topic, artifactContext)
       tools.push(
-        libraryTool(store, access, artifactContext?.sources),
+        libraryTool(store, access, {
+          db,
+          retrieval: options.retrieval,
+          sources: artifactContext?.sources,
+          incognito: Boolean(artifactContext?.memoryDisabled ?? artifactContext?.canSearchHistory === false),
+        }),
         fileReadTool(readArtifact, topic, artifactContext, store, access),
         inspectMediaTool(store, access),
         inspectMediaTool(store, access, true),

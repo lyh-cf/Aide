@@ -4,6 +4,7 @@ import type { ConverseTool } from '../../adapters/pi/index.js'
 import { fenceExternal } from '../../untrusted-content.js'
 import type { MemoryService, openLedgers } from '../memory/index.js'
 import type { TurnTaint } from './taint-lock.js'
+import type { MemoryRerankFn } from './runtime.js'
 import { renderMemoryLine, type Memory } from './memory-context.js'
 
 type Evidence = Memory & { contentRevision: number }
@@ -48,8 +49,11 @@ export function ledgerRecap(ledger: Ledgers, taint: TurnTaint) {
     shownReports.length ? '近期已报告：' + expose(shownReports, taint, 'reported', reportPayload) : '',
   ].filter(Boolean).join('\n')
 }
+export type { MemoryRerankFn }
+
 export function memoryRetrievalTools(memory: MemoryService, ledger: Ledgers, scope: { exchange?: string; delegation?: string },
-  taint: TurnTaint, clock: () => number, mode: 'foreground' | 'delegation' | 'timer', cite?: (row: Evidence) => void) {
+  taint: TurnTaint, clock: () => number, mode: 'foreground' | 'delegation' | 'timer', cite?: (row: Evidence) => void,
+  rerankMemories?: MemoryRerankFn) {
   const tools: ConverseTool[] = []
   function add<T>(name: string, label: string, parameters: Record<string, unknown>, schema: z.ZodType<T>,
     execute: (input: T, signal: AbortSignal) => string | Promise<string>, description = label) {
@@ -103,6 +107,7 @@ export function memoryRetrievalTools(memory: MemoryService, ledger: Ledgers, sco
       await Promise.all(queries.map(q => memory.prepareQueryEmbedding(q, signal)))
       signal.throwIfAborted()
       const at = clock()
+      const requestedLimit = Math.min(10, Math.max(1, input.limit ?? 5))
       const result = memory.recall({
         query: input.query,
         altQueries: input.alt_queries,
@@ -112,12 +117,35 @@ export function memoryRetrievalTools(memory: MemoryService, ledger: Ledgers, sco
         includeHistory: input.include_history,
         ...scope,
         at,
-        limit: Math.min(10, Math.max(1, input.limit ?? 5)),
-        budgetChars: 3200,
+        limit: rerankMemories ? Math.min(12, Math.max(requestedLimit, 10)) : requestedLimit,
+        budgetChars: rerankMemories ? 6400 : 3200,
         minRelevance: 0.04,
         renderLength: m => renderMemoryLine(m, at).line.length,
       })
-      if (result.items.length) return render(result.items.map(r => r.item))
+      if (result.items.length) {
+        let rows = result.items.map(r => r.item)
+        let calibrated = false
+        if (rerankMemories) {
+          const rr = await rerankMemories(input.query, rows.map(r => r.text), signal).catch(() => ({ ok: false as const, fallback: true as const }))
+          if (rr.ok && rr.scores.length === rows.length) {
+            calibrated = true
+            rows = rows
+              .map((row, idx) => ({ row, score: rr.scores[idx]! }))
+              .filter(entry => entry.score >= rr.threshold)
+              .sort((a, b) => b.score - a.score)
+              .slice(0, requestedLimit)
+              .map(entry => entry.row)
+          } else {
+            rows = rows.slice(0, requestedLimit)
+          }
+        }
+        if (rows.length) {
+          const rendered = render(rows)
+          return calibrated
+            ? rendered
+            : `${rendered}\n（注：当前未启用精排校准，以上为粗排线索；若条目未直接印证用户所问，请如实说明未查到，切勿推测补全。）`
+        }
+      }
       if (!input.include_history) {
         const hint = memory.recallHistoricalHint({
           query: input.query,

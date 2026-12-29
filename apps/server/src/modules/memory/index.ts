@@ -30,12 +30,17 @@ import {
   normalizeSemanticText,
 } from './embedder.js'
 export {
+  activeOnnxModelKey,
+  BGE_ZH_MANIFEST,
+  DEFAULT_ONNX_MODEL_KEY,
   FALLBACK_MODEL_KEY,
   LOCAL_MODEL_KEY,
+  MINILM_MANIFEST,
   ONNX_MODEL_KEY,
   clearQueryEmbeddingCache,
   computeRecencyDecay,
   deserializeEmbedding,
+  dotFloat32,
   embedLocalBatchAsync,
   embedLocalBatchSync,
   embedLocalTextAsync,
@@ -44,23 +49,30 @@ export {
   embedOnnxTextAsync,
   getLocalEmbedderPid,
   getOnnxEmbedderPid,
+  getOnnxManifestByModelKey,
   hasLocalOnnxWeights,
   invokeNativeAsyncForTest,
+  isKnownOnnxModelKey,
   isLocalSemanticAvailable,
+  isOnnxDownloading,
   isOnnxSemanticReady,
   mmrSelectWithBudget,
   normalizeSemanticText,
   peekCachedLocalEmbedding,
   peekCachedOnnxEmbedding,
+  resolveLocalOnnxManifest,
   scoreHybridCandidates,
   scorePairwiseSimilarity,
   scoreVectorSimilarity,
   serializeEmbedding,
+  setOnnxBackgroundPausePredicate,
   shutdownLocalEmbedder,
   shutdownOnnxEmbedder,
   triggerOnnxModelDownload,
+  validStoredEmbedding,
   warmLocalSemanticAsync,
   type HybridScoredItem,
+  type OnnxEncoderManifest,
   type ParsedEmbedding,
 } from './embedder.js'
 export { keywordFeatures }
@@ -111,7 +123,8 @@ export {
   normalizeTopicKey,
   sanitizeRequestedTopicKey,
 }
-export { candidateSlotKey, slotEmbeddingInputs } from './supersede.js'
+export { candidateSlotKey, slotEmbeddingInputs, verifyResidenceCityVerdict } from './supersede.js'
+export type { EntityVerdict } from './city-gazetteer.js'
 export type { CloudEmbedService, MemoryOptions } from './recall.js'
 export { reconcileMemorySearchIndex }
 const record = parseMemoryRow

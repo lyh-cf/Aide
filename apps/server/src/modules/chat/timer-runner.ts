@@ -104,7 +104,7 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
         }))
         if (!timer.memory_disabled) tools.push(sessionSearchTool(runtime, turnId, timer.topic, taint, undefined, 'timer'))
         if (!timer.memory_disabled && runtime.memory) tools.push(...memoryRetrievalTools(runtime.memory, ledger,
-          { exchange: timer.origin_turn_id ?? turnId }, taint, chatClock, 'timer'))
+          { exchange: timer.origin_turn_id ?? turnId }, taint, chatClock, 'timer', undefined, options.rerankMemories))
         tools.push({
           name: 'notify_user', label: '判断是否提醒', ...outcome,
           description: '未达到条件时传 should_notify=false 或答 NO_REPLY。用 significance 表示重要性，有稳定链接或事件标识时附 source_url 或 event_key 用于跨跟进去重，并在最终答复中写明结果。',

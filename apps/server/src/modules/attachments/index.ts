@@ -7,9 +7,17 @@ import { Attachment, AttachmentInput, LibraryNoteInput, LibraryPatchInput, infer
 import { readImageHeader } from './image-header.js'
 import { fileBlocks, fileDigest, readFlags } from './file-io.js'
 import { readVideoHeader } from './video-header.js'
-import { prepareImage, type ImageMime, type Picture } from './image-input.js'
+import { prepareImage, type ImageMime, type OcrStatus, type Picture } from './image-input.js'
 import { readAttachmentDocument } from './extract.js'
-import { hasFfmpegBinary, inspectMediaAttachment, type MediaInspection, type TranscribeAudioFn } from './inspect.js'
+import { extractAttachmentPlainText, type ExtractedDocumentText } from './plain-text.js'
+import {
+  hasFfmpegBinary,
+  inspectMediaAttachment,
+  type AudioStatus,
+  type CloudSttConfig,
+  type MediaInspection,
+  type TranscribeAudioFn,
+} from './inspect.js'
 import {
   DEFAULT_FILE_READ_LIMIT,
   MAX_FILE_READ_LIMIT,
@@ -20,12 +28,17 @@ import {
   type SpilloverStore,
 } from './spillover.js'
 export {
+  isLocalOcrAvailable,
   prepareImage,
   prepareVisionImageInput,
+  recognizeImageDetailed,
   recognizeImagePart,
   type ImageMime,
+  type OcrRecognition,
+  type OcrStatus,
   type Picture,
 } from './image-input.js'
+export { type ExtractedDocumentText }
 export {
   DEFAULT_FILE_READ_LIMIT,
   MAX_FILE_READ_LIMIT,
@@ -35,6 +48,8 @@ export {
   inspectMediaAttachment,
   normalizeSpilloverId,
   openSpillover,
+  type AudioStatus,
+  type CloudSttConfig,
   type MediaInspection,
   type SpilloverStore,
   type TranscribeAudioFn,
@@ -45,7 +60,19 @@ const localUploads = new Set<string>()
 // Staging and artifact services can open separate handles to the same home.
 const pendingBlobs = new Map<string, { count: number; cleanup: boolean }>()
 
-export function openAttachments(db: Database.Database, home: string) {
+export type LibraryChangeEvent = { kind: 'upsert' | 'remove'; id: string }
+
+export type AttachmentOptions = {
+  onLibraryChange?: (event: LibraryChangeEvent) => void
+  getSttConfig?: () => CloudSttConfig | null
+}
+
+export function openAttachments(db: Database.Database, home: string, options: AttachmentOptions = {}) {
+  const notifyLibrary = (event: LibraryChangeEvent) => {
+    try {
+      options.onLibraryChange?.(event)
+    } catch {}
+  }
   const root = join(home, 'attachments')
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const release = db.prepare('DELETE FROM media_uploads WHERE id=?')
@@ -179,7 +206,7 @@ export function openAttachments(db: Database.Database, home: string) {
     const patch = LibraryPatchInput.parse(input)
     const replacingReservationId = typeof options === 'string' ? options : options?.replacingReservationId
     const publicOnly = typeof options === 'object' ? Boolean(options?.publicOnly) : false
-    return db
+    const updated = db
       .transaction(() => {
         const current = db
           .prepare(
@@ -221,6 +248,10 @@ export function openAttachments(db: Database.Database, home: string) {
         return changed.changes ? find(id) : null
       })
       .immediate()
+    if (updated && typeof updated === 'object') {
+      notifyLibrary({ kind: updated.inLibrary ? 'upsert' : 'remove', id: updated.id })
+    }
+    return updated
   }
 
   function createNote(input: typeof LibraryNoteInput._input, valid: () => boolean = () => true) {
@@ -358,6 +389,7 @@ export function openAttachments(db: Database.Database, home: string) {
         release.run(id)
       }).immediate()
       published = true
+      if (file.inLibrary) notifyLibrary({ kind: 'upsert', id: file.id })
       return file
     } finally {
       localUploads.delete(id)
@@ -426,14 +458,21 @@ export function openAttachments(db: Database.Database, home: string) {
     })
   }
 
+  async function extractPlainText(rawId: string, maxBytes?: number): Promise<ExtractedDocumentText | null> {
+    const located = verifiedPath(rawId.trim())
+    if (!located) return null
+    return extractAttachmentPlainText(located.file, located.path, { cacheDir: extractedCacheDir, maxBytes })
+  }
+
   async function inspectMedia(
     id: string,
     signal: AbortSignal,
-    options: {
+    inspectOpts: {
       startSec?: number
       ffmpegPath?: string | null
       ffprobePath?: string | null
       transcribeAudio?: TranscribeAudioFn
+      sttConfig?: CloudSttConfig | null
     } = {},
   ): Promise<MediaInspection> {
     return inspectMediaAttachment({
@@ -441,7 +480,8 @@ export function openAttachments(db: Database.Database, home: string) {
       attachmentId: id.trim(),
       signal,
       cacheDir: framesCacheDir,
-      ...options,
+      sttConfig: inspectOpts.sttConfig ?? options.getSttConfig?.() ?? null,
+      ...inspectOpts,
     })
   }
 
@@ -553,7 +593,7 @@ export function openAttachments(db: Database.Database, home: string) {
   function remove(id: string) {
     const file = find(id)
     if (!file) return false
-    return db
+    const removed = db
       .transaction(() => {
         if (db.prepare(`SELECT 1 FROM attachments WHERE id=? AND ${visibleAttachment}
           AND (${artifactReference} OR ${pendingOutput})`).get(id)) return 'in-use' as const
@@ -565,6 +605,8 @@ export function openAttachments(db: Database.Database, home: string) {
         return true
       })
       .immediate()
+    if (removed === true && file.inLibrary) notifyLibrary({ kind: 'remove', id: file.id })
+    return removed
   }
 
   return {
@@ -585,6 +627,7 @@ export function openAttachments(db: Database.Database, home: string) {
     remove,
     picture,
     extractImageText,
+    extractPlainText,
     readDocument,
     inspectMedia,
     spillover,

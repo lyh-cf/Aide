@@ -15,8 +15,10 @@ const maxVisionBytes = 2 * 1024 * 1024
 const run = promisify(execFile)
 
 export type ImageMime = 'image/jpeg' | 'image/png' | 'image/webp'
+export type OcrStatus = 'ok' | 'empty' | 'unavailable' | 'failed'
+export type OcrRecognition = { status: OcrStatus; text: string }
 export type Picture =
-  { mode: 'text'; text: string; truncated: boolean } | { mode: 'vision'; jpeg: string; mimeType?: ImageMime }
+  { mode: 'text'; text: string; truncated: boolean; ocrStatus?: OcrStatus } | { mode: 'vision'; jpeg: string; mimeType?: ImageMime }
 
 async function convert(
   path: string,
@@ -136,22 +138,32 @@ export async function prepareImage(
   }
 }
 
-// The model payload only contains a bounded derivative, including for video tool results.
-export async function recognizeImagePart(data: string, signal: AbortSignal): Promise<string> {
-  if (process.platform !== 'darwin' || !existsSync(executable)) return unavailable
-  if (data.length > Math.ceil(maxVisionBytes / 3) * 4) return invalid
+export function isLocalOcrAvailable(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'darwin' && existsSync(executable)
+}
+
+export async function recognizeImageDetailed(data: string, signal: AbortSignal): Promise<OcrRecognition> {
+  if (!isLocalOcrAvailable()) return { status: 'unavailable', text: unavailable }
+  if (data.length > Math.ceil(maxVisionBytes / 3) * 4) return { status: 'failed', text: invalid }
   const dir = await mkdtemp(join(tmpdir(), 'aide-ocr-'))
   try {
     const path = join(dir, 'frame')
     await writeFile(path, data, { encoding: 'base64', mode: 0o600 })
     const result = decode(await convert(path, 'text', signal, process.platform), true)
-    return typeof result === 'object' && result.mode === 'text' ? result.text : '没有识别到文字。'
+    return typeof result === 'object' && result.mode === 'text'
+      ? { status: 'ok', text: result.text }
+      : { status: 'empty', text: '没有识别到文字。' }
   } catch {
     signal.throwIfAborted()
-    return '未能从图片中识别文字。'
+    return { status: 'failed', text: '未能从图片中识别文字。' }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+}
+
+// The model payload only contains a bounded derivative, including for video tool results.
+export async function recognizeImagePart(data: string, signal: AbortSignal): Promise<string> {
+  return (await recognizeImageDetailed(data, signal)).text
 }
 
 export async function prepareVisionImageInput(

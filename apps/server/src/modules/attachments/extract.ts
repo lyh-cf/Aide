@@ -5,9 +5,9 @@ import { inflateRawSync, inflateSync } from 'node:zlib'
 import { safeSandboxFileName, type Attachment } from '@aide/contracts'
 import { clampReadLimit } from './spillover.js'
 
-const SMALL_TEXT_MAX_BYTES = 2 * 1024 * 1024
+export const SMALL_TEXT_MAX_BYTES = 2 * 1024 * 1024
 const MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024
-const MAX_PDF_PARSE_BYTES = 16 * 1024 * 1024
+export const MAX_PDF_PARSE_BYTES = 16 * 1024 * 1024
 
 type ZipEntry = {
   name: string
@@ -17,7 +17,7 @@ type ZipEntry = {
   localHeaderOffset: number
 }
 
-const TEXT_MIMES = new Set([
+export const TEXT_MIMES = new Set([
   'image/svg+xml',
   'text/plain',
   'text/markdown',
@@ -38,7 +38,7 @@ const TEXT_MIMES = new Set([
   'text/html',
 ])
 
-function trimSurrogateEnd(text: string): string {
+export function trimSurrogateEnd(text: string): string {
   return text.replace(/[\uD800-\uDBFF]$/, '')
 }
 
@@ -61,7 +61,7 @@ function decodeXmlEntities(raw: string): string {
   })
 }
 
-async function readExact(handle: FileHandle, position: number, length: number): Promise<Buffer> {
+export async function readExact(handle: FileHandle, position: number, length: number): Promise<Buffer> {
   const buf = Buffer.alloc(length)
   let filled = 0
   while (filled < length) {
@@ -718,4 +718,11 @@ export async function readAttachmentDocument(
   } finally {
     await handle.close()
   }
+}
+
+export async function extractOfficeOrPdfRaw(handle: FileHandle, type: string, bytes: number): Promise<string> {
+  if (type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') return extractDocxText(handle, bytes)
+  if (type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') return extractXlsxText(handle, bytes)
+  if (type === 'application/vnd.openxmlformats-officedocument.presentationml.presentation') return extractPptxText(handle, bytes)
+  return (await extractPdfText(handle, bytes)).text
 }

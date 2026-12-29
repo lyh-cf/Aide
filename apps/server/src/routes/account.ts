@@ -9,12 +9,18 @@ import {
   ModelConfig,
   ModelListRequest,
   ModelList,
+  RerankConfig,
+  SttConfig,
   inferAttachmentType,
   normalizeModelBase,
 } from '@aide/contracts'
 import type { Account } from '../modules/account/index.js'
 
-export function accountRoutes(account: Account, onModelConfigured?: () => void) {
+export function accountRoutes(
+  account: Account,
+  onModelConfigured?: () => void,
+  onRetrievalConfigChanged?: () => void,
+) {
   const routes = new Hono()
   routes.use('*', async (c, next) => {
     c.header('Cache-Control', 'no-store')
@@ -122,10 +128,44 @@ export function accountRoutes(account: Account, onModelConfigured?: () => void) 
     const status = await account.embedding.verify(data.data, () =>
       account.valid(getCookie(c, 'aide') ?? ''),
     )
+    if (status === 204) onRetrievalConfigChanged?.()
     return c.body(null, status)
   })
   routes.delete('/private/embedding', emptyCommand, (c) => {
     account.embedding.clear()
+    onRetrievalConfigChanged?.()
+    return c.body(null, 204)
+  })
+  routes.get('/private/rerank', (c) => c.json(account.rerank.info()))
+  routes.post('/private/rerank', async (c) => {
+    const data = RerankConfig.safeParse(await readJsonBody(c.req.raw))
+    if (!data.success) return c.body(null, 400)
+    const { reuseMainProvider, rerankBase } = data.data
+    if (!reuseMainProvider && rerankBase && !normalizeModelBase(rerankBase)) return c.body(null, 422)
+    const status = await account.rerank.verify(data.data, () =>
+      account.valid(getCookie(c, 'aide') ?? ''),
+    )
+    if (status === 204) onRetrievalConfigChanged?.()
+    return c.body(null, status)
+  })
+  routes.delete('/private/rerank', emptyCommand, (c) => {
+    account.rerank.clear()
+    onRetrievalConfigChanged?.()
+    return c.body(null, 204)
+  })
+  routes.get('/private/stt', (c) => c.json(account.stt.info()))
+  routes.post('/private/stt', async (c) => {
+    const data = SttConfig.safeParse(await readJsonBody(c.req.raw))
+    if (!data.success) return c.body(null, 400)
+    const { reuseMainProvider, sttBase } = data.data
+    if (!reuseMainProvider && sttBase && !normalizeModelBase(sttBase)) return c.body(null, 422)
+    const status = await account.stt.verify(data.data, () =>
+      account.valid(getCookie(c, 'aide') ?? ''),
+    )
+    return c.body(null, status)
+  })
+  routes.delete('/private/stt', emptyCommand, (c) => {
+    account.stt.clear()
     return c.body(null, 204)
   })
   return routes

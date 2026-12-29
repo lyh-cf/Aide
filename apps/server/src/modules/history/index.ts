@@ -2,9 +2,8 @@ import type Database from 'better-sqlite3'
 import { cjkBigrams, ftsQueryTokens, keywordFeatures } from '../../keywords.js'
 import { replayClarificationCard, replayClarificationReply } from '../clarification/index.js'
 import {
-  FALLBACK_MODEL_KEY,
+  activeOnnxModelKey,
   LOCAL_MODEL_KEY,
-  ONNX_MODEL_KEY,
   deserializeEmbedding,
   embedLocalBatchAsync,
   embedLocalTextAsync,
@@ -321,7 +320,7 @@ export function sessionSearch(
   const singleCompoundOnly = compoundIds.length === 1 && compoundIds[0] === rawLower
   const semanticById = new Map<string, number>()
 
-  if (input.queryEmbedding && !singleCompoundOnly) {
+  if (input.queryEmbedding && input.queryEmbedding.kind !== 'ngram_fallback' && !singleCompoundOnly) {
     const qEmb = input.queryEmbedding
     const semFilter = `(@topic IS NULL OR t.topic=@topic) AND t.id!=@exclude AND ${temporalGuard} AND t.kind='chat' AND t.state='done' AND t.memoryDisabled=0 AND t.embedding IS NOT NULL AND t.embeddingModel=@modelKey`
     const semRows = db
@@ -329,7 +328,7 @@ export function sessionSearch(
         `SELECT ${fields}, t.embedding AS embBlob, t.embeddingModel AS embModel, t.embeddingRev AS embRev, COALESCE(o.generation,0) AS gen
          ${indexed} LEFT JOIN turn_output o ON o.turn_id=t.id
          WHERE ${semFilter}
-         ORDER BY t.rowid DESC LIMIT 256`,
+         ORDER BY t.rowid DESC`,
       )
       .all({ topic, exclude, originTopic, cutoffRowid, modelKey: qEmb.modelKey }) as (Row & {
       embBlob: Buffer | null
@@ -427,10 +426,11 @@ export async function encodeHistoryQueryAsync(
   const trimmed = query.trim()
   if (!trimmed) return null
   if (onnxModelDir && isOnnxSemanticReady(onnxModelDir)) {
-    const onnx = await embedOnnxTextAsync(trimmed, onnxModelDir)
+    const onnx = await embedOnnxTextAsync(trimmed, onnxModelDir, { role: 'query', priority: 'foreground' })
     if (onnx) return onnx
   }
-  return embedLocalTextAsync(trimmed)
+  const local = await embedLocalTextAsync(trimmed)
+  return local.kind === 'ngram_fallback' ? null : local
 }
 
 // Lazily backfill rebuildable semantic embeddings on clean non-incognito chat turns for hybrid session_search.
@@ -446,12 +446,13 @@ export async function backfillTurnEmbeddingsAsync(
   if (!db.open) return 0
   const useOnnx = Boolean(options.onnxModelDir && isOnnxSemanticReady(options.onnxModelDir))
   const targetModel = useOnnx
-    ? ONNX_MODEL_KEY
+    ? activeOnnxModelKey(options.onnxModelDir)
     : isLocalSemanticAvailable()
       ? LOCAL_MODEL_KEY
-      : FALLBACK_MODEL_KEY
+      : null
+  if (!targetModel) return 0
   const topic = options.scope === 'topic' ? (options.currentTopic ?? null) : null
-  const limit = Math.min(64, Math.max(1, options.limit ?? 48))
+  const limit = Math.min(32, Math.max(1, options.limit ?? 16))
   const pending = db
     .prepare(
       `SELECT t.id, t.question, t.answer, COALESCE(o.generation, 0) AS gen
@@ -465,7 +466,7 @@ export async function backfillTurnEmbeddingsAsync(
   if (!pending.length) return 0
   const texts = pending.map((r) => `${r.question.slice(0, 600)}\n${r.answer.slice(0, 600)}`.trim())
   const vectors = useOnnx
-    ? await embedOnnxBatchAsync(texts, options.onnxModelDir!, { cache: false })
+    ? await embedOnnxBatchAsync(texts, options.onnxModelDir!, { cache: false, role: 'document', priority: 'background' })
     : await embedLocalBatchAsync(texts, { cache: false })
   if (!db.open || !vectors || vectors.length !== pending.length) return 0
   const update = db.prepare(
@@ -478,6 +479,7 @@ export async function backfillTurnEmbeddingsAsync(
     for (let i = 0; i < pending.length; i++) {
       const row = pending[i]!
       const emb = vectors[i]!
+      if (emb.kind === 'ngram_fallback') continue
       saved += update.run(serializeEmbedding(emb), emb.modelKey, row.gen, row.id, row.gen).changes
     }
   }).immediate()

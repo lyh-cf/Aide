@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { EmbeddingInfo, Profile, SandboxStatus, SearchInfo } from '@aide/contracts'
+import { Profile, SandboxStatus, SearchInfo } from '@aide/contracts'
 import { formatDayTime } from './time.js'
 import { ModelSettingsCard } from './ModelSettingsCard.js'
 import { NotificationSettingsCard } from './Notifications.js'
 import { Diagnostics } from './Diagnostics.js'
 import { ChannelsSettings } from './ChannelsSettings.js'
+import { RetrievalSettingsCard } from './RetrievalSettingsCard.js'
 import './settings.css'
 
 export function SettingsView({
@@ -33,7 +34,7 @@ export function SettingsView({
                 ['settings-profile', '助手身份'],
                 ['settings-channels', '双向消息通道'],
                 ['settings-search', '联网搜索'],
-                ['settings-embedding', '语义向量'],
+                ['settings-embedding', '检索与精排'],
                 ['settings-sandbox', '容器沙盒'],
                 ['settings-backup', '备份与恢复'],
                 ['settings-notifications', '通知与免打扰'],
@@ -63,7 +64,7 @@ export function SettingsView({
         </div>
         <ChannelsSettings />
         <SearchSettings />
-        <EmbeddingSettings />
+        <RetrievalSettingsCard />
         <SandboxSettings />
         <NotificationSettingsCard />
         <BackupSettings />
@@ -381,176 +382,6 @@ function SearchSettings() {
             }}
           >
             {confirmStop ? '再点一次确认停用' : '停用联网搜索'}
-          </button>
-        )}
-      </div>
-    </form>
-  )
-}
-
-function EmbeddingSettings() {
-  const { data, refetch } = useQuery({
-    queryKey: ['embedding'],
-    queryFn: async () => EmbeddingInfo.parse(await (await fetch('/api/private/embedding')).json()),
-  })
-  const [reuseMain, setReuseMain] = useState(true)
-  const [base, setBase] = useState('')
-  const [model, setModel] = useState('')
-  const [key, setKey] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [feedback, setFeedback] = useState<{
-    kind: 'ok' | 'error'
-    text: string
-  } | null>(null)
-
-  useEffect(() => {
-    if (!data) return
-    setReuseMain(data.configured ? data.reuseMainProvider : true)
-    if (data.embeddingBase) setBase(data.embeddingBase)
-    if (data.embeddingModel) setModel(data.embeddingModel)
-  }, [data?.configured, data?.reuseMainProvider, data?.embeddingBase, data?.embeddingModel])
-
-  const badgeClass = 'status-badge badge-ok'
-  const badgeText = !data?.configured
-    ? '默认就绪 · 本机免配置语义向量'
-    : `云端向量 · ${data.embeddingModel ?? '已启用'}`
-
-  return (
-    <form
-      id="settings-embedding"
-      className="settings-card"
-      onSubmit={async (e) => {
-        e.preventDefault()
-        if (busy || !model.trim()) return
-        setBusy(true)
-        setFeedback(null)
-        try {
-          const response = await fetch('/api/private/embedding', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              reuseMainProvider: reuseMain,
-              embeddingBase: reuseMain ? undefined : base.trim(),
-              embeddingModel: model.trim(),
-              embeddingKey: reuseMain ? undefined : key.trim(),
-            }),
-          }).catch(() => null)
-          if (response?.status === 204) {
-            setKey('')
-            setFeedback({ kind: 'ok', text: '云端向量模型已验证并启用' })
-            await refetch()
-          } else {
-            setFeedback({
-              kind: 'error',
-              text:
-                response?.status === 400
-                  ? '请先配置主模型服务，或取消勾选复用并填写独立向量服务地址与密钥'
-                  : response?.status === 403
-                    ? '向量服务密钥被拒绝，请核对后重试'
-                    : response?.status === 422
-                      ? '向量服务地址无效：请填写 https:// 地址或本机 127.0.0.1 / localhost'
-                      : '无法验证云端向量模型，将继续使用本机语义向量',
-            })
-          }
-        } finally {
-          setBusy(false)
-        }
-      }}
-    >
-      <div className="card-header-row">
-        <h2>记忆语义向量</h2>
-        <strong className={badgeClass}>{badgeText}</strong>
-      </div>
-      <p className="card-desc">
-        默认采用本机自然语言词向量与词汇混合检索，无需额外密钥且数据不离机；如需覆盖为 OpenAI 兼容的云端 /embeddings
-        稠密向量，可在此按需启用，异常时自动回退本机语义向量。
-      </p>
-      <label className="checkbox-row model-toggle">
-        <input
-          type="checkbox"
-          checked={reuseMain}
-          disabled={busy}
-          onChange={(e) => {
-            setReuseMain(e.target.checked)
-            setFeedback(null)
-          }}
-        />
-        <span>复用主模型服务的地址与密钥</span>
-      </label>
-      {!reuseMain && (
-        <label>
-          Embedding 接口地址
-          <input
-            value={base}
-            disabled={busy}
-            required={!reuseMain}
-            onChange={(e) => {
-              setBase(e.target.value)
-              setFeedback(null)
-            }}
-            placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1"
-          />
-        </label>
-      )}
-      <label>
-        Embedding 模型标识
-        <input
-          value={model}
-          disabled={busy}
-          required
-          onChange={(e) => {
-            setModel(e.target.value)
-            setFeedback(null)
-          }}
-          placeholder="如 text-embedding-3-small 或 nomic-embed-text"
-        />
-      </label>
-      {!reuseMain && (
-        <label>
-          Embedding 访问凭证
-          <input
-            type="password"
-            autoComplete="off"
-            value={key}
-            disabled={busy}
-            onChange={(e) => {
-              setKey(e.target.value)
-              setFeedback(null)
-            }}
-            placeholder={
-              data?.configured && !data.reuseMainProvider ? '已保存凭证（留空可复用）' : '输入 Embedding 访问凭证'
-            }
-          />
-        </label>
-      )}
-      {feedback && (
-        <div role={feedback.kind === 'error' ? 'alert' : 'status'} className={'inline-feedback ' + feedback.kind}>
-          {feedback.text}
-        </div>
-      )}
-      <div className="form-actions">
-        <button type="submit" disabled={busy || !model.trim()}>
-          {busy ? '正在验证…' : '验证并启用云端向量'}
-        </button>
-        {data?.configured && (
-          <button
-            type="button"
-            className="quiet"
-            disabled={busy}
-            onClick={async () => {
-              const response = await fetch('/api/private/embedding', {
-                method: 'DELETE',
-                headers: { 'Content-Type': 'application/json' },
-              }).catch(() => null)
-              if (response?.ok) {
-                setModel('')
-                setKey('')
-                setFeedback({ kind: 'ok', text: '已切回本机免配置语义向量' })
-                await refetch()
-              }
-            }}
-          >
-            切回本机语义向量
           </button>
         )}
       </div>

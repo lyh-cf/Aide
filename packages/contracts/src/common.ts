@@ -56,17 +56,38 @@ export function normalizeModelBase(raw: string): string | null {
   if (url.protocol === 'http:' && !loopback) return null
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
   let normalized = url.toString().replace(/\/+$/, '')
-  if (normalized.endsWith('/chat/completions')) {
-    normalized = normalized
-      .slice(0, -'/chat/completions'.length)
-      .replace(/\/+$/, '')
-  } else if (normalized.endsWith('/embeddings')) {
-    normalized = normalized
-      .slice(0, -'/embeddings'.length)
-      .replace(/\/+$/, '')
+  for (const suffix of ['/chat/completions', '/embeddings', '/rerank', '/audio/transcriptions']) {
+    if (normalized.endsWith(suffix)) {
+      normalized = normalized.slice(0, -suffix.length).replace(/\/+$/, '')
+      break
+    }
   }
   return normalized
 }
+
+export const RetrievalCorpusScopes = z.strictObject({
+  memory: z.boolean().default(true),
+  history: z.boolean().default(false),
+  library: z.boolean().default(false),
+})
+export type RetrievalCorpusScopes = z.infer<typeof RetrievalCorpusScopes>
+
+export const RetrievalRuntimeStatus = z.enum([
+  'lexical_only',
+  'local_loading',
+  'local_ready',
+  'cloud_ready',
+  'degraded',
+])
+export type RetrievalRuntimeStatus = z.infer<typeof RetrievalRuntimeStatus>
+
+export const CorpusCoverageInfo = z.object({
+  totalSources: z.number().int().nonnegative(),
+  partialSources: z.number().int().nonnegative(),
+  totalChunks: z.number().int().nonnegative(),
+  vectorizedChunks: z.number().int().nonnegative(),
+})
+export type CorpusCoverageInfo = z.infer<typeof CorpusCoverageInfo>
 
 export const EmbeddingConfig = z.strictObject({
   reuseMainProvider: z.boolean().default(false),
@@ -81,6 +102,7 @@ export const EmbeddingConfig = z.strictObject({
     .max(1024)
     .refine((v) => v === '' || /^[!-~]{1,1024}$/.test(v))
     .optional(),
+  outboundScopes: RetrievalCorpusScopes.optional(),
 })
 export type EmbeddingConfig = z.infer<typeof EmbeddingConfig>
 
@@ -91,8 +113,74 @@ export const EmbeddingInfo = z.object({
   embeddingBase: z.string(),
   embeddingModel: z.string().nullable(),
   localAvailable: z.boolean(),
+  outboundScopes: RetrievalCorpusScopes.default({ memory: true, history: false, library: false }),
+  runtimeStatus: RetrievalRuntimeStatus.default('lexical_only'),
+  activeModel: z.string().nullable().default(null),
+  coverage: z
+    .object({
+      memory: CorpusCoverageInfo,
+      history: CorpusCoverageInfo,
+      library: CorpusCoverageInfo,
+    })
+    .optional(),
 })
 export type EmbeddingInfo = z.infer<typeof EmbeddingInfo>
+
+export const RerankConfig = z.strictObject({
+  reuseMainProvider: z.boolean().default(false),
+  rerankBase: z.string().trim().max(512).optional(),
+  rerankModel: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._:@/-]{1,128}$/),
+  rerankKey: z
+    .string()
+    .trim()
+    .max(1024)
+    .refine((v) => v === '' || /^[!-~]{1,1024}$/.test(v))
+    .optional(),
+  outboundScopes: RetrievalCorpusScopes.optional(),
+  timeoutMs: z.number().int().min(500).max(10000).optional(),
+})
+export type RerankConfig = z.infer<typeof RerankConfig>
+
+export const RerankInfo = z.object({
+  mode: z.enum(['off', 'cloud']),
+  configured: z.boolean(),
+  reuseMainProvider: z.boolean(),
+  rerankBase: z.string(),
+  rerankModel: z.string().nullable(),
+  outboundScopes: RetrievalCorpusScopes.default({ memory: true, history: false, library: false }),
+  timeoutMs: z.number().int().min(500).max(10000).default(2500),
+})
+export type RerankInfo = z.infer<typeof RerankInfo>
+
+export const SttConfig = z.strictObject({
+  reuseMainProvider: z.boolean().default(false),
+  sttBase: z.string().trim().max(512).optional(),
+  sttModel: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._:@/-]{1,128}$/)
+    .default('whisper-1'),
+  sttKey: z
+    .string()
+    .trim()
+    .max(1024)
+    .refine((v) => v === '' || /^[!-~]{1,1024}$/.test(v))
+    .optional(),
+})
+export type SttConfig = z.infer<typeof SttConfig>
+
+export const SttInfo = z.object({
+  mode: z.enum(['off', 'cloud']),
+  configured: z.boolean(),
+  reuseMainProvider: z.boolean(),
+  sttBase: z.string(),
+  sttModel: z.string().nullable(),
+  localAvailable: z.boolean(),
+})
+export type SttInfo = z.infer<typeof SttInfo>
 
 export const ModelConfig = z.strictObject({
   base: z.string().trim().min(1).max(512).optional(),

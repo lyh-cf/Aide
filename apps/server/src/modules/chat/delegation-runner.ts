@@ -337,7 +337,8 @@ export function openDelegationRunner(
       const backgroundTools = [
         ...(isRecurring && !previous ? captureLocalBaseline(tools, localSnippets) : tools),
         ...(memory && !originMemoryDisabled ? [backgroundMemoryTool(turn, run.delegation, taskTaint),
-        ...memoryRetrievalTools(memory, ledger, { delegation: run.delegation }, taskTaint, chatClock, 'delegation')] : []),
+        ...memoryRetrievalTools(memory, ledger, { delegation: run.delegation }, taskTaint, chatClock, 'delegation',
+          undefined, options.rerankMemories)] : []),
         notifyTool,
       ]
       try {

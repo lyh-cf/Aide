@@ -23,14 +23,85 @@ export type ParsedEmbedding = {
   isPerson?: boolean
 }
 
-export const ONNX_MODEL_KEY = 'local:minilm-l12-q8'
-const ONNX_REPO_DIR = join('Xenova', 'paraphrase-multilingual-MiniLM-L12-v2')
-const ONNX_REQUIRED_FILES = [
-  join(ONNX_REPO_DIR, 'onnx', 'model_quantized.onnx'),
-  join(ONNX_REPO_DIR, 'config.json'),
-  join(ONNX_REPO_DIR, 'tokenizer.json'),
-  join(ONNX_REPO_DIR, 'tokenizer_config.json'),
-]
+export type OnnxEncoderManifest = {
+  readonly modelKey: string
+  readonly repo: string
+  readonly repoDir: string
+  readonly dim: number
+  readonly pooling: 'mean' | 'cls'
+  readonly queryPrefix: string
+  readonly docPrefix: string
+  readonly maxChunkBatch: number
+  readonly maxShortBatch: number
+}
+
+export const BGE_ZH_MANIFEST: OnnxEncoderManifest = {
+  modelKey: 'local:bge-base-zh-v1.5-q8',
+  repo: 'Xenova/bge-base-zh-v1.5',
+  repoDir: join('Xenova', 'bge-base-zh-v1.5'),
+  dim: 768,
+  pooling: 'cls',
+  queryPrefix: '为这个句子生成表示以用于检索相关文章：',
+  docPrefix: '',
+  maxChunkBatch: 4,
+  maxShortBatch: 8,
+}
+
+export const MINILM_MANIFEST: OnnxEncoderManifest = {
+  modelKey: 'local:minilm-l12-q8',
+  repo: 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+  repoDir: join('Xenova', 'paraphrase-multilingual-MiniLM-L12-v2'),
+  dim: 384,
+  pooling: 'mean',
+  queryPrefix: '',
+  docPrefix: '',
+  maxChunkBatch: 4,
+  maxShortBatch: 8,
+}
+
+export const ONNX_MODEL_KEY = MINILM_MANIFEST.modelKey
+export const DEFAULT_ONNX_MODEL_KEY = BGE_ZH_MANIFEST.modelKey
+
+const ONNX_MANIFESTS: readonly OnnxEncoderManifest[] = [BGE_ZH_MANIFEST, MINILM_MANIFEST]
+
+function manifestRequiredFiles(m: OnnxEncoderManifest): string[] {
+  return [
+    join(m.repoDir, 'onnx', 'model_quantized.onnx'),
+    join(m.repoDir, 'config.json'),
+    join(m.repoDir, 'tokenizer.json'),
+    join(m.repoDir, 'tokenizer_config.json'),
+  ]
+}
+
+export function hasManifestWeights(modelDir: string | null | undefined, manifest: OnnxEncoderManifest): boolean {
+  if (!modelDir) return false
+  return manifestRequiredFiles(manifest).every((rel) => existsSync(join(modelDir, rel)))
+}
+
+export function resolveLocalOnnxManifest(modelDir?: string | null): OnnxEncoderManifest {
+  const override = process.env.AIDE_ONNX_MODEL?.trim().toLowerCase()
+  if (override === 'minilm' || override === MINILM_MANIFEST.modelKey) return MINILM_MANIFEST
+  if (override === 'bge' || override === BGE_ZH_MANIFEST.modelKey) return BGE_ZH_MANIFEST
+  if (modelDir) {
+    if (hasManifestWeights(modelDir, BGE_ZH_MANIFEST)) return BGE_ZH_MANIFEST
+    // Preserve seamless zero-download compatibility when legacy MiniLM weights are already installed.
+    if (hasManifestWeights(modelDir, MINILM_MANIFEST)) return MINILM_MANIFEST
+  }
+  return BGE_ZH_MANIFEST
+}
+
+export function getOnnxManifestByModelKey(modelKey?: string | null): OnnxEncoderManifest | null {
+  if (!modelKey) return null
+  return ONNX_MANIFESTS.find((m) => m.modelKey === modelKey) ?? null
+}
+
+export function isKnownOnnxModelKey(modelKey?: string | null): boolean {
+  return getOnnxManifestByModelKey(modelKey) !== null
+}
+
+export function activeOnnxModelKey(modelDir?: string | null): string {
+  return resolveLocalOnnxManifest(modelDir).modelKey
+}
 
 export type RawOnnxResponse = {
   id?: number | null
@@ -102,12 +173,12 @@ export function cacheCloudQueryEmbedding(query: string, modelKey: string, vec: F
     tokens: [],
     modelKey,
   }
-  setCachedEmbedding(`${modelKey}::${query.trim()}`, emb)
+  setCachedEmbedding(`${modelKey}::query::${query.trim()}`, emb)
   return emb
 }
 
 export function getCachedCloudQueryEmbedding(query: string, modelKey: string): ParsedEmbedding | null {
-  return queryEmbeddingCache.get(`${modelKey}::${query.trim()}`) ?? null
+  return queryEmbeddingCache.get(`${modelKey}::query::${query.trim()}`) ?? null
 }
 
 function drainServeQueueWithNull() {
@@ -205,10 +276,7 @@ export async function invokeNativeAsyncForTest(
 }
 
 export async function invokeNativeAsync(
-  payload: {
-    ping?: boolean
-    texts?: string[]
-  },
+  payload: { ping?: boolean; texts?: string[] },
   timeoutMs = 2500,
 ): Promise<RawNativeResponse | null> {
   const child = ensureServeChild()
@@ -219,9 +287,7 @@ export async function invokeNativeAsync(
       resolve,
       timer: setTimeout(() => {
         if (!servePending.delete(reqId)) return
-        if (serveChild === child) {
-          shutdownLocalEmbedder()
-        }
+        if (serveChild === child) shutdownLocalEmbedder()
         resolve(null)
       }, timeoutMs),
     }
@@ -261,9 +327,7 @@ export function invokeOneShotSync(payload: { ping?: boolean; texts?: string[] })
 }
 
 export async function warmLocalSemanticAsync(): Promise<boolean> {
-  if (localAvailability === 'available' && serveChild && serveChild.exitCode === null) {
-    return true
-  }
+  if (localAvailability === 'available' && serveChild && serveChild.exitCode === null) return true
   if (localAvailability === 'unavailable') return false
   const pong = await invokeNativeAsync({ ping: true })
   return Boolean(pong?.available)
@@ -293,23 +357,47 @@ export function isLocalSemanticAvailable(): boolean {
   return Boolean(pong?.available)
 }
 
+// --- Serialized Priority-Queued ONNX Worker Runtime (2 GiB VPS safe) ---
 type PendingOnnxJob = {
   resolve: (parsed: RawOnnxResponse | null) => void
   timer: ReturnType<typeof setTimeout>
 }
 
+type QueuedOnnxTask = {
+  priority: 'foreground' | 'background'
+  signal?: AbortSignal
+  run: () => Promise<RawOnnxResponse | null>
+  resolve: (parsed: RawOnnxResponse | null) => void
+}
+
 let onnxChild: ServeChild | null = null
 let onnxRl: ReadlineInterface | null = null
 let onnxChildDir: string | null = null
+let onnxChildModelKey: string | null = null
 let onnxChildIdleMs = 180_000
 let onnxNextReqId = 0
 let onnxRuntimeUnavailable = false
 const onnxPending = new Map<number, PendingOnnxJob>()
 const onnxDownloadingDirs = new Set<string>()
+const onnxTaskQueue: QueuedOnnxTask[] = []
+let onnxActive = false
+let backgroundPausePredicate: (() => boolean) | null = null
+
+export function setOnnxBackgroundPausePredicate(fn: (() => boolean) | null) {
+  backgroundPausePredicate = fn
+}
+
+export function isOnnxBackgroundPaused(): boolean {
+  return Boolean(backgroundPausePredicate?.())
+}
+
+export function isOnnxDownloading(modelDir?: string | null): boolean {
+  return Boolean(modelDir && onnxDownloadingDirs.has(modelDir))
+}
 
 export function hasLocalOnnxWeights(modelDir?: string | null): boolean {
   if (!modelDir) return false
-  return ONNX_REQUIRED_FILES.every((rel) => existsSync(join(modelDir, rel)))
+  return hasManifestWeights(modelDir, resolveLocalOnnxManifest(modelDir))
 }
 
 export function isOnnxSemanticReady(modelDir?: string | null): boolean {
@@ -338,12 +426,81 @@ function resolveOnnxWorkerCommand(): { command: string; args: string[] } | null 
     : { command: process.execPath, args: [workerPath] }
 }
 
-function ensureOnnxChild(modelDir: string, options: { allowDownload?: boolean; idleMs?: number } = {}): ServeChild | null {
+// Pass only minimal runtime & proxy env vars into the ONNX worker (never inherit app secrets).
+function buildWorkerEnv(
+  modelDir: string,
+  manifest: OnnxEncoderManifest,
+  idleMs: number,
+  allowDownload: boolean,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    AIDE_ONNX_MODEL_DIR: modelDir,
+    AIDE_ONNX_MODEL_REPO: manifest.repo,
+    AIDE_ONNX_POOLING: manifest.pooling,
+    AIDE_ONNX_DIM: String(manifest.dim),
+    AIDE_ONNX_QUERY_PREFIX: manifest.queryPrefix,
+    AIDE_ONNX_DOC_PREFIX: manifest.docPrefix,
+    AIDE_ONNX_IDLE_MS: String(idleMs),
+    AIDE_ONNX_ALLOW_DOWNLOAD: allowDownload ? '1' : '0',
+  }
+  const allowedKeys = [
+    'PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'NODE_ENV', 'NODE_OPTIONS',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+    'NODE_USE_ENV_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'AIDE_ONNX_MIRROR_HOST',
+  ]
+  for (const k of allowedKeys) {
+    const val = process.env[k]
+    if (val !== undefined) env[k] = val
+  }
+  return env
+}
+
+function stopChildWaitExit(child: ServeChild): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(killTimer)
+      setChildRef(child, false)
+      resolve()
+    }
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+      setChildRef(child, false)
+      resolve()
+    }, 1_000)
+    // Keep the child ref'd until it exits so standalone processes do not exit(0) mid-await.
+    child.ref()
+    child.once('exit', done)
+    try {
+      child.stdin.end()
+    } catch {}
+    try {
+      child.kill('SIGTERM')
+    } catch {}
+  })
+}
+
+async function ensureOnnxChildAsync(
+  modelDir: string,
+  manifest: OnnxEncoderManifest,
+  options: { allowDownload?: boolean; idleMs?: number } = {},
+): Promise<ServeChild | null> {
   if (onnxRuntimeUnavailable) return null
-  const idleMs = Math.max(1_000, options.idleMs ?? (Number(process.env.AIDE_ONNX_IDLE_MS) || 180_000))
+  const requestedIdleMs = options.idleMs !== undefined ? Math.max(1_000, options.idleMs) : undefined
+  const idleMs = requestedIdleMs ?? (Number(process.env.AIDE_ONNX_IDLE_MS) || 180_000)
   if (onnxChild && onnxChild.exitCode === null && onnxChild.stdin.writable) {
-    if (onnxChildDir === modelDir && onnxChildIdleMs === idleMs) return onnxChild
+    if (
+      onnxChildDir === modelDir &&
+      onnxChildModelKey === manifest.modelKey &&
+      (requestedIdleMs === undefined || onnxChildIdleMs === requestedIdleMs)
+    ) {
+      return onnxChild
+    }
+    const prev = onnxChild
     shutdownOnnxEmbedder()
+    await stopChildWaitExit(prev)
   }
   const cmd = resolveOnnxWorkerCommand()
   if (!cmd) {
@@ -353,12 +510,7 @@ function ensureOnnxChild(modelDir: string, options: { allowDownload?: boolean; i
   try {
     const child = spawn(cmd.command, cmd.args, {
       stdio: ['pipe', 'pipe', 'ignore'],
-      env: {
-        ...process.env,
-        AIDE_ONNX_MODEL_DIR: modelDir,
-        AIDE_ONNX_IDLE_MS: String(idleMs),
-        AIDE_ONNX_ALLOW_DOWNLOAD: options.allowDownload ? '1' : '0',
-      },
+      env: buildWorkerEnv(modelDir, manifest, idleMs, Boolean(options.allowDownload)),
     })
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
     setChildRef(child, false)
@@ -367,6 +519,7 @@ function ensureOnnxChild(modelDir: string, options: { allowDownload?: boolean; i
         onnxChild = null
         onnxRl = null
         onnxChildDir = null
+        onnxChildModelKey = null
         drainOnnxQueueWithNull()
       }
       rl.close()
@@ -396,6 +549,7 @@ function ensureOnnxChild(modelDir: string, options: { allowDownload?: boolean; i
     onnxChild = child
     onnxRl = rl
     onnxChildDir = modelDir
+    onnxChildModelKey = manifest.modelKey
     onnxChildIdleMs = idleMs
     return child
   } catch {
@@ -404,42 +558,113 @@ function ensureOnnxChild(modelDir: string, options: { allowDownload?: boolean; i
   }
 }
 
-export async function invokeOnnxAsync(
+async function pumpOnnxQueue() {
+  if (onnxActive) return
+  onnxActive = true
+  try {
+    while (onnxTaskQueue.length > 0) {
+      // Foreground tasks always run before background backfill tasks.
+      const fgIdx = onnxTaskQueue.findIndex((t) => t.priority === 'foreground')
+      const idx = fgIdx >= 0 ? fgIdx : 0
+      const task = onnxTaskQueue.splice(idx, 1)[0]!
+      if (task.signal?.aborted || (task.priority === 'background' && isOnnxBackgroundPaused())) {
+        task.resolve(null)
+        continue
+      }
+      try {
+        task.resolve(await task.run())
+      } catch {
+        task.resolve(null)
+      }
+    }
+  } finally {
+    onnxActive = false
+  }
+}
+
+export function invokeOnnxAsync(
   modelDir: string,
-  payload: { ping?: boolean; download?: boolean; texts?: string[] },
-  options: { timeoutMs?: number; allowDownload?: boolean; idleMs?: number } = {},
+  payload: { ping?: boolean; download?: boolean; texts?: string[]; role?: 'query' | 'document' },
+  options: {
+    timeoutMs?: number
+    allowDownload?: boolean
+    idleMs?: number
+    priority?: 'foreground' | 'background'
+    signal?: AbortSignal
+    manifest?: OnnxEncoderManifest
+  } = {},
 ): Promise<RawOnnxResponse | null> {
-  const child = ensureOnnxChild(modelDir, { allowDownload: options.allowDownload, idleMs: options.idleMs })
-  if (!child || !child.stdin.writable) return null
-  const reqId = ++onnxNextReqId
-  const timeoutMs = options.timeoutMs ?? (payload.download ? 120_000 : 10_000)
+  const priority = options.priority ?? (payload.download ? 'background' : 'foreground')
+  if (options.signal?.aborted) return Promise.resolve(null)
+  if (priority === 'background' && isOnnxBackgroundPaused()) return Promise.resolve(null)
+  // Bound queue depth so background bursts never starve foreground latency or balloon memory.
+  if (priority === 'background' && onnxTaskQueue.length >= 24) return Promise.resolve(null)
+
+  const manifest = options.manifest ?? resolveLocalOnnxManifest(modelDir)
+  const timeoutMs =
+    options.timeoutMs ??
+    (payload.download ? 180_000 : priority === 'background' ? 30_000 : 15_000)
+
   return new Promise<RawOnnxResponse | null>((resolve) => {
-    const job: PendingOnnxJob = {
+    onnxTaskQueue.push({
+      priority,
+      signal: options.signal,
       resolve,
-      timer: setTimeout(() => {
-        if (!onnxPending.delete(reqId)) return
-        if (onnxChild === child) shutdownOnnxEmbedder()
-        resolve(null)
-      }, timeoutMs),
-    }
-    job.timer.unref?.()
-    onnxPending.set(reqId, job)
-    if (onnxPending.size === 1) setChildRef(child, true)
-    try {
-      child.stdin.write(`${JSON.stringify({ id: reqId, ...payload })}\n`)
-    } catch {
-      onnxPending.delete(reqId)
-      clearTimeout(job.timer)
-      if (onnxPending.size === 0) setChildRef(child, false)
-      resolve(null)
-    }
+      run: async () => {
+        const child = await ensureOnnxChildAsync(modelDir, manifest, {
+          allowDownload: options.allowDownload,
+          idleMs: options.idleMs,
+        })
+        if (!child || !child.stdin.writable || options.signal?.aborted) return null
+        const reqId = ++onnxNextReqId
+        return new Promise<RawOnnxResponse | null>((done) => {
+          const onAbort = () => {
+            if (!onnxPending.delete(reqId)) return
+            clearTimeout(job.timer)
+            if (onnxPending.size === 0) setChildRef(child, false)
+            done(null)
+          }
+          const job: PendingOnnxJob = {
+            resolve: (res) => {
+              options.signal?.removeEventListener('abort', onAbort)
+              done(res)
+            },
+            timer: setTimeout(() => {
+              if (!onnxPending.delete(reqId)) return
+              options.signal?.removeEventListener('abort', onAbort)
+              if (onnxChild === child) shutdownOnnxEmbedder()
+              done(null)
+            }, timeoutMs),
+          }
+          job.timer.unref?.()
+          options.signal?.addEventListener('abort', onAbort, { once: true })
+          onnxPending.set(reqId, job)
+          if (onnxPending.size === 1) setChildRef(child, true)
+          try {
+            child.stdin.write(`${JSON.stringify({ id: reqId, ...payload })}\n`)
+          } catch {
+            onnxPending.delete(reqId)
+            clearTimeout(job.timer)
+            options.signal?.removeEventListener('abort', onAbort)
+            if (onnxPending.size === 0) setChildRef(child, false)
+            done(null)
+          }
+        })
+      },
+    })
+    void pumpOnnxQueue()
   })
 }
 
 export function triggerOnnxModelDownload(modelDir: string): void {
   if (onnxRuntimeUnavailable || !modelDir || hasLocalOnnxWeights(modelDir) || onnxDownloadingDirs.has(modelDir)) return
+  const manifest = resolveLocalOnnxManifest(modelDir)
   onnxDownloadingDirs.add(modelDir)
-  void invokeOnnxAsync(modelDir, { download: true }, { allowDownload: true, timeoutMs: 180_000 }).finally(() => {
+  void invokeOnnxAsync(
+    modelDir,
+    { download: true },
+    { allowDownload: true, timeoutMs: 180_000, priority: 'background', manifest },
+  ).finally(() => {
     onnxDownloadingDirs.delete(modelDir)
   })
 }
@@ -448,6 +673,7 @@ export function shutdownOnnxEmbedder() {
   const child = onnxChild
   onnxChild = null
   onnxChildDir = null
+  onnxChildModelKey = null
   if (onnxRl) {
     onnxRl.close()
     onnxRl = null

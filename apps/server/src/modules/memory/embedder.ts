@@ -1,52 +1,65 @@
 import { keywordFeatures } from '../../keywords.js'
+import { wordSegmentTokens } from '../retrieval/index.js'
 import {
-  ONNX_MODEL_KEY,
+  base64ToFloat32,
+  dotFloat32,
+  FALLBACK_MODEL_KEY,
+  LOCAL_MODEL_KEY,
+} from './embedding-codec.js'
+export {
+  deserializeEmbedding,
+  dotFloat32,
+  FALLBACK_MODEL_KEY,
+  LOCAL_MODEL_KEY,
+  serializeEmbedding,
+  validStoredEmbedding,
+} from './embedding-codec.js'
+import {
   invokeNativeAsync,
   invokeOneShotSync,
   invokeOnnxAsync,
   isOnnxSemanticReady,
   localAvailability,
+  ONNX_MODEL_KEY,
   queryEmbeddingCache,
+  resolveLocalOnnxManifest,
   setCachedEmbedding,
   type ParsedEmbedding,
   type ParsedTokenVector,
   type RawNativeResponse,
 } from './native-embed-client.js'
 export {
-  ONNX_MODEL_KEY,
+  activeOnnxModelKey,
+  BGE_ZH_MANIFEST,
+  cacheCloudQueryEmbedding,
   clearQueryEmbeddingCache,
+  DEFAULT_ONNX_MODEL_KEY,
+  getCachedCloudQueryEmbedding,
   getLocalEmbedderPid,
   getOnnxEmbedderPid,
+  getOnnxManifestByModelKey,
   hasLocalOnnxWeights,
   invokeNativeAsyncForTest,
+  isKnownOnnxModelKey,
   isLocalSemanticAvailable,
+  isOnnxDownloading,
   isOnnxSemanticReady,
+  MINILM_MANIFEST,
+  ONNX_MODEL_KEY,
+  resolveLocalOnnxManifest,
+  setOnnxBackgroundPausePredicate,
   shutdownLocalEmbedder,
   shutdownOnnxEmbedder,
   triggerOnnxModelDownload,
   warmLocalSemanticAsync,
-  cacheCloudQueryEmbedding,
-  getCachedCloudQueryEmbedding,
+  type OnnxEncoderManifest,
   type ParsedEmbedding,
   type ParsedTokenVector,
 } from './native-embed-client.js'
 
-export const LOCAL_MODEL_KEY = 'local:nl300'
-export const FALLBACK_MODEL_KEY = 'fallback:ngram256'
 const FALLBACK_DIM = 256
 const HALF_LIFE_DAYS = 30
 const DAY_MS = 86_400_000
-
-function base64ToFloat32(b64: string, count: number): Float32Array {
-  if (!b64 || count <= 0) return new Float32Array(0)
-  const buf = Buffer.from(b64, 'base64')
-  const out = new Float32Array(count)
-  const maxFloats = Math.min(count, Math.floor(buf.byteLength / 4))
-  for (let i = 0; i < maxFloats; i++) {
-    out[i] = buf.readFloatLE(i * 4)
-  }
-  return out
-}
 
 function buildFallbackNgramEmbedding(text: string): ParsedEmbedding {
   const vec = new Float32Array(FALLBACK_DIM)
@@ -133,23 +146,40 @@ export function peekCachedLocalEmbedding(text: string): ParsedEmbedding | null {
   return hit ?? null
 }
 
-export function peekCachedOnnxEmbedding(text: string): ParsedEmbedding | null {
-  return queryEmbeddingCache.get(`${ONNX_MODEL_KEY}::${text.trim()}`) ?? null
+export function peekCachedOnnxEmbedding(
+  text: string,
+  role: 'query' | 'document' = 'query',
+  modelKey: string = ONNX_MODEL_KEY,
+): ParsedEmbedding | null {
+  return queryEmbeddingCache.get(`${modelKey}::${role}::${text.trim()}`) ?? null
 }
 
 export async function embedOnnxBatchAsync(
   texts: string[],
   modelDir: string,
-  { cache = true, idleMs }: { cache?: boolean; idleMs?: number } = {},
+  {
+    cache = true,
+    idleMs,
+    role = 'document',
+    priority = 'foreground',
+    signal,
+  }: {
+    cache?: boolean
+    idleMs?: number
+    role?: 'query' | 'document'
+    priority?: 'foreground' | 'background'
+    signal?: AbortSignal
+  } = {},
 ): Promise<ParsedEmbedding[] | null> {
   if (!texts.length) return []
   if (!isOnnxSemanticReady(modelDir)) return null
+  const manifest = resolveLocalOnnxManifest(modelDir)
   const out: (ParsedEmbedding | null)[] = new Array(texts.length).fill(null)
   const uncachedIndices: number[] = []
   const uncachedTexts: string[] = []
   for (let i = 0; i < texts.length; i++) {
     const trimmed = texts[i]!.trim()
-    const hit = peekCachedOnnxEmbedding(trimmed)
+    const hit = peekCachedOnnxEmbedding(trimmed, role, manifest.modelKey)
     if (hit) out[i] = hit
     else {
       uncachedIndices.push(i)
@@ -157,19 +187,23 @@ export async function embedOnnxBatchAsync(
     }
   }
   if (uncachedTexts.length > 0) {
-    const raw = await invokeOnnxAsync(modelDir, { texts: uncachedTexts }, { idleMs })
-    if (!raw || raw.vectors.length !== uncachedTexts.length) return null
-    for (let k = 0; k < uncachedTexts.length; k++) {
-      const dense = base64ToFloat32(raw.vectors[k]!, raw.dim)
-      const parsed: ParsedEmbedding = {
-        kind: 'onnx_dense',
-        dim: raw.dim,
-        dense,
-        tokens: [],
-        modelKey: ONNX_MODEL_KEY,
+    const maxLen = uncachedTexts.reduce((m, t) => Math.max(m, t.length), 0)
+    const microBatch = maxLen >= 180 ? manifest.maxChunkBatch : manifest.maxShortBatch
+    for (let offset = 0; offset < uncachedTexts.length; offset += microBatch) {
+      if (signal?.aborted) return null
+      const slice = uncachedTexts.slice(offset, offset + microBatch)
+      const raw = await invokeOnnxAsync(
+        modelDir,
+        { texts: slice, role },
+        { idleMs, priority, signal, manifest },
+      )
+      if (!raw || raw.vectors.length !== slice.length || raw.dim !== manifest.dim) return null
+      for (let k = 0; k < slice.length; k++) {
+        const dense = base64ToFloat32(raw.vectors[k]!, raw.dim)
+        const parsed: ParsedEmbedding = { kind: 'onnx_dense', dim: raw.dim, dense, tokens: [], modelKey: manifest.modelKey }
+        if (cache) setCachedEmbedding(`${manifest.modelKey}::${role}::${slice[k]!}`, parsed)
+        out[uncachedIndices[offset + k]!] = parsed
       }
-      if (cache) setCachedEmbedding(`${ONNX_MODEL_KEY}::${uncachedTexts[k]!}`, parsed)
-      out[uncachedIndices[k]!] = parsed
     }
   }
   return out as ParsedEmbedding[]
@@ -178,7 +212,7 @@ export async function embedOnnxBatchAsync(
 export async function embedOnnxTextAsync(
   text: string,
   modelDir: string,
-  options?: { cache?: boolean; idleMs?: number },
+  options?: { cache?: boolean; idleMs?: number; role?: 'query' | 'document'; priority?: 'foreground' | 'background'; signal?: AbortSignal },
 ): Promise<ParsedEmbedding | null> {
   const batch = await embedOnnxBatchAsync([text], modelDir, options)
   return batch?.[0] ?? null
@@ -249,165 +283,13 @@ export function embedLocalTextSync(text: string): ParsedEmbedding {
   return embedLocalBatchSync([text])[0]!
 }
 
-export function serializeEmbedding(emb: ParsedEmbedding): Buffer {
-  const kindByte =
-    emb.kind === 'colbert_local' ? 1 : emb.kind === 'cloud_dense' ? 2 : emb.kind === 'onnx_dense' ? 4 : 3
-  const dim = emb.dim
-  const tokenCount = emb.kind === 'colbert_local' ? emb.tokens.length : 0
-  const tokenBufs = tokenCount > 0 ? emb.tokens.map((t) => Buffer.from(t.token, 'utf8')) : []
-  const tokenBytesTotal = tokenBufs.reduce((sum, b) => sum + 2 + b.byteLength, 0)
-  const totalBytes =
-    8 + dim * 4 + (tokenCount > 0 ? tokenCount * 4 + tokenCount + tokenCount * dim * 4 + tokenBytesTotal : 0)
-
-  const buf = Buffer.allocUnsafe(totalBytes)
-  buf[0] = 0x41
-  buf[1] = 0x45
-  buf[2] = 1
-  buf[3] = kindByte
-  buf.writeUInt16LE(dim, 4)
-  buf.writeUInt16LE(tokenCount, 6)
-
-  let offset = 8
-  for (let i = 0; i < dim; i++) {
-    buf.writeFloatLE(emb.dense[i] ?? 0, offset)
-    offset += 4
-  }
-
-  if (tokenCount > 0) {
-    for (let t = 0; t < tokenCount; t++) {
-      buf.writeFloatLE(emb.tokens[t]!.weight, offset)
-      offset += 4
-    }
-    for (let t = 0; t < tokenCount; t++) {
-      buf[offset++] = emb.tokens[t]!.lang & 0xff
-    }
-    for (let t = 0; t < tokenCount; t++) {
-      const v = emb.tokens[t]!.vec
-      for (let i = 0; i < dim; i++) {
-        buf.writeFloatLE(v[i] ?? 0, offset)
-        offset += 4
-      }
-    }
-    for (let t = 0; t < tokenCount; t++) {
-      const tb = tokenBufs[t]!
-      buf.writeUInt16LE(tb.byteLength, offset)
-      offset += 2
-      tb.copy(buf, offset)
-      offset += tb.byteLength
-    }
-  }
-
-  return buf
-}
-
-// Scans can validate a stored vector without allocating every dense and token vector.
-function embeddingLayout(
-  blob: Buffer | Uint8Array | null | undefined,
-  modelKey: string | null,
-) {
-  if (!(blob instanceof Uint8Array) || blob.byteLength < 12) return null
-  const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob.buffer, blob.byteOffset, blob.byteLength)
-  if (buf[0] !== 0x41 || buf[1] !== 0x45 || buf[2] !== 1) return null
-  const kindByte = buf[3]
-  const dim = buf.readUInt16LE(4)
-  const tokenCount = buf.readUInt16LE(6)
-  if (dim < 8 || dim > 8192 || !kindByte || kindByte > 4 || (kindByte !== 1 && tokenCount)) return null
-  const expectedKind =
-    modelKey === LOCAL_MODEL_KEY ? 1 : modelKey === FALLBACK_MODEL_KEY ? 3 : modelKey === ONNX_MODEL_KEY ? 4 : 2
-  if (modelKey !== null && kindByte !== expectedKind) return null
-  let end = 8 + dim * 4 + tokenCount * (5 + dim * 4)
-  for (let i = 0; i < tokenCount; i++) {
-    if (end + 2 > buf.byteLength) return null
-    end += 2 + buf.readUInt16LE(end)
-  }
-  return end === buf.byteLength ? { buf, kindByte, dim, tokenCount } : null
-}
-
-export function validStoredEmbedding(blob: Buffer | null, modelKey: string) {
-  return embeddingLayout(blob, modelKey) !== null
-}
-
-export function deserializeEmbedding(
-  blob: Buffer | Uint8Array | null | undefined,
-  modelKey: string | null,
-): ParsedEmbedding | null {
-  const layout = embeddingLayout(blob, modelKey)
-  if (!layout) return null
-  const { buf, kindByte, dim, tokenCount } = layout
-
-  let offset = 8
-  const dense = new Float32Array(dim)
-  for (let i = 0; i < dim; i++) {
-    dense[i] = buf.readFloatLE(offset)
-    offset += 4
-  }
-
-  const tokens: ParsedTokenVector[] = []
-  if (tokenCount > 0 && kindByte === 1) {
-    const weights = new Float32Array(tokenCount)
-    for (let t = 0; t < tokenCount; t++) {
-      weights[t] = buf.readFloatLE(offset)
-      offset += 4
-    }
-    const langs = new Uint8Array(tokenCount)
-    for (let t = 0; t < tokenCount; t++) {
-      langs[t] = buf[offset++]!
-    }
-    const allVecs = new Float32Array(tokenCount * dim)
-    for (let i = 0; i < tokenCount * dim; i++) {
-      allVecs[i] = buf.readFloatLE(offset)
-      offset += 4
-    }
-    for (let t = 0; t < tokenCount; t++) {
-      const len = buf.readUInt16LE(offset)
-      offset += 2
-      const tokenStr = buf.toString('utf8', offset, offset + len)
-      offset += len
-      tokens.push({
-        token: tokenStr,
-        weight: weights[t]!,
-        lang: langs[t]!,
-        vec: allVecs.subarray(t * dim, (t + 1) * dim),
-      })
-    }
-  }
-
-  const kind: ParsedEmbedding['kind'] =
-    kindByte === 1 ? 'colbert_local' : kindByte === 2 ? 'cloud_dense' : kindByte === 4 ? 'onnx_dense' : 'ngram_fallback'
-  const resolvedKey =
-    modelKey ??
-    (kind === 'colbert_local'
-      ? LOCAL_MODEL_KEY
-      : kind === 'onnx_dense'
-        ? ONNX_MODEL_KEY
-        : kind === 'ngram_fallback'
-          ? FALLBACK_MODEL_KEY
-          : 'cloud:unknown')
-
-  return {
-    kind,
-    dim,
-    dense,
-    tokens,
-    modelKey: resolvedKey,
-  }
-}
-
-export function dotFloat32(a: Float32Array, b: Float32Array): number {
-  const len = Math.min(a.length, b.length)
-  let sum = 0
-  for (let i = 0; i < len; i++) {
-    sum += a[i]! * b[i]!
-  }
-  return sum
-}
-
 export function scoreVectorSimilarity(
   queryEmb: ParsedEmbedding,
   docEmb: ParsedEmbedding,
   tokenDocFreq?: ReadonlyMap<string, number>,
   corpusSize = 1,
 ): number {
+  if (queryEmb.kind === 'ngram_fallback' || docEmb.kind === 'ngram_fallback') return 0
   if (queryEmb.kind !== docEmb.kind || queryEmb.modelKey !== docEmb.modelKey || queryEmb.dim !== docEmb.dim)
     return 0
   if (queryEmb.kind === 'cloud_dense') {
@@ -461,11 +343,6 @@ export function scoreVectorSimilarity(
     return score
   }
 
-  if (queryEmb.dense.length > 0) {
-    const raw = dotFloat32(queryEmb.dense, docEmb.dense)
-    return raw <= 0.15 ? 0 : Math.min(1, (raw - 0.15) / 0.85)
-  }
-
   return 0
 }
 
@@ -496,7 +373,10 @@ export function scorePairwiseSimilarity(
   const jaccard = union > 0 ? inter / union : 0
 
   let vecSim = 0
-  if (aEmb && bEmb && aEmb.dim === bEmb.dim && aEmb.kind === bEmb.kind && aEmb.modelKey === bEmb.modelKey && aEmb.dense.length > 0) {
+  if (
+    aEmb && bEmb && aEmb.kind !== 'ngram_fallback' &&
+    aEmb.dim === bEmb.dim && aEmb.kind === bEmb.kind && aEmb.modelKey === bEmb.modelKey && aEmb.dense.length > 0
+  ) {
     vecSim = Math.max(0, dotFloat32(aEmb.dense, bEmb.dense))
   }
   return Math.max(jaccard, vecSim * 0.85)
@@ -544,7 +424,7 @@ export function scoreHybridCandidates<T>(
   const identifiers = new Set((query.match(word) ?? [])
     .filter(token => /[._/-]|[a-z][A-Z]|^[A-Z]{3,}$|[a-zA-Z]\d|\d[a-zA-Z]|^\d{3,}$/.test(token))
     .map(token => token.toLowerCase()))
-  const queryLatinTokens = queryEmb.tokens.filter((t) => t.lang === 1).map((t) => t.token)
+  const queryLatinTokens = (queryEmb.tokens ?? []).filter((t) => t.lang === 1).map((t) => t.token)
   const docFeatures = candidates.map((c) =>
     keywordFeatures(c.triggers.length ? `${c.text} ${c.triggers.join(' ')}` : c.text),
   )
@@ -575,7 +455,23 @@ export function scoreHybridCandidates<T>(
     maxLexWeight += (Math.log((nDocs + 1) / ((bigramDf.get(f) ?? 0) + 1)) + 1) * featureSpec(f)
   }
 
-  const scored = candidates.map((c, idx) => {
+  const queryWords = wordSegmentTokens(query).filter((w) => w.length >= 2)
+
+  type PreScored = {
+    c: HybridCandidateInput<T>
+    idx: number
+    feats: Set<string>
+    rawLexical: number
+    lexicalScore: number
+    vectorScore: number
+    rawVecDot: number
+    triggerScore: number
+    exactHit: boolean
+    ftsBoost: number
+    docCombinedLower: string
+  }
+
+  const pre: PreScored[] = candidates.map((c, idx) => {
     const feats = docFeatures[idx]!
     let lexSum = 0
     for (const f of qFeatures) {
@@ -583,25 +479,34 @@ export function scoreHybridCandidates<T>(
         lexSum += (Math.log((nDocs + 1) / ((bigramDf.get(f) ?? 0) + 1)) + 1) * featureSpec(f)
       }
     }
-    let lexicalScore = maxLexWeight > 0 ? lexSum / maxLexWeight : 0
+    let rawLexical = maxLexWeight > 0 ? lexSum / maxLexWeight : 0
     if (qNorm.length >= 2) {
       const dNorm = normalizeSemanticText(c.text)
       if (dNorm.includes(qNorm) || (dNorm.length >= 4 && qNorm.includes(dNorm))) {
-        lexicalScore = Math.min(1, lexicalScore + 0.35)
+        rawLexical = Math.min(1, rawLexical + 0.35)
       }
     }
     const docCombinedLower = (c.triggers.length ? `${c.text} ${c.triggers.join(' ')}` : c.text).toLowerCase()
     // Exact identifiers can be outside the FTS token budget or joined to adjacent CJK text.
-    const exact = identifiers.size && docCombinedLower.match(word)?.some(token => identifiers.has(token))
-    lexicalScore = Math.max(lexicalScore, exact ? 0.85 : Math.min(0.85, (c.ftsBoost ?? 0) / 12))
+    const exactHit = Boolean(identifiers.size && docCombinedLower.match(word)?.some(token => identifiers.has(token)))
+    let lexicalScore = Math.max(rawLexical, exactHit ? 0.85 : Math.min(0.85, (c.ftsBoost ?? 0) / 12))
 
+    const rawVecDot =
+      c.embedding &&
+      queryEmb.kind !== 'ngram_fallback' &&
+      c.embedding.kind !== 'ngram_fallback' &&
+      c.embedding.kind === queryEmb.kind &&
+      c.embedding.modelKey === queryEmb.modelKey &&
+      c.embedding.dim === queryEmb.dim &&
+      c.embedding.dense.length > 0
+        ? dotFloat32(queryEmb.dense, c.embedding.dense)
+        : 0
     let vectorScore = c.embedding ? scoreVectorSimilarity(queryEmb, c.embedding, tokenDf, nDocs) : 0
     const missedNumbers = queryNumbers.length > 0 && queryNumbers.every((num) => !docCombinedLower.includes(num))
     const missedLatinLex = queryLatinTokens.length > 0 && queryLatinTokens.every((tok) => !docCombinedLower.includes(tok))
-    if (missedNumbers) {
-      vectorScore *= 0.55
-    }
+    if (missedNumbers) vectorScore *= 0.55
     if (missedNumbers || missedLatinLex) {
+      rawLexical *= 0.55
       lexicalScore *= 0.55
     }
 
@@ -622,13 +527,55 @@ export function scoreHybridCandidates<T>(
         }
       }
     }
+    return { c, idx, feats, rawLexical, lexicalScore, vectorScore, rawVecDot, triggerScore, exactHit, ftsBoost: c.ftsBoost ?? 0, docCombinedLower }
+  })
 
-    const baseHybrid = 0.74 * vectorScore + 0.26 * lexicalScore
+  // Model-agnostic 2-channel gated RRF ranks for dense encoders (invariant to cosine offset/scale across BGE/MiniLM/Cloud).
+  const isDenseModel = queryEmb.kind === 'onnx_dense' || queryEmb.kind === 'cloud_dense'
+  const vecRankMap = new Map<string, number>()
+  const lexRankMap = new Map<string, number>()
+  if (isDenseModel && nDocs >= 4) {
+    const withVec = pre
+      .filter((p) => p.vectorScore > 0 || p.rawVecDot > 0.18)
+      .sort((a, b) => b.vectorScore - a.vectorScore || b.rawVecDot - a.rawVecDot)
+    for (let i = 0; i < Math.min(100, withVec.length); i++) vecRankMap.set(withVec[i]!.c.id, i + 1)
+    const minWordHits = Math.min(2, Math.max(1, queryWords.length))
+    const withLex = pre
+      .filter((p) => {
+        if (p.rawLexical <= 0 && p.ftsBoost <= 0 && !p.exactHit) return false
+        if (p.exactHit || p.rawLexical >= 0.45) return true
+        let hits = 0
+        for (const w of queryWords) if (p.docCombinedLower.includes(w)) hits++
+        return hits >= minWordHits
+      })
+      .sort((a, b) => (b.ftsBoost || b.rawLexical * 12) - (a.ftsBoost || a.rawLexical * 12))
+    for (let i = 0; i < Math.min(100, withLex.length); i++) lexRankMap.set(withLex[i]!.c.id, i + 1)
+  }
+
+  const RRF_K = 20
+  const RRF_MAX = 1 / (RRF_K + 1) + 0.45 / (RRF_K + 1)
+  const useDenseRrf = isDenseModel && nDocs >= 4 && vecRankMap.size > 0
+
+  const scored = pre.map((p) => {
+    const { c, idx, feats, rawLexical, lexicalScore, vectorScore, triggerScore, exactHit } = p
+    const linearHybrid = 0.74 * vectorScore + 0.26 * lexicalScore
+    let baseHybrid = linearHybrid
+    if (useDenseRrf && (vectorScore > 0 || rawLexical > 0 || exactHit || lexRankMap.has(c.id))) {
+      const vr = vecRankMap.get(c.id)
+      const lr = lexRankMap.get(c.id)
+      const rrfRaw =
+        (vr ? 1.0 / (RRF_K + vr) : 0) +
+        (lr ? 0.45 / (RRF_K + lr) : 0) +
+        (exactHit ? 0.85 / (RRF_K + 1) : 0)
+      const rrfNorm = Math.min(1.0, rrfRaw / RRF_MAX)
+      baseHybrid = rrfNorm * Math.min(1.0, 0.45 + 0.55 * Math.max(vectorScore, rawLexical, exactHit ? 1 : 0))
+    }
+
+    // Separate relevance admission from business scope boost: pinnedBoost never admits 0-relevance candidates.
+    const lexBonus = useDenseRrf ? (exactHit || rawLexical >= 0.55 ? 0.1 : 0) : (lexicalScore >= 0.55 ? 0.1 : 0)
     const hybridRelevance = Math.min(
       1.0,
-      Math.max(baseHybrid, 0.85 * triggerScore + 0.15 * baseHybrid) +
-        (lexicalScore >= 0.55 ? 0.1 : 0) +
-        (c.pinnedBoost ?? 0),
+      Math.max(baseHybrid, 0.85 * triggerScore + 0.15 * baseHybrid) + lexBonus,
     )
 
     const kind = c.memoryKind ?? (c.tier === 'core' ? 'durable' : 'ephemeral')
@@ -640,8 +587,9 @@ export function scoreHybridCandidates<T>(
       kind === 'durable' && hybridRelevance > 0
         ? (c.tier === 'core' ? 0.01 * Math.pow(2, -ageDays / 180) : 0.04 * Math.pow(2, -ageDays / 90))
         : 0
+    const scopeRankBoost = hybridRelevance > 0 ? (c.pinnedBoost ?? 0) : 0
     const finalScore =
-      hybridRelevance > 0 ? hybridRelevance * recencyDecay * importanceFactor + recencyBoost : 0
+      hybridRelevance > 0 ? hybridRelevance * recencyDecay * importanceFactor + recencyBoost + scopeRankBoost : 0
 
     return {
       item: c.item,

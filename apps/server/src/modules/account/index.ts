@@ -1,4 +1,6 @@
 import { embeddingAccess } from './embedding.js'
+import { rerankAccess } from './rerank.js'
+import { sttAccess } from './stt.js'
 import { modelAccess, type FetchLike } from './model.js'
 import { ensureCanarySecret } from './secrets.js'
 import Database from 'better-sqlite3'
@@ -6,6 +8,9 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
 import { Profile } from '@aide/contracts'
 
 export { collectForbiddenSecrets, ensureCanarySecret } from './secrets.js'
+export type { EmbeddingRuntimeInspector, RetrievalScopeName } from './embedding.js'
+export type { RerankAccess, RerankOutcome } from './rerank.js'
+export type { SttAccess } from './stt.js'
 
 function derive(password: string, salt: string) {
   return new Promise<Buffer>((resolve, reject) =>
@@ -39,10 +44,14 @@ export function openAccount(
   const valid = (token: string) => Boolean(token && activeSession.get(digest(token), Date.now()))
   const model = modelAccess(home, customFetch)
   const embedding = embeddingAccess(home, () => model.connection(), customFetch)
+  const rerank = rerankAccess(home, () => model.connection(), customFetch)
+  const stt = sttAccess(home, () => model.connection(), customFetch)
   return {
     valid,
     model,
     embedding,
+    rerank,
+    stt,
     profile() {
       const raw = db.prepare('SELECT profile FROM account').pluck().get()
       return typeof raw === 'string' ? Profile.parse(JSON.parse(raw)) : null

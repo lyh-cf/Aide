@@ -11,7 +11,7 @@ import { openArtifacts } from '../apps/server/src/modules/artifacts/index.js'
 import { openAttachments } from '../apps/server/src/modules/attachments/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { sessionSearch, syncTurnSearchIndex } from '../apps/server/src/modules/history/index.js'
-import { deserializeEmbedding, openMemory } from '../apps/server/src/modules/memory/index.js'
+import { deserializeEmbedding, isLocalSemanticAvailable, openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
 import { openDiagnostics } from '../apps/server/src/modules/diagnostics/index.js'
 import { createBackup, restoreBackup, verifyHome } from '../apps/server/src/modules/backup/index.js'
@@ -487,7 +487,12 @@ test('v3 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
       schedules: 1,
       queuedChannelInbox: 2,
     })
-    expect(summary.embeddedMemories).toBeGreaterThanOrEqual(4)
+    if (isLocalSemanticAvailable()) {
+      expect(summary.embeddedMemories).toBeGreaterThanOrEqual(4)
+    } else {
+      // Linux without native Apple NL must NOT persist fake ngram_fallback vectors into canonical SQLite.
+      expect(summary.embeddedMemories).toBe(0)
+    }
 
     const restoredDb = openDatabase(restoredHome)
     try {
@@ -540,9 +545,13 @@ test('v3 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
       const blobRow = restoredDb
         .prepare('SELECT embedding, embeddingModel FROM memories WHERE id = ?')
         .get(outdoorMem.id) as { embedding: Buffer | null; embeddingModel: string | null }
-      expect(blobRow.embedding).toBeTruthy()
-      const parsedEmb = deserializeEmbedding(blobRow.embedding!, blobRow.embeddingModel)
-      expect(parsedEmb).not.toBeNull()
+      if (isLocalSemanticAvailable()) {
+        expect(blobRow.embedding).toBeTruthy()
+        const parsedEmb = deserializeEmbedding(blobRow.embedding!, blobRow.embeddingModel)
+        expect(parsedEmb).not.toBeNull()
+      } else {
+        expect(blobRow.embedding).toBeNull()
+      }
 
       const ftsRecalled = restoredMem.recall({
         query: '户外度假',
@@ -552,17 +561,19 @@ test('v3 全域一致性备份与恢复审计：100% 排除全部 *.secret* / br
       })
       expect(ftsRecalled.items.some((entry) => entry.id === outdoorMem.id)).toBe(true)
 
-      const semanticRecalled = restoredMem.recall({
-        query: '周末去哪放松？',
-        tier: 'episodic',
-        minRelevance: 0.08,
-        budgetChars: 2000,
-      })
-      expect(
-        semanticRecalled.items.some(
-          (entry) => entry.id === outdoorMem.id && entry.vectorScore > 0,
-        ),
-      ).toBe(true)
+      if (isLocalSemanticAvailable()) {
+        const semanticRecalled = restoredMem.recall({
+          query: '周末去哪放松？',
+          tier: 'episodic',
+          minRelevance: 0.08,
+          budgetChars: 2000,
+        })
+        expect(
+          semanticRecalled.items.some(
+            (entry) => entry.id === outdoorMem.id && entry.vectorScore > 0,
+          ),
+        ).toBe(true)
+      }
 
       const restoredAttachments = openAttachments(restoredDb, restoredHome)
       expect(await restoredAttachments.readDocument(savedCsv.id)).toContain('莫干山徒步装备,680')

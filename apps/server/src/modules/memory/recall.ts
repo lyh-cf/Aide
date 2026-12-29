@@ -1,7 +1,9 @@
 import { join } from 'node:path'
 import { MemoryRecord, type MemoryCategory, type MemoryOrigin, type MemoryTier } from '@aide/contracts'
 import { ftsQueryTokens } from '../../keywords.js'
+import { wordSegmentTokens } from '../retrieval/index.js'
 import {
+  activeOnnxModelKey,
   cacheCloudQueryEmbedding,
   embedLocalTextAsync,
   embedLocalTextSync,
@@ -9,7 +11,6 @@ import {
   getCachedCloudQueryEmbedding,
   isOnnxSemanticReady,
   mmrSelectWithBudget,
-  ONNX_MODEL_KEY,
   peekCachedLocalEmbedding,
   peekCachedOnnxEmbedding,
   scoreHybridCandidates,
@@ -68,7 +69,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
       if (cachedCloud) return cachedCloud
     }
     if (onnxDir && isOnnxSemanticReady(onnxDir)) {
-      const cachedOnnx = peekCachedOnnxEmbedding(query)
+      const cachedOnnx = peekCachedOnnxEmbedding(query, 'query', activeOnnxModelKey(onnxDir))
       if (cachedOnnx) return cachedOnnx
     }
     return embedLocalTextSync(query)
@@ -78,7 +79,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     const normalized = normalizeTriggers(triggers)
     const composed = composeEmbeddingText(text, normalized)
     if (!documents.currentCloudModelKey() && onnxDir && isOnnxSemanticReady(onnxDir)) {
-      const onnx = await embedOnnxTextAsync(composed, onnxDir)
+      const onnx = await embedOnnxTextAsync(composed, onnxDir, { role: 'document', priority: 'foreground' })
       if (onnx) return onnx
     }
     return embedLocalTextAsync(composed)
@@ -96,9 +97,9 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     }
     if (onnxDir) {
       if (isOnnxSemanticReady(onnxDir)) {
-        const onnx = await embedOnnxTextAsync(text, onnxDir)
+        const onnx = await embedOnnxTextAsync(text, onnxDir, { role: 'query', priority: 'foreground', signal })
         if (onnx && !signal.aborted) {
-          documents.scheduleBackfill(key, ONNX_MODEL_KEY)
+          documents.scheduleBackfill(key, onnx.modelKey)
           return
         }
       } else if (options.onnxAutoDownload && !key) {
@@ -106,7 +107,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
       }
     }
     const local = await embedLocalTextAsync(text)
-    if (!signal.aborted) documents.scheduleBackfill(key, local.modelKey)
+    if (!signal.aborted && local.kind !== 'ngram_fallback') documents.scheduleBackfill(key, local.modelKey)
   }
 
   function startQuery(request: string, text: string, key: string | null) {
@@ -135,16 +136,17 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     if (!text || signal?.aborted || !db.open) return
     const key = documents.currentCloudModelKey()
     const preferOnnx = !key && Boolean(onnxDir && isOnnxSemanticReady(onnxDir))
+    const onnxKey = preferOnnx ? activeOnnxModelKey(onnxDir) : null
     const hit = key
       ? getCachedCloudQueryEmbedding(text, key)
-      : preferOnnx
-        ? peekCachedOnnxEmbedding(text)
+      : onnxKey
+        ? peekCachedOnnxEmbedding(text, 'query', onnxKey)
         : peekCachedLocalEmbedding(text)
     if (hit) {
-      documents.scheduleBackfill(key, hit.modelKey)
+      if (hit.kind !== 'ngram_fallback') documents.scheduleBackfill(key, hit.modelKey)
       return
     }
-    const request = JSON.stringify([key, preferOnnx ? ONNX_MODEL_KEY : 'local', text])
+    const request = JSON.stringify([key, onnxKey ?? 'local', text])
     const job = pendingQueries.get(request) ?? startQuery(request, text, key)
     if (!db.open) return
     return new Promise<void>((resolve, reject) => {
@@ -223,7 +225,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
 
   function ftsBoostMap(query: string, candidates: readonly { id: string }[]): Map<string, number> {
     const map = new Map<string, number>()
-    const tokens = ftsQueryTokens(query).slice(0, 64)
+    const tokens = [...new Set([...wordSegmentTokens(query), ...ftsQueryTokens(query)])].slice(0, 64)
     if (!tokens.length || !candidates.length) return map
     const matchExpr = tokens.map((tok) => `"${tok.replace(/"/g, '""')}"`).join(' OR ')
     try {
@@ -334,12 +336,15 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     })
 
     if (!selected.length && input.minRelevance && ftsScores.size) {
-      const exact = mmrSelectWithBudget(withLengths.filter(row => ftsScores.has(row.item.id)), {
-        budgetChars: input.budgetChars ?? 4000,
-        limit: input.limit,
-        minRelevance: 0,
-        lambda: input.mmrLambda ?? 0.75,
-      })
+      const exact = mmrSelectWithBudget(
+        withLengths.filter((row) => ftsScores.has(row.item.id) && (row.lexicalScore >= 0.08 || row.vectorScore > 0)),
+        {
+          budgetChars: input.budgetChars ?? 4000,
+          limit: input.limit,
+          minRelevance: 0,
+          lambda: input.mmrLambda ?? 0.75,
+        },
+      )
       return { items: exact.selected, omitted }
     }
     return { items: selected, omitted }
@@ -373,9 +378,9 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     if (!historicalOnly.length) return { count: 0, oldestAt: null, newestAt: null }
     const queries = [input.query, ...(input.altQueries ?? [])].map(q => q.trim()).filter(Boolean).slice(0, 4)
     if (!queries.length) return { count: 0, oldestAt: null, newestAt: null }
-    const { scored, ftsScores } = scoreCandidatesAcrossQueries(historicalOnly, queries, now)
+    const { scored } = scoreCandidatesAcrossQueries(historicalOnly, queries, now)
     const threshold = input.minRelevance ?? 0.04
-    const matched = scored.filter(s => s.hybridRelevance >= threshold || ftsScores.has(s.item.id))
+    const matched = scored.filter(s => s.hybridRelevance >= threshold)
     if (!matched.length) return { count: 0, oldestAt: null, newestAt: null }
     const dates = matched.map(m => m.item.validUntil ?? m.item.expiresAt ?? m.item.validFrom)
     return {

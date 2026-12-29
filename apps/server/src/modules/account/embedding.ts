@@ -5,11 +5,22 @@ import { z } from 'zod'
 import {
   EmbeddingConfig,
   EmbeddingInfo,
+  RetrievalCorpusScopes,
   normalizeModelBase,
+  type CorpusCoverageInfo,
+  type RetrievalRuntimeStatus,
 } from '@aide/contracts'
 import type { FetchLike } from './model.js'
 import { redactSecrets } from '../../inference-guard.js'
 import { collectForbiddenSecrets } from './secrets.js'
+
+export type RetrievalScopeName = 'memory' | 'history' | 'library'
+
+const DEFAULT_OUTBOUND_SCOPES: RetrievalCorpusScopes = {
+  memory: true,
+  history: false,
+  library: false,
+}
 
 const StoredEmbeddingSecret = z.object({
   reuseMainProvider: z.boolean().default(false),
@@ -23,9 +34,21 @@ const StoredEmbeddingSecret = z.object({
     .trim()
     .regex(/^[!-~]{1,1024}$/)
     .optional(),
+  outboundScopes: RetrievalCorpusScopes.optional(),
 })
 
 type MainConnection = () => { base: string; model: string; key: string } | null
+
+export type EmbeddingRuntimeInspector = () => {
+  localAvailable: boolean
+  runtimeStatus: RetrievalRuntimeStatus
+  activeModel: string | null
+  coverage?: {
+    memory: CorpusCoverageInfo
+    history: CorpusCoverageInfo
+    library: CorpusCoverageInfo
+  }
+}
 
 export function embeddingAccess(
   home: string,
@@ -37,6 +60,11 @@ export function embeddingAccess(
     normalizeModelBase(process.env.AIDE_MODEL_BASE ?? 'https://api.openai.com/v1') ??
     'https://api.openai.com/v1'
   const file = join(home, 'embedding.secret')
+  let runtimeInspector: EmbeddingRuntimeInspector | null = null
+
+  function setRuntimeInspector(inspector: EmbeddingRuntimeInspector | null) {
+    runtimeInspector = inspector
+  }
 
   function readSaved() {
     if (!existsSync(file)) return null
@@ -46,6 +74,11 @@ export function embeddingAccess(
     } catch {
       return null
     }
+  }
+
+  function outboundScopes(): RetrievalCorpusScopes {
+    const saved = readSaved()
+    return saved?.outboundScopes ?? { ...DEFAULT_OUTBOUND_SCOPES }
   }
 
   function connection(): { base: string; model: string; key: string } | null {
@@ -61,6 +94,12 @@ export function embeddingAccess(
     return { base, model: saved.embeddingModel, key: saved.embeddingKey }
   }
 
+  function allowsCorpus(corpus: RetrievalScopeName, options?: { incognito?: boolean }): boolean {
+    if (options?.incognito) return false
+    if (!connection()) return false
+    return outboundScopes()[corpus] === true
+  }
+
   function info(): EmbeddingInfo {
     const saved = readSaved()
     const conn = connection()
@@ -68,18 +107,39 @@ export function embeddingAccess(
     const baseDisplay = saved?.reuseMainProvider
       ? (main?.base ?? defaultBase)
       : (saved?.embeddingBase ? (normalizeModelBase(saved.embeddingBase) ?? defaultBase) : (main?.base ?? defaultBase))
+    const inspected = runtimeInspector?.()
+    const localAvailable = inspected ? inspected.localAvailable : checkLocalAvailable()
+    const runtimeStatus: RetrievalRuntimeStatus = inspected
+      ? inspected.runtimeStatus
+      : conn
+        ? 'cloud_ready'
+        : localAvailable
+          ? 'local_ready'
+          : 'lexical_only'
+    const activeModel = inspected
+      ? inspected.activeModel
+      : conn
+        ? `cloud:${conn.model}`
+        : localAvailable
+          ? 'local:nl300'
+          : null
     return EmbeddingInfo.parse({
       mode: conn ? 'cloud' : 'local',
       configured: Boolean(conn),
       reuseMainProvider: Boolean(saved?.reuseMainProvider),
       embeddingBase: baseDisplay,
       embeddingModel: saved?.embeddingModel ?? null,
-      localAvailable: checkLocalAvailable(),
+      localAvailable,
+      outboundScopes: outboundScopes(),
+      runtimeStatus,
+      activeModel,
+      ...(inspected?.coverage ? { coverage: inspected.coverage } : {}),
     })
   }
 
   function resolveCandidate(config: EmbeddingConfig) {
     const saved = readSaved()
+    const scopes = config.outboundScopes ?? saved?.outboundScopes ?? { ...DEFAULT_OUTBOUND_SCOPES }
     if (config.reuseMainProvider) {
       const main = mainConnection()
       if (!main) return 400 as const
@@ -88,6 +148,7 @@ export function embeddingAccess(
         targetBase: main.base,
         key: main.key,
         model: config.embeddingModel,
+        outboundScopes: scopes,
       }
     }
     const rawBase = config.embeddingBase ?? saved?.embeddingBase ?? defaultBase
@@ -103,6 +164,7 @@ export function embeddingAccess(
       targetBase,
       key,
       model: config.embeddingModel,
+      outboundScopes: scopes,
     }
   }
 
@@ -137,19 +199,27 @@ export function embeddingAccess(
       if (!Array.isArray(payload?.data) || payload.data.length !== texts.length) {
         return { status: 502, vectors: null }
       }
-      const ordered = [...payload.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
-      const vectors: Float32Array[] = []
+      // Enforce strict 0..N-1 index bijection to prevent silent misalignment across chunks or memories.
+      const seen = new Set<number>()
+      const slots: (Float32Array | null)[] = new Array(texts.length).fill(null)
       let expectedDim = 0
-      for (const item of ordered) {
-        if (!Array.isArray(item.embedding) || item.embedding.length < 8 || item.embedding.length > 8192) {
+      const items = payload.data
+      for (let pos = 0; pos < items.length; pos++) {
+        const entry = items[pos]!
+        const idx = typeof entry.index === 'number' ? entry.index : pos
+        if (!Number.isInteger(idx) || idx < 0 || idx >= texts.length || seen.has(idx)) {
           return { status: 502, vectors: null }
         }
-        if (expectedDim === 0) expectedDim = item.embedding.length
-        else if (item.embedding.length !== expectedDim) return { status: 502, vectors: null }
+        seen.add(idx)
+        if (!Array.isArray(entry.embedding) || entry.embedding.length < 8 || entry.embedding.length > 8192) {
+          return { status: 502, vectors: null }
+        }
+        if (expectedDim === 0) expectedDim = entry.embedding.length
+        else if (entry.embedding.length !== expectedDim) return { status: 502, vectors: null }
         const vec = new Float32Array(expectedDim)
         let normSq = 0
         for (let i = 0; i < expectedDim; i++) {
-          const v = Number(item.embedding[i])
+          const v = Number(entry.embedding[i])
           if (!Number.isFinite(v)) return { status: 502, vectors: null }
           vec[i] = v
           normSq += v * v
@@ -157,9 +227,12 @@ export function embeddingAccess(
         if (normSq <= 1e-12) return { status: 502, vectors: null }
         const inv = 1 / Math.sqrt(normSq)
         for (let i = 0; i < expectedDim; i++) vec[i] = vec[i]! * inv
-        vectors.push(vec)
+        slots[idx] = vec
       }
-      return { status: 200, vectors }
+      if (seen.size !== texts.length || slots.some((v) => !v)) {
+        return { status: 502, vectors: null }
+      }
+      return { status: 200, vectors: slots as Float32Array[] }
     } catch {
       return { status: signal.aborted ? 504 : 502, vectors: null }
     }
@@ -181,12 +254,14 @@ export function embeddingAccess(
       ? {
           reuseMainProvider: true,
           embeddingModel: resolved.model,
+          outboundScopes: resolved.outboundScopes,
         }
       : {
           reuseMainProvider: false,
           embeddingBase: resolved.targetBase,
           embeddingModel: resolved.model,
           embeddingKey: resolved.key,
+          outboundScopes: resolved.outboundScopes,
         }
     writeFileSync(tmp, JSON.stringify(toStore), { mode: 0o600, flag: 'wx', flush: true })
     renameSync(tmp, file)
@@ -200,12 +275,15 @@ export function embeddingAccess(
   async function embed(
     texts: string[],
     signal?: AbortSignal,
+    options?: { corpus?: RetrievalScopeName; incognito?: boolean },
   ): Promise<{ modelKey: string; vectors: Float32Array[] } | null> {
     if (!texts.length) return null
+    if (options?.incognito) return null
+    if (options?.corpus && !allowsCorpus(options.corpus)) return null
     const conn = connection()
     if (!conn) return null
     const secrets = collectForbiddenSecrets(home, conn.key)
-    const safe = texts.map(text => redactSecrets(text, secrets))
+    const safe = texts.map((text) => redactSecrets(text, secrets))
     if (texts.length === 1 && safe[0] !== texts[0]) return null
     const timeoutSignal = AbortSignal.timeout(8000)
     const activeSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
@@ -219,6 +297,9 @@ export function embeddingAccess(
 
   return {
     connection,
+    outboundScopes,
+    allowsCorpus,
+    setRuntimeInspector,
     info,
     verify,
     clear,

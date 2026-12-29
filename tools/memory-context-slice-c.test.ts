@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { openDatabase } from '../apps/server/src/database.js'
 import {
+  FALLBACK_MODEL_KEY,
   LOCAL_MODEL_KEY,
-  ONNX_MODEL_KEY,
   clearQueryEmbeddingCache,
   deserializeEmbedding,
   embedOnnxTextAsync,
@@ -15,6 +15,7 @@ import {
   mmrSelectWithBudget,
   openLedgers,
   openMemory,
+  resolveLocalOnnxManifest,
   shutdownOnnxEmbedder,
 } from '../apps/server/src/modules/memory/index.js'
 import { buildMemoryDirectory } from '../apps/server/src/modules/chat/memory-context.js'
@@ -237,7 +238,7 @@ describe('Slice C: closed-category directory, historical visibility, S1 scoring 
       })).memory!
       await memory.prepareQueryEmbedding('西湖慢跑')
       const q = memory.resolveQueryEmbeddingSync('西湖慢跑')
-      expect(q.modelKey).toBe(LOCAL_MODEL_KEY)
+      expect(q.modelKey).toBe(process.platform === 'darwin' ? LOCAL_MODEL_KEY : FALLBACK_MODEL_KEY)
       expect(getOnnxEmbedderPid()).toBeNull()
       const hit = memory.recall({ query: '西湖慢跑', tier: 'episodic', limit: 2 })
       expect(hit.items[0]?.item.id).toBe(saved.id)
@@ -246,7 +247,8 @@ describe('Slice C: closed-category directory, historical visibility, S1 scoring 
     }
   })
 
-  const localProtoModels = '/tmp/aide-proto-p2/models'
+  const localProtoModels = process.env.AIDE_TEST_ONNX_MODEL_DIR ?? '/tmp/aide-proto-p2/models'
+  const expectedManifest = resolveLocalOnnxManifest(localProtoModels)
   test.skipIf(!hasLocalOnnxWeights(localProtoModels))(
     '5. on-demand multilingual ONNX worker handles cross-lingual recall, persists kindByte=4, and auto-exits when idle',
     { timeout: 30_000 },
@@ -273,10 +275,10 @@ describe('Slice C: closed-category directory, historical visibility, S1 scoring 
           embedding: Buffer
           embeddingModel: string
         }
-        expect(row.embeddingModel).toBe(ONNX_MODEL_KEY)
+        expect(row.embeddingModel).toBe(expectedManifest.modelKey)
         const parsed = deserializeEmbedding(row.embedding, row.embeddingModel)
         expect(parsed?.kind).toBe('onnx_dense')
-        expect(parsed?.dim).toBe(384)
+        expect(parsed?.dim).toBe(expectedManifest.dim)
 
         // Cross-lingual recall (English query -> Chinese memory)
         clearQueryEmbeddingCache()
@@ -292,13 +294,13 @@ describe('Slice C: closed-category directory, historical visibility, S1 scoring 
         shutdownOnnxEmbedder()
         clearQueryEmbeddingCache()
         const emb = await embedOnnxTextAsync('测试空闲自动退出', localProtoModels, { cache: false, idleMs: 1200 })
-        expect(emb?.dim).toBe(384)
+        expect(emb?.dim).toBe(expectedManifest.dim)
         expect(getOnnxEmbedderPid()).toBeGreaterThan(0)
         await new Promise(resolve => setTimeout(resolve, 1800))
         expect(getOnnxEmbedderPid()).toBeNull()
         // Transparent wake-up after idle exit
         const emb2 = await embedOnnxTextAsync('唤醒恢复测试', localProtoModels, { cache: false, idleMs: 1200 })
-        expect(emb2?.dim).toBe(384)
+        expect(emb2?.dim).toBe(expectedManifest.dim)
         expect(getOnnxEmbedderPid()).toBeGreaterThan(0)
       } finally {
         db.close()

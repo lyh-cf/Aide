@@ -24,11 +24,16 @@ export type WorkTool = Omit<ConverseTool, 'execute'> & {
 }
 
 export type ArtifactSource = { id: string; head?: number; currentVersion: number; attachmentId: string | null }
-export type ReadSources = { media: Set<string>; artifact(source: ArtifactSource): void }
+export type ReadSources = {
+  media: Set<string>
+  mediaSnapshot?(db: import('better-sqlite3').Database, id: string): void
+  artifact(source: ArtifactSource): void
+}
 
 export type ArtifactToolContext = {
   sources?: ReadSources
   canSearchHistory?: boolean
+  memoryDisabled?: boolean
   turnId?: string
   generation?: number
   cutoffTurnId?: string

@@ -666,6 +666,7 @@ export function openSandbox(
   return {
     status,
     exec,
+    hasActiveRuns: () => activeControllers.size > 0 || sessionLocks.size > 0,
     reapIdle,
     reconcileOrphans,
     waitForBackgroundJobs,
@@ -674,4 +675,6 @@ export function openSandbox(
   }
 }
 
-export type SandboxService = ReturnType<typeof openSandbox>
+export type SandboxService = Omit<ReturnType<typeof openSandbox>, 'hasActiveRuns'> & {
+  hasActiveRuns?: () => boolean
+}

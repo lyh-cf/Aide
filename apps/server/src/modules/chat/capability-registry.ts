@@ -273,13 +273,13 @@ export function buildSystemPrompt(snapshot: RuntimeCapabilitySnapshot, context: 
           : ''
         : '- 本次是临时交流，不能写入或删除个人记忆。用户要求记住时，如实说明本次不会保存。',
     has('session_search') && input.timer ? '- 通过 session_search 只读回查本话题的非无痕对话。' : has('session_search')
-      ? '- 回查会话原文（session_search）：检索当前话题（含已压缩归档的早期轮次）或全部话题的历史对话、产物标题与摘要，或传入 around_turn_id 与 window（±1..5 轮）滚动读取未删节的逐字原始问答。当历史检查点摘要未覆盖细节，或用户追问早期轮次的具体原话、编号、金额、链接与约定时，先调用它核实原文再作答。'
+      ? '- 回查会话原文（session_search）：检索当前话题（含已压缩归档的早期轮次）或全部话题的历史对话、产物标题与摘要，或传入 around_turn_id、window（±1..5 轮）与可选 offset 滚动读取未删节的逐字原始问答。当历史检查点摘要未覆盖细节，或用户追问早期轮次的具体原话、编号、金额、链接与约定时，先调用它核实原文再作答。'
       : '',
     has('notify_user')
       ? '- 提醒判断（notify_user）：交付时可用一句话概括结果。关注新变化的周期检查已有对比基准时，若无实质新增且用户没有明确要求每次都收到空报告，优先只回复 NO_REPLY，即使旧约定建议写“今日无新增”。'
       : '',
     has('list_library')
-      ? '- 个人资料（list_library、file_read）：读取用户在资料库中保存或上传的资料（例如简历、笔记、文档）。任务与用户本人背景或资料有关时先查看并读取。'
+      ? '- 个人资料（list_library、file_read）：读取用户在资料库中保存或上传的资料（例如简历、笔记、文档）。传 query 可直接检索多文档相关片段与精确偏移，再按需用 file_read 从返回偏移读取原文；不传 query 时列出资料库清单。任务与用户本人背景或资料有关时先检索或查看再读取。'
       : '',
     has('file_read')
       ? '- 读取文件（file_read）：' + describeFileRead(has('list_library'), has('update_artifact')) +

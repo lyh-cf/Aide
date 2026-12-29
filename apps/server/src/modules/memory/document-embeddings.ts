@@ -2,14 +2,14 @@ import type Database from 'better-sqlite3'
 import { setImmediate } from 'node:timers/promises'
 import type { MemoryRecord, MemoryTier } from '@aide/contracts'
 import {
+  activeOnnxModelKey,
   deserializeEmbedding,
   embedLocalBatchAsync,
   embedLocalTextSync,
   embedOnnxBatchAsync,
-  FALLBACK_MODEL_KEY,
+  isKnownOnnxModelKey,
   isOnnxSemanticReady,
   LOCAL_MODEL_KEY,
-  ONNX_MODEL_KEY,
   peekCachedLocalEmbedding,
   peekCachedOnnxEmbedding,
   serializeEmbedding,
@@ -85,13 +85,16 @@ export function openDocumentEmbeddings(
   }
 
   function resolveImmediateEmbedding(text: string, tier: MemoryTier) {
-    const onnxHit = onnxModelDir && !currentCloudModelKey() && isOnnxSemanticReady(onnxModelDir)
-      ? peekCachedOnnxEmbedding(text)
+    const onnxKey = onnxModelDir ? activeOnnxModelKey(onnxModelDir) : null
+    const onnxHit = onnxModelDir && onnxKey && !currentCloudModelKey() && isOnnxSemanticReady(onnxModelDir)
+      ? peekCachedOnnxEmbedding(text, 'document', onnxKey)
       : null
-    const emb =
+    const localCandidate =
       onnxHit ??
       peekCachedLocalEmbedding(text) ??
       (tier === 'episodic' && !currentCloudModelKey() ? embedLocalTextSync(text) : null)
+    // Never persist hash fallback blobs on Linux when no real semantic encoder is available.
+    const emb = localCandidate && localCandidate.kind !== 'ngram_fallback' ? localCandidate : null
     return { blob: emb ? serializeEmbedding(emb) : null, modelKey: emb?.modelKey ?? null }
   }
 
@@ -99,32 +102,34 @@ export function openDocumentEmbeddings(
   function resolveDocumentEmbedding(item: typeof MemoryRecord._output, preferModelKey?: string | null) {
     const row = rowSnapshots.get(item) ?? read.get(item.id)
     if (!row) return null
+    const onnxKey = onnxModelDir ? activeOnnxModelKey(onnxModelDir) : null
     const key = preferModelKey ?? currentCloudModelKey() ??
-      (row.embeddingModel === ONNX_MODEL_KEY
-        ? ONNX_MODEL_KEY
-        : row.embeddingModel === FALLBACK_MODEL_KEY
-          ? FALLBACK_MODEL_KEY
+      (isKnownOnnxModelKey(row.embeddingModel)
+        ? row.embeddingModel!
+        : onnxKey && isOnnxSemanticReady(onnxModelDir)
+          ? onnxKey
           : LOCAL_MODEL_KEY)
+    if (key === 'fallback:ngram256') return null
     if (row.embeddingModel === key) {
       const hit = cachedVector(docEmbeddingCache, row, key)
       if (hit && validStoredEmbedding(row.embedding, key)) return hit
       const stored = deserializeEmbedding(row.embedding, key)
-      if (stored) {
+      if (stored && stored.kind !== 'ngram_fallback') {
         cacheVector(docEmbeddingCache, row, stored)
         return stored
       }
     }
-    if (key === ONNX_MODEL_KEY) {
+    if (isKnownOnnxModelKey(key)) {
       const fallback = cachedVector(localFallbackCache, row, key)
       if (fallback) return fallback
-      const cached = peekCachedOnnxEmbedding(composeEmbeddingText(row.text, JSON.parse(row.triggers)))
+      const cached = peekCachedOnnxEmbedding(composeEmbeddingText(row.text, JSON.parse(row.triggers)), 'document', key)
       if (cached?.modelKey === key) return cached
     }
-    if (key === LOCAL_MODEL_KEY || key === FALLBACK_MODEL_KEY) {
+    if (key === LOCAL_MODEL_KEY) {
       const fallback = cachedVector(localFallbackCache, row, key)
       if (fallback) return fallback
       const local = peekCachedLocalEmbedding(composeEmbeddingText(row.text, JSON.parse(row.triggers)))
-      if (local?.modelKey === key) return local
+      if (local?.modelKey === key && local.kind !== 'ngram_fallback') return local
     }
     return null
   }
@@ -175,14 +180,19 @@ export function openDocumentEmbeddings(
       vectors = result.vectors.map(dense => ({
         kind: 'cloud_dense', dim: dense.length, dense, tokens: [], modelKey: result.modelKey,
       }))
-    } else if (model === ONNX_MODEL_KEY && onnxModelDir) {
-      const onnxVectors = await embedOnnxBatchAsync(texts, onnxModelDir, { cache: false })
-      if (!onnxVectors || onnxVectors.length !== rows.length) return
+    } else if (isKnownOnnxModelKey(model) && onnxModelDir) {
+      const onnxVectors = await embedOnnxBatchAsync(texts, onnxModelDir, {
+        cache: false,
+        role: 'document',
+        priority: 'background',
+        signal,
+      })
+      if (!onnxVectors || onnxVectors.length !== rows.length || onnxVectors.some(v => v.modelKey !== model)) return
       vectors = onnxVectors
     } else {
       // Document inference may read the query cache, but never publishes unfenced text into it.
       vectors = await embedLocalBatchAsync(texts, { cache: false })
-      if (vectors.length !== rows.length || vectors.some(vector => vector.modelKey !== model)) return
+      if (vectors.length !== rows.length || vectors.some(vector => vector.modelKey !== model || vector.kind === 'ngram_fallback')) return
     }
     if (!db.open || signal.aborted || currentCloudModelKey() !== provider) return
 
@@ -297,7 +307,7 @@ export function openDocumentEmbeddings(
 
   function scheduleBackfill(provider: string | null, model: string) {
     if (!db.open || currentCloudModelKey() !== provider) return
-    if (model !== provider && model !== ONNX_MODEL_KEY && model !== LOCAL_MODEL_KEY && model !== FALLBACK_MODEL_KEY) return
+    if (model !== provider && !isKnownOnnxModelKey(model) && model !== LOCAL_MODEL_KEY) return
     if (active && active.provider !== provider) active.controller.abort()
     if (active?.model === model && !active.controller.signal.aborted) return
     scan = { provider, model }

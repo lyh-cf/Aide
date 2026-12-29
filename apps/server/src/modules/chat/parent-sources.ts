@@ -13,7 +13,18 @@ type Listing = ReturnType<ChatRuntime['delegations']['listScheduled']>
 export type ParentSnapshot = {
   searches: { refs: HistoryRef[]; signature?: string }[]
   media: string[]
+  mediaSignatures?: Record<string, string>
   artifacts: ArtifactSource[]
+}
+
+function mediaSignature(db: ChatRuntime['db'], id: string): string | null {
+  const row = db
+    .prepare<[string], { digest: string; in_library: number; title: string | null; note: string | null; name: string }>(
+      'SELECT digest, in_library, title, note, name FROM attachments WHERE id=?',
+    )
+    .get(id)
+  if (!row) return null
+  return hash('sha256', JSON.stringify([row.digest, row.in_library, row.title, row.note, row.name]))
 }
 
 export function activeWindow(turns: readonly Revision[], epoch: number) {
@@ -64,10 +75,21 @@ export class ParentSources implements ReadSources {
     this.artifacts.set(id, { id, head: head ?? currentVersion, currentVersion, attachmentId })
   }
 
+  private readonly mediaSigs = new Map<string, string>()
+
+  mediaSnapshot(db: ChatRuntime['db'], id: string) {
+    this.media.add(id)
+    const sig = mediaSignature(db, id)
+    if (sig) this.mediaSigs.set(id, sig)
+  }
+
   snapshot(previous?: ParentSnapshot): ParentSnapshot {
+    const mergedSigs: Record<string, string> = { ...(previous?.mediaSignatures ?? {}) }
+    for (const [id, sig] of this.mediaSigs) mergedSigs[id] = sig
     return {
       searches: [...(previous?.searches ?? []), ...this.searches],
       media: [...new Set([...(previous?.media ?? []), ...this.media])],
+      ...(Object.keys(mergedSigs).length ? { mediaSignatures: mergedSigs } : {}),
       artifacts: [...(previous?.artifacts ?? []), ...this.artifacts.values()],
     }
   }
@@ -102,7 +124,11 @@ export function isSnapshotAvailable(snapshot: ParentSnapshot, { db }: ChatRuntim
   }
   if (snapshot.media.length) {
     const reader = mediaReader(db, topic, { turnId: origin })
-    for (const id of snapshot.media) if (!reader.canReadMedia(id)) return false
+    for (const id of snapshot.media) {
+      if (!reader.canReadMedia(id)) return false
+      const expectedSig = snapshot.mediaSignatures?.[id]
+      if (expectedSig && mediaSignature(db, id) !== expectedSig) return false
+    }
   }
   for (const source of snapshot.artifacts) {
     const pointer = visibleArtifact(db, source.id, topic, origin)
