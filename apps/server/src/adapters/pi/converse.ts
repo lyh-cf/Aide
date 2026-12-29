@@ -5,7 +5,6 @@ import { validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
 import type { Schema } from '@earendil-works/pi-schema'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { assertSafeModelText, containsSecret, SECRET_TRIPWIRE, SECRET_UNAVAILABLE } from '../../inference-guard.js'
-import { fenceExternal } from '../../untrusted-content.js'
 import { recognizeImagePart } from '../../modules/attachments/index.js'
 import { providerRound } from './provider-retry.js'
 import { isVisionUnsupportedError } from './failure.js'
@@ -120,8 +119,6 @@ export function traceEvents(trace: ConverseTrace | undefined) {
   }
 }
 
-type FitResult = (limit: number) => string | null
-
 export type ConverseImage = {
   data: string
   mimeType?: 'image/jpeg' | 'image/png' | 'image/webp'
@@ -132,6 +129,7 @@ export type ConverseToolResult = {
   image?: ConverseImage
   defer?: ConverseDeferRequest
   terminate?: boolean
+  recoveryReceipt?: string
 }
 
 export type ConverseDraft = LiveDraft
@@ -225,7 +223,11 @@ export type ConverseTask = {
   trace?: ConverseTrace
 }
 
-import { TOOL_RESULT_BUDGET, applyImmutableToolProjection, clearOldToolResults, resolveTurnToolBudgetChars } from './tool-budget.js'
+import {
+  TOOL_RESULT_BUDGET, applyImmutableToolProjection, clearOldToolResults, collectFrozenToolMeta, downgradeUserImages,
+  enforceResumeFirstPacketBudget, ensureImagesRecognized, hasMessageImage, resolveTurnToolBudgetChars,
+  seedResumeProjection, type FitResult, type ToolProjectionOptions,
+} from './tool-budget.js'
 export { TOOL_RESULT_BUDGET, applyImmutableToolProjection, clearOldToolResults, resolveTurnToolBudgetChars }
 import { projectedHash, continuation, wireHash, type Resume, type CapturedDefer, type ConverseDeferRequest } from './deferred-replay.js'
 const emptyUsage = {
@@ -287,33 +289,22 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   const currentImage = task.disableVision
     ? undefined
     : (task.image ?? (task.jpeg ? { data: task.jpeg, mimeType: 'image/jpeg' as const } : undefined))
-  const allowImages = !task.disableVision
+  const allowImages = !(task.disableVision || resume?.visionDowngraded)
   const model = piModel(task.config, allowImages)
-  let textOnly = Boolean(task.disableVision)
+  let textOnly = Boolean(task.disableVision || resume?.visionDowngraded)
   const recognized = new Map<string, string>()
-  async function downgrade(context: Context, signal = task.signal) {
-    for (const message of context.messages) {
-      if (message.role !== 'user' && message.role !== 'toolResult') continue
-      if (typeof message.content === 'string') continue
-      for (const [index, part] of message.content.entries()) {
-        if (part.type !== 'image') continue
-        signal.throwIfAborted()
-        let text = recognized.get(part.data)
-        if (text === undefined) {
-          text = task.downgradeImagePart
-            ? await task.downgradeImagePart(part)
-            : await recognizeImagePart(part.data, signal)
-          signal.throwIfAborted()
-          recognized.set(part.data, text)
-        }
-        message.content[index] = { type: 'text', text: fenceExternal('ocr', `[图片本地识字回退]\n${text}`) }
-      }
-    }
-  }
+  const recognizePart = (part: ImageContent, signal = task.signal) =>
+    task.downgradeImagePart ? task.downgradeImagePart(part) : recognizeImagePart(part.data, signal)
   const formats = new WeakMap<object, FitResult>()
   const footers = new WeakMap<object, string>()
+  const receipts = new WeakMap<object, string>()
+  const origLengths = new WeakMap<object, number>()
   const projectedToolResults = new WeakMap<object, AgentMessage>()
   const turnToolBudgetChars = task.toolBudgetChars ?? TOOL_RESULT_BUDGET
+  const projectionOptions = (maxTurnChars = turnToolBudgetChars): ToolProjectionOptions => ({
+    maxTurnChars, formats, footers, receipts, origLengths,
+    ...(textOnly ? { imageToText: (data: string) => recognized.get(data) } : {}),
+  })
   // Pi passes the original argument object to prepareArguments before its own schema rejection.
   const invalidArgs = new WeakSet<object>()
   const tools: AgentTool<Schema>[] = task.tools.map((tool) => ({
@@ -348,21 +339,14 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         }
         const terminate = Boolean(result.terminate)
         if (terminate) terminated = true
-        if (result.image) {
-          return {
-            content: [
+        const content = result.image
+          ? [
               { type: 'text' as const, text: result.text },
-              {
-                type: 'image' as const,
-                data: result.image.data,
-                mimeType: result.image.mimeType ?? 'image/jpeg',
-              },
-            ],
-            details: {},
-            terminate,
-          }
-        }
-        return { content: [{ type: 'text' as const, text: result.text }], details: {}, terminate }
+              { type: 'image' as const, data: result.image.data, mimeType: result.image.mimeType ?? 'image/jpeg' },
+            ]
+          : [{ type: 'text' as const, text: result.text }]
+        if (result.recoveryReceipt) receipts.set(content, result.recoveryReceipt)
+        return { content, details: {}, terminate }
       }
       const text = typeof result === 'string' ? result : (result(TOOL_RESULT_BUDGET) ?? '工具结果过长，请缩小范围。')
       const content = [{ type: 'text' as const, text }]
@@ -525,6 +509,7 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
   try {
     const loop: typeof runAgentLoop = resume ? (_, ...rest) => runAgentLoopContinue(...rest) : runAgentLoop
     const initial: AgentMessage[] = resume ? continuation(resume) : [{role:'system',content:task.system,timestamp:0}, ...history]
+    if (resume) seedResumeProjection(resume.frozenMessages, resume.frozenToolMeta, projectedToolResults, { receipts, footers, origLengths })
     const generated = await loop(
       [
         {
@@ -545,10 +530,16 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       {
         model,
         convertToLlm: (messages) => messages,
-        transformContext: async (messages) =>
-          resume && requests === resume.requests
-            ? messages
-            : applyImmutableToolProjection(messages, projectedToolResults, { maxTurnChars: turnToolBudgetChars, formats, footers }),
+        transformContext: async (messages) => {
+          let working = messages
+          if (textOnly) {
+            await ensureImagesRecognized(working, recognized, (p) => recognizePart(p), task.signal)
+            working = downgradeUserImages(working, recognized)
+          }
+          return resume && requests === resume.requests
+            ? enforceResumeFirstPacketBudget(working, resume.frozenMessages.length, projectedToolResults, projectionOptions())
+            : applyImmutableToolProjection(working, projectedToolResults, projectionOptions())
+        },
         toolExecution: 'sequential',
         beforeToolCall: async ({ toolCall, args }) => {
           if (suspended) return { block: true, reason: 'DEFER_SKIP_SENTINEL' }
@@ -685,10 +676,14 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
       async (_model, context, options) => {
         // A rejected image request and its text-only retry produce one assistant turn.
         if (++requests > limits.maxTurns + 2) throw Error('模型请求次数已达上限。')
-        if (textOnly) await downgrade(context)
-        const hasVision = !textOnly && context.messages.some(m =>
-          (m.role === 'user' || m.role === 'toolResult') && Array.isArray(m.content) &&
-          m.content.some(part => part.type === 'image'))
+        const downgradeContext = async (signal: AbortSignal) => {
+          await ensureImagesRecognized(context.messages, recognized, (p) => recognizePart(p, signal), signal)
+          context.messages = applyImmutableToolProjection(downgradeUserImages(context.messages, recognized), new WeakMap(), {
+            maxTurnChars: turnToolBudgetChars, imageToText: (data: string) => recognized.get(data),
+          }) as Context['messages']
+        }
+        if (textOnly && hasMessageImage(context.messages)) await downgradeContext(task.signal)
+        const hasVision = !textOnly && hasMessageImage(context.messages)
         // Background delegations already retry at the durable attempt boundary.
         return providerRound(task.signal, !task.reportTools?.length, attempt => {
           const secrets = credentials()
@@ -721,9 +716,11 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
             ...(phase === 'final' ? { toolChoice: 'none' as const } : {}),
             fetch: async (url, init) => {
               const capturedAt = task.clock?.() ?? Date.now()
-              if (resume && !actualWirePrefixHash && typeof init?.body === 'string')
-                actualWirePrefixHash = wireHash(init.body, resume.toolCallId)
-              if (resume?.frozenPrefixHash && actualWirePrefixHash!==resume.frozenPrefixHash) throw Error('恢复请求前缀已改变')
+              if (resume && requests === resume.requests + 1 && typeof init?.body === 'string') {
+                const currentHash = wireHash(init.body, resume.toolCallId)
+                actualWirePrefixHash = currentHash
+                if (resume.frozenPrefixHash && currentHash !== resume.frozenPrefixHash) throw Error('恢复请求前缀已改变')
+              }
               const response = await attempt.fetch(url, init)
               if (response.ok && task.sessionId && task.onCacheFork && typeof init?.body === 'string') {
                 task.onCacheFork(new PiCacheFork(task.config, task.sessionId, init.body, capturedAt))
@@ -737,19 +734,23 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
             return false
           textOnly = true
           task.onVisionDowngraded?.()
-          await downgrade(context, signal)
+          await downgradeContext(signal)
           return true
         })
       },
     )
     const capture = suspended as CapturedDefer | null
     if (capture) {
-      capture.frozenMessages = applyImmutableToolProjection(
-        [...initial, ...generated.slice(0, -1 - capture.cancelledSiblings.length)],
-        projectedToolResults,
-        { maxTurnChars: turnToolBudgetChars, formats, footers },
-      )
-      capture.frozenPrefixHash=await projectedHash(model,capture,Boolean(history.length))
+      let rawFrozen: AgentMessage[] = [...initial, ...generated.slice(0, -1 - capture.cancelledSiblings.length)]
+      if (textOnly) {
+        await ensureImagesRecognized(rawFrozen, recognized, (p) => recognizePart(p), task.signal)
+        rawFrozen = downgradeUserImages(rawFrozen, recognized)
+      }
+      const freezeBudget = Math.max(1024, turnToolBudgetChars - Math.min(4096, 1024 + capture.cancelledSiblings.length * 64))
+      capture.frozenMessages = applyImmutableToolProjection(rawFrozen, projectedToolResults, projectionOptions(freezeBudget))
+      capture.frozenToolMeta = collectFrozenToolMeta(rawFrozen, { receipts, footers, origLengths })
+      if (textOnly) capture.visionDowngraded = true
+      capture.frozenPrefixHash = await projectedHash(textOnly ? piModel(task.config, false) : model, capture, Boolean(history.length))
       return { text:'', stopReason:'deferred', deferred:capture, actualWirePrefixHash }
     }
     terminal.actualWirePrefixHash = actualWirePrefixHash

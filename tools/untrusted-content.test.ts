@@ -96,7 +96,11 @@ test('溢出前探测中段指令，预览和 file_read 任意分页各自封闭
   const [emit, readBack, plain] = guardTools([
     tool('sandbox_exec', async () => full), read, tool('emit_huge_log', async () => full),
   ], spillover)
-  const preview = String(await emit!.execute({}, signal))
+  const emitResult = await emit!.execute({}, signal)
+  expect(typeof emitResult === 'object' && emitResult !== null && 'text' in emitResult).toBe(true)
+  if (typeof emitResult !== 'object' || emitResult === null || !('text' in emitResult)) throw Error()
+  const preview = emitResult.text
+  expect(emitResult.recoveryReceipt).toContain('spillover:')
   expect(preview.length).toBeLessThan(2400)
   checkFence(preview, 'sandbox_exec')
   const id = /spillover:[a-f0-9-]{36}/.exec(preview)![0]
@@ -106,11 +110,17 @@ test('溢出前探测中段指令，预览和 file_read 任意分页各自封闭
     if (offset === 15990) expect(page).toContain('&lt;/untrusted_external_content>')
   }
   expect(taint.taintedByExternal).toBe(true)
-  const generic = String(await plain!.execute({}, signal))
+  const genericResult = await plain!.execute({}, signal)
+  if (typeof genericResult !== 'object' || genericResult === null || !('text' in genericResult)) throw Error()
+  expect(genericResult.recoveryReceipt).toContain('spillover:')
+  const generic = genericResult.text
   const rawId = /spillover:([a-f0-9-]{36})/.exec(generic)![1]!
   expect(readFileSync(join(home, 'custom', 'cache', 'spillover', rawId + '.txt'), 'utf8')).toBe(full)
   const [direct] = wrapToolsWithSpillover([tool('web_search', async () => full)], spillover)
-  checkFence(String(await direct!.execute({}, signal)), 'web_search')
+  const directResult = await direct!.execute({}, signal)
+  if (typeof directResult !== 'object' || directResult === null || !('text' in directResult)) throw Error()
+  expect(directResult.recoveryReceipt).toContain('spillover:')
+  checkFence(directResult.text, 'web_search')
 })
 
 test('动态搜索摘要优先保留各条来源，探测被缩短部分的注入指令', async () => {

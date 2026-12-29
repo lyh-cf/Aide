@@ -57,3 +57,58 @@ export function truncateToolText(text: string, limit: number, omitted: string) {
   if (limit <= minimum + suffix.length) return omitted
   return text.slice(0, limit - suffix.length).replace(/[\uD800-\uDBFF]$/, '') + suffix
 }
+
+function stripFenceParts(text: string) {
+  const open = /^<(untrusted_(?:web|external|memory)_content) [^>]*>\n/u.exec(text)
+  if (!open) return { openTag: '', warnPrefix: '', body: text, closeTag: '' }
+  const closeTag = `\n</${open[1]}>`
+  const hasClose = text.endsWith(closeTag)
+  const rest = text.slice(open[0].length, hasClose ? text.length - closeTag.length : text.length)
+  const warnPrefix = rest.startsWith(warning + '\n') ? warning + '\n' : rest.startsWith(warning) ? warning : ''
+  const body = rest.slice(warnPrefix.length)
+  return { openTag: open[0], warnPrefix, body, closeTag }
+}
+
+export function buildFencedOmitted(text: string, omitted: string, receipt = '') {
+  const { openTag, warnPrefix, closeTag } = stripFenceParts(text)
+  const receiptBlock = receipt ? `\n${receipt}` : ''
+  if (!warnPrefix) return `${omitted}${receiptBlock}`
+  return `${openTag}${warnPrefix}${omitted}${receiptBlock}${closeTag}`
+}
+
+export function truncateToolHeadTail(
+  text: string,
+  limit: number,
+  omitted: string,
+  receipt = '',
+  midLabel = '中间部分已移出上下文',
+  origLen?: number,
+) {
+  if (text.length <= limit) return text
+  const { openTag, warnPrefix, body, closeTag } = stripFenceParts(text)
+  const receiptBlock = receipt ? `\n${receipt}` : ''
+  const fencedOmitted = warnPrefix ? `${openTag}${warnPrefix}${omitted}${receiptBlock}${closeTag}` : `${omitted}${receiptBlock}`
+  const divider = `\n…（${midLabel}，原 ${origLen ?? body.length} 字）…\n`
+  const overhead = openTag.length + warnPrefix.length + divider.length + receiptBlock.length + closeTag.length
+  const avail = limit - overhead
+  if (avail < 120) {
+    if (fencedOmitted.length <= limit) return fencedOmitted
+    const warnBare = warnPrefix ? `${warnPrefix}${omitted}${receiptBlock}` : `${omitted}${receiptBlock}`
+    if (warnBare.length <= limit) return warnBare
+    const bare = `${omitted}${receiptBlock}`
+    return bare.length <= limit ? bare : omitted
+  }
+  const trimmedBody =
+    receipt && body.endsWith(receipt)
+      ? body.slice(0, body.length - receipt.length).trimEnd()
+      : receipt && body.includes(receipt)
+        ? body.replace(receipt, '').trimEnd()
+        : body
+  const headLen = Math.floor(avail * 0.5)
+  const tailLen = avail - headLen
+  const head = trimmedBody.slice(0, headLen).replace(/[\uD800-\uDBFF]$/u, '')
+  const tail = trimmedBody
+    .slice(Math.max(head.length, trimmedBody.length - tailLen))
+    .replace(/^[\uDC00-\uDFFF]/u, '')
+  return `${openTag}${warnPrefix}${head}${divider}${tail}${receiptBlock}${closeTag}`
+}

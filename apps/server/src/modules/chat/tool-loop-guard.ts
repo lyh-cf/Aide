@@ -20,7 +20,7 @@ export const isExternalTool = (name: string) => EXTERNAL_TAINT_TOOL_NAMES.has(na
 class RepeatedCall extends Error {}
 
 type Result = Awaited<ReturnType<ConverseTool['execute']>>
-type CheckResult = (text: string, source?: string) => void
+type CheckResult = (text: string, source?: string, refit?: boolean) => void
 export type SpilloverReceiptHook = (info: {
   spilloverId: string
   toolName: string
@@ -37,26 +37,43 @@ function renderResult(
   toolName?: string,
   onSpill?: SpilloverReceiptHook,
 ): Result {
-  const render = (raw: string) => {
+  const render = (raw: string): { text: string; recoveryReceipt?: string } => {
     check?.(raw, source)
     const spilled = spillover?.spill(raw)
     let text = spilled?.text ?? raw
-    if (spilled?.spilled && spilled.id && onSpill) {
-      const refId = onSpill({
-        spilloverId: spilled.id,
-        toolName: toolName ?? source ?? 'tool',
-        rawLength: raw.length,
-        summary: raw.replace(/\s+/g, ' ').trim().slice(0, 280),
-        tainted: Boolean(source),
-      })
-      if (refId) {
-        text += `\n[跨轮回读索引: result_ref=${refId}（7天内可用 session_search 传入 result_ref="${refId}" 授权回读）]`
+    const receiptParts: string[] = []
+    if (spilled?.spilled && spilled.id) {
+      receiptParts.push(`[完整输出已写入溢出文件 spillover:${spilled.id}，可用 file_read 分页读取]`)
+      if (onSpill) {
+        const refId = onSpill({
+          spilloverId: spilled.id,
+          toolName: toolName ?? source ?? 'tool',
+          rawLength: raw.length,
+          summary: raw.replace(/\s+/g, ' ').trim().slice(0, 280).replace(/[\uD800-\uDBFF]$/, ''),
+          tainted: Boolean(source),
+        })
+        if (refId) {
+          const refLine = `[跨轮回读索引: result_ref=${refId}（7天内可用 session_search 传入 result_ref="${refId}" 授权回读）]`
+          text += `\n${refLine}`
+          receiptParts.push(refLine)
+        }
       }
     }
-    return source ? fenceExternal(source, text, raw) : text
+    const fenced = source ? fenceExternal(source, text, raw) : text
+    return receiptParts.length ? { text: fenced, recoveryReceipt: receiptParts.join('\n') } : { text: fenced }
   }
-  if (typeof result === 'string') return render(result)
-  if (typeof result === 'object') return { ...result, text: render(result.text) }
+  if (typeof result === 'string') {
+    const rendered = render(result)
+    return rendered.recoveryReceipt ? rendered : rendered.text
+  }
+  if (typeof result === 'object') {
+    const rendered = render(result.text)
+    return {
+      ...result,
+      text: rendered.text,
+      ...(rendered.recoveryReceipt ? { recoveryReceipt: rendered.recoveryReceipt } : {}),
+    }
+  }
   if (!source) return result
   const full = result(TOOL_RESULT_BUDGET * 2)
   if (full) check?.(full, source)
@@ -66,7 +83,7 @@ function renderResult(
     for (let pass = 0; pass < 2 && available > 0; pass++) {
       const body = result(available)
       if (body === null || body.length > available) return null
-      if (body !== full) check?.(body, source)
+      if (body !== full) check?.(body, source, true)
       const text = fenceExternal(source, body, full ?? body)
       if (text.length <= limit) return text
       available -= text.length - limit

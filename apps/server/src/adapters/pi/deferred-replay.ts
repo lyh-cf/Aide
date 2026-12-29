@@ -15,6 +15,12 @@ export type ConverseDeferRequest = {
   bind?: (resolve: (approved: boolean, text: string) => void) => () => void
 }
 type Call = { toolCallId: string; toolName: string }
+export type FrozenToolMeta = {
+  receipt?: string
+  footer?: string
+  origLen?: number
+}
+
 export type CapturedDefer = Call & {
   ordinal: number
   defer: ConverseDeferRequest
@@ -23,6 +29,8 @@ export type CapturedDefer = Call & {
   frozenSystem: string
   frozenMessages: AgentMessage[]
   frozenTools: Pick<AgentTool<Schema>, 'name' | 'description' | 'parameters'>[]
+  frozenToolMeta?: Record<string, FrozenToolMeta>
+  visionDowngraded?: boolean
   sessionId?: string
   round: number
   phase: 'work' | 'delivery' | 'final'

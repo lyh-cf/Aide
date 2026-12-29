@@ -109,9 +109,9 @@ function parseJsonResults(data: unknown, maxResults: number): SearchHit[] {
       continue
     }
     hits.push({
-      title: String(item.title ?? '').slice(0, 300),
+      title: String(item.title ?? '').slice(0, 300).replace(/[\uD800-\uDBFF]$/, ''),
       url: item.url,
-      content: String(item.content ?? '').slice(0, 1500),
+      content: String(item.content ?? '').slice(0, 1500).replace(/[\uD800-\uDBFF]$/, ''),
       published:
         typeof item.published_date === 'string' && item.published_date.length <= 64
           ? item.published_date
@@ -143,13 +143,13 @@ export function parseKeylessSearchHtml(rawBody: string, maxResults: number): Sea
     if (hits.length >= maxResults) return
     const url = unwrapSearchTargetUrl(rawHref)
     if (!url || seen.has(url)) return
-    const title = stripHtml(titleHtml).slice(0, 300)
+    const title = stripHtml(titleHtml).slice(0, 300).replace(/[\uD800-\uDBFF]$/, '')
     if (!title) return
     seen.add(url)
     hits.push({
       title,
       url,
-      content: stripHtml(snippetHtml).slice(0, 1500),
+      content: stripHtml(snippetHtml).slice(0, 1500).replace(/[\uD800-\uDBFF]$/, ''),
       published,
     })
   }

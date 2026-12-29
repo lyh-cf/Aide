@@ -487,9 +487,9 @@ export function openResponder(runtime: ChatRuntime) {
         nonVisionModels.add(config.base + '|' + config.model)
         onVisionDowngraded?.()
       },
-      tools: guardTools(activeTools, spilloverStore, (text, source) => {
+      tools: guardTools(activeTools, spilloverStore, (text, source, refit) => {
         assertSafeModelText(text, secrets.refresh())
-        if (session) {
+        if (session && !refit) {
           sessionText ??= text
           externalResult ||= Boolean(source)
         }
