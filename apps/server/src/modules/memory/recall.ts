@@ -328,22 +328,47 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
       renderedLength: input.renderLength ? input.renderLength(entry.item) : entry.item.text.length,
     }))
 
-    const { selected, omitted } = mmrSelectWithBudget(withLengths, {
-      budgetChars: input.budgetChars ?? 4000,
-      limit: input.limit,
-      minRelevance: input.minRelevance ?? 0,
-      lambda: input.mmrLambda ?? 0.75,
-    })
+    const budgetChars = input.budgetChars ?? 4000
+    const minRelevance = input.minRelevance ?? 0
+    const lambda = input.mmrLambda ?? 0.75
+    const renderLen = (item: (typeof withLengths)[number]['item']) =>
+      input.renderLength ? input.renderLength(item) : item.text.length
+
+    const selectActiveFirst = (pool: typeof withLengths) => {
+      if (!input.includeHistory) {
+        return mmrSelectWithBudget(pool, { budgetChars, limit: input.limit, minRelevance, lambda })
+      }
+      const activePool = pool.filter((r) => r.item.status === 'active' && (r.item.expiresAt === null || r.item.expiresAt > now))
+      const historyPool = pool.filter((r) => !(r.item.status === 'active' && (r.item.expiresAt === null || r.item.expiresAt > now)))
+      const primary = mmrSelectWithBudget(activePool, { budgetChars, limit: input.limit, minRelevance, lambda })
+      const selectedPrimaryIds = new Set(primary.selected.map((r) => r.item.id))
+      const droppedActiveIds = new Set(
+        activePool.filter((r) => !selectedPrimaryIds.has(r.item.id)).map((r) => r.item.id),
+      )
+      // Never emit a superseded predecessor whose active successor was already dropped by budget/limit in primary selection!
+      const eligibleHistory = historyPool.filter(
+        (r) => !(r.item.status === 'superseded' && r.item.supersededBy && droppedActiveIds.has(r.item.supersededBy)),
+      )
+      const usedChars = primary.selected.reduce((sum, r) => sum + renderLen(r.item), 0)
+      const remainingLimit = input.limit !== undefined ? Math.max(0, input.limit - primary.selected.length) : undefined
+      const remainingBudget = Math.max(0, budgetChars - usedChars)
+      if ((remainingLimit !== undefined && remainingLimit <= 0) || !eligibleHistory.length || (primary.selected.length > 0 && remainingBudget <= 0)) {
+        return { selected: primary.selected, omitted: primary.omitted || eligibleHistory.length > 0 }
+      }
+      const secondary = mmrSelectWithBudget(eligibleHistory, {
+        budgetChars: primary.selected.length > 0 ? remainingBudget : budgetChars,
+        limit: remainingLimit,
+        minRelevance,
+        lambda,
+      })
+      return { selected: [...primary.selected, ...secondary.selected], omitted: primary.omitted || secondary.omitted }
+    }
+
+    const { selected, omitted } = selectActiveFirst(withLengths)
 
     if (!selected.length && input.minRelevance && ftsScores.size) {
-      const exact = mmrSelectWithBudget(
+      const exact = selectActiveFirst(
         withLengths.filter((row) => ftsScores.has(row.item.id) && (row.lexicalScore >= 0.08 || row.vectorScore > 0)),
-        {
-          budgetChars: input.budgetChars ?? 4000,
-          limit: input.limit,
-          minRelevance: 0,
-          lambda: input.mmrLambda ?? 0.75,
-        },
       )
       return { items: exact.selected, omitted }
     }
@@ -390,6 +415,35 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     }
   }
 
+  // Live-verified 1-hop superseded predecessors for a set of active memory IDs.
+  // Passes strictly through modelCandidates({ includeHistory: true }) so forgotten, deleted,
+  // incognito, future, wrong-scope, or stale-synthesis rows are NEVER exposed.
+  function visibleSupersededPredecessors(currentIds: readonly string[], scope: ModelScope = {}) {
+    type Candidate = ReturnType<typeof modelCandidates> extends Generator<infer U> ? U : never
+    const out = new Map<string, Candidate[]>()
+    if (!currentIds.length) return out
+    const idSet = new Set(currentIds)
+    const candidateRows = db
+      .prepare(
+        `SELECT id FROM memories
+         WHERE status = 'superseded'
+           AND (
+             supersededBy IN (SELECT value FROM json_each(@ids))
+             OR id IN (SELECT supersedes FROM memories WHERE id IN (SELECT value FROM json_each(@ids)) AND supersedes IS NOT NULL)
+           )`,
+      )
+      .all({ ids: JSON.stringify(currentIds) }) as { id: string }[]
+    const predIds = [...new Set(candidateRows.map((r) => r.id))]
+    if (!predIds.length) return out
+    for (const item of modelCandidates({ ...scope, includeHistory: true }, predIds)) {
+      if (item.status !== 'superseded' || !item.supersededBy || !idSet.has(item.supersededBy)) continue
+      const list = out.get(item.supersededBy) ?? []
+      list.push(item)
+      out.set(item.supersededBy, list)
+    }
+    return out
+  }
+
   function contextForModel(input: ModelScope = {}) {
     const at = input.at ?? clock()
     return { at, memories: [...modelCandidates({ ...input, at })] }
@@ -408,6 +462,7 @@ export function openRecall(db: EmbeddingDatabase, options: MemoryOptions) {
     visibleByIds(ids: readonly string[], scope: ModelScope = {}) {
       return ids.length ? [...modelCandidates(scope, ids)] : []
     },
+    visibleSupersededPredecessors,
     contextForModel,
     recall,
     recallAsync,

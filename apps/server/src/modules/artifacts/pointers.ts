@@ -1,10 +1,18 @@
 import type Database from 'better-sqlite3'
 import type { ArtifactRow } from './rows.js'
 
-type Pointer = Pick<ArtifactRow, 'id' | 'title' | 'currentVersion'> & {
+export type ArtifactPointer = Pick<ArtifactRow, 'id' | 'title' | 'currentVersion'> & {
   attachmentId: string | null
   tainted: number
   head: number
+}
+
+export type HistoryArtifactPointer = ArtifactPointer & {
+  turnId: string
+  linkedVersion: number
+  linkedTitle: string
+  linkedSummary: string
+  summary: string
 }
 
 const links = `links(turnId,id,version) AS (
@@ -57,7 +65,7 @@ export function visibleArtifact(
 ) {
   return db.prepare(`WITH candidates(id) AS (VALUES(@id)), ${visibleVersions}
     SELECT id,title,currentVersion,head,attachmentId,tainted FROM visible`)
-    .get({ id, privateTopic: topic, ...boundary(db, cutoffTurnId) }) as Pointer | undefined
+    .get({ id, privateTopic: topic, ...boundary(db, cutoffTurnId) }) as ArtifactPointer | undefined
 }
 
 // A blob ID grants no wider access than its version. Raw attachment reads also
@@ -82,13 +90,13 @@ export function canReadArtifactFile(
 }
 
 export function linkedArtifacts(db: Database.Database, turnIds: string[], topic: number, cutoff: number) {
-  const result = new Map<string, Pointer[]>()
+  const result = new Map<string, ArtifactPointer[]>()
   if (!turnIds.length) return result
   const rows = db.prepare(`WITH eligible AS (SELECT id,artifacts FROM turns WHERE id IN (SELECT value FROM json_each(@ids))),
     ${links}, candidates AS (SELECT id FROM links), ${visibleVersions}
     SELECT DISTINCT l.turnId,v.id,v.title,v.currentVersion,v.head,v.attachmentId,v.tainted
     FROM visible v JOIN links l ON l.id=v.id AND l.version<=v.currentVersion ORDER BY v.createdAt,v.id`)
-    .iterate({ ids: JSON.stringify(turnIds), privateTopic: topic, cutoff, prior: cutoff - 1, writer: null }) as Iterable<Pointer & { turnId: string }>
+    .iterate({ ids: JSON.stringify(turnIds), privateTopic: topic, cutoff, prior: cutoff - 1, writer: null }) as Iterable<ArtifactPointer & { turnId: string }>
   for (const row of rows) {
     const items = result.get(row.turnId) ?? []
     items.push(row)
@@ -97,23 +105,107 @@ export function linkedArtifacts(db: Database.Database, turnIds: string[], topic:
   return result
 }
 
+// Strictly non-incognito (privateTopic: null) linked artifact pointers for cross-turn history & checkpoints.
+export function linkedHistoryArtifacts(
+  db: Database.Database,
+  turnIds: readonly string[],
+  options: { origin?: string; cutoff?: number } = {},
+): Map<string, HistoryArtifactPointer[]> {
+  const result = new Map<string, HistoryArtifactPointer[]>()
+  if (!turnIds.length) return result
+  const b = options.origin
+    ? { cutoff: boundary(db, options.origin).prior, prior: boundary(db, options.origin).prior, writer: null }
+    : { cutoff: options.cutoff ?? Number.MAX_SAFE_INTEGER, prior: (options.cutoff ?? Number.MAX_SAFE_INTEGER) - 1, writer: null }
+  const rows = db.prepare(`WITH eligible AS (
+      SELECT id,artifacts FROM turns
+      WHERE id IN (SELECT value FROM json_each(@ids))
+        AND memoryDisabled=0 AND state!='writing' AND kind IN ('chat','task') AND rowid<=@cutoff
+    ), ${links}, candidates AS (SELECT id FROM links), ${visibleVersions}
+    SELECT l.turnId, v.id, v.title, v.currentVersion, v.head, v.attachmentId, v.tainted,
+           v.summary, l.version AS linkedVersion,
+           CASE WHEN l.version = v.head THEN v.title ELSE COALESCE(lv.title, v.title) END AS linkedTitle,
+           COALESCE(lv.summary, v.summary) AS linkedSummary
+    FROM visible v
+    JOIN links l ON l.id=v.id AND l.version<=v.currentVersion
+    LEFT JOIN artifact_versions lv ON lv.artifactId=v.id AND lv.version=l.version
+    ORDER BY v.createdAt, v.id, l.version DESC`)
+    .all({ ids: JSON.stringify(turnIds), privateTopic: null, ...b }) as HistoryArtifactPointer[]
+  for (const row of rows) {
+    const items = result.get(row.turnId) ?? []
+    if (!items.some((existing) => existing.id === row.id)) items.push(row)
+    result.set(row.turnId, items)
+  }
+  return result
+}
+
+// Single-phrase queries require exact NFKC-normalized phrase matches (preventing partial-suffix collisions like
+// "新标题" -> "旧标题" or "干净报告" -> "污染报告"). Whitespace-separated multi-term queries rank by distinct term coverage.
 export function searchArtifactPointers(
   db: Database.Database, query: string, origin: string, topic: number, topicOnly: boolean, limit: number,
 ) {
   const { prior } = boundary(db, origin)
-  return db.prepare(`WITH eligible AS (
+  const needle = query.normalize('NFKC').toLowerCase().trim()
+  if (!needle) return []
+  const explicitTerms = [...new Set(needle.split(/\s+/u).map((t) => t.trim()).filter((t) => t.length >= 1))].slice(0, 8)
+  const multiTerm = explicitTerms.length >= 2
+
+  // Resolve cutoff-visible artifact versions directly in SQLite (with privateTopic: null), then apply full
+  // NFKC + Unicode case-folded matching in JS so mixed-case full-width titles (e.g. ＤｅＦ随记) never miss.
+  const rows = db.prepare(`WITH eligible AS (
     SELECT id,artifacts FROM turns WHERE topic=@topic AND rowid<=@cutoff
       AND memoryDisabled=0 AND state!='writing' AND kind IN ('chat','task')
-    ), ${links}, candidates AS (
-      SELECT artifactId AS id FROM artifact_versions
-      WHERE instr(lower(title),lower(@query)) OR instr(lower(summary),lower(@query))
-      UNION SELECT id FROM artifacts WHERE instr(lower(title),lower(@query))
-    ), ${visibleVersions}
-    SELECT v.id,v.title,v.currentVersion,v.head,v.attachmentId,v.tainted,
-      EXISTS (SELECT 1 FROM links l WHERE l.id=v.id AND l.version<=v.currentVersion) AS local,
-      instr(lower(v.title),lower(@query))>0 AS titleMatch
-    FROM visible v WHERE (titleMatch OR instr(lower(v.summary),lower(@query))) AND (@topicOnly=0 OR local)
-    ORDER BY local DESC,titleMatch DESC,v.createdAt DESC,v.id LIMIT @limit`)
-    .all({ query, topic, topicOnly: Number(topicOnly), limit, cutoff: prior, prior,
-      privateTopic: null, writer: null }) as (Pointer & { local: number; titleMatch: number })[]
+    ), ${links}, candidates AS (SELECT id FROM artifacts), ${visibleVersions}
+    SELECT v.id,v.title,v.currentVersion,v.head,v.attachmentId,v.tainted,v.summary,v.createdAt,
+      EXISTS (SELECT 1 FROM links l WHERE l.id=v.id AND l.version<=v.currentVersion) AS local
+    FROM visible v WHERE (@topicOnly=0 OR local)`)
+    .all({ topic, topicOnly: Number(topicOnly), cutoff: prior, prior,
+      privateTopic: null, writer: null }) as (ArtifactPointer & { summary: string; createdAt: number; local: number })[]
+
+  const termMatches = (text: string, term: string): 0 | 1 | 2 => {
+    if (text.includes(term)) return 2
+    if (/^[a-z0-9][a-z0-9._-]+$/u.test(term)) {
+      const parts = term.split(/[._-]+/).filter((p) => p.length >= 2)
+      return parts.length >= 2 && parts.every((p) => text.includes(p)) ? 1 : 0
+    }
+    return 0
+  }
+
+  const scored = rows.flatMap((row) => {
+    const titleLower = row.title.normalize('NFKC').toLowerCase()
+    const summaryLower = (row.summary ?? '').normalize('NFKC').toLowerCase()
+    const exactTitle = Number(titleLower.includes(needle))
+    const exactSummary = Number(summaryLower.includes(needle))
+    if (!multiTerm) {
+      if (!exactTitle && !exactSummary) return []
+      return [{ ...row, titleMatch: exactTitle, distinctHits: 1, score: exactTitle * 40 + exactSummary * 24 }]
+    }
+    let distinctHits = 0
+    let titleHits = 0
+    let summaryHits = 0
+    let termPrecision = 0
+    for (const term of explicitTerms) {
+      const inTitle = termMatches(titleLower, term)
+      const inSummary = termMatches(summaryLower, term)
+      if (inTitle || inSummary) {
+        distinctHits++
+        termPrecision += Math.max(inTitle, inSummary)
+      }
+      if (inTitle) titleHits++
+      else if (inSummary) summaryHits++
+    }
+    const minNeeded = Math.min(2, explicitTerms.length)
+    if (!exactTitle && !exactSummary && distinctHits < minNeeded) return []
+    const score = exactTitle * 40 + exactSummary * 24 + distinctHits * 10 + termPrecision * 4 + titleHits * 3 + summaryHits
+    return [{ ...row, titleMatch: exactTitle || Number(titleHits > 0), distinctHits, score }]
+  })
+
+  scored.sort(
+    (a, b) =>
+      b.local - a.local ||
+      b.distinctHits - a.distinctHits ||
+      b.score - a.score ||
+      b.createdAt - a.createdAt ||
+      a.id.localeCompare(b.id),
+  )
+  return scored.slice(0, limit).map(({ score: _score, distinctHits: _distinctHits, createdAt: _createdAt, ...rest }) => rest)
 }

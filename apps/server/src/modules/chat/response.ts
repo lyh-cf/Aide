@@ -16,6 +16,7 @@ import { renderMemoryLine, type Memory, buildCoreProfileSnapshot, memoryContext,
 
 import { type ChatRuntime, type ActivityItem, LIMITS, controlLabels } from './runtime.js'
 import { responseBudget } from './response-budget.js'
+import { isAllowedEvidenceTool } from './checkpoint-evidence.js'
 import { PROMPT_CACHE_TTL_MS } from './compaction.js'
 import { windowStillCurrent, type ParentSources } from './parent-sources.js'
 import { imageTextContext, quarantineMedia } from './recent-context.js'
@@ -494,7 +495,7 @@ export function openResponder(runtime: ChatRuntime) {
           externalResult ||= Boolean(source)
         }
       }, turnTaint?.repetitions, (spillInfo) => {
-        if (!db.open) return null
+        if (!db.open || !isAllowedEvidenceTool(spillInfo.toolName, true)) return null
         const refId = randomUUID()
         const createdAt = chatClock()
         const expiresAt = createdAt + 7 * 86_400_000

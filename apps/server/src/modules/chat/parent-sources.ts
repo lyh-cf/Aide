@@ -15,6 +15,8 @@ export type ParentSnapshot = {
   media: string[]
   mediaSignatures?: Record<string, string>
   artifacts: ArtifactSource[]
+  toolRefs?: string[]
+  receiptExpiresAt?: number
 }
 
 function mediaSignature(db: ChatRuntime['db'], id: string): string | null {
@@ -35,7 +37,7 @@ export function activeWindow(turns: readonly Revision[], epoch: number) {
 // Retain the selected references and a digest, without a second copy of the text.
 function historySignature(db: ChatRuntime['db'], refs: HistoryRef[]) {
   const rows = db.prepare(`SELECT t.id, t.generation, t.topic, c.title, t.kind, t.created, t.compacted,
-      t.state, t.tainted, t.history_tainted, t.replayQuestion, t.replayAnswer
+      t.state, t.tainted, t.history_tainted, t.replayQuestion, t.replayAnswer, t.artifacts, t.activity
     FROM json_each(?) r JOIN ${replayTurns} t ON t.id=r.value->>'turnId' AND t.topic=r.value->>'topicId'
     JOIN chat_topics c ON c.id=t.topic
     WHERE t.memoryDisabled=0 AND t.state!='writing' AND t.kind IN ('chat','task') ORDER BY r.key`)
@@ -76,6 +78,18 @@ export class ParentSources implements ReadSources {
   }
 
   private readonly mediaSigs = new Map<string, string>()
+  private readonly trackedToolRefs = new Set<string>()
+  private earliestReceiptExpiry: number | undefined
+
+  toolRef(id: string) {
+    if (id) this.trackedToolRefs.add(id)
+  }
+
+  receiptExpiry(expiresAt: number) {
+    if (!Number.isFinite(expiresAt)) return
+    this.earliestReceiptExpiry =
+      this.earliestReceiptExpiry === undefined ? expiresAt : Math.min(this.earliestReceiptExpiry, expiresAt)
+  }
 
   mediaSnapshot(db: ChatRuntime['db'], id: string) {
     this.media.add(id)
@@ -86,11 +100,18 @@ export class ParentSources implements ReadSources {
   snapshot(previous?: ParentSnapshot): ParentSnapshot {
     const mergedSigs: Record<string, string> = { ...(previous?.mediaSignatures ?? {}) }
     for (const [id, sig] of this.mediaSigs) mergedSigs[id] = sig
+    const mergedToolRefs = [...new Set([...(previous?.toolRefs ?? []), ...this.trackedToolRefs])]
+    const receiptExpiresAt =
+      previous?.receiptExpiresAt !== undefined && this.earliestReceiptExpiry !== undefined
+        ? Math.min(previous.receiptExpiresAt, this.earliestReceiptExpiry)
+        : (this.earliestReceiptExpiry ?? previous?.receiptExpiresAt)
     return {
       searches: [...(previous?.searches ?? []), ...this.searches],
       media: [...new Set([...(previous?.media ?? []), ...this.media])],
       ...(Object.keys(mergedSigs).length ? { mediaSignatures: mergedSigs } : {}),
       artifacts: [...(previous?.artifacts ?? []), ...this.artifacts.values()],
+      ...(mergedToolRefs.length ? { toolRefs: mergedToolRefs } : {}),
+      ...(receiptExpiresAt !== undefined ? { receiptExpiresAt } : {}),
     }
   }
 
@@ -103,11 +124,14 @@ export class ParentSources implements ReadSources {
     }
     if (this.memories.length) {
       const pending = new Map(this.memories.map(e => [e.id, e.line]))
-      // Use the same active, scope and privacy filters as the original recall.
-      for (const item of memory?.modelCandidates({ exchange: origin, at: now }) ?? []) {
-        if (!pending.has(item.id)) continue
-        if ((item.expiresAt !== null && item.expiresAt <= now) ||
-          renderMemoryLine(item, now).line !== pending.get(item.id)) return false
+      // Use includeHistory=true so historical rows cited via include_history=true remain valid for cache forks,
+      // while still rejecting any active row that expired, superseded, edited, or any row that was forgotten/deleted.
+      for (const item of memory?.modelCandidates({ exchange: origin, at: now, includeHistory: true }) ?? []) {
+        const expected = pending.get(item.id)
+        if (expected === undefined) continue
+        const citedAsHistorical = expected.includes('｜[已于 ') || expected.includes('｜[已过期')
+        if ((!citedAsHistorical && item.expiresAt !== null && item.expiresAt <= now) ||
+          renderMemoryLine(item, now).line !== expected) return false
         pending.delete(item.id)
         if (!pending.size) break
       }
@@ -118,7 +142,42 @@ export class ParentSources implements ReadSources {
 }
 
 // Listings may change as a direct consequence of approving the pending command.
-export function isSnapshotAvailable(snapshot: ParentSnapshot, { db }: ChatRuntime, topic: number, origin: string) {
+export function isSnapshotAvailable(snapshot: ParentSnapshot, runtime: ChatRuntime, topic: number, origin: string) {
+  const { db, chatClock } = runtime
+  const now = chatClock()
+  if (snapshot.receiptExpiresAt !== undefined && snapshot.receiptExpiresAt <= now) return false
+  if (snapshot.toolRefs?.length) {
+    const checkRef = db.prepare(
+      `SELECT r.memory_disabled, r.expires_at, r.turn_id, r.generation,
+              t.rowid AS turn_rowid, t.memoryDisabled AS turn_memory_disabled, COALESCE(o.generation, 0) AS live_generation
+       FROM tool_result_refs r
+       LEFT JOIN turns t ON t.id = r.turn_id
+       LEFT JOIN turn_output o ON o.turn_id = r.turn_id
+       WHERE r.id = ?`,
+    )
+    for (const id of snapshot.toolRefs) {
+      const ref = checkRef.get(id) as
+        | {
+            memory_disabled: number
+            expires_at: number
+            turn_id: string | null
+            generation: number
+            turn_rowid: number | null
+            turn_memory_disabled: number | null
+            live_generation: number | null
+          }
+        | undefined
+      if (
+        !ref ||
+        ref.memory_disabled !== 0 ||
+        ref.expires_at <= now ||
+        (ref.turn_id !== null &&
+          (ref.turn_rowid === null || ref.turn_memory_disabled !== 0 || ref.live_generation !== ref.generation))
+      ) {
+        return false
+      }
+    }
+  }
   for (const { refs, signature } of snapshot.searches) {
     if (!signature || historySignature(db, refs) !== signature) return false
   }

@@ -33,7 +33,7 @@ import {
 export { buildDownloadFilenames, inferArtifactKind }
 export { assertSafeAttachmentMetadata, describeAttachment, isInlineReadableMime, MAX_INLINE_TEXT_BYTES } from './format.js'
 export { decodeText } from './version-file.js'
-export { canReadArtifactFile, linkedArtifacts, searchArtifactPointers, visibleArtifact } from './pointers.js'
+export { canReadArtifactFile, linkedArtifacts, linkedHistoryArtifacts, searchArtifactPointers, visibleArtifact, type HistoryArtifactPointer } from './pointers.js'
 
 export type ArtifactDownloadPayload = {
   filename: string

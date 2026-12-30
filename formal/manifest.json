@@ -16,7 +16,7 @@
   "formal/timer-inbox/TimerInbox.cfg": "a21ad68a22b45920a8816452480b9d9d280ca6b1bb22a4dc0f5b1b487776e95e",
   "tools/formal-timer-inbox.mjs": "5e5e33150489b67fe08940f2c546f4f6aec97ffbca1b3787cbedc20e6789090c",
   "apps/server/src/modules/deferred/index.ts": "f5addb0f70d7c7a0bb4237a0967f452bb3080ad67632ebac2a268bdc6b4d1f6c",
-  "apps/server/src/modules/chat/deferred-runner.ts": "9da957f0b12e6e5bdca72f89f704e54d61874808dcc4c23129e45a3be5b20f50",
+  "apps/server/src/modules/chat/deferred-runner.ts": "007345dc50ebd18c297f173e9496c9379fb7454bc41153c8e3e8a0825e7e375b",
   "apps/server/src/modules/chat/taint-lock.ts": "f11eb52d025d495c4a14d1fb63b72eebe76bc2b2dd737c244aaa02b9651df92e",
   "apps/server/src/adapters/pi/deferred-replay.ts": "01a259dcaa94e18d139ae3125a6679ef83063c6e27a8fd149917bc10441b0750",
   "formal/deferred-calls/DeferredCalls.tla": "9f9696f8b25dcad600838a777fa56321213bda86652e7ac614344b237b2cc0a1",

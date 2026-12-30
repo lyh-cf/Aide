@@ -340,3 +340,19 @@ test('显式读取的情景记忆在挂起期间编辑后，恢复不重放旧�
   await vi.waitFor(() => expect(f.chat.get(t.id)?.answer).toBe('已处理'))
   expect(JSON.stringify(f.requests.at(-1))).not.toContain(text)
 })
+
+test('挂起期间遗忘历史综合记忆的支撑证据后，恢复不重放已失效的历史综合记忆', async () => {
+  const f = fixture()
+  const sup = f.memory.consider({ source: 'user', tier: 'episodic', text: '旧凭证来源：周三在西区开会', quote: '周三在西区开会' }).memory!
+  const supRev = Number(f.db.prepare('SELECT contentRevision FROM memories WHERE id=?').pluck().get(sup.id) ?? 0)
+  const oldSynth = f.memory.consider({ source: 'user', tier: 'episodic', origin: 'assistant_inferred', topicKey: 'work:loc', text: '历史综合结论：优先西区会议室', quote: '优先西区会议室' }).memory!
+  f.db.prepare(`INSERT INTO memory_evidence(id,memory_id,source_kind,source_id,source_rev,role,quote,created_at) VALUES(?,?,'memory',?,?,'synthesis_support',?,?)`).run(randomUUID(), oldSynth.id, sup.id, supRev, '周三在西区开会', Date.now())
+  f.memory.consider({ source: 'user', tier: 'core', topicKey: 'work:loc', text: '现行结论：改用东区会议室', quote: '改用东区会议室', supersedes: oldSynth.id })
+  const t = await f.ask([{ name: 'memory_search', args: { query: '会议室', include_history: true } }], [page, remember])
+  expect(JSON.stringify(f.requests.at(-1))).toContain('历史综合结论：优先西区会议室')
+  f.memory.forget(sup.id)
+  f.steps.push('已按新授权回复')
+  expect(f.chat.resolveDeferredCall(t.deferred!.id, { action: 'approve' })).toBe(204)
+  await vi.waitFor(() => expect(f.chat.get(t.id)?.answer).toBe('已按新授权回复'))
+  expect(JSON.stringify(f.requests.at(-1))).not.toContain('历史综合结论：优先西区会议室')
+})

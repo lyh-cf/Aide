@@ -123,10 +123,21 @@ function batchCompactWithRunway(
   }
 
   const out = [...messages]
-  // Protect the newest substantive result when followed only by 1-2 short trailing confirmations,
-  // provided keeping those trailing confirmations intact still leaves hardFloor room for every other row.
+  // Protect ALL contiguous trailing unread results (not yet frozen in `projected`, e.g. parallel page 3 + page 4)
+  // whenever compacting the already-seen older prefix leaves enough room for every unread result intact.
   let protectedIdx = rows.length - 1
-  if (rows[protectedIdx]!.normalized.length <= OLD_PREVIEW_TARGET_CHARS) {
+  let protectUnreadBatch = false
+  let firstUnread = rows.length
+  while (firstUnread > 0 && !projected.has(rows[firstUnread - 1]!.message.content)) firstUnread--
+  if (firstUnread > 0 && firstUnread < rows.length - 1) {
+    const unreadSum = rows.slice(firstUnread).reduce((s, r) => s + r.normalized.length + r.footer.length, 0)
+    const oldHardFloor = rows.slice(0, firstUnread).reduce((s, r) => s + r.hardFloor + r.footer.length, 0)
+    if (unreadSum + oldHardFloor <= maxTurnChars) {
+      protectedIdx = firstUnread
+      protectUnreadBatch = true
+    }
+  }
+  if (protectedIdx === rows.length - 1 && rows[protectedIdx]!.normalized.length <= OLD_PREVIEW_TARGET_CHARS) {
     let trailingChars = 0
     for (let i = rows.length - 1; i >= Math.max(0, rows.length - 3); i--) {
       if (rows[i]!.normalized.length > OLD_PREVIEW_TARGET_CHARS) {
@@ -217,7 +228,13 @@ function batchCompactWithRunway(
   let protectedLimit = Math.max(protectedRow.hardFloor, maxTurnChars - oldUsed - tailUsed - protectedRow.footer.length)
   let protectedBase = protectedRow.normalized
   const protectedFit = options.formats?.get(protectedRow.message.content)
-  if (protectedFit && protectedBase.length > protectedLimit) {
+  if (
+    protectedBase.length > protectedLimit &&
+    (protectUnreadBatch || protectedRow.message.toolName === 'session_search')
+  ) {
+    shrinkOldUntilFits(protectedBase.length)
+    protectedLimit = Math.max(protectedRow.hardFloor, maxTurnChars - oldUsed - tailUsed - protectedRow.footer.length)
+  } else if (protectedFit && protectedBase.length > protectedLimit) {
     shrinkOldToMinimal()
     protectedLimit = Math.max(protectedRow.hardFloor, maxTurnChars - oldUsed - tailUsed - protectedRow.footer.length)
   }
@@ -365,10 +382,12 @@ export function applyImmutableToolProjection(
       continue
     }
     const minRoom = Math.max(240, receipt ? receipt.length + 140 : 240)
-    if (cached || remaining < minRoom) {
+    const fit = options.formats?.get(message.content)
+    // Never silently head/tail-clip a paginated session_search window whose offset= cursor would skip unread bytes
+    // while already-read older results are hogging > OLD_PREVIEW_TARGET_CHARS of the runway.
+    if (cached || remaining < minRoom || (!fit && message.toolName === 'session_search' && usedChars > OLD_PREVIEW_TARGET_CHARS)) {
       return batchCompactWithRunway(messages, projected, maxTurnChars, options, origLengths)
     }
-    const fit = options.formats?.get(message.content)
     const omitted = buildOmittedNotice(message.toolName, origLen, Boolean(receipt))
     const formatted = fit ? fit(remaining) : null
     if (fit && (!formatted || formatted.length > remaining) && usedChars > 0) {

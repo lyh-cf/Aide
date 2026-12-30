@@ -29,6 +29,41 @@ export type SpilloverReceiptHook = (info: {
   tainted: boolean
 }) => string | null
 
+// Single source of truth for execution tools allowed to register 7-day tool_result_refs
+// and replay in historical evidence blocks. Excludes list_library, session_search, file_read, memory_*, artifact/media tools.
+const BASE_EVIDENCE_TOOLS = new Set(['web_search', 'fetch_page', 'browser'])
+const ARTIFACT_CAPABLE_EVIDENCE_TOOLS = new Set(['web_search', 'fetch_page', 'browser', 'sandbox_exec'])
+const NON_SPILLOVER_BUILTIN_TOOLS = new Set([
+  'file_read',
+  'list_library',
+  'session_search',
+  'memory_search',
+  'memory_read',
+  'remember',
+  'forget_memory',
+  'create_artifact',
+  'update_artifact',
+  'inspect_media',
+  'view_media',
+  'list_delegations',
+  'create_delegation',
+  'update_delegation',
+  'control_delegation',
+  'list_timers',
+  'set_followup_timer',
+  'cancel_timer',
+  'ask_user',
+  'notify_user',
+  'task_progress_read',
+  'task_progress_update',
+  'reported_check',
+  'mark_reported',
+])
+
+export function isAllowedEvidenceTool(toolName: string, allowArtifacts: boolean): boolean {
+  return (allowArtifacts ? ARTIFACT_CAPABLE_EVIDENCE_TOOLS : BASE_EVIDENCE_TOOLS).has(toolName)
+}
+
 function renderResult(
   result: Result,
   spillover?: SpilloverStore,
@@ -39,15 +74,16 @@ function renderResult(
 ): Result {
   const render = (raw: string): { text: string; recoveryReceipt?: string } => {
     check?.(raw, source)
-    const spilled = spillover?.spill(raw)
+    const allowSpill = !toolName || !NON_SPILLOVER_BUILTIN_TOOLS.has(toolName)
+    const spilled = allowSpill ? spillover?.spill(raw) : undefined
     let text = spilled?.text ?? raw
     const receiptParts: string[] = []
     if (spilled?.spilled && spilled.id) {
       receiptParts.push(`[完整输出已写入溢出文件 spillover:${spilled.id}，可用 file_read 分页读取]`)
-      if (onSpill) {
+      if (onSpill && toolName && isAllowedEvidenceTool(toolName, true)) {
         const refId = onSpill({
           spilloverId: spilled.id,
-          toolName: toolName ?? source ?? 'tool',
+          toolName,
           rawLength: raw.length,
           summary: raw.replace(/\s+/g, ' ').trim().slice(0, 280).replace(/[\uD800-\uDBFF]$/, ''),
           tainted: Boolean(source),

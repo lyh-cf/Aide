@@ -8,7 +8,8 @@ import {
   type CheckpointRequest, type SummaryTurn,
 } from './checkpoint-request.js'
 import {
-  buildNextCheckpointState,
+  annotatePriorSummaryForCompactor,
+  buildNextCheckpointStateWithDelta,
   emptyCheckpointState,
   listTopicEpochs,
   loadLatestEpoch,
@@ -17,9 +18,22 @@ import {
   renderBudgetedCheckpoint,
   type CheckpointState,
 } from './checkpoint-state.js'
+import { collectEpochEvidenceRefs, type CheckpointEvidenceRef } from './checkpoint-evidence.js'
+import { isQuoteContradictedByActive } from './checkpoint-delta.js'
+import {
+  CONSTRAINT_CLAUSE_RE,
+  archivedOwners,
+  collectDeterministicSummaryData,
+  isCleanCompactionTurn,
+  mergeCheckpointQuotes,
+  quoteText,
+  selectionPrefix,
+  stripNonUserBoilerplate,
+  verifiedQuotes,
+} from './checkpoint-quotes.js'
 import { SECRET_TRIPWIRE, trackSecrets } from '../../inference-guard.js'
 import { redactReplay, redactTopic } from './history-secrets.js'
-import { AMOUNT_ANCHOR_RE, URL_ANCHOR_RE, extractAnchors, formatAnchorLines, mergeAnchors, type Anchor } from './anchors.js'
+import { extractAnchors, formatAnchorLines, mergeAnchors, type Anchor } from './anchors.js'
 import { extractDurableMemories, flushDurableMemories } from './memory-flush.js'
 import { estimateTextTokens, fitLine } from './token-budget.js'
 
@@ -64,6 +78,7 @@ export type ActiveTurnRow = ReplayText & {
   image: string | null
   files: string | null
   activity: string | null
+  artifacts?: string | null
   prompt_tokens: number
   completion_tokens: number
   total_tokens: number
@@ -152,7 +167,7 @@ export function loadActiveTopicTurns(db: Database.Database, topic: number, exclu
   const rows = db
     .prepare(
       `SELECT rowid, id, question, answer, kind, state, created, memoryDisabled, tainted, history_tainted, secretBlocked, failure,
-              generation, replyCardId, replayQuestion, replayAnswer, partial, stopped, image, files, activity,
+              generation, replyCardId, replayQuestion, replayAnswer, partial, stopped, image, files, activity, artifacts,
               prompt_tokens, completion_tokens, total_tokens, estimated_tokens
        FROM ${replayTurns}
        WHERE topic = ?
@@ -314,16 +329,6 @@ export function selectRecentTailCount(
   return Math.max(minTurns, Math.min(turns.length, count))
 }
 
-function stripNonUserBoilerplate(question: string): string {
-  return question
-    .replace(/\[已附上文件:[^\]]+\]\n?/g, '')
-    .replace(/\[附件视频：[^\]]+\]\n?/g, '')
-    .split('\n')
-    .filter((line) => !line.trimStart().startsWith('>'))
-    .join('\n')
-    .trim()
-}
-
 function pushUnique(target: string[], seen: Set<string>, value: string, maxItems: number) {
   const trimmed = value.trim()
   if (!trimmed || target.length >= maxItems) return
@@ -333,108 +338,12 @@ function pushUnique(target: string[], seen: Set<string>, value: string, maxItems
   target.push(trimmed)
 }
 
-const CONSTRAINT_CLAUSE_RE =
-  /(?:绝对不要|千万不要|不要推荐|不推荐|严禁|禁止|绝不|从不|一律|必须|务必|只住|只选|只看|只考虑|只用|不能|不可|上限|预算|过敏|忌口|不吃|决定|敲定|确认采用|约定)/u
-
-const selectionPrefix = '澄清选择：'
-
-function quoteText(value: string) {
-  const trimmed = value.trim()
-  const bare = /^(?:「.*」|“.*”|".*"|『.*』)$/u.test(trimmed) ? trimmed.slice(1, -1) : trimmed
-  return bare.normalize('NFC').replace(/\s+/gu, ' ').trim()
-}
-
-// Compare within one owner message. Do not concatenate across turns or accept paraphrases.
-function verifiedQuotes(quotes: string[], owners: Iterable<string>) {
-  const pending = new Set(quotes.map(quoteText).filter(Boolean))
-  if (!pending.size) return []
-  for (const source of owners) {
-    const text = stripNonUserBoilerplate(source).normalize('NFC').replace(/\s+/gu, ' ')
-    for (const quote of pending) if (text.includes(quote)) pending.delete(quote)
-    if (!pending.size) break
-  }
-  return quotes.filter(item => {
-    const text = quoteText(item)
-    return text && !pending.has(text)
-  })
-}
-
 function isSecretBlockedFailure(failure: string | null | undefined): boolean {
   return Boolean(failure && failure.includes(SECRET_TRIPWIRE))
 }
 
-function isCleanCompactionTurn(turn: SummaryTurn, allowIncognito = false): boolean {
-  return (
-    turn.kind === 'chat' &&
-    !turn.tainted &&
-    !turn.historyTainted &&
-    !turn.secretBlocked &&
-    (allowIncognito || !turn.memoryDisabled)
-  )
-}
-
-// Old checkpoints may predate verification. Recheck at most the retained quotes against
-// archived owner text, including only free text from a clarification reply.
-function* archivedOwners(db: Database.Database, topic: number) {
-  const rows = db.prepare(`SELECT t.id,t.question,r.id AS reply FROM turns t
-    LEFT JOIN turn_clarifications r ON r.reply_turn_id=t.id
-    WHERE t.topic=? AND t.compacted=1 AND t.kind='chat' AND t.tainted=0 AND t.history_tainted=0
-      AND t.memoryDisabled=0 AND (t.failure IS NULL OR t.failure NOT LIKE ?) AND t.state!='writing'
-    ORDER BY t.rowid DESC`)
-    .iterate(topic, `%${SECRET_TRIPWIRE}%`) as Iterable<{ id: string; question: string; reply: string | null }>
-  for (const row of rows) yield row.reply ? resolveClarificationReply(db, row.id)?.ownerText ?? '' : row.question
-}
-
-function collectDeterministicSummaryData(turns: readonly SummaryTurn[]) {
-  const goals: string[] = []
-  const constraints: string[] = []
-  const quotes: string[] = []
-  const seenGoals = new Set<string>()
-  const seenConstraints = new Set<string>()
-  const seenQuotes = new Set<string>()
-
-  const allowIncognito = turns.length > 0 && turns.every(t => Boolean(t.memoryDisabled))
-  const cleanTurns = turns.filter(t => isCleanCompactionTurn(t, allowIncognito))
-  for (const turn of cleanTurns) {
-    if (turn.clarification)
-      pushUnique(constraints, seenConstraints, selectionPrefix + turn.clarification.replace(/\s+/g, ' '), 24)
-    const cleanQ = stripNonUserBoilerplate(turn.ownerText ?? turn.question)
-    if (!cleanQ) continue
-    const clauses = cleanQ
-      .split(/[。！？!?\n；;]+/u)
-      .map((s) => s.trim())
-      .filter(Boolean)
-
-    for (const clause of clauses) {
-      if (CONSTRAINT_CLAUSE_RE.test(clause)) {
-        if (!turn.clarification) pushUnique(constraints, seenConstraints, clause.slice(0, 200), 24)
-        pushUnique(quotes, seenQuotes, `「${clause.slice(0, 180)}」`, 16)
-      }
-    }
-
-    const compactQ = cleanQ.replace(/\s+/g, ' ').trim()
-    if (URL_ANCHOR_RE.test(compactQ) || AMOUNT_ANCHOR_RE.test(compactQ) || CONSTRAINT_CLAUSE_RE.test(compactQ)) {
-      URL_ANCHOR_RE.lastIndex = 0
-      AMOUNT_ANCHOR_RE.lastIndex = 0
-      pushUnique(quotes, seenQuotes, `「${compactQ.slice(0, 180)}」`, 16)
-    }
-    URL_ANCHOR_RE.lastIndex = 0
-    AMOUNT_ANCHOR_RE.lastIndex = 0
-  }
-
-  for (const turn of cleanTurns.slice(-4)) {
-    const cleanQ = stripNonUserBoilerplate(turn.ownerText ?? turn.question).replace(/\s+/g, ' ').trim()
-    // A stale reply is literal context. Its former presets still cannot become owner quotes.
-    const goal = turn.clarification === undefined ? stripNonUserBoilerplate(turn.question) : cleanQ
-    pushUnique(goals, seenGoals, goal.replace(/\s+/g, ' ').slice(0, 160), 10)
-    if (cleanQ) pushUnique(quotes, seenQuotes, `「${cleanQ.slice(0, 180)}」`, 16)
-  }
-
-  return { goals, constraints, quotes }
-}
-
 export const CHECKPOINT_FOOTER =
-  '> 提示：以上为本话题早期历史轮次的结构化压缩检查点。当需要核实摘要之外的早期逐字原话、具体回答细节或前后轮上下文时，请调用 session_search 工具（传入 query 检索关键词，或传入 around_turn_id 与 window 滚动展开未压缩原文）。'
+  '> 提示：以上为本话题早期历史轮次的结构化压缩检查点。当需要核实摘要之外的早期逐字原话、工具执行结果、产物指标或前后轮上下文时，请调用 session_search 工具（传入 query 检索关键词，或传入 around_turn_id 与 window 展开原文与关联证据；拿到 artifact_id 后可用 file_read 读取完整正文）。'
 
 type RollingCheckpointInput = CheckpointRequest & {
   budgetTokens: number
@@ -442,6 +351,7 @@ type RollingCheckpointInput = CheckpointRequest & {
   priorOwners?: Iterable<string>
   priorState?: CheckpointState
   epochNo?: number
+  evidenceRefs?: readonly CheckpointEvidenceRef[]
 }
 
 export async function buildRollingCheckpoint(input: RollingCheckpointInput): Promise<string> {
@@ -450,53 +360,40 @@ export async function buildRollingCheckpoint(input: RollingCheckpointInput): Pro
 
 async function rollingCheckpoint(input: RollingCheckpointInput) {
   const { priorSummary, turnsToCompact, budgetTokens } = input
+  const priorState = input.priorState ?? emptyCheckpointState()
   const priorParsed = parseCheckpointSections(priorSummary)
   priorParsed.quotes = verifiedQuotes(priorParsed.quotes, input.priorOwners ?? [])
-  const allowIncognito = turnsToCompact.length > 0 && turnsToCompact.every(t => Boolean(t.memoryDisabled))
-  const owners = turnsToCompact.filter(t => isCleanCompactionTurn(t, allowIncognito)).map(t => t.ownerText ?? t.question)
+  const allowIncognito = turnsToCompact.length > 0 && turnsToCompact.every((t) => Boolean(t.memoryDisabled))
+  const owners = turnsToCompact.filter((t) => isCleanCompactionTurn(t, allowIncognito)).map((t) => t.ownerText ?? t.question)
   const evidence = owners.concat(priorParsed.quotes.map(quoteText))
   const deterministic = collectDeterministicSummaryData(turnsToCompact)
-  const completion = await requestModelCheckpointSummary(input, quotes => verifiedQuotes(quotes, evidence))
+  const standalonePrior = annotatePriorSummaryForCompactor(priorSummary, priorState)
+  const completion = await requestModelCheckpointSummary(
+    input,
+    (quotes) => verifiedQuotes(quotes, evidence),
+    standalonePrior,
+  )
   const llmParsed = completion?.sections
 
-  const anchorLines = formatAnchorLines(input.anchors)
-
-  const hasPriorState = Boolean(input.priorState && input.priorState.items.length > 0)
-  const goals: string[] = []
+  const hasPriorState = priorState.items.length > 0
+  const detGoals: string[] = []
   const seenGoals = new Set<string>()
-  for (const item of llmParsed?.goals ?? []) pushUnique(goals, seenGoals, item, 10)
-  for (const item of deterministic.goals) pushUnique(goals, seenGoals, item, 10)
-  if (!hasPriorState) for (const item of priorParsed.goals) pushUnique(goals, seenGoals, item, 10)
+  for (const item of deterministic.goals) pushUnique(detGoals, seenGoals, item, 10)
+  if (!hasPriorState) for (const item of priorParsed.goals) pushUnique(detGoals, seenGoals, item, 10)
 
-  const constraints: string[] = []
+  const detConstraints: string[] = []
   const seenConstraints = new Set<string>()
   if (!hasPriorState) {
     for (const item of priorParsed.constraints) {
-      if (!item.startsWith(selectionPrefix) && CONSTRAINT_CLAUSE_RE.test(item)) pushUnique(constraints, seenConstraints, item, 24)
+      if (!item.startsWith(selectionPrefix) && CONSTRAINT_CLAUSE_RE.test(item)) pushUnique(detConstraints, seenConstraints, item, 24)
     }
   }
-  for (const item of deterministic.constraints) pushUnique(constraints, seenConstraints, item, 24)
-  for (const item of llmParsed?.constraints ?? []) pushUnique(constraints, seenConstraints, item, 24)
-  if (!hasPriorState) for (const item of priorParsed.constraints) pushUnique(constraints, seenConstraints, item, 24)
-
-  const quotes: string[] = []
-  const seenQuotes = new Set<string>()
-  for (const item of priorParsed.quotes) {
-    if (CONSTRAINT_CLAUSE_RE.test(item) || URL_ANCHOR_RE.test(item) || AMOUNT_ANCHOR_RE.test(item)) {
-      URL_ANCHOR_RE.lastIndex = 0
-      AMOUNT_ANCHOR_RE.lastIndex = 0
-      pushUnique(quotes, seenQuotes, item, 16)
-    }
-    URL_ANCHOR_RE.lastIndex = 0
-    AMOUNT_ANCHOR_RE.lastIndex = 0
-  }
-  for (const item of deterministic.quotes) pushUnique(quotes, seenQuotes, item, 16)
-  for (const item of llmParsed?.quotes ?? []) pushUnique(quotes, seenQuotes, item, 16)
-  for (const item of priorParsed.quotes) pushUnique(quotes, seenQuotes, item, 16)
+  for (const item of deterministic.constraints) pushUnique(detConstraints, seenConstraints, item, 24)
+  if (!hasPriorState) for (const item of priorParsed.constraints) pushUnique(detConstraints, seenConstraints, item, 24)
 
   const boundSelectionLines = (list: readonly string[]) => {
     let selectionTokens = Math.min(600, Math.max(120, Math.floor(budgetTokens * 0.15)))
-    return list.flatMap(item => {
+    return list.flatMap((item) => {
       if (!item.startsWith(selectionPrefix)) return [item]
       const line = fitLine(item, 220, selectionTokens - 2)
       if (!line.startsWith(selectionPrefix) || line === selectionPrefix + '…') return []
@@ -504,25 +401,43 @@ async function rollingCheckpoint(input: RollingCheckpointInput) {
       return [line]
     })
   }
-  const boundedConstraints = boundSelectionLines(constraints)
 
-  const nextState = buildNextCheckpointState(input.priorState ?? emptyCheckpointState(), {
+  const { state: nextState, supersededItemIds, newSupersededTexts } = buildNextCheckpointStateWithDelta(priorState, {
     epochNo: input.epochNo ?? 1,
-    goals,
-    constraints: boundedConstraints,
+    goals: detGoals,
+    constraints: boundSelectionLines(detConstraints),
+    llmGoals: llmParsed?.goals,
+    llmConstraints: llmParsed?.constraints,
     turnsToCompact,
+    evidenceRefs: input.evidenceRefs,
   })
-  const stateGoals = nextState.items.filter(i => i.section === 'goal' && i.status === 'active').map(i => i.text)
-  const stateConstraints = nextState.items.filter(i => i.section === 'constraint' && i.status === 'active').map(i => i.text)
-  const trackedGoals = nextState.items.some(i => i.section === 'goal')
-  const trackedConstraints = nextState.items.some(i => i.section === 'constraint')
-  const finalGoals = trackedGoals ? stateGoals : goals
-  const finalConstraints = boundSelectionLines(trackedConstraints ? stateConstraints : boundedConstraints)
+  const finalGoals = nextState.items.filter((i) => i.section === 'goal' && i.status === 'active').map((i) => i.text)
+  const finalConstraints = boundSelectionLines(
+    nextState.items.filter((i) => i.section === 'constraint' && i.status === 'active').map((i) => i.text),
+  )
+  const allSupersededForQuotes = [...(priorState.supersededTexts ?? []), ...newSupersededTexts]
 
+  const { quotes, tracked } = mergeCheckpointQuotes({
+    epochNo: input.epochNo ?? 1,
+    priorQuotes: priorParsed.quotes,
+    priorTracked: priorState.quotes,
+    currentDeterministic: deterministic.quotes,
+    currentLlm: llmParsed?.quotes ?? [],
+    supersededItemIds,
+    supersededTexts: allSupersededForQuotes,
+    activeConstraintTexts: finalConstraints,
+    activeItems: nextState.items.filter((i) => i.status === 'active').map((i) => ({ id: i.id, text: i.text })),
+    contradictsActive: isQuoteContradictedByActive,
+    maxQuotes: 16,
+  })
+  nextState.quotes = tracked
+
+  const anchorLines = formatAnchorLines(input.anchors, nextState.supersededTexts, [...finalGoals, ...finalConstraints])
   const summary = renderBudgetedCheckpoint({
     goals: finalGoals,
     constraints: finalConstraints,
     anchorLines,
+    evidenceRefs: nextState.evidenceRefs,
     quotes,
     epochs: nextState.epochs,
     budgetTokens,
@@ -587,7 +502,7 @@ export async function runStage2TopicCompaction(input: {
       .get(topic, snapshot.compactedThroughRowid, snapshot.compactionCount)
     if (!current) return false
     const held = db.prepare(
-      `SELECT id, question, answer, state, tainted, history_tainted, memoryDisabled, secretBlocked, failure, generation, created FROM ${replayTurns}
+      `SELECT id, question, answer, state, tainted, history_tainted, memoryDisabled, secretBlocked, failure, generation, created, activity, artifacts FROM ${replayTurns}
        WHERE topic=? AND rowid>? AND rowid<=? AND kind='chat' AND compacted=0 ORDER BY rowid`,
     ).all(topic, snapshot.compactedThroughRowid, maxCompactedRowid) as ActiveTurnRow[]
     return held.length === turnsToCompact.length && held.every((t, i) => {
@@ -595,15 +510,16 @@ export async function runStage2TopicCompaction(input: {
       return t.id === saved.id && t.generation === saved.generation && t.created === saved.created && t.state === saved.state &&
         t.question === saved.question && t.answer === saved.answer &&
         t.tainted === saved.tainted && t.history_tainted === saved.history_tainted &&
-        t.memoryDisabled === saved.memoryDisabled && t.secretBlocked === saved.secretBlocked && t.failure === saved.failure
+        t.memoryDisabled === saved.memoryDisabled && t.secretBlocked === saved.secretBlocked && t.failure === saved.failure &&
+        t.activity === saved.activity && t.artifacts === saved.artifacts
     })
   }
   const currentModel = () => db.open && archiveMatches() ? input.modelConfig : null
 
   const previous = db.prepare('SELECT checkpoint_anchors FROM chat_topics WHERE id=?').pluck().get(topic) as string
-  const topicIsPrivate = turnsToCompact.length > 0 && turnsToCompact.every(t => t.memoryDisabled === 1)
+  const topicIsPrivate = turnsToCompact.length > 0 && turnsToCompact.every((t) => t.memoryDisabled === 1)
   const anchorInputs: string[] = []
-  const summaryTurns = turnsToCompact.map(t => {
+  const summaryTurns = turnsToCompact.map((t) => {
     const reply = t.replyCardId ? resolveClarificationReply(db, t.id) : undefined
     const anchorText = secrets.redact(clarificationAnchorInput(t.question, reply))
     const secretBlocked = Number(Boolean(t.secretBlocked) || isSecretBlockedFailure(t.failure))
@@ -615,8 +531,6 @@ export async function runStage2TopicCompaction(input: {
     }
     if (isCleanCompactionTurn(item, topicIsPrivate) && t.state === 'done') {
       anchorInputs.push(anchorText)
-      // Preserve objective confirmation codes / versions / paths from clean assistant answers,
-      // while strictly excluding draft URLs and negative instructions from assistant prose.
       const objectiveIds = extractAnchors(t.answer)
         .filter(([kind]) => kind === 'ids' || kind === 'versions' || kind === 'paths')
         .slice(0, 4)
@@ -625,7 +539,7 @@ export async function runStage2TopicCompaction(input: {
     }
     return item
   })
-  const hasForbiddenForkTurn = summaryTurns.some(t => t.secretBlocked || (!topicIsPrivate && t.memoryDisabled))
+  const hasForbiddenForkTurn = summaryTurns.some((t) => t.secretBlocked || (!topicIsPrivate && t.memoryDisabled))
   const anchors = mergeAnchors(previous, anchorInputs, snapshot.compactionCount + 1)
   const hasCleanFlushTurn = turnsToCompact.some(
     (t, i) => t.kind === 'chat' && t.state === 'done' && !t.memoryDisabled && !t.tainted && !t.history_tainted && !summaryTurns[i]!.secretBlocked,
@@ -656,12 +570,32 @@ export async function runStage2TopicCompaction(input: {
   const previousEpoch = loadLatestEpoch(db, topic)
   const priorState = parseCheckpointState(previousEpoch?.state_json)
   const nextEpochNo = snapshot.compactionCount + 1
+  const epochEvidenceRefs = topicIsPrivate
+    ? []
+    : collectEpochEvidenceRefs(
+        db,
+        turnsToCompact.map((t, i) => ({
+          id: t.id,
+          rowid: t.rowid,
+          generation: t.generation,
+          kind: t.kind,
+          state: t.state,
+          memoryDisabled: t.memoryDisabled,
+          tainted: t.tainted,
+          history_tainted: t.history_tainted,
+          secretBlocked: summaryTurns[i]!.secretBlocked,
+          activity: t.activity,
+        })),
+        nextEpochNo,
+        (text) => secrets.redact(text),
+      )
   const { summary, state: nextState, acceptedParent } = await rollingCheckpoint({
     anchors, budgetTokens,
     priorSummary: snapshot.checkpointSummary,
     priorOwners: archivedOwners(db, topic),
     priorState,
     epochNo: nextEpochNo,
+    evidenceRefs: epochEvidenceRefs,
     focusHint: input.focusHint,
     turnsToCompact: summaryTurns,
     get modelConfig() { return currentModel() },
@@ -679,11 +613,15 @@ export async function runStage2TopicCompaction(input: {
   for (const anchor of anchors) anchor.value = secrets.redact(anchor.value)
   for (const item of nextState.items) item.text = secrets.redact(item.text)
   for (const ep of nextState.epochs) ep.preview = secrets.redact(ep.preview)
+  for (const ref of nextState.evidenceRefs ?? []) ref.label = secrets.redact(ref.label)
+  for (const q of nextState.quotes ?? []) q.text = secrets.redact(q.text)
+  if (nextState.supersededTexts) nextState.supersededTexts = nextState.supersededTexts.map((t) => secrets.redact(t))
 
   return db
     .transaction((): CompactionRunResult | null => {
       if (!archiveMatches() || (acceptedParent && parent?.('commit') !== acceptedParent)) return null
-      const safe = candidates.filter(item => item.text === secrets.redact(item.text) && (!item.quote || item.quote === secrets.redact(item.quote)))
+      redactTopic(db, topic, secrets.refresh())
+      const safe = candidates.filter((item) => item.text === secrets.redact(item.text) && (!item.quote || item.quote === secrets.redact(item.quote)))
       const flushedMemories = memory && !callerIsPrivate ? flushDurableMemories(memory, safe) : []
       const { marked } = recordCompactionEpochInTx(db, {
         topic,
@@ -691,7 +629,7 @@ export async function runStage2TopicCompaction(input: {
         prevEpochId: previousEpoch?.id ?? null,
         summary: nextSummary,
         state: nextState,
-        turns: turnsToCompact.map(t => ({ id: t.id, generation: t.generation })),
+        turns: turnsToCompact.map((t) => ({ id: t.id, generation: t.generation })),
         throughRowid: maxCompactedRowid,
         now: Date.now(),
       })

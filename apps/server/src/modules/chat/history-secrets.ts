@@ -149,22 +149,50 @@ function redactFileNames(db: Database.Database, topic: number, secrets: readonly
   }
 }
 
+function redactJsonValue(value: unknown, secrets: readonly string[]): unknown {
+  if (typeof value === 'string') return redactSecrets(value, secrets)
+  if (Array.isArray(value)) return value.map((item) => redactJsonValue(item, secrets))
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) out[k] = redactJsonValue(v, secrets)
+    return out
+  }
+  return value
+}
+
 export function redactTopic(db: Database.Database, topic: number, secrets: readonly string[]) {
   if (!secrets.length) return
   redactFileNames(db, topic, secrets)
   redactClarifications(db, topic, secrets)
   const meta = db.prepare('SELECT title,checkpoint_summary,checkpoint_anchors FROM chat_topics WHERE id=?').get(topic) as
     { title: string; checkpoint_summary: string; checkpoint_anchors: string } | undefined
-  if (!meta) return
-  const title = redactSecrets(meta.title, secrets)
-  const summary = redactSecrets(meta.checkpoint_summary, secrets)
-  let anchors = meta.checkpoint_anchors
-  if (anchors !== '[]' && secrets.some(secret => secret.length >= 8 && anchors.includes(JSON.stringify(secret).slice(1, -1)))) {
-    anchors = JSON.stringify(JSON.parse(anchors, (key, value) =>
-      key === 'value' && typeof value === 'string' ? redactSecrets(value, secrets) : value))
+  if (meta) {
+    const title = redactSecrets(meta.title, secrets)
+    const summary = redactSecrets(meta.checkpoint_summary, secrets)
+    let anchors = meta.checkpoint_anchors
+    if (anchors !== '[]' && secrets.some(secret => secret.length >= 8 && anchors.includes(JSON.stringify(secret).slice(1, -1)))) {
+      anchors = JSON.stringify(JSON.parse(anchors, (key, value) =>
+        key === 'value' && typeof value === 'string' ? redactSecrets(value, secrets) : value))
+    }
+    if (title !== meta.title || summary !== meta.checkpoint_summary || anchors !== meta.checkpoint_anchors) {
+      db.prepare('UPDATE chat_topics SET title=?,checkpoint_summary=?,checkpoint_anchors=? WHERE id=?')
+        .run(title, summary, anchors, topic)
+    }
   }
-  if (title !== meta.title || summary !== meta.checkpoint_summary || anchors !== meta.checkpoint_anchors) {
-    db.prepare('UPDATE chat_topics SET title=?,checkpoint_summary=?,checkpoint_anchors=? WHERE id=?')
-      .run(title, summary, anchors, topic)
+  const epochs = db.prepare('SELECT id,summary,state_json FROM compaction_epochs WHERE topic=?').all(topic) as
+    { id: string; summary: string; state_json: string }[]
+  for (const ep of epochs) {
+    const summary = redactSecrets(ep.summary, secrets)
+    let stateJson = ep.state_json
+    if (secrets.some(secret => secret.length >= 8 && stateJson.includes(JSON.stringify(secret).slice(1, -1)))) {
+      try {
+        stateJson = JSON.stringify(redactJsonValue(JSON.parse(stateJson) as unknown, secrets))
+      } catch {
+        stateJson = redactSecrets(stateJson, secrets)
+      }
+    }
+    if (summary !== ep.summary || stateJson !== ep.state_json) {
+      db.prepare('UPDATE compaction_epochs SET summary=?,state_json=? WHERE id=?').run(summary, stateJson, ep.id)
+    }
   }
 }

@@ -265,6 +265,7 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
       ? (command.targets as { id?: string }[]).flatMap(t => typeof t.id === 'string' ? [t.id] : []) : [])
     const now = clock()
     const visible = memory?.visibleByIds(sources.memoryIds, { exchange: row.turn_id, at: now }) ?? []
+    const visibleHistory = memory?.visibleByIds(sources.memoryIds, { exchange: row.turn_id, at: now, includeHistory: true }) ?? []
     const renderedIds: string[] = Array.isArray(sources.renderedMemoryIds) ? sources.renderedMemoryIds : []
     const renderedSet = new Set(renderedIds)
     const softSupersededIds: string[] = []
@@ -279,17 +280,16 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
           .get(id)
         if (!liveRow) return true
         if (liveRow.status === 'superseded') {
+          if (!visibleHistory.some(m => m.id === id)) return true
           softSupersededIds.push(id)
           return false
         }
         if (liveRow.status !== 'active' || (liveRow.expiresAt !== null && liveRow.expiresAt <= now)) return true
+        if (!visible.some(m => m.id === id)) return true
         return expected !== undefined && liveRow.contentRevision !== expected.contentRevision
       }
       if (expected?.status && expected.status !== 'active') {
-        const liveRow = db
-          .prepare<[string], { status: string; contentRevision: number }>('SELECT status, contentRevision FROM memories WHERE id=?')
-          .get(id)
-        return !liveRow || liveRow.status === 'forgotten' || liveRow.contentRevision !== expected.contentRevision
+        return !visibleHistory.some(m => m.id === id && m.contentRevision === expected.contentRevision)
       }
       return !visible.some(m => m.id === id && expected && expected.contentRevision === m.contentRevision)
     })

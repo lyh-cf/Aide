@@ -682,6 +682,7 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
     },
     dreamSummary: () => dreamSummary(db, clock()),
     visibleByIds: embeddings.visibleByIds,
+    visibleSupersededPredecessors: embeddings.visibleSupersededPredecessors,
     previewSupersession(input: MemoryInputValue) {
       const plan = planWrite(input, {}, true)
       return 'status' in plan ? [] : plan.replacements(clock())?.toSupersede ?? []

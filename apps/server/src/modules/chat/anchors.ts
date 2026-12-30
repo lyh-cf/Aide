@@ -21,13 +21,18 @@ type Kind = keyof ExactAnchors
 export type Anchor = { kind: Kind; value: string; freq: number; last: number }
 const code =
   /(?:确认码|预订码|验证码|确认号|暗号|confirmation(?: code)?)\s*(?:是|为|[:：#])?\s*["「“]?([A-Za-z0-9_\-\u4e00-\u9fff]{2,64})/giu
-const negative = /(?:不要|严禁|绝不|禁止|避开|不能碰)[^。！？\n;；]{1,240}/gu
+const negative = /(?<!要)(?:不要|严禁|绝不|禁止|避开|不能碰)[^。！？?!\n;；]{1,240}/gu
+const INTERROGATIVE_CONSTRAINT_RE = /(?:要不要|是否|[?？]\s*$|(?:吗|呢)[?？。\s]*$)/u
 
 export function extractAnchors(text: string): [Kind, string][] {
   const result: [Kind, string][] = []
   const scan = (kind: Kind, re: RegExp, source = text) => {
     for (const match of source.matchAll(re)) {
       const value = match[0].trim().replace(/[.,;:!?]+$/, '')
+      if (kind === 'constraints') {
+        const after = source.slice(match.index + match[0].length, match.index + match[0].length + 2)
+        if (/^[?？]/.test(after) || INTERROGATIVE_CONSTRAINT_RE.test(value)) continue
+      }
       if (value && value.length <= 4800) result.push([kind, value])
     }
   }
@@ -70,7 +75,32 @@ export function mergeAnchors(previous: string, texts: string[], epoch: number): 
   return [...merged.values()].sort((a, b) => score(b) - score(a))
 }
 
-export function formatAnchorLines(anchors: Anchor[]) {
+function normalizeAnchorValue(kind: Kind, value: string): string {
+  const nfkc = value.normalize('NFKC').toLowerCase().trim()
+  if (kind === 'amounts') {
+    const cleaned = nfkc.replace(/,/g, '').replace(/\s+/g, '')
+    // Preserve full calendar dates (YYYY-MM-DD / YYYY年M月D日) so same-year dates never collide!
+    const dateMatch = cleaned.match(/^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?$/u)
+    if (dateMatch) return `date:${Number(dateMatch[1])}-${Number(dateMatch[2])}-${Number(dateMatch[3])}`
+    // Preserve currency symbol/code so $500 and ¥500 stay distinct!
+    let currency = ''
+    if (/^\$|usd|美元|刀/u.test(cleaned)) currency = 'usd:'
+    else if (/^[¥￥]|rmb|cny|人民币|元|块/u.test(cleaned)) currency = 'cny:'
+    else if (/^€|eur/u.test(cleaned)) currency = 'eur:'
+    else if (/^£|gbp/u.test(cleaned)) currency = 'gbp:'
+    else if (/hkd/u.test(cleaned)) currency = 'hkd:'
+    const numUnit = cleaned.match(/\d+(?:\.\d+)?(?:万|亿|千|百|k|m)?(?:%|gb|mb|gib|mib|kb|天|晚|间)?/u)
+    return numUnit ? `${currency}${numUnit[0]}` : cleaned
+  }
+  if (kind === 'versions') return nfkc.replace(/^v/i, '')
+  return nfkc.replace(/[\s,，。！？；：]+/gu, '')
+}
+
+export function formatAnchorLines(
+  anchors: Anchor[],
+  supersededValues?: readonly string[],
+  activeValues?: readonly string[],
+) {
   const labels = {
     urls: 'URL',
     paths: '文件路径',
@@ -79,10 +109,33 @@ export function formatAnchorLines(anchors: Anchor[]) {
     ids: '标识与编号',
     constraints: '约束',
   }
+  const collectKeys = (texts: readonly string[] | undefined) => {
+    const set = new Set<string>()
+    for (const text of texts ?? []) {
+      for (const [kind, val] of extractAnchors(text)) {
+        if (kind === 'amounts' || kind === 'constraints' || kind === 'versions') {
+          const norm = normalizeAnchorValue(kind, val)
+          if (norm) set.add(`${kind}\0${norm}`)
+        }
+      }
+      const normConstraint = normalizeAnchorValue('constraints', text)
+      if (normConstraint) set.add(`constraints\0${normConstraint}`)
+    }
+    return set
+  }
+  const supersededKeys = collectKeys(supersededValues)
+  const activeKeys = collectKeys(activeValues)
+  const isSuperseded = (kind: Kind, value: string) => {
+    if (!supersededKeys.size || (kind !== 'amounts' && kind !== 'constraints' && kind !== 'versions')) return false
+    const key = `${kind}\0${normalizeAnchorValue(kind, value)}`
+    if (activeKeys.has(key)) return false
+    return supersededKeys.has(key)
+  }
   const lines: string[] = []
   let budget = 4800
   for (const { kind, value } of anchors) {
-    const line = labels[kind] + '：' + value
+    const label = isSuperseded(kind, value) ? `${labels[kind]}（历史已变更）` : labels[kind]
+    const line = label + '：' + value
     if (line.length + 3 > budget) continue
     lines.push(line)
     budget -= line.length + 3

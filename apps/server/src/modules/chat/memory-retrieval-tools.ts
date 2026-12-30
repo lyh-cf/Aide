@@ -64,14 +64,21 @@ export function memoryRetrievalTools(memory: MemoryService, ledger: Ledgers, sco
       }
     })
   }
-  function render(rows: Evidence[]) {
-    return rows.map(row => {
-      cite?.(row)
-      const line = renderMemoryLine(row, clock()).line
-      if (row.origin !== 'external_untrusted') return line
-      taint.mark('external_memory')
-      return fenceExternal('memory', line)
-    }).join('\n') || '未找到相关记忆'
+  function formatRow(row: Evidence, at: number, suffix = '') {
+    const raw = renderMemoryLine(row, at).line + suffix
+    const text = row.origin === 'external_untrusted' ? fenceExternal('memory', raw) : raw
+    return { text, isExternal: row.origin === 'external_untrusted' }
+  }
+  function commitRow(row: Evidence, formatted: { text: string; isExternal: boolean }) {
+    cite?.(row)
+    if (formatted.isExternal) taint.mark('external_memory')
+    return formatted.text
+  }
+  function renderRow(row: Evidence, at: number, suffix = '') {
+    return commitRow(row, formatRow(row, at, suffix))
+  }
+  function render(rows: Evidence[], at = clock()) {
+    return rows.map(row => renderRow(row, at)).join('\n') || '未找到相关记忆'
   }
   const key = z.string().trim().min(1).max(2048)
   const limit = z.number().int().optional()
@@ -108,17 +115,21 @@ export function memoryRetrievalTools(memory: MemoryService, ledger: Ledgers, sco
       signal.throwIfAborted()
       const at = clock()
       const requestedLimit = Math.min(10, Math.max(1, input.limit ?? 5))
-      const result = memory.recall({
-        query: input.query,
-        altQueries: input.alt_queries,
+      const budgetChars = rerankMemories ? 6400 : 3200
+      const scopeFilter = {
+        ...scope,
         category: input.category,
         tier: input.tier,
         origin: input.origin,
+      }
+      const result = memory.recall({
+        query: input.query,
+        altQueries: input.alt_queries,
+        ...scopeFilter,
         includeHistory: input.include_history,
-        ...scope,
         at,
         limit: rerankMemories ? Math.min(12, Math.max(requestedLimit, 10)) : requestedLimit,
-        budgetChars: rerankMemories ? 6400 : 3200,
+        budgetChars,
         minRelevance: 0.04,
         renderLength: m => renderMemoryLine(m, at).line.length,
       })
@@ -127,20 +138,128 @@ export function memoryRetrievalTools(memory: MemoryService, ledger: Ledgers, sco
         let calibrated = false
         if (rerankMemories) {
           const rr = await rerankMemories(input.query, rows.map(r => r.text), signal).catch(() => ({ ok: false as const, fallback: true as const }))
+          signal.throwIfAborted()
           if (rr.ok && rr.scores.length === rows.length) {
             calibrated = true
             rows = rows
               .map((row, idx) => ({ row, score: rr.scores[idx]! }))
               .filter(entry => entry.score >= rr.threshold)
               .sort((a, b) => b.score - a.score)
-              .slice(0, requestedLimit)
               .map(entry => entry.row)
-          } else {
-            rows = rows.slice(0, requestedLimit)
           }
+          // Re-verify live visibility and contentRevision across ALL passing candidates BEFORE slicing to requestedLimit.
+          // When include_history=true, prioritize active primary rows ahead of superseded/expired rows before slicing
+          // so a superseded predecessor cannot crowd out a second active match at tight limits.
+          const liveAtAfterRerank = clock()
+          const liveMap = new Map(
+            memory
+              .visibleByIds(rows.map(r => r.id), { ...scopeFilter, includeHistory: input.include_history, at: liveAtAfterRerank })
+              .map(r => [r.id, r]),
+          )
+          const verifiedRows = rows.flatMap(r => {
+            const live = liveMap.get(r.id)
+            return live && live.contentRevision === r.contentRevision ? [live] : []
+          })
+          const prioritized = input.include_history
+            ? [
+                ...verifiedRows.filter(r => r.status === 'active' && (r.expiresAt === null || r.expiresAt > liveAtAfterRerank)),
+                ...verifiedRows.filter(r => !(r.status === 'active' && (r.expiresAt === null || r.expiresAt > liveAtAfterRerank))),
+              ]
+            : verifiedRows
+          rows = prioritized.slice(0, requestedLimit)
+        } else if (input.include_history) {
+          const liveAt = clock()
+          rows = [
+            ...rows.filter(r => r.status === 'active' && (r.expiresAt === null || r.expiresAt > liveAt)),
+            ...rows.filter(r => !(r.status === 'active' && (r.expiresAt === null || r.expiresAt > liveAt))),
+          ]
         }
         if (rows.length) {
-          const rendered = render(rows)
+          const liveAt = clock()
+          const predMap = memory.visibleSupersededPredecessors(
+            rows.filter(r => r.status === 'active').map(r => r.id),
+            { ...scopeFilter, at: liveAt },
+          )
+
+          if (!input.include_history) {
+            const rendered = rows
+              .map(row => {
+                const hasVisibleHistory = Boolean(predMap.get(row.id)?.length)
+                const hint = hasVisibleHistory
+                  ? '\n  ↳ [存在可核查的取代历史；若需核对变更前的内容，请使用相同主题并传 include_history=true 再次检索]'
+                  : ''
+                return renderRow(row, liveAt, hint)
+              })
+              .join('\n')
+            return calibrated
+              ? rendered
+              : `${rendered}\n（注：当前未启用精排校准，以上为粗排线索；若条目未直接印证用户所问，请如实说明未查到，切勿推测补全。）`
+          }
+
+          // include_history=true: reserve primary recalled rows FIRST so 1-hop predecessors never crowd out
+          // active primary matches, then attach 1-hop predecessors only for accepted primary rows within limit & budget.
+          type PlannedLine = { row: Evidence; formatted: { text: string; isExternal: boolean } }
+          const selectedPrimary: PlannedLine[] = []
+          const selectedPrimaryIds = new Set<string>()
+          const droppedActiveIds = new Set<string>()
+          const usedIds = new Set<string>()
+          let usedChars = 0
+          for (const row of rows) {
+            if (selectedPrimary.length >= requestedLimit) break
+            if (usedIds.has(row.id)) continue
+            // Never emit a superseded predecessor whose active successor was just dropped by budget!
+            if (row.status === 'superseded' && row.supersededBy && droppedActiveIds.has(row.supersededBy)) continue
+            const existingSucc =
+              row.status === 'superseded'
+                ? row.supersededBy && selectedPrimaryIds.has(row.supersededBy)
+                  ? ` [历史前驱：已被 ${row.supersededBy} 取代]`
+                  : ' [已取代历史记录]'
+                : ''
+            const formatted = formatRow(row, liveAt, existingSucc)
+            if (selectedPrimary.length > 0 && usedChars + formatted.text.length + 1 > budgetChars) {
+              if (row.status === 'active') droppedActiveIds.add(row.id)
+              continue
+            }
+            usedIds.add(row.id)
+            selectedPrimaryIds.add(row.id)
+            selectedPrimary.push({ row, formatted })
+            usedChars += formatted.text.length + 1
+          }
+
+          const selectedPredsByPrimary = new Map<string, PlannedLine[]>()
+          let totalLines = selectedPrimary.length
+          let omittedByLimit = false
+          for (const primary of selectedPrimary) {
+            const preds = predMap.get(primary.row.id) ?? []
+            const accepted: PlannedLine[] = []
+            for (const pred of preds) {
+              if (usedIds.has(pred.id)) continue
+              if (totalLines >= requestedLimit) {
+                omittedByLimit = true
+                break
+              }
+              const formatted = formatRow(pred, liveAt, ` [历史前驱：已被 ${primary.row.id} 取代]`)
+              if (usedChars + formatted.text.length + 1 > budgetChars) continue
+              usedIds.add(pred.id)
+              accepted.push({ row: pred, formatted })
+              usedChars += formatted.text.length + 1
+              totalLines++
+            }
+            if (accepted.length) selectedPredsByPrimary.set(primary.row.id, accepted)
+          }
+
+          const finalLines: string[] = []
+          for (const primary of selectedPrimary) {
+            finalLines.push(commitRow(primary.row, primary.formatted))
+            for (const pred of selectedPredsByPrimary.get(primary.row.id) ?? []) {
+              finalLines.push(commitRow(pred.row, pred.formatted))
+            }
+          }
+          if (omittedByLimit) {
+            finalLines.push(`（提示：已达 limit=${requestedLimit} 上限，存在可核查的取代前旧记录，可调大 limit 查看完整演变）`)
+          }
+
+          const rendered = finalLines.join('\n')
           return calibrated
             ? rendered
             : `${rendered}\n（注：当前未启用精排校准，以上为粗排线索；若条目未直接印证用户所问，请如实说明未查到，切勿推测补全。）`
@@ -150,11 +269,8 @@ export function memoryRetrievalTools(memory: MemoryService, ledger: Ledgers, sco
         const hint = memory.recallHistoricalHint({
           query: input.query,
           altQueries: input.alt_queries,
-          category: input.category,
-          tier: input.tier,
-          origin: input.origin,
-          ...scope,
-          at,
+          ...scopeFilter,
+          at: clock(),
           minRelevance: 0.04,
         })
         if (hint.count > 0) {
