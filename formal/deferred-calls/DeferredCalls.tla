@@ -39,9 +39,11 @@ VARIABLES
   effectExecutedCount,   \* 0..2 for current deferRound
   effectReceiptSaved,    \* TRUE once effect_result_json committed in tx
 
-  \* Target revision fence & attempt fencing for competing/stale workers
-  targetRev,             \* 1 or 2 (concurrent external modification)
-  expectedRev,           \* 1 or 2 (captured in frozen command_json)
+  \* Dual-set revision fences (targets + safetyConflicts, supporting ABA monotonic revisions & legacy missing snapshot = 0)
+  targetRev,             \* 1..3 (concurrent modification / edit-and-restore ABA on superseding or forget target)
+  expectedRev,           \* 0..3 (0 = legacy HEAD pending command missing revision snapshot; 1..3 = frozen targetRevision(s))
+  conflictRev,           \* 1..2 (concurrent modification on frozen safetyConflicts set)
+  expectedConflictRev,   \* 0..2 (0 = legacy HEAD pending command missing safetyConflicts; 1..2 = frozen conflict revision)
   frozenMemoryRevoked,   \* TRUE if a core memory rendered in frozen prefix was forgotten/deleted/expired
   claimAttempt,          \* 0..MaxAttempts
   liveWorkers,           \* SUBSET (1..MaxAttempts): active/stale resume workers
@@ -63,7 +65,7 @@ vars == <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
           tainted, batchLatched, siblingExecuted,
           deferRound, deferStatus, deferGen, frozenHash, inboxResumeState,
           effectExecutedCount, effectReceiptSaved,
-          targetRev, expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
+          targetRev, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
           doubleEffectBug, staleResumeBug, silentTaintedBug, siblingLeakBug,
           prefixDriftBug, staleRevBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
 
@@ -85,6 +87,8 @@ Init ==
   /\ effectReceiptSaved = FALSE
   /\ targetRev = 1
   /\ expectedRev = 1
+  /\ conflictRev = 1
+  /\ expectedConflictRev = 1
   /\ frozenMemoryRevoked = FALSE
   /\ claimAttempt = 0
   /\ liveWorkers = {}
@@ -108,7 +112,7 @@ TouchExternalUntrusted ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  batchLatched, siblingExecuted, deferRound, deferStatus, deferGen,
                  frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt,
                  liveWorkers, shutdown, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -124,7 +128,7 @@ CleanPrivilegedAutoExecute ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt,
                  liveWorkers, shutdown, doubleEffectBug, staleResumeBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -144,6 +148,7 @@ SuspendDeferredCall ==
   /\ deferGen' = turnGen
   /\ frozenHash' = deferRound + 1
   /\ expectedRev' = targetRev
+  /\ expectedConflictRev' = conflictRev
   /\ effectExecutedCount' = 0
   /\ effectReceiptSaved' = FALSE
   /\ inboxResumeState' = "none"
@@ -151,7 +156,35 @@ SuspendDeferredCall ==
   /\ workerBusy' = FALSE
   /\ liveWorkers' = {}
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted,
-                 siblingExecuted, targetRev, frozenMemoryRevoked, claimAttempt, shutdown,
+                 siblingExecuted, targetRev, conflictRev, frozenMemoryRevoked, claimAttempt, shutdown,
+                 doubleEffectBug, staleResumeBug, silentTaintedBug,
+                 siblingLeakBug, prefixDriftBug, staleRevBug,
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
+
+\* --- Legacy HEAD-persisted pending command upgraded into new version (missing frozen revision snapshots = 0) ---
+
+SuspendLegacyMissingRevs ==
+  /\ ~shutdown
+  /\ ~turnCancelled
+  /\ runState = "running"
+  /\ workerBusy
+  /\ deferRound = 0
+  /\ deferStatus = "none"
+  /\ batchLatched' = TRUE
+  /\ deferRound' = 1
+  /\ deferStatus' = "pending"
+  /\ deferGen' = turnGen
+  /\ frozenHash' = 1
+  /\ expectedRev' = 0
+  /\ expectedConflictRev' = 0
+  /\ effectExecutedCount' = 0
+  /\ effectReceiptSaved' = FALSE
+  /\ inboxResumeState' = "none"
+  /\ runState' = "deferred"
+  /\ workerBusy' = FALSE
+  /\ liveWorkers' = {}
+  /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted,
+                 siblingExecuted, targetRev, conflictRev, frozenMemoryRevoked, claimAttempt, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -166,7 +199,7 @@ TryExecuteTrailingSibling ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, deferRound, deferStatus, deferGen,
                  frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt,
                  liveWorkers, shutdown, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -180,20 +213,33 @@ OtherEventProgress ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, tainted,
                  batchLatched, siblingExecuted, deferRound, deferStatus, deferGen,
                  frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt,
                  liveWorkers, shutdown, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
 
-\* --- Concurrent target modification (e.g. user edited delegation/memory elsewhere) ---
+\* --- Concurrent target modification (supports ABA edit-and-restore 1 -> 2 -> 3) ---
 
 ConcurrentTargetMutated ==
-  /\ targetRev = 1
-  /\ targetRev' = 2
+  /\ targetRev < 3
+  /\ targetRev' = targetRev + 1
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers,
+                 effectReceiptSaved, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt, liveWorkers,
+                 shutdown, doubleEffectBug, staleResumeBug, silentTaintedBug,
+                 siblingLeakBug, prefixDriftBug, staleRevBug,
+                 revokedMemoryReplayBug, claimAfterShutdownBug>>
+
+\* --- Concurrent safety-conflict set modification (member or revision change) ---
+
+ConcurrentConflictMutated ==
+  /\ conflictRev = 1
+  /\ conflictRev' = 2
+  /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
+                 tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
+                 deferGen, frozenHash, inboxResumeState, effectExecutedCount,
+                 effectReceiptSaved, targetRev, expectedRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt, liveWorkers,
                  shutdown, doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -207,7 +253,7 @@ RevokeFrozenMemory ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, claimAttempt, liveWorkers,
+                 effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev, claimAttempt, liveWorkers,
                  shutdown, doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -224,7 +270,7 @@ ResolveApprove ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferGen,
                  frozenHash, effectExecutedCount, effectReceiptSaved, targetRev,
-                 expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
+                 expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -239,7 +285,7 @@ ResolveReject ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferGen,
                  frozenHash, effectExecutedCount, effectReceiptSaved, targetRev,
-                 expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
+                 expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -258,7 +304,7 @@ EditParentTurn ==
   /\ workerBusy' = FALSE
   /\ UNCHANGED <<turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferGen, frozenHash,
-                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown, doubleEffectBug,
                  staleResumeBug, silentTaintedBug, siblingLeakBug,
                  prefixDriftBug, staleRevBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -274,7 +320,7 @@ StopOrDeleteTurn ==
   /\ workerBusy' = FALSE
   /\ UNCHANGED <<turnGen, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferGen, frozenHash,
-                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown, doubleEffectBug,
                  staleResumeBug, silentTaintedBug, siblingLeakBug,
                  prefixDriftBug, staleRevBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -300,7 +346,7 @@ ClaimDeferredResume ==
   /\ staleResumeBug' = (staleResumeBug \/ (deferGen # turnGen) \/ turnCancelled \/ (deferStatus \notin {"approved", "rejected"}))
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted,
                  siblingExecuted, deferRound, deferStatus, deferGen, frozenHash,
-                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  frozenMemoryRevoked, shutdown, doubleEffectBug, silentTaintedBug, siblingLeakBug,
                  prefixDriftBug, staleRevBug, revokedMemoryReplayBug>>
 
@@ -314,20 +360,23 @@ ExecuteApprovedEffect(w) ==
   /\ deferStatus = "approved"
   /\ runState = "running"
   /\ ~effectReceiptSaved
+  /\ expectedRev > 0
+  /\ expectedConflictRev > 0
   /\ targetRev = expectedRev
+  /\ conflictRev = expectedConflictRev
   /\ effectExecutedCount' = effectExecutedCount + 1
   /\ effectReceiptSaved' = TRUE
   /\ doubleEffectBug' = (doubleEffectBug \/ effectReceiptSaved \/ (effectExecutedCount >= 1))
   /\ staleResumeBug' = (staleResumeBug \/ (w # claimAttempt) \/ turnCancelled \/ (deferGen # turnGen) \/ (deferStatus # "approved"))
   /\ silentTaintedBug' = (silentTaintedBug \/ (tainted /\ deferStatus # "approved"))
-  /\ staleRevBug' = (staleRevBug \/ (targetRev # expectedRev))
+  /\ staleRevBug' = (staleRevBug \/ (expectedRev = 0) \/ (expectedConflictRev = 0) \/ (targetRev # expectedRev) \/ (conflictRev # expectedConflictRev))
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
-                 deferGen, frozenHash, inboxResumeState, targetRev, expectedRev,
+                 deferGen, frozenHash, inboxResumeState, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown, siblingLeakBug,
                  prefixDriftBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
 
-\* --- If targetRev changed concurrently, record conflict receipt without mutating target ---
+\* --- If either revision is missing (legacy upgrade) or changed concurrently, record conflict receipt without mutating ---
 
 RecordConflictReceipt(w) ==
   /\ w \in liveWorkers
@@ -337,12 +386,12 @@ RecordConflictReceipt(w) ==
   /\ deferStatus = "approved"
   /\ runState = "running"
   /\ ~effectReceiptSaved
-  /\ targetRev # expectedRev
+  /\ (expectedRev = 0 \/ expectedConflictRev = 0 \/ targetRev # expectedRev \/ conflictRev # expectedConflictRev)
   /\ effectReceiptSaved' = TRUE
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 targetRev, expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
+                 targetRev, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -361,7 +410,7 @@ RecordRejectedReceipt(w) ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 targetRev, expectedRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
+                 targetRev, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown,
                  doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -388,7 +437,7 @@ FinishResumedRun(w) ==
   /\ revokedMemoryReplayBug' = (revokedMemoryReplayBug \/ frozenMemoryRevoked)
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferGen, frozenHash,
-                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  frozenMemoryRevoked, claimAttempt, shutdown, doubleEffectBug, silentTaintedBug,
                  siblingLeakBug, staleRevBug, claimAfterShutdownBug>>
 
@@ -412,7 +461,7 @@ ResumeFreshContextOnRevokedMemory(w) ==
   /\ liveWorkers' = liveWorkers \ {w}
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferGen,
-                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  claimAttempt, shutdown, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -435,7 +484,7 @@ ResumeFreshContextTriggersSecondDefer(w) ==
   /\ liveWorkers' = liveWorkers \ {w}
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferGen,
-                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  claimAttempt, shutdown, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -459,7 +508,7 @@ ResumeTriggersSecondDefer(w) ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferGen,
                  frozenHash, effectExecutedCount, effectReceiptSaved, targetRev,
-                 expectedRev, frozenMemoryRevoked, claimAttempt, shutdown, doubleEffectBug,
+                 expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt, shutdown, doubleEffectBug,
                  staleResumeBug, silentTaintedBug, siblingLeakBug,
                  prefixDriftBug, staleRevBug, claimAfterShutdownBug>>
 
@@ -475,7 +524,7 @@ CrashDuringResume ==
   /\ workerBusy' = FALSE
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferStatus, deferGen, frozenHash,
-                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  frozenMemoryRevoked, claimAttempt, liveWorkers, shutdown, doubleEffectBug,
                  staleResumeBug, silentTaintedBug, siblingLeakBug,
                  prefixDriftBug, staleRevBug, revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -489,7 +538,7 @@ StaleWorkerCallbackRejected(w) ==
   /\ UNCHANGED <<turnGen, turnCancelled, runState, workerBusy, otherEventsDone,
                  tainted, batchLatched, siblingExecuted, deferRound, deferStatus,
                  deferGen, frozenHash, inboxResumeState, effectExecutedCount,
-                 effectReceiptSaved, targetRev, expectedRev, frozenMemoryRevoked, claimAttempt,
+                 effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev, frozenMemoryRevoked, claimAttempt,
                  shutdown, doubleEffectBug, staleResumeBug, silentTaintedBug,
                  siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -506,7 +555,7 @@ Shutdown ==
   /\ workerBusy' = FALSE
   /\ UNCHANGED <<turnGen, turnCancelled, otherEventsDone, tainted, batchLatched,
                  siblingExecuted, deferRound, deferStatus, deferGen, frozenHash,
-                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev,
+                 effectExecutedCount, effectReceiptSaved, targetRev, expectedRev, conflictRev, expectedConflictRev,
                  frozenMemoryRevoked, claimAttempt, liveWorkers, doubleEffectBug, staleResumeBug,
                  silentTaintedBug, siblingLeakBug, prefixDriftBug, staleRevBug,
                  revokedMemoryReplayBug, claimAfterShutdownBug>>
@@ -517,9 +566,11 @@ Next ==
   \/ TouchExternalUntrusted
   \/ CleanPrivilegedAutoExecute
   \/ SuspendDeferredCall
+  \/ SuspendLegacyMissingRevs
   \/ TryExecuteTrailingSibling
   \/ OtherEventProgress
   \/ ConcurrentTargetMutated
+  \/ ConcurrentConflictMutated
   \/ RevokeFrozenMemory
   \/ ResolveApprove
   \/ ResolveReject

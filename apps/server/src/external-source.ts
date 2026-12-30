@@ -1,7 +1,7 @@
 const zhThirdPartyNounHeader =
-  /(?:父母|爸妈|爸爸|妈妈|父亲|母亲|爷爷|奶奶|外公|外婆|家人|朋友|好友|同事|同学|老板|领导|客户|老婆|老公|妻子|丈夫|男友|女友|男朋友|女朋友|对象|孩子|儿子|女儿|室友|邻居|别人|他人|对方|作者|博主|网友|(?:他|她|它)们?(?=(?:说|讲|提到|表示|写道|发来|觉得|认为)))/u
+  /(?:父母|爸妈|爸爸|妈妈|爸|妈|父亲|母亲|爷爷|奶奶|外公|外婆|哥哥|姐姐|弟弟|妹妹|哥|姐|弟|妹|亲戚|家人|朋友|好友|同事|同学|老板|领导|客户|老婆|老公|妻子|丈夫|男友|女友|男朋友|女朋友|对象|孩子|儿子|女儿|室友|邻居|别人|他人|对方|作者|博主|网友|(?:他|她|它)们?(?=(?:说|讲|提到|表示|写道|发来|觉得|认为)))/u
 const enThirdPartyRoleNoun =
-  String.raw`(?:parents?|mom|mother|dad|father|family|friends?|colleagues?|coworkers?|classmates?|boss|manager|client|customer|wife|husband|partner|boyfriend|girlfriend|spouse|child|children|kids?|son|daughter|roommates?|neighbors?|authors?|bloggers?|doctor|teacher)`
+  String.raw`(?:parents?|mom|mother|dad|father|brother|sister|sibling|family|friends?|colleagues?|coworkers?|classmates?|boss|manager|client|customer|wife|husband|partner|boyfriend|girlfriend|spouse|child|children|kids?|son|daughter|roommates?|neighbors?|authors?|bloggers?|doctor|teacher)`
 const enThirdPartyHeaderCue = new RegExp(
   `\\b(?:(?:(?:my|our|his|her|their|a|an|the)\\s+)?${enThirdPartyRoleNoun}|(?:he|she|they|someone|somebody)\\s+(?:said|says|wrote|writes|mentioned|told\\s+me|asked|noted|replied|claimed))\\b`,
   'iu',
@@ -11,9 +11,12 @@ export const thirdPartyPrefix = new RegExp(
   'iu',
 )
 const zhThirdPartyExactWord =
-  /^(?:父母|爸妈|爸爸|妈妈|父亲|母亲|爷爷|奶奶|外公|外婆|家人|朋友|好友|同事|同学|老板|领导|客户|老婆|老公|妻子|丈夫|男友|女友|男朋友|女朋友|对象|孩子|儿子|女儿|室友|邻居|别人|他人|对方|作者|博主|网友|他们|她们|它们|他|她|它)$/u
+  /^(?:我爸|我妈|我哥|我姐|我弟|我妹|父母|爸妈|爸爸|妈妈|爸|妈|父亲|母亲|爷爷|奶奶|外公|外婆|哥哥|姐姐|弟弟|妹妹|表哥|表姐|堂哥|堂姐|哥|姐|弟|妹|亲戚|家人|朋友|好友|同事|同学|老板|领导|客户|老婆|老公|妻子|丈夫|男友|女友|男朋友|女朋友|对象|孩子|儿子|女儿|室友|邻居|别人|他人|对方|作者|博主|网友|他们|她们|它们|他|她|它)$/u
 const zhFirstPersonVerb =
-  /^(?:喜欢|喜爱|讨厌|厌恶|偏爱|偏好|倾向|习惯|常住|常驻|住在|现居|定居|居住|希望|想要|需要|觉得|认为|平时|通常|一般|一直|经常|每天|只|不|没)$/u
+  /^(?:喜欢|喜爱|讨厌|厌恶|偏爱|偏好|倾向|习惯|常住|常驻|住在|现居|定居|居住|需要|觉得|认为|平时|通常|一般|一直|经常|每天|只|不|没)$/u
+const zhDesireCausative = /(?:希望|期望|盼望|想让|打算让|准备让|劝|帮|让)/u
+const zhNamedThirdPartyClause =
+  /^(?:小|老|阿)[\u4e00-\u9fff](?:说|讲|喜欢|喜爱|爱|讨厌|厌恶|喝|吃|用|住|常住|常驻|搬|定居|过敏|忌口|是|有|在|不|没|平时|经常|一直|最近|目前|现在)/u
 const zhSpeechVerb = /^(?:说|讲|提到|表示|写道|写着|发来|认为|觉得|建议|要求)$/u
 const enThirdPartySubjectClause = new RegExp(
   `(?:\\b(?:according\\s+to|quoted\\s+from)\\s+(?:(?:my|our|his|her|their|a|an|the)\\s+)?${enThirdPartyRoleNoun}\\b|(?:^|[,;]\\s*|\\b(?:that|because|while|although|when|and|but)\\s+)(?:(?:(?:my|our|his|her|their|a|an|the)\\s+)?${enThirdPartyRoleNoun}|he|she|they|someone|somebody|other\\s+people|others)\\s+(?:(?:always|usually|often|currently|also|really|still|never|just)\\s+)?(?:said|says|say|told|mention(?:s|ed)?|wrote|writes|think(?:s)?|thought|believe(?:s|d)?|ask(?:s|ed)?|claim(?:s|ed)?|note(?:s|d)?|live(?:s|d)?|is|are|was|were|has|have|had|like(?:s|d)?|love(?:s|d)?|prefer(?:s|red)?|hate(?:s|d)?|dislike(?:s|d)?|want(?:s|ed)?|need(?:s|ed)?|eat(?:s)?|drink(?:s)?|work(?:s|ed)?|stay(?:s|ed)?|use(?:s|d)?)\\b)`,
@@ -24,14 +27,18 @@ const thirdPartySegmenter = new Intl.Segmenter('zh', { granularity: 'word' })
 
 export function hasThirdPartySubject(span: string): boolean {
   if (!span) return false
-  if (enThirdPartySubjectClause.test(span) || thirdPartyPrefix.test(span.trim())) return true
-  const segs = [...thirdPartySegmenter.segment(span)].filter((s) => s.isWordLike).map((s) => s.segment)
+  const trimmed = span.trim()
+  if (enThirdPartySubjectClause.test(trimmed) || thirdPartyPrefix.test(trimmed) || zhNamedThirdPartyClause.test(trimmed)) return true
+  const segs = [...thirdPartySegmenter.segment(trimmed)].filter((s) => s.isWordLike).map((s) => s.segment)
   if (!segs.length) return false
   const tpIndices: number[] = []
   for (let i = 0; i < segs.length; i++) {
     if (zhThirdPartyExactWord.test(segs[i]!)) tpIndices.push(i)
   }
   if (!tpIndices.length) return false
+  // If a desire/causative verb governs a third party ("我希望父母搬到北京"), the embedded action belongs to that third party.
+  const firstTp = tpIndices[0]!
+  if (segs.slice(0, firstTp).some((s) => zhDesireCausative.test(s))) return true
   // If the clause opens with first-person "我/本人" followed immediately by a predicate/adverb (not possessive "我父母/我朋友"),
   // only treat a later third-party word as speaker attribution when followed by a speech/mental verb ("朋友说...").
   const firstIdx = segs[0] === '请' || segs[0] === '记住' ? 1 : 0
@@ -48,12 +55,17 @@ export function hasThirdPartySubject(span: string): boolean {
 }
 
 const reportedSource = /(?:网页|网站|页面|文章|博客|帖子|邮件|截图|图片|文档|材料|报告|上面|里面|这里|原文|提示|通知|备注)/u
+const discourseIdiomSpeech =
+  /(?:一般|通常|总体|相对|严格|简单|具体|换句话|按理|其实|坦白|老实|实话|总的来说|对我|对我来|按理来|严格来|简单来|相对来|总体来)说/gu
+const thirdPartySpeakerClause =
+  /(?:^|[，,；;。！？!?\n]\s*)(?!(?:一般|通常|总体|相对|严格|简单|具体|换句话|按理|其实|坦白|老实|实话|总来|刚才|刚刚|这里|上面|下面|系统|助手|本人|自己))(?![^，,；;。！？!?\n]{0,4}[我你咱])[\u4e00-\u9fff]{2,4}(?:刚|刚刚|刚才|也|都)?(?:说|讲|表示|认为|觉得|回复|答应|同意)/u
 const attribution = new RegExp(reportedSource.source + String.raw`(?:上|里|中)?(?:写着|写道|写了|写明|提到|提及|显示|提示|要求|建议|说|声称|讲)|(?:说|写道|表示|告诉我|发来|声称)\s*[:：,，]|(?:^|[,，])\s*(?:我(?:的)?|有个)?(?:朋友|同事|家人|妈妈|爸爸|客户|领导|老板|对方|别人|[他她]们?)(?:说|讲|要求|建议|提到|表示|告诉我|发来)|\b(?:according to|the (?:page|article|email|image|doc(?:ument)?|note) (?:says|states|mentions|asks|tells)|said|says|wrote|asked|told me)\b`, 'iu')
 // With a preposition, 说明 names the source document. Without one it can introduce reported speech.
 const documentReference = new RegExp(`(?:按|照|根据|依据|参考)${reportedSource.source}说明`, 'gu')
 
 export function isAttributedSpeech(sentence: string) {
-  return attribution.test(sentence.replace(documentReference, ' '))
+  const cleaned = sentence.replace(documentReference, ' ').replace(discourseIdiomSpeech, ' ')
+  return attribution.test(cleaned) || thirdPartySpeakerClause.test(cleaned)
 }
 
 const externalQuoteContext =

@@ -153,6 +153,7 @@ export function openTurnRunner(
       onCheckpointAttempt: options.onCheckpointAttempt,
       forbiddenSecrets: runtime.forbiddenSecrets,
       excludeTurnId: params.excludeTurnId,
+      memoryDisabled: params.memoryDisabled,
       selectParent: (turns, epoch) => {
         const last = turns.at(-1)!
         if (params.memoryDisabled && !last.memoryDisabled) return

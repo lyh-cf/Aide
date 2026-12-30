@@ -1,7 +1,7 @@
 import { RATEABLE, pendingReply, pendingRecovery, TURNS, type TurnRow, parseTurn } from './turn-projection.js'
 import { advanceGenerationInTx, InboxWriteError, recordWebInTx } from '../inbox/index.js'
 import { finishCurrentTurnInTx, recoverForegroundInTx } from '../session-log/index.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fetchPublicPage } from '../search/index.js'
 import Database from 'better-sqlite3'
@@ -545,6 +545,18 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       // An edited IM prompt cleared its unsent approval. Bind the batch to the new answer.
       if (edit !== undefined && !recovering) advanceGenerationInTx(db, id)
       restartOutput(id, preserve)
+      if (edit !== undefined && !recovering) {
+        const editedGen = Number(db.prepare('SELECT generation FROM turn_output WHERE turn_id=?').pluck().get(id) ?? 0)
+        const textSha256 = createHash('sha256').update(guarded.question).digest('hex')
+        if (
+          db.prepare(
+            `INSERT INTO session_events(topic,run_id,turn_id,generation,kind,payload_json,tainted,created_at)
+             VALUES(?,NULL,?,?,'system_notice',?,0,?)`,
+          ).run(row.topic, id, editedGen, JSON.stringify({ event: 'turn_edited', textSha256 }), chatClock()).changes !== 1
+        ) {
+          throw Error('编辑时间记录未提交')
+        }
+      }
       runtime.recordAdmission(guarded, Boolean(row.unattended), recovering)
       if (edit === undefined) {
         // A replay of unchanged input inherits its committed effects, including absolute fire times.
@@ -690,11 +702,11 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
       }
       await Promise.all([...compactingTopics.values()])
     },
-    compactTopic(topic = MAIN_TOPIC_ID, focusHint?: string) {
-      return triggerTopicCompaction(topic, focusHint ? { focusHint } : {})
+    compactTopic(topic = MAIN_TOPIC_ID, focusHint?: string, memoryDisabled?: boolean) {
+      return triggerTopicCompaction(topic, { ...(focusHint ? { focusHint } : {}), ...(memoryDisabled ? { memoryDisabled: true } : {}) })
     },
-    compactTopicStrict(topic = MAIN_TOPIC_ID, focusHint?: string) {
-      return triggerTopicCompaction(topic, { ...(focusHint ? { focusHint } : {}), propagateError: true })
+    compactTopicStrict(topic = MAIN_TOPIC_ID, focusHint?: string, memoryDisabled?: boolean) {
+      return triggerTopicCompaction(topic, { ...(focusHint ? { focusHint } : {}), ...(memoryDisabled ? { memoryDisabled: true } : {}), propagateError: true })
     },
     /** 用户评价一次后台交付，null 清除评价；只有还会再执行的委托的成功交付可以评价。 */
     rateDelivery(id: string, feedback: z.infer<typeof DeliveryFeedback> | null) {

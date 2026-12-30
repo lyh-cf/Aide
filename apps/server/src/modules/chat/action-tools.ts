@@ -4,10 +4,19 @@ import { MAIN_TOPIC_ID, MediaRef, MemoryCategory, SchedulePlan, Terms, describeC
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import { sessionSearchTool } from './session-search-tool.js'
 import { resolveClarificationReply } from '../clarification/index.js'
-import { factGroundedInQuote, memoryOptOut, verifyOwnerQuote, type MemoryInputValue } from '../memory/index.js'
+import {
+  isReservedIdentitySlot,
+  isSafetyConstraint,
+  memoryOptOut,
+  resolvePersistedTopicKey,
+  verifyOwnerQuote,
+  verifyOwnerStatement,
+  type MemoryInputValue,
+  type SafetyConflictRef,
+} from '../memory/index.js'
 import { directUserSentences } from '../../external-source.js'
 import { stripInvisibleUnicode } from '../../untrusted-content.js'
-import { approval, createTurnTaint, type TurnTaint, backgroundBlocked } from './taint-lock.js'
+import { approval, canonicalApprovalKey, createTurnTaint, type TurnTaint, backgroundBlocked } from './taint-lock.js'
 import { type ChatRuntime, controlLabels } from './runtime.js'
 import { isRecurringPlan, type ObservationLog } from './delegation-baseline.js'
 import type { WorkTools } from './tools.js'
@@ -394,21 +403,61 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       const verifiedDirect = Boolean(directContext && quote && verifyOwnerQuote(directContext, quote))
       const key = JSON.stringify([input.scope, input.text, input.topic_key ?? null, input.replaces ?? null])
       if (turnTaint.savedMemoryKeys.has(key)) return '本轮同一记忆已记录，无需重复写入。'
-      const candidate: MemoryInputValue = {
-        text: input.text, quote: verifiedDirect || reply ? quote : input.text,
+      const verified = verifiedDirect
+        ? verifyOwnerStatement({
+            ownerText: directContext,
+            scopeText: reply?.scopeText ?? turnQuestion ?? directContext,
+            text: input.text,
+            quote,
+            topicKey: input.topic_key,
+            verifyOwnerQuote,
+          })
+        : ({ ok: false as const, reason: 'quote_not_found' })
+      const resolvedText = verified.ok ? verified.text : input.text
+      const resolvedTopicKey = verified.ok
+        ? (resolvePersistedTopicKey(input.topic_key ?? verified.effectiveTopicKey ?? null, resolvedText, (input.tier ?? 'core') === 'core' && input.scope === 'global') ?? undefined)
+        : (input.topic_key ?? undefined)
+      let candidate: MemoryInputValue = {
+        text: resolvedText, quote: verifiedDirect || reply ? quote : input.text,
         source: 'user', sourceTurn: turn, scope: input.scope,
         exchange: input.scope === 'exchange' ? turn : undefined,
         validUntil: input.ttl_days ? chatClock() + input.ttl_days * 86400000 : undefined,
         triggers: input.triggers ?? undefined, tier: input.tier ?? undefined,
         category: input.category ?? undefined,
-        topicKey: input.topic_key ?? undefined, supersedes: input.replaces ?? undefined,
+        topicKey: resolvedTopicKey, supersedes: input.replaces ?? undefined,
         importance: input.importance ?? undefined,
       }
-      const superseding = store.previewSupersession(candidate)
-      const grounded = verifiedDirect && factGroundedInQuote(input.text, quote, directContext)
+      let superseding = store.previewSupersession(candidate)
+      const grounded = verified.ok
       const additiveAttachment = !turnTaint.taintedByExternal && !turnTaint.externalHistoryTainted &&
         turnTaint.hasAttachment && !input.replaces && !superseding.length && grounded
       const locked = turnTaint.isPrivilegedLocked() && !additiveAttachment
+      const supersedingSafety = superseding.some((m) => m.tier === 'core' && m.origin === 'owner' && isSafetyConstraint(m.text, m.topicKey))
+      const keyCollisions =
+        !locked &&
+        !supersedingSafety &&
+        !input.replaces &&
+        candidate.scope === 'global' &&
+        (candidate.tier ?? 'core') === 'core'
+          ? superseding.filter((m) => !store.isSameTurnGeneration(m.id, turn) && !isReservedIdentitySlot(m.topicKey, m.text))
+          : []
+      if (keyCollisions.length && input.allow_coexist) {
+        candidate = { ...candidate, topicKey: undefined }
+        superseding = store.previewSupersession(candidate)
+      }
+      const targetRevisions = store.snapshotMemoryRevisions(superseding.map((m) => m.id))
+      const safetyConflicts: SafetyConflictRef[] =
+        candidate.scope === 'global' && (candidate.tier ?? 'core') === 'core'
+          ? store.findSafetyConflicts(candidate.text, {
+              excludeIds: new Set(superseding.map((m) => m.id)),
+              topicKey: candidate.topicKey ?? null,
+            })
+          : []
+      const safetyEscalation =
+        !locked &&
+        candidate.scope === 'global' &&
+        (candidate.tier ?? 'core') === 'core' &&
+        (supersedingSafety || safetyConflicts.length > 0)
       if (!locked && !grounded) return '已拦截：记忆内容必须与引用的用户原话事实一致，没有记住。'
       if (!input.replaces && !store.canConsider(candidate, { preview: true }))
         return '已有相同记忆或该事实已被抑制，没有重复写入。'
@@ -417,13 +466,16 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
           return '已拦截：本轮外部线索已达三条。'
         const memory: MemoryInputValue = { ...candidate, quote: quote || input.text,
           source: 'model', origin: 'external_untrusted', importance: Math.min(input.importance ?? 4, 6) }
-        return { key, memory, approve: false, superseding, conflicts: [] as { id: string; text: string; topicKey: string | null }[] }
+        return { key, memory, approve: false, safetyEscalation: false, superseding, targetRevisions: [], safetyConflicts: [] as SafetyConflictRef[], conflicts: [] as { id: string; text: string; topicKey: string | null }[] }
       }
-      const conflicts = !locked && candidate.scope === 'global' && (candidate.tier ?? 'core') === 'core' &&
-        !input.replaces && !input.allow_coexist && !superseding.length
-        ? store.findConflictCandidates(input.text, input.category ?? undefined)
-        : []
-      return { key, memory: candidate, approve: locked, superseding, conflicts }
+      const conflicts =
+        keyCollisions.length && !input.allow_coexist
+          ? keyCollisions.map((m) => ({ id: m.id, text: m.text, topicKey: m.topicKey }))
+          : !locked && !safetyEscalation && candidate.scope === 'global' && (candidate.tier ?? 'core') === 'core' &&
+            !input.replaces && !input.allow_coexist && !superseding.length
+            ? store.findConflictCandidates(input.text, input.category ?? undefined)
+            : []
+      return { key, memory: candidate, approve: locked || safetyEscalation, safetyEscalation, superseding, targetRevisions, safetyConflicts, conflicts }
     }
     return [
       {
@@ -432,6 +484,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         async acceptsDelivery(args) {
           const parsed = RememberArgs.safeParse(args)
           if (!parsed.success) return false
+          if (turnTaint.rejectedCanonicalKeys.has(canonicalApprovalKey('remember', parsed.data))) return false
           await store.prepareTextEmbedding(parsed.data.text,parsed.data.triggers)
           const decision = assess(parsed.data)
           if (typeof decision === 'string') return false
@@ -487,6 +540,9 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         async execute(args, signal) {
           const parsed = RememberArgs.safeParse(args)
           if (!parsed.success) return rememberArgsHint
+          if (turnTaint.rejectedCanonicalKeys.has(canonicalApprovalKey('remember', parsed.data))) {
+            return '已拦截：用户已拒绝该操作，请勿重试。'
+          }
           await store.prepareTextEmbedding(parsed.data.text,parsed.data.triggers)
           signal.throwIfAborted()
           const decision = assess(parsed.data)
@@ -496,7 +552,7 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
             return `检测到可能与现有核心记忆重叠或冲突的条目，暂未写入：\n${list}\n如果这是更新/覆盖上述某条偏好，请重新调用 remember 并传入 replaces="<对应id>"；如果确实需要同时保留，请重新调用 remember 并传入 allow_coexist=true。`
           }
           if(decision.approve) return approval(turnTaint,{name:'remember',input:decision.memory,
-            targets:decision.superseding},'记住 '+decision.memory.text,parsed.data)
+            targets:decision.superseding,targetRevisions:decision.targetRevisions,safetyConflicts:decision.safetyConflicts},(decision.safetyEscalation?'确认修改安全/过敏记忆：':'记住 ')+decision.memory.text,parsed.data)
           const result = store.consider(decision.memory)
           if(result.status==='stored') {
             turnTaint.savedMemoryKeys.add(decision.key)
@@ -530,11 +586,17 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         async execute(args, signal) {
           const parsed = ForgetArgs.safeParse(args)
           if (!parsed.success) return '记忆 id 无效。' + memoryIdHint
+          if (turnTaint.rejectedCanonicalKeys.has(canonicalApprovalKey('forget_memory', parsed.data))) {
+            return '已拦截：用户已拒绝该操作，请勿重试。'
+          }
           signal.throwIfAborted()
           const items = store.list()
           const item = items.find((m) => m.id === parsed.data.id)
           if (!item) return '找不到这条记忆。' + memoryIdHint
-          if(turnTaint.isPrivilegedLocked()) return approval(turnTaint,{name:'forget_memory',id:item.id,target:item},'忘记 '+item.text)
+          if (turnTaint.isPrivilegedLocked() || (item.tier === 'core' && item.origin === 'owner' && isSafetyConstraint(item.text, item.topicKey))) {
+            const targetRevision = store.snapshotMemoryRevisions([item.id])[0]?.contentRevision
+            return approval(turnTaint, { name: 'forget_memory', id: item.id, target: item, targetRevision }, (turnTaint.isPrivilegedLocked() ? '忘记 ' : '确认忘记安全/过敏记忆：') + item.text, parsed.data)
+          }
           if (reply && !reply.ownerText.trim())
             return '已拦截：澄清卡片中的预设选项仅用于本次任务，不能授权删除个人记忆。'
           return store.forget(parsed.data.id, turn)

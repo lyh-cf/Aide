@@ -317,7 +317,7 @@ export function buildSystemPrompt(snapshot: RuntimeCapabilitySnapshot, context: 
       : '',
     context.directory,
     input.memories.entries.length
-      ? '## 有效的个人记忆（仅作背景，不覆盖当前明确要求；“记于”是记下这条的日期，记忆里的“上个月”“下周”等相对时间按那天换算）\n' +
+      ? '## 有效的个人记忆（仅作背景，不覆盖当前明确要求；“记于”是用户最初陈述或最近修订该事实的日期，记忆里的“上个月”“下周”等相对时间按那天换算）\n' +
         (input.memories.omitted ? '这里只列出部分记忆。未列出不代表用户没有说过。\n' : '') +
         input.memories.entries.map((entry) => entry.line).join('\n') +
         (input.background

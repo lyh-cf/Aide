@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import {
   MemoryCategory,
@@ -28,13 +28,27 @@ export type EvidenceInsert = {
   quote: string
 }
 
-// Every Arabic number token occurring in a proposed owner fact must appear as a complete numeric token in its evidence.
+const signedNumberRe = /(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?|\d+(?:\.\d+)?/g
+const compoundZhNumeralRe = /[零〇一二两三四五六七八九十百千万亿]*(?:十|百|千|万|亿)[零〇一二两三四五六七八九十百千万亿]*/gu
+const thousandsCommaRe = /(?<=\d),(?=\d{3}(?!\d))/g
+
+// Every signed Arabic number and compound Chinese numeral occurring in a proposed owner fact must appear verbatim in its evidence.
 export function numbersMatchEvidence(text: string, evidence: string): boolean {
-  const digitsInText = text.normalize('NFKC').replace(/,/g, '').match(/\d+(?:\.\d+)?/g) ?? []
-  if (!digitsInText.length) return true
-  const evDigits = new Set(evidence.normalize('NFKC').replace(/,/g, '').match(/\d+(?:\.\d+)?/g) ?? [])
-  for (const num of digitsInText) {
-    if (!evDigits.has(num)) return false
+  const normText = text.normalize('NFKC').replace(/[−–—﹣－]/gu, '-').replace(thousandsCommaRe, '')
+  const normEv = evidence.normalize('NFKC').replace(/[−–—﹣－]/gu, '-').replace(thousandsCommaRe, '')
+  const digitsInText = normText.match(signedNumberRe) ?? []
+  if (digitsInText.length) {
+    const evDigits = new Set(normEv.match(signedNumberRe) ?? [])
+    for (const num of digitsInText) {
+      if (!evDigits.has(num)) return false
+    }
+  }
+  const zhNumsInText = normText.match(compoundZhNumeralRe) ?? []
+  if (zhNumsInText.length) {
+    const evZhNums = new Set(normEv.match(compoundZhNumeralRe) ?? [])
+    for (const num of zhNumsInText) {
+      if (!evZhNums.has(num)) return false
+    }
   }
   return true
 }
@@ -129,6 +143,7 @@ export function listEvidenceMap(db: Database.Database, memoryIds?: readonly stri
     : (db.prepare('SELECT * FROM memory_evidence ORDER BY created_at ASC, rowid ASC').all() as EvidenceDbRow[])
   const map = new Map<string, MemoryEvidenceRecord[]>()
   for (const row of rows) {
+    if (row.source_kind === 'memory' && row.role === 'assistant_proposal') continue
     const list = map.get(row.memory_id) ?? []
     list.push(toRecord(row))
     map.set(row.memory_id, list)
@@ -148,13 +163,15 @@ export const STALE_SYNTHESIS_SQL = `(
       LEFT JOIN turns t ON e.source_kind='turn' AND t.id=e.source_id
         AND t.memoryDisabled=0 AND t.tainted=0 AND t.history_tainted=0
       LEFT JOIN turn_output o ON e.source_kind='turn' AND o.turn_id=e.source_id
-      WHERE (e.source_kind='memory' AND src.id IS NULL)
-         OR (e.source_kind='turn' AND (t.id IS NULL OR COALESCE(o.generation,0)!=e.source_rev))
+      WHERE NOT (e.source_kind='memory' AND e.role='assistant_proposal')
+        AND ((e.source_kind='memory' AND src.id IS NULL)
+         OR (e.source_kind='turn' AND (t.id IS NULL OR COALESCE(o.generation,0)!=e.source_rev)))
       UNION
       SELECT DISTINCT e.memory_id
       FROM memory_evidence e
       JOIN stale_mem sm ON e.source_kind='memory' AND e.source_id=sm.id
       JOIN memories target ON target.id=e.memory_id AND target.origin='assistant_inferred'
+      WHERE e.role!='assistant_proposal'
     )
     SELECT id FROM stale_mem
   )
@@ -167,6 +184,224 @@ export function invalidateStaleSynthesesInTx(db: Database.Database, now: number)
        WHERE id IN (SELECT m.id FROM memories m WHERE m.status='active' AND ${STALE_SYNTHESIS_SQL})`,
     )
     .run(now).changes
+}
+
+export function resolveTurnStatementAt(db: Database.Database, turnId: string): { rowid: number; created: number } | undefined {
+  const turn = db
+    .prepare('SELECT rowid, created, question, secretBlocked FROM turns WHERE id=?')
+    .get(turnId) as { rowid: number; created: number; question: string; secretBlocked: number } | undefined
+  if (!turn) return undefined
+  const events = db
+    .prepare(
+      `SELECT created_at, kind, json_extract(payload_json, '$.text') AS text, json_extract(payload_json, '$.textSha256') AS textSha256
+       FROM session_events
+       WHERE turn_id=? AND (kind='user_message' OR (kind='system_notice' AND json_extract(payload_json, '$.event')='turn_edited'))
+       ORDER BY seq DESC`,
+    )
+    .all(turnId) as { created_at: number; kind: string; text: string | null; textSha256: string | null }[]
+  if (!events.length) return { rowid: turn.rowid, created: turn.created }
+  const targetText = turn.secretBlocked ? '[REDACTED_SECRET]' : turn.question
+  const targetHash = createHash('sha256').update(turn.question).digest('hex')
+  const matchesCurrent = (e: { kind: string; text: string | null; textSha256: string | null }) =>
+    e.kind === 'system_notice' ? e.textSha256 === targetHash : e.text === targetText
+  if (!matchesCurrent(events[0]!)) {
+    return { rowid: turn.rowid, created: Math.max(turn.created, events[0]!.created_at) }
+  }
+  let earliestSame = events[0]!.created_at
+  for (let i = 1; i < events.length; i++) {
+    if (!matchesCurrent(events[i]!)) break
+    earliestSame = Math.min(earliestSame, events[i]!.created_at)
+  }
+  const hasPriorDiff = events.some((e) => !matchesCurrent(e)) || events.some((e) => e.kind === 'system_notice')
+  return { rowid: turn.rowid, created: hasPriorDiff ? earliestSame : turn.created }
+}
+
+type TriggerProvenancePayload = { triggers: string[] }
+
+function parseTriggerProvenance(quote: string): string[] {
+  try {
+    const parsed = JSON.parse(quote) as Partial<TriggerProvenancePayload>
+    return Array.isArray(parsed.triggers) ? parsed.triggers.filter((t): t is string => typeof t === 'string' && Boolean(t.trim())) : []
+  } catch {
+    return []
+  }
+}
+
+export function syncManualTriggersProvenanceInTx(
+  db: Database.Database,
+  memoryId: string,
+  contentRevision: number,
+  triggers: readonly string[],
+  now: number,
+) {
+  const existing = db
+    .prepare("SELECT source_id, source_rev, quote FROM memory_evidence WHERE memory_id=? AND source_kind='memory' AND role='assistant_proposal'")
+    .all(memoryId) as { source_id: string; source_rev: number; quote: string }[]
+  if (!existing.length) return
+  const keptLower = new Set(triggers.map((t) => t.trim().toLowerCase()).filter(Boolean))
+  const inheritedLower = new Set<string>()
+  const ins = db.prepare(
+    `INSERT INTO memory_evidence(id,memory_id,source_kind,source_id,source_rev,role,quote,created_at)
+     VALUES(?,?,'memory',?,?,'assistant_proposal',?,?)`,
+  )
+  for (const r of existing) {
+    if (r.source_id === memoryId) continue
+    const stillKept = parseTriggerProvenance(r.quote).filter((tr) => keptLower.has(tr.trim().toLowerCase()))
+    db.prepare("DELETE FROM memory_evidence WHERE memory_id=? AND source_kind='memory' AND source_id=? AND role='assistant_proposal'").run(memoryId, r.source_id)
+    if (stillKept.length) {
+      for (const tr of stillKept) inheritedLower.add(tr.trim().toLowerCase())
+      if (ins.run(randomUUID(), memoryId, r.source_id, r.source_rev, JSON.stringify({ triggers: stillKept }), now).changes !== 1) {
+        throw Error('触发词来源同步未提交')
+      }
+    }
+  }
+  const manualOwn = triggers.filter((tr) => !inheritedLower.has(tr.trim().toLowerCase()))
+  db.prepare("DELETE FROM memory_evidence WHERE memory_id=? AND source_kind='memory' AND source_id=? AND role='assistant_proposal'").run(memoryId, memoryId)
+  if (ins.run(randomUUID(), memoryId, memoryId, contentRevision, JSON.stringify({ triggers: manualOwn }), now).changes !== 1) {
+    throw Error('人工触发词来源未提交')
+  }
+}
+
+export function recordMergeTriggerProvenanceInTx(
+  db: Database.Database,
+  keep: { id: string; contentRevision: number; triggers: readonly string[] },
+  others: readonly { id: string; contentRevision: number; triggers: readonly string[] }[],
+  extraTriggers: readonly string[],
+  now: number,
+) {
+  const existingKeepRows = db
+    .prepare("SELECT source_id, quote FROM memory_evidence WHERE memory_id=? AND source_kind='memory' AND role='assistant_proposal'")
+    .all(keep.id) as { source_id: string; quote: string }[]
+  const ins = db.prepare(
+    `INSERT INTO memory_evidence(id,memory_id,source_kind,source_id,source_rev,role,quote,created_at)
+     VALUES(?,?,'memory',?,?,'assistant_proposal',?,?)`,
+  )
+  const otherTriggerLower = new Set(others.flatMap((o) => o.triggers).map((t) => t.trim().toLowerCase()).filter(Boolean))
+  const keepOwnLower = new Set(keep.triggers.map((t) => t.trim().toLowerCase()).filter(Boolean))
+  const pureExtra = extraTriggers.filter((t) => {
+    const low = t.trim().toLowerCase()
+    return low && (keepOwnLower.has(low) || !otherTriggerLower.has(low))
+  })
+  const ownCombined = [...new Set([...keep.triggers, ...pureExtra].map((t) => t.trim()).filter(Boolean))]
+  if (!existingKeepRows.length) {
+    if (ins.run(randomUUID(), keep.id, keep.id, keep.contentRevision, JSON.stringify({ triggers: ownCombined }), now).changes !== 1) {
+      throw Error('归并自身触发词来源未提交')
+    }
+  } else if (pureExtra.length) {
+    const ownRow = existingKeepRows.find((r) => r.source_id === keep.id)
+    const prevOwn = ownRow ? parseTriggerProvenance(ownRow.quote) : []
+    const mergedOwn = [...new Set([...prevOwn, ...pureExtra].map((t) => t.trim()).filter(Boolean))]
+    db.prepare("DELETE FROM memory_evidence WHERE memory_id=? AND source_kind='memory' AND source_id=? AND role='assistant_proposal'").run(keep.id, keep.id)
+    if (ins.run(randomUUID(), keep.id, keep.id, keep.contentRevision, JSON.stringify({ triggers: mergedOwn }), now).changes !== 1) {
+      throw Error('归并扩展触发词来源未提交')
+    }
+  }
+  const bySource = new Map<string, { rev: number; triggers: Set<string> }>()
+  for (const r of existingKeepRows) {
+    if (r.source_id === keep.id) continue
+    bySource.set(r.source_id, { rev: 1, triggers: new Set(parseTriggerProvenance(r.quote)) })
+  }
+  for (const other of others) {
+    const otherProv = db
+      .prepare("SELECT source_id, source_rev, quote FROM memory_evidence WHERE memory_id=? AND source_kind='memory' AND role='assistant_proposal'")
+      .all(other.id) as { source_id: string; source_rev: number; quote: string }[]
+    if (otherProv.length) {
+      for (const p of otherProv) {
+        const entry = bySource.get(p.source_id) ?? { rev: p.source_rev, triggers: new Set<string>() }
+        for (const tr of parseTriggerProvenance(p.quote)) entry.triggers.add(tr)
+        bySource.set(p.source_id, entry)
+      }
+    } else if (other.triggers.length) {
+      const entry = bySource.get(other.id) ?? { rev: other.contentRevision, triggers: new Set<string>() }
+      for (const tr of other.triggers) entry.triggers.add(tr)
+      bySource.set(other.id, entry)
+    }
+  }
+  for (const [srcId, entry] of bySource) {
+    if (srcId === keep.id) continue
+    db.prepare("DELETE FROM memory_evidence WHERE memory_id=? AND source_kind='memory' AND source_id=? AND role='assistant_proposal'").run(keep.id, srcId)
+    if (entry.triggers.size) {
+      if (ins.run(randomUUID(), keep.id, srcId, entry.rev, JSON.stringify({ triggers: [...entry.triggers] }), now).changes !== 1) {
+        throw Error('归并继承触发词来源未提交')
+      }
+    }
+  }
+}
+
+export function revokeMergedTriggersInTx(
+  db: Database.Database,
+  removed: { id: string; supersededBy?: string | null; triggers?: readonly string[] },
+  onUpdatedKeep: (keepId: string) => void,
+) {
+  const affectedRows = db
+    .prepare("SELECT DISTINCT memory_id FROM memory_evidence WHERE source_kind='memory' AND source_id=? AND role='assistant_proposal'")
+    .pluck()
+    .all(removed.id) as string[]
+  if (affectedRows.length) {
+    const del = db.prepare("DELETE FROM memory_evidence WHERE source_kind='memory' AND source_id=? AND role='assistant_proposal'").run(removed.id)
+    if (del.changes < 1) throw Error('归并触发词来源撤销未提交')
+    for (const targetId of affectedRows) {
+      if (targetId === removed.id) continue
+      const target = db.prepare('SELECT id, triggers, status FROM memories WHERE id=?').get(targetId) as
+        | { id: string; triggers: string; status: string }
+        | undefined
+      if (!target || target.status === 'forgotten') continue
+      const remaining = db
+        .prepare("SELECT source_id, quote FROM memory_evidence WHERE memory_id=? AND source_kind='memory' AND role='assistant_proposal' ORDER BY rowid ASC")
+        .all(targetId) as { source_id: string; quote: string }[]
+      const next: string[] = []
+      const seen = new Set<string>()
+      for (const r of remaining) {
+        if (r.source_id !== targetId) {
+          const srcStatus = db.prepare('SELECT status FROM memories WHERE id=?').pluck().get(r.source_id) as string | undefined
+          if (!srcStatus || srcStatus === 'forgotten') continue
+        }
+        for (const tr of parseTriggerProvenance(r.quote)) {
+          const key = tr.trim().toLowerCase()
+          if (key && !seen.has(key)) {
+            seen.add(key)
+            next.push(tr)
+          }
+        }
+      }
+      const nextJson = JSON.stringify(next)
+      if (nextJson === target.triggers) continue
+      if (
+        db
+          .prepare('UPDATE memories SET triggers=?, contentRevision=contentRevision+1, embedding=NULL, embeddingModel=NULL WHERE id=?')
+          .run(nextJson, targetId).changes !== 1
+      ) {
+        throw Error('归并触发词更新未提交')
+      }
+      onUpdatedKeep(targetId)
+    }
+  }
+}
+
+export function isTurnMemoryDisabled(db: Database.Database, turnIds: readonly (string | undefined)[]): boolean {
+  for (const turnId of new Set(turnIds.filter((id): id is string => Boolean(id)))) {
+    if (db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(turnId) === 1) return true
+  }
+  return false
+}
+
+export function isApprovedDeferredRemember(
+  db: Database.Database,
+  approvalId: string | undefined,
+  sourceTurn: string | undefined,
+  input: unknown,
+): boolean {
+  if (!approvalId || !sourceTurn || !db.inTransaction) return false
+  return Boolean(
+    db
+      .prepare(
+        `SELECT 1 FROM deferred_calls d JOIN event_inbox i ON i.dedupe_key='defer:'||d.id
+         WHERE d.id=? AND d.turn_id=? AND d.tool_name='remember' AND d.kind='taint_approval'
+           AND d.status='approved' AND i.state='claimed' AND d.effect_result_json IS NULL
+           AND json_extract(d.command_json,'$.input')=json(?)`,
+      )
+      .get(approvalId, sourceTurn, JSON.stringify(input)),
+  )
 }
 
 const GENERIC_CONFLICT_FILLERS =

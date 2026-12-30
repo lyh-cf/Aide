@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { SchedulePlan, Terms } from '@aide/contracts'
 import type { ConverseTask, ConverseToolResult, Resume } from '../../adapters/pi/index.js'
-import type { MemoryInputValue } from '../memory/index.js'
+import type { MemoryInputValue, MemoryRevisionRef, SafetyConflictRef } from '../memory/index.js'
 import type { ObservationLog } from './delegation-baseline.js'
 import { stripInvisibleUnicode } from '../../untrusted-content.js'
 
@@ -9,8 +9,8 @@ type Plan = typeof SchedulePlan._output
 type TaskTerms = typeof Terms._output
 type Target = { id: string; revision: string }
 export type DeferredCommand =
-  | { name: 'remember'; input: MemoryInputValue; targets: unknown[] }
-  | { name: 'forget_memory'; id: string; target: unknown }
+  | { name: 'remember'; input: MemoryInputValue; targets: unknown[]; targetRevisions?: MemoryRevisionRef[]; safetyConflicts?: SafetyConflictRef[] }
+  | { name: 'forget_memory'; id: string; target: unknown; targetRevision?: number }
   | { name: 'create_delegation'; terms: TaskTerms; plan: Plan; initialObservation?: ReturnType<ObservationLog['snapshot']> }
   | ({ name: 'update_delegation'; terms: TaskTerms; plan: Plan | null } & Target)
   | ({ name: 'control_delegation'; action: 'pause' | 'resume' | 'cancel' | 'stop_future' } & Target)
@@ -45,10 +45,20 @@ export function reviewUrls(value: unknown) {
   return [...urls]
 }
 
+export function canonicalApprovalKey(name: DeferredCommand['name'], args: unknown): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([name, args], (_, value) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+          : value,
+      ),
+    )
+    .digest('hex')
+}
+
 export function approval(lock: TurnTaint, command: DeferredCommand, summary: string, args: unknown = command): ConverseToolResult | string {
-  const canonicalKey = createHash('sha256').update(JSON.stringify([command.name, args], (_, value) =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value)).digest('hex')
+  const canonicalKey = canonicalApprovalKey(command.name, args)
   if (lock.rejectedCanonicalKeys.has(canonicalKey)) return '已拦截：用户已拒绝该操作，请勿重试。'
   const { name, ...details } = command
   if ('revision' in details) Object.assign(details, { revision: JSON.parse(details.revision) })

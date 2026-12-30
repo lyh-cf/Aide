@@ -57,7 +57,7 @@ export function chatRoutes(chat: Chat, valid: (token: string) => boolean) {
     if (!input.success) return c.body(null, 400)
     let result
     try {
-      result = await chat.compactTopicStrict(id.data, input.data.focus)
+      result = await chat.compactTopicStrict(id.data, input.data.focus, input.data.memoryDisabled)
     } catch {
       return c.json({ error: '压缩执行失败，请稍后重试' }, 500)
     }

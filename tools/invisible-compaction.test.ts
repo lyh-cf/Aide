@@ -138,7 +138,10 @@ async function createCompactionFixture(options: {
         }
         content = options.compactionLlmSummary?.(prompt) ?? 'OK'
       } else {
-        const batch = JSON.parse(prompt) as { turnId: string; question: string }[]
+        const parsedPrompt = JSON.parse(prompt) as
+          | { turnId: string; question: string }[]
+          | { turns: { turnId: string; question: string }[] }
+        const batch = Array.isArray(parsedPrompt) ? parsedPrompt : parsedPrompt.turns
         flushBatches.push(batch.map((source) => source.turnId))
         expect(prompt).not.toContain('南极科考站')
         const memories = batch.flatMap(({ turnId, question }) =>

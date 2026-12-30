@@ -147,13 +147,39 @@ export function openDeferredRunner(runtime: ChatRuntime, control: Control, timer
     const now = clock(), turn = row.turn_id
     switch (command.name) {
       case 'remember': {
-        if (!memory || json(memory.previewSupersession(command.input)) !== json(command.targets)) return changed
+        if (!memory) return changed
+        const liveTargets = memory.previewSupersession(command.input)
+        if (json(liveTargets) !== json(command.targets)) return changed
+        if (liveTargets.length > 0 && !Array.isArray(command.targetRevisions)) return changed
+        if (
+          Array.isArray(command.targetRevisions) &&
+          json(memory.snapshotMemoryRevisions(liveTargets.map((m) => m.id))) !== json(command.targetRevisions)
+        ) {
+          return changed
+        }
+        const targetIds = new Set(liveTargets.map((m) => m.id))
+        const isGlobalCore = (command.input.scope ?? 'global') === 'global' && (command.input.tier ?? 'core') === 'core'
+        if (
+          isGlobalCore &&
+          (!Array.isArray(command.safetyConflicts) ||
+            json(memory.findSafetyConflicts(command.input.text, { excludeIds: targetIds, topicKey: command.input.topicKey ?? null })) !==
+              json(command.safetyConflicts))
+        ) {
+          return changed
+        }
         const result = memory.consider(command.input, { approvalId: row.id })
         return result.status === 'stored' ? '已记住。' : result.reason || changed
       }
-      case 'forget_memory':
-        if (!memory || json(memory.list().find(m => m.id === command.id)) !== json(command.target)) return changed
+      case 'forget_memory': {
+        if (!memory || json(memory.list().find((m) => m.id === command.id)) !== json(command.target)) return changed
+        if (
+          typeof command.targetRevision !== 'number' ||
+          memory.snapshotMemoryRevisions([command.id])[0]?.contentRevision !== command.targetRevision
+        ) {
+          return changed
+        }
         return memory.forget(command.id, turn) ? forgotten : changed
+      }
       case 'create_delegation': {
         const plan = command.plan
         if (plan.kind === 'at' && plan.immediate) plan.at = now + 1000

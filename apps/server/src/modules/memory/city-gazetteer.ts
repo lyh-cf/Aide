@@ -110,12 +110,6 @@ export function verifyCityEntity(rawTarget: string, nativeIsPlace?: boolean | nu
     const bare = target.slice(0, -1)
     if (NON_CITY_REGIONS.has(bare)) return 'rejected'
     if (VERIFIED_CITIES.has(bare)) return 'verified'
-    if (
-      /^[\u4e00-\u9fff]{2,4}市$/u.test(target) &&
-      !/(?:城|老|新|大|小|超|夜|菜|股|楼|集|门|闹|黑|早|晚|车|债|汇|熊|牛|后|散|休|开|退|上|入|省|地|县)市$/u.test(target)
-    ) {
-      return 'verified'
-    }
   }
   if (nativeIsPlace === true) return 'verified'
   if (nativeIsPlace === false) return 'rejected'
@@ -144,13 +138,24 @@ export function verifyZhNameMeta(
   return 'verified'
 }
 
-export function verifyEnNameEntity(target: string, nativeIsPerson?: boolean | null): EntityVerdict {
+export function verifyEnNameEntity(rawTarget: string, nativeIsPerson?: boolean | null): EntityVerdict {
+  const target = rawTarget.replace(/[’‘]/gu, "'")
   if (!/^[A-Z][A-Za-z'-]{1,20}(?:\s+[A-Z][A-Za-z'-]{1,20}){0,2}$/u.test(target)) return 'rejected'
   const parts = target.split(/\s+/).map((p) => p.toLowerCase())
   if (parts.some((p) => EN_NON_PERSON_WORDS.has(p))) return 'rejected'
   if (nativeIsPerson === true) return 'verified'
   if (nativeIsPerson === false) return 'rejected'
-  // Cross-platform (Linux without Apple NL): require proper mixed-case personal-name shape (reject ALL-CAPS codes)
-  if (target.split(/\s+/).every((part) => /^[A-Z][a-z'-]{1,20}$/u.test(part))) return 'verified'
+  // Cross-platform (Linux without Apple NL): require proper mixed-case personal-name shape (supports O'Connor/McDonald/Mary-Jane while rejecting ALL-CAPS codes)
+  if (
+    target
+      .split(/\s+/)
+      .every(
+        (part) =>
+          part.length <= 21 &&
+          /^[A-Z](?:[a-z]+(?:[A-Z][a-z]+)?|['-][A-Z]?[a-z]+)(?:['-][A-Z]?[a-z]+){0,2}$/u.test(part),
+      )
+  ) {
+    return 'verified'
+  }
   return 'unknown'
 }

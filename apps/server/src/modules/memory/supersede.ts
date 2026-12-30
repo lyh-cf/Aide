@@ -3,8 +3,8 @@ import type Database from 'better-sqlite3'
 import { MemoryRecord, type MemoryCategory, type MemoryInlineUpdate, type MemoryTier } from '@aide/contracts'
 import { embedLocalBatchSync, type ParsedTokenVector } from './embedder.js'
 import { verifyCityEntity, verifyEnNameEntity, verifyZhNameMeta, type EntityVerdict } from './city-gazetteer.js'
-import { inferMemoryCategory, numbersMatchEvidence, parseMemoryCategory } from './evidence.js'
-import { factTokens, negative, normalizeFactText, substantiveFactTokens } from './facts.js'
+import { inferMemoryCategory, numbersMatchEvidence, parseMemoryCategory, syncManualTriggersProvenanceInTx } from './evidence.js'
+import { canonicalFactKey, factTokens, negative, normalizeFactText, substantiveFactTokens } from './facts.js'
 import { composeEmbeddingText, normalizeTriggers, type openRecall } from './recall.js'
 
 // Only intrinsic single-valued owner identity attributes auto-infer a canonical slot without an explicit topicKey.
@@ -13,7 +13,7 @@ import { composeEmbeddingText, normalizeTriggers, type openRecall } from './reca
 const chinesePermanentCityTarget =
   String.raw`(?!(?:[一二三四五六七八九十百千万两几]+\s*(?:个|套|栋|间|座|处|层|楼|室|号|平|天|周|星期|礼拜|年|月)|(?:这|那|哪|每|某)(?:里|儿|边|个|套|栋|处|座)?|自己|我的?|父母的?|爸妈的?|家里的?|朋友的?|公司的?|学校的?))(?![\u4e00-\u9fff]{1,8}(?:区|县|镇|乡|村|街道|街|路|大道|巷|弄|胡同|园区|小区|社区|院|楼|层|室|栋|房|屋|群|间|馆|店|厅|吧|组|部|司|台|网|圈)(?:定居|常住|常驻|长期生活)?了?[。.\s]*$)(?![\u4e00-\u9fff]{0,8}(?:的|房子|房屋|屋子|住宅|楼房|平房|农村|乡下|胡同|弄堂|巷子|街区|社区))([\u4e00-\u9fff]{2,8}?(?:市)?)`
 const residenceCityFrame = new RegExp(
-  `^(?:用户的?|我的|本人的?|用户|我|本人)(?:自己|目前|现在|长期|一直|刚|已经|以后|今后|上个?月|最近)?(?:(?:(?:常驻(?:城市|地)?|常住(?:城市|地)?)(?:是|为|在|于|更新为|改为|：|:)|常驻(?:在|于)?\\s*|常住(?:在|于)?\\s*|长期生活在\\s*|定居(?:在|于)?\\s*|搬家(?:到|去|至)\\s*)${chinesePermanentCityTarget}(?:了)?|搬(?:到|去|至)\\s*${chinesePermanentCityTarget}(?:定居|常住|常驻|长期生活)(?:了)?)[。.\s]*$`,
+  `^(?:用户的?|我的|本人的?|用户|我|本人)(?:自己|目前|现在|长期|一直|刚|已经|又|以后|今后|上个?月|最近)?(?:(?:(?:常驻(?:城市|地)?|常住(?:城市|地)?)(?:是|为|在|于|更新为|改为|：|:)|常驻(?:在|于)?\\s*|常住(?:在|于)?\\s*|现居(?:在|于)?\\s*|长期生活在\\s*|长期居住(?:在|于)?\\s*|永久居住(?:在|于)?\\s*|长期住在\\s*|永久住在\\s*|一直住在\\s*|定居(?:在|于)?\\s*|搬家(?:到|去|至|回)\\s*)${chinesePermanentCityTarget}(?:定居|常住|常驻|长期生活)?(?:了)?|(?<![现正存所实])在${chinesePermanentCityTarget}(?:定居|常住|常驻|长期生活|长期居住)(?:了)?|搬(?:到|去|至|回)\\s*${chinesePermanentCityTarget}(?:定居|常住|常驻|长期生活)(?:了)?)[。.\s]*$`,
   'u',
 )
 const cityTargetCache = new Map<string, EntityVerdict>()
@@ -114,17 +114,17 @@ function isStructuredLatinPersonalName(rawTarget: string): boolean {
 
 const slotNames = new Set(['residence_city', 'preferred_name'])
 
-const conditionalQualifierPattern =
+export const conditionalQualifierPattern =
   /(?:的时候|之时|期间|场合|(?:工作|办公|上班|出差|旅行|旅游|周末|平日|工作日|假期|白天|晚上|夜间|晴天|雨天|夏天|冬天|春天|秋天|写代码|编程|聊天|开会|英文|中文)时|(?:如果|要是|若|当|每当|遇到|针对)\S{1,12}时?|\b(?:when|while|during|if)\b)/iu
-const nonCityDwellingPattern =
+export const nonCityDwellingPattern =
   /(?:\d+\s*(?:楼|层|室|号楼|栋|单元|弄|平|平米|㎡)|[一二三四五六七八九十百千万两顶底半]+\s*(?:楼|层|室|号楼|栋|单元)|地下室|阁楼|宿舍|寝室|公寓|别墅|平房|出租屋|合租屋|(?:老|新|本|同|隔壁)?小区|校园|校区|园区|院子|大院|老家|家里|父母家|朋友家|隔壁|楼上|楼下|对门|海边|江边|湖边|河边|山里|山上|山脚|村里|乡下|郊区|郊外|市中心|市区|城里|内环|中环|外环|附近|旁边|对面|办公室|工位|公司|总部|分部|分公司|部门|团队|小组|项目组|新址|门店|厂区|车间|实验室|教室|座位|桌位|岗位|职位|(?:搬(?:家)?(?:到|去|至)\s*(?:新的|隔壁|楼上|楼下|对面|这边|那边|这里|那里))|(?:\bmoved\s+to\s+(?:a|an|the|my|our|their|his|her|another|other)\b)|\b(?:floor|story|storey|room|apt|apartment|dorm|dormitory|building|unit|campus|suburb|downtown|office|desk|team|department|org|company|branch|lab|seat|role|position)\b)/iu
 
 const explicitTravelLodgingPattern =
   /旅行|旅游|出游|出差|旅途|度假|酒店|宾馆|民宿|旅馆|旅店|客栈|青旅|短租|暂住|临时|短期|住宿|入住|借宿|旅居|\b(?:hotel|hostel|airbnb|motel|inn|travel(?:ing|ling)?|vacation|holiday|trip|temporar(?:y|ily)|short[- ]term|visiting)\b/iu
 const durationStayPattern =
   /(?:住|待|留)\s*(?:几天|几周|几个月|[一二三四五六七八九十两\d]+\s*(?:天|周|星期|礼拜|个?月))|\bfor\s+(?:a\s+few|several|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:days?|weeks?|months?)\b/iu
-const permanentResidenceMarker =
-  /(?:常驻|常住|长期生活在|定居|现居|搬(?:家)?(?:到|去|至)|\b(?:moved\s+to|permanently\s+(?:in|based\s+in))\b)/iu
+export const permanentResidenceMarker =
+  /(?:常驻|常住|长期生活在|长期居住|永久居住|长期住在|永久住在|一直住在|定居|现居|搬(?:家)?(?:到|去|至|回)|\b(?:moved\s+(?:back\s+)?to|permanently\s+(?:in|based\s+in))\b)/iu
 const residenceClauseSplitter = /[,，;；。！？!?\n]+|\s+(?:but|while|although|though)\s+|(?:但是|不过|可是|然而)/iu
 
 function isSingleClausePermanentResidence(clause: string): boolean {
@@ -135,10 +135,9 @@ function isSingleClausePermanentResidence(clause: string): boolean {
   )
 }
 
-function isSingleClauseTemporaryStay(clause: string): boolean {
+export function isSingleClauseTemporaryStay(clause: string): boolean {
   if (explicitTravelLodgingPattern.test(clause)) return true
-  if (!durationStayPattern.test(clause)) return false
-  return !permanentResidenceMarker.test(clause)
+  return durationStayPattern.test(clause)
 }
 
 export function isTemporaryStayText(text: string): boolean {
@@ -207,12 +206,57 @@ function explicitSlotKey(rawKey?: string | null, text?: string): string | null {
 }
 
 export function canonicalSlotKey(rawKey?: string | null, text?: string): string | null {
-  return explicitSlotKey(rawKey, text) ?? (text ? inferCoreTopicKey(text) : null)
+  const inferred = text && !isTemporaryStayText(text) ? inferCoreTopicKey(text) : null
+  if (inferred) return inferred
+  return explicitSlotKey(rawKey, text)
+}
+
+export function resolvePersistedTopicKey(requested: string | null, text: string, isCoreOwner: boolean): string | null {
+  if (!isCoreOwner) return requested
+  const inferred = isTemporaryStayText(text) ? null : inferCoreTopicKey(text)
+  if (inferred && (!requested || explicitSlotKey(requested, '') !== inferred)) return inferred
+  return requested ?? inferred
 }
 
 export function isResidenceMemory(topicKey?: string | null, text?: string): boolean {
   if (isResidenceTopicKey(topicKey)) return true
   return Boolean(text && inferCoreTopicKey(text) === 'slot:residence_city')
+}
+
+export function isReservedIdentitySlot(topicKey?: string | null, text?: string): boolean {
+  const slot = canonicalSlotKey(topicKey, text)
+  return slot === 'slot:residence_city' || slot === 'slot:preferred_name'
+}
+
+export function sweepExpiredActiveCoreInTx(db: Database.Database, now: number) {
+  db.prepare(
+    "UPDATE memories SET status='expired' WHERE status='active' AND tier='core' AND origin='owner' AND validUntil IS NOT NULL AND validUntil<=?",
+  ).run(now)
+}
+
+export function maxCoreSlotTimelineAt(
+  db: Database.Database,
+  targetSlot: string | null,
+  excludeIds: ReadonlySet<string> = new Set(),
+): number {
+  if (!targetSlot) return 0
+  const rows = db
+    .prepare(
+      `SELECT id, text, topicKey, status, validFrom, validUntil
+       FROM memories
+       WHERE tier='core' AND origin='owner' AND scope='global' AND scopeRef IS NULL
+         AND status IN ('active','superseded','forgotten','expired')`,
+    )
+    .all() as { id: string; text: string; topicKey: string | null; status: string; validFrom: number; validUntil: number | null }[]
+  let floor = 0
+  for (const row of rows) {
+    if (excludeIds.has(row.id)) continue
+    if (canonicalSlotKey(row.topicKey, row.text) !== targetSlot) continue
+    if (row.validFrom > floor) floor = row.validFrom
+    // Only closed historical intervals contribute their validUntil; active rows' validUntil is a future expiry deadline.
+    if (row.status !== 'active' && row.validUntil !== null && row.validUntil > floor) floor = row.validUntil
+  }
+  return floor
 }
 
 function slotCandidate(text: string) {
@@ -223,7 +267,7 @@ function slotCandidate(text: string) {
   if (conditionalQualifierPattern.test(normalized)) return null
   const city = residenceCityFrame.exec(normalized)
   if (city && !isTemporaryStayText(normalized) && !nonCityDwellingPattern.test(normalized))
-    return { kind: 'city', key: 'slot:residence_city', value: (city[1] ?? city[2])! } as const
+    return { kind: 'city', key: 'slot:residence_city', value: (city[1] ?? city[2] ?? city[3])! } as const
   if (/[?？]/u.test(normalized)) return null
   const zh = zhEquativeNameFrame.exec(normalized)
   if (zh) return { kind: 'zhName', key: 'slot:preferred_name', value: zh[1]! } as const
@@ -307,41 +351,55 @@ export function openSupersession(
   suppress: (text: string, reason: string, at: number) => void,
   syncMemoryFts: (id: string) => void,
   bumpRevocation: (event?: MemoryRevokeEvent) => void,
+  clock: () => number = Date.now,
+  recordManualFence?: (id: string, at: number) => void,
 ) {
   const { resolveImmediateEmbedding, invalidateDocument, enqueueDocument } = recall
 
-  // Only owner/global records may be core. Check this scope in SQL before comparing.
+  // Only owner/global records may be core. Do not filter by validFrom<=now here so active unique-key rows are never missed under clock skew.
   function matchingCore(text: string, key: string | null, now: number, except = '', evidenceText = text) {
     const rows = db
       .prepare(
-        "SELECT * FROM memories WHERE tier='core' AND origin='owner' AND status='active' AND scope='global' AND scopeRef IS NULL AND id!=? AND (validUntil IS NULL OR validUntil>?) ORDER BY rowid DESC",
+        `SELECT * FROM memories m
+         WHERE m.tier='core' AND m.origin='owner' AND m.status='active' AND m.scope='global' AND m.scopeRef IS NULL
+           AND m.id!=? AND (m.validUntil IS NULL OR m.validUntil>?)
+           AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.id=m.sourceTurn AND t.memoryDisabled=1)
+         ORDER BY m.rowid DESC`,
       )
       .all(except, now)
-    const normalized = normalizeFactText(text)
-    const combinedEvidence = evidenceText === text ? text : `${text}\n${evidenceText}`
-    const temporaryEvidence = isTemporaryStayText(combinedEvidence)
-    const safeKey = explicitSlotKey(key, combinedEvidence)
+    const canonical = canonicalFactKey(text)
+    const temporaryEvidence = isTemporaryStayText(evidenceText)
+    const safeKey = explicitSlotKey(key, evidenceText)
     const rawSlot = inferCoreTopicKey(text)
     const slot = rawSlot === 'slot:residence_city' && temporaryEvidence ? null : rawSlot
     const newCanonical = safeKey ?? slot
+    const newReserved =
+      !temporaryEvidence && (newCanonical === 'slot:residence_city' || newCanonical === 'slot:preferred_name' || slot === 'slot:residence_city' || slot === 'slot:preferred_name')
+        ? (slot ?? newCanonical)
+        : null
     return rows.map((row) => MemoryRecord.parse(row)).filter((old) => {
       if (temporaryEvidence && isResidenceMemory(old.topicKey, old.text)) return false
+      const oldSlot = canonicalSlotKey(old.topicKey, old.text)
+      const oldReserved = oldSlot === 'slot:residence_city' || oldSlot === 'slot:preferred_name' ? oldSlot : null
+      if (newReserved !== null && oldReserved !== null) return newReserved === oldReserved
       const oldExplicit = explicitSlotKey(old.topicKey, old.text)
       if (safeKey !== null && oldExplicit !== null) return oldExplicit === newCanonical
       if (oldExplicit !== null && oldExplicit === newCanonical) return true
-      if (normalized !== '' && normalized === normalizeFactText(old.text)) return true
+      if (canonical !== '' && canonical === canonicalFactKey(old.text)) return true
       const candidate = slotCandidate(old.text)?.key ?? null
       return candidate !== null && (candidate === slot || candidate === newCanonical) && candidate === inferCoreTopicKey(old.text)
     })
   }
 
-  function replaceMatches(id: string, text: string, key: string | null, now: number) {
+  function replaceMatches(id: string, text: string, key: string | null, now: number, closeFloor = now) {
+    sweepExpiredActiveCoreInTx(db, now)
     const matches = matchingCore(text, key, now, id)
     for (const other of matches) {
-      if (db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(now, id, other.id).changes !== 1)
+      const closeAt = Math.max(other.validFrom, now, closeFloor)
+      if (db.prepare("UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=?").run(closeAt, id, other.id).changes !== 1)
         throw Error('记忆取代未提交')
       invalidateDocument(other.id)
-      if (other.text.trim().toLowerCase() !== text.trim().toLowerCase()) suppress(other.text, 'superseded', now)
+      if (other.text.trim().toLowerCase() !== text.trim().toLowerCase()) suppress(other.text, 'superseded', closeAt)
     }
     return { primaryId: matches[0]?.id, replacedIds: matches.map(m => m.id) }
   }
@@ -360,7 +418,7 @@ export function openSupersession(
         ) {
           return null
         }
-        const now = Date.now()
+        const now = clock()
         const next = randomUUID()
         const finalTriggers = triggers ?? old.triggers
         const composedNext = composeEmbeddingText(text, finalTriggers)
@@ -369,20 +427,22 @@ export function openSupersession(
           extra.topicKey !== undefined
             ? sanitizeRequestedTopicKey(extra.topicKey, `${text}\n${quote}`)
             : sanitizeRequestedTopicKey(old.topicKey, `${text}\n${quote}`)
-        const nextTopicKey =
-          old.tier === 'core' && old.origin === 'owner'
-            ? (isTemporaryStayText(`${text}\n${quote}`) ? safeRequested : canonicalSlotKey(safeRequested, text))
-            : safeRequested
+        const nextTopicKey = resolvePersistedTopicKey(safeRequested, text, old.tier === 'core' && old.origin === 'owner')
 
+        const slotFloor =
+          old.tier === 'core' && old.origin === 'owner'
+            ? maxCoreSlotTimelineAt(db, canonicalSlotKey(nextTopicKey, text))
+            : 0
+        const closeOldAt = Math.max(old.validFrom, now, slotFloor)
         if (db.prepare(
           "UPDATE memories SET status='superseded',validUntil=?,supersededBy=? WHERE id=? AND status!='forgotten'",
-        ).run(now, next, id).changes !== 1) throw Error('记忆取代未提交')
+        ).run(closeOldAt, next, id).changes !== 1) throw Error('记忆取代未提交')
         invalidateDocument(id)
         if (old.text.trim().toLowerCase() !== text.trim().toLowerCase()) {
-          suppress(old.text, 'superseded', now)
+          suppress(old.text, 'superseded', closeOldAt)
         }
 
-        const matched = old.tier === 'core' && old.origin === 'owner' ? replaceMatches(next, text, nextTopicKey, now) : { primaryId: undefined, replacedIds: [] }
+        const matched = old.tier === 'core' && old.origin === 'owner' ? replaceMatches(next, text, nextTopicKey, now, closeOldAt) : { primaryId: undefined, replacedIds: [] }
 
         const nextCategory = parseMemoryCategory(extra.category) ?? (old.category !== 'other' ? old.category : inferMemoryCategory(text, nextTopicKey))
         if (db.prepare(
@@ -406,7 +466,7 @@ export function openSupersession(
           'user',
           'active',
           id,
-          now,
+          closeOldAt,
           old.expiresAt,
           old.expiresAt,
           now,
@@ -429,7 +489,7 @@ export function openSupersession(
       .transaction(() => {
         const current = from(id)
         if (!current || current.status !== 'active') return null
-        const now = Date.now()
+        const now = clock()
         const nextText = input.text.trim()
         const nextTriggers = input.triggers ? normalizeTriggers(input.triggers) : current.triggers
         const nextImportance =
@@ -441,22 +501,24 @@ export function openSupersession(
           input.topicKey !== undefined
             ? sanitizeRequestedTopicKey(input.topicKey, nextText)
             : sanitizeRequestedTopicKey(current.topicKey, nextText)
-        const nextTopicKey =
-          nextTier === 'core' && current.origin === 'owner'
-            ? (isTemporaryStayText(nextText) ? requestedKey : canonicalSlotKey(requestedKey, nextText))
-            : requestedKey
+        const nextTopicKey = resolvePersistedTopicKey(requestedKey, nextText, nextTier === 'core' && current.origin === 'owner')
 
         const textChanged = nextText !== current.text
         if (textChanged && current.text.trim().toLowerCase() !== nextText.trim().toLowerCase()) {
           suppress(current.text, 'superseded', now)
         }
-        const matched = nextTier === 'core' ? replaceMatches(id, nextText, nextTopicKey, now) : { primaryId: undefined, replacedIds: [] }
+        const keyChanged = nextTopicKey !== current.topicKey
+        const slotFloor =
+          nextTier === 'core' && current.origin === 'owner'
+            ? maxCoreSlotTimelineAt(db, canonicalSlotKey(nextTopicKey, nextText), new Set([id]))
+            : 0
+        const nextValidFrom = textChanged || keyChanged ? Math.max(now, current.validFrom, slotFloor) : Math.max(current.validFrom, slotFloor)
+        const matched = nextTier === 'core' ? replaceMatches(id, nextText, nextTopicKey, now, nextValidFrom) : { primaryId: undefined, replacedIds: [] }
         const supersededPriorId = matched.primaryId ?? current.supersedes
         const composedInline = composeEmbeddingText(nextText, nextTriggers)
         const immediateInlineEmb = resolveImmediateEmbedding(composedInline, nextTier)
         const nextSourceTurn = textChanged ? null : current.sourceTurn
         const nextQuote = textChanged || (current.sourceTurn === null && current.quote === current.text) ? nextText : current.quote
-        const nextValidFrom = textChanged ? Math.max(now, current.validFrom + 1) : current.validFrom
 
         const nextCategory = parseMemoryCategory(input.category) ?? (current.category !== 'other' && !textChanged ? current.category : inferMemoryCategory(nextText, nextTopicKey))
         if (db.prepare(
@@ -481,6 +543,11 @@ export function openSupersession(
           nextCategory,
           id,
         ).changes !== 1) throw Error('记忆更新未提交')
+        if (input.triggers !== undefined) {
+          const newRev = Number(db.prepare('SELECT contentRevision FROM memories WHERE id=?').pluck().get(id) ?? 1)
+          syncManualTriggersProvenanceInTx(db, id, newRev, nextTriggers, now)
+        }
+        recordManualFence?.(id, now)
         syncMemoryFts(id)
         return { item: from(id), wasCore: current.tier === 'core', affectedIds: [id, ...matched.replacedIds] }
       })
@@ -495,18 +562,19 @@ export function openSupersession(
       .transaction(() => {
         const current = from(id)
         if (!current || current.status !== 'active') return null
-        const now = Date.now()
+        const now = clock()
         const nextText = input.text?.trim() || current.text
         const safeRequested =
           input.topicKey !== undefined
             ? sanitizeRequestedTopicKey(input.topicKey, nextText)
             : sanitizeRequestedTopicKey(current.topicKey, nextText)
-        const nextTopicKey = isTemporaryStayText(nextText) ? safeRequested : canonicalSlotKey(safeRequested, nextText)
+        const nextTopicKey = resolvePersistedTopicKey(safeRequested, nextText, true)
 
         const textChanged = nextText !== current.text
         const nextSourceTurn = textChanged ? null : current.sourceTurn
-        const nextValidFrom = Math.max(now, current.validFrom + 1)
-        const matched = replaceMatches(id, nextText, nextTopicKey, now)
+        const slotFloor = maxCoreSlotTimelineAt(db, canonicalSlotKey(nextTopicKey, nextText), new Set([id]))
+        const nextValidFrom = Math.max(now, current.validFrom, slotFloor)
+        const matched = replaceMatches(id, nextText, nextTopicKey, now, nextValidFrom)
         const supersededPriorId = matched.primaryId ?? current.supersedes
         const composedPromoted = composeEmbeddingText(nextText, current.triggers)
         const immediatePromotedEmb = resolveImmediateEmbedding(composedPromoted, 'core')
@@ -530,6 +598,7 @@ export function openSupersession(
           immediatePromotedEmb.modelKey,
           id,
         ).changes !== 1) throw Error('记忆提升未提交')
+        recordManualFence?.(id, now)
         syncMemoryFts(id)
         return { item: from(id), affectedIds: [id, ...matched.replacedIds] }
       })

@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { TopicEpochsResponse } from '@aide/contracts'
 import { formatTime } from './time.js'
 
-export function TopicContextBar({ topic, disabled }: { topic: number; disabled?: boolean }) {
+export function TopicContextBar({ topic, disabled, memoryDisabled }: { topic: number; disabled?: boolean; memoryDisabled?: boolean }) {
   const client = useQueryClient()
   const [open, setOpen] = useState(false)
   const [focus, setFocus] = useState('')
@@ -34,7 +34,10 @@ export function TopicContextBar({ topic, disabled }: { topic: number; disabled?:
       const res = await fetch(`/api/private/chat/topics/${topic}/compact`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(focus.trim() ? { focus: focus.trim() } : {}),
+        body: JSON.stringify({
+          ...(focus.trim() ? { focus: focus.trim() } : {}),
+          ...(memoryDisabled ? { memoryDisabled: true } : {}),
+        }),
       })
       if (!res.ok) throw Error('压缩请求失败')
       const body = (await res.json()) as { compacted?: boolean } & typeof TopicEpochsResponse._output

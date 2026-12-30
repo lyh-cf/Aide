@@ -250,5 +250,6 @@ export const TopicEpochsResponse = z.object({
 export type TopicEpochsResponse = z.infer<typeof TopicEpochsResponse>
 export const CompactTopicInput = z.strictObject({
   focus: z.string().trim().max(300).optional(),
+  memoryDisabled: z.boolean().optional(),
 })
 export type CompactTopicInput = z.infer<typeof CompactTopicInput>

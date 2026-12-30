@@ -339,7 +339,7 @@ export function Chat({
         <BrowserHandoffBanner />
 
         <div className="conversation-scroll" ref={thread} onScroll={measureAway}>
-          <TopicContextBar topic={topic} disabled={Boolean(writing || sending)} />
+          <TopicContextBar topic={topic} disabled={Boolean(writing || sending)} memoryDisabled={draft.memoryDisabled} />
           {!modelConnected && (
             <div className="onboarding-banner">
               <div>

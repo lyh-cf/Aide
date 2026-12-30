@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3'
 import { replayAssistantText, replayTurns, type ReplayText } from '../history/index.js'
-import type { MemoryService } from '../memory/index.js'
+import { resolveTurnStatementAt, type MemoryService } from '../memory/index.js'
 import { clarificationAnchorInput, resolveClarificationReply } from '../clarification/index.js'
 import type { PiCacheFork } from '../../adapters/pi/index.js'
 import {
@@ -59,6 +59,7 @@ export type ActiveTurnRow = ReplayText & {
   memoryDisabled: number
   tainted: number
   history_tainted: number
+  secretBlocked: number
   failure: string | null
   image: string | null
   files: string | null
@@ -150,7 +151,7 @@ export function loadActiveTopicTurns(db: Database.Database, topic: number, exclu
   const floorRowid = topicMeta?.compacted_through_rowid ?? 0
   const rows = db
     .prepare(
-      `SELECT rowid, id, question, answer, kind, state, created, memoryDisabled, tainted, history_tainted, failure,
+      `SELECT rowid, id, question, answer, kind, state, created, memoryDisabled, tainted, history_tainted, secretBlocked, failure,
               generation, replyCardId, replayQuestion, replayAnswer, partial, stopped, image, files, activity,
               prompt_tokens, completion_tokens, total_tokens, estimated_tokens
        FROM ${replayTurns}
@@ -544,6 +545,7 @@ export async function runStage2TopicCompaction(input: {
   selectParent?: (turns: ActiveTurnRow[], epoch: number) => ((phase: 'send' | 'commit') => PiCacheFork | undefined) | undefined
   onCheckpointAttempt?: CheckpointRequest['onCheckpointAttempt']
   excludeTurnId?: string | null
+  memoryDisabled?: boolean
 }): Promise<CompactionRunResult | null> {
   const { db, topic, budgetTokens, tailBudgetTokens, memory, modelConfig, excludeTurnId } = input
   if (!db.open) return null
@@ -585,15 +587,15 @@ export async function runStage2TopicCompaction(input: {
       .get(topic, snapshot.compactedThroughRowid, snapshot.compactionCount)
     if (!current) return false
     const held = db.prepare(
-      `SELECT id, question, answer, state, tainted, history_tainted, memoryDisabled, failure, generation FROM ${replayTurns}
+      `SELECT id, question, answer, state, tainted, history_tainted, memoryDisabled, secretBlocked, failure, generation, created FROM ${replayTurns}
        WHERE topic=? AND rowid>? AND rowid<=? AND kind='chat' AND compacted=0 ORDER BY rowid`,
     ).all(topic, snapshot.compactedThroughRowid, maxCompactedRowid) as ActiveTurnRow[]
     return held.length === turnsToCompact.length && held.every((t, i) => {
       const saved = turnsToCompact[i]!
-      return t.id === saved.id && t.generation === saved.generation && t.state === saved.state &&
+      return t.id === saved.id && t.generation === saved.generation && t.created === saved.created && t.state === saved.state &&
         t.question === saved.question && t.answer === saved.answer &&
         t.tainted === saved.tainted && t.history_tainted === saved.history_tainted &&
-        t.memoryDisabled === saved.memoryDisabled && t.failure === saved.failure
+        t.memoryDisabled === saved.memoryDisabled && t.secretBlocked === saved.secretBlocked && t.failure === saved.failure
     })
   }
   const currentModel = () => db.open && archiveMatches() ? input.modelConfig : null
@@ -604,7 +606,7 @@ export async function runStage2TopicCompaction(input: {
   const summaryTurns = turnsToCompact.map(t => {
     const reply = t.replyCardId ? resolveClarificationReply(db, t.id) : undefined
     const anchorText = secrets.redact(clarificationAnchorInput(t.question, reply))
-    const secretBlocked = Number(isSecretBlockedFailure(t.failure))
+    const secretBlocked = Number(Boolean(t.secretBlocked) || isSecretBlockedFailure(t.failure))
     const item = {
       id: t.id, kind: t.kind, question: t.replayQuestion, answer: t.replayAnswer,
       hasCard: t.replayAnswer !== t.answer, ownerText: reply && secrets.redact(reply.ownerText), scopeText: reply?.scopeText,
@@ -625,14 +627,31 @@ export async function runStage2TopicCompaction(input: {
   })
   const hasForbiddenForkTurn = summaryTurns.some(t => t.secretBlocked || (!topicIsPrivate && t.memoryDisabled))
   const anchors = mergeAnchors(previous, anchorInputs, snapshot.compactionCount + 1)
-  const candidates = memory && modelConfig ? await extractDurableMemories(currentModel, summaryTurns.map((t, i) => ({
-    id: t.id, topic, generation: turnsToCompact[i]?.generation ?? 0,
-    kind: t.kind, memoryDisabled: t.memoryDisabled, tainted: t.tainted,
-    historyTainted: t.historyTainted, secretBlocked: t.secretBlocked,
-    question: t.ownerText ?? t.question, answer: t.answer, scopeText: t.scopeText,
-  })), secrets.refresh) : []
+  const hasCleanFlushTurn = turnsToCompact.some(
+    (t, i) => t.kind === 'chat' && t.state === 'done' && !t.memoryDisabled && !t.tainted && !t.history_tainted && !summaryTurns[i]!.secretBlocked,
+  )
+  const callerIsPrivate = Boolean(
+    input.memoryDisabled || (excludeTurnId && db.prepare('SELECT memoryDisabled FROM turns WHERE id=?').pluck().get(excludeTurnId) === 1),
+  )
+  const candidates =
+    memory && modelConfig && hasCleanFlushTurn
+      ? await extractDurableMemories(
+          currentModel,
+          summaryTurns.map((t, i) => ({
+            id: t.id, topic, generation: turnsToCompact[i]?.generation ?? 0,
+            created: resolveTurnStatementAt(db, t.id)?.created ?? turnsToCompact[i]?.created ?? 0,
+            state: turnsToCompact[i]?.state, kind: t.kind, memoryDisabled: t.memoryDisabled, tainted: t.tainted,
+            historyTainted: t.historyTainted, secretBlocked: t.secretBlocked,
+            question: t.ownerText ?? t.question, answer: t.answer, scopeText: t.scopeText,
+          })),
+          secrets.refresh,
+          callerIsPrivate
+            ? undefined
+            : { load: () => memory.listCoreSnapshot({ maxCore: 64, maxChars: 10_000 }), isLive: (snap) => memory.verifyCoreSnapshotUnchanged(snap) },
+        )
+      : []
   if (!db.open) return null
-  if (memory) await Promise.all(candidates.map((item) => memory.prepareTextEmbedding(item.text)))
+  if (memory && !callerIsPrivate) await Promise.all(candidates.map((item) => memory.prepareTextEmbedding(item.text)))
   if (!db.open || (modelConfig && !input.modelConfig)) return null
   const previousEpoch = loadLatestEpoch(db, topic)
   const priorState = parseCheckpointState(previousEpoch?.state_json)
@@ -665,7 +684,7 @@ export async function runStage2TopicCompaction(input: {
     .transaction((): CompactionRunResult | null => {
       if (!archiveMatches() || (acceptedParent && parent?.('commit') !== acceptedParent)) return null
       const safe = candidates.filter(item => item.text === secrets.redact(item.text) && (!item.quote || item.quote === secrets.redact(item.quote)))
-      const flushedMemories = memory ? flushDurableMemories(memory, safe) : []
+      const flushedMemories = memory && !callerIsPrivate ? flushDurableMemories(memory, safe) : []
       const { marked } = recordCompactionEpochInTx(db, {
         topic,
         epochNo: nextEpochNo,

@@ -3,6 +3,8 @@ import { fenceExternal } from '../../untrusted-content.js'
 import {
   MEMORY_CATEGORY_LABELS,
   inferMemoryCategory,
+  isReservedIdentitySlot,
+  isSafetyConstraint,
   peekCachedLocalEmbedding,
   embedLocalTextSync,
   mmrSelectWithBudget,
@@ -89,8 +91,7 @@ function selectRankedEntries(
 }
 
 function safetyConstraint(item: Memory) {
-  return /^slot:(?:allerg(?:y|ies|en|ens)|medical|dietary_(?:taboo|restriction)s?|food_allergy|taboo)(?:[:_-]|$)/iu.test(item.topicKey ?? '') ||
-    /过敏|忌口|禁忌|禁食|不能吃|不耐受|\b(?:allerg(?:y|ies|ic|ens?)|taboos?|contraindicat(?:ed|ions?))\b/iu.test(item.text)
+  return isSafetyConstraint(item.text, item.topicKey)
 }
 
 export function buildCoreProfileSnapshot(
@@ -123,7 +124,7 @@ function fitTrustedEntries(items: Memory[], budget: number, query: string, now: 
   const pinnedEntries: Entry[] = []
   let usedChars = 0
   const priority = items.filter(item => item.tier === 'core' && item.scope === 'global' &&
-    (item.importance >= 8 || safetyConstraint(item) || ['slot:preferred_name', 'slot:residence_city'].includes(item.topicKey ?? '')))
+    (item.importance >= 8 || safetyConstraint(item) || isReservedIdentitySlot(item.topicKey, item.text)))
     .sort((a, b) => Number(safetyConstraint(b)) - Number(safetyConstraint(a)) || b.importance - a.importance)
   for (const item of [...items.filter(item => item.scope === 'exchange'), ...priority]) {
     const entry = renderMemoryLine(item, now)
