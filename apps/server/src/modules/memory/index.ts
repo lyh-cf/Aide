@@ -235,7 +235,10 @@ export function openMemory(db: Database.Database, options: MemoryOptions = {}) {
       return MemoryConsiderResult.parse({ status: 'rejected', memory: null, reason: '临时交流禁止写入个人记忆；历史与附件仍保留' })
     const approved = origin === 'owner' && isApprovedDeferredRemember(db, callOptions.approvalId, input.sourceTurn, input)
     if (origin === 'owner' && input.sourceTurn) {
-      if (typeof turnQuestion !== 'string' || (!preview && !approved && !verifyOwnerQuote(turnQuestion, input.quote)) ||
+      if (typeof turnQuestion !== 'string') {
+        if (!approved)
+          return MemoryConsiderResult.parse({ status: 'rejected', memory: null, reason: '异步候选必须能在用户原话中逐字核验' })
+      } else if ((!preview && !approved && !verifyOwnerQuote(turnQuestion, input.quote)) ||
           memoryOptOut(reply?.scopeText ?? turnQuestion)(input.quote, input.text, input.topicKey))
         return MemoryConsiderResult.parse({ status: 'rejected', memory: null, reason: '异步候选必须能在用户原话中逐字核验' })
     }

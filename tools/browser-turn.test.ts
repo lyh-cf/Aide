@@ -58,7 +58,15 @@ function fixture(actions: Record<string, string>[]) {
       headers: { 'Content-Type': 'text/event-stream' },
     })
   })
-  const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, { home, browser })
+  const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, {
+    home,
+    browser,
+    permissions: {
+      evaluateClassifier: async () => ({
+        verdict: 'allow', stage: 1, reason: 'test', stage1Flagged: false, stage1Ms: 0, stage2Ms: 0,
+      }),
+    },
+  })
   return { chat, browser }
 }
 

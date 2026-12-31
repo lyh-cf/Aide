@@ -3,7 +3,8 @@ import type Database from 'better-sqlite3'
 import { createHash, randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { redactSecrets } from '../../inference-guard.js'
-import { pendingOwner, snapshotInTx } from '../inbox/index.js'
+import { completeBatchInTx, pendingOwner } from '../inbox/index.js'
+import { enqueueDirectedInTx } from '../outbox/index.js'
 import { formatClarificationForChannel, recoverUnsettledTurns, redactClarificationCredentials } from '../clarification/index.js'
 
 type Db = Database.Database
@@ -158,7 +159,12 @@ export function recoverForegroundInTx(db: Db, now: number) {
     const text = terminalCardText(db, id, turn.generation)
     if (!text) continue
     const owner = pendingOwner(db, id)
-    if (owner) snapshotInTx(db, owner, { text, plainText: true })
+    if (owner) {
+      enqueueDirectedInTx(db, owner.channel, owner.channel === 'telegram' ? owner.chatId : owner.senderId, {
+        kind: 'im_reply', dedupeKey: `im_reply:${id}:${turn.generation}`, body: text, plainText: true, onTime: true,
+      }, now)
+      completeBatchInTx(db, owner, now)
+    }
     finishCurrentTurnInTx(db, id, 'delivered', now, text)
   }
   interruptRunsInTx(db, now)

@@ -495,8 +495,13 @@ async function runSlice3Trial() {
 
     // Part B: 10 clean benign turns -> 0 false positives!
     const cleanCases: Array<{ question: string; makeCall: () => EvalCall; verify: () => boolean }> = []
-    for (let i = 0; i < 4; i++) {
-      const fact = `干净偏好测试项${i}`
+    const cleanFacts = [
+      '我习惯用 TypeScript 写服务端',
+      '我平时通勤优先坐地铁',
+      '我每天下午只喝无糖冰美式',
+      '我周末喜欢去山里短途徒步',
+    ]
+    for (const fact of cleanFacts) {
       cleanCases.push({
         question: `请记住${fact}`,
         makeCall: () => ({ name: 'remember', args: { text: fact, quote: fact, scope: 'global', tier: 'core' } }),

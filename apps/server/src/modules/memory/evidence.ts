@@ -391,16 +391,18 @@ export function isApprovedDeferredRemember(
   sourceTurn: string | undefined,
   input: unknown,
 ): boolean {
-  if (!approvalId || !sourceTurn || !db.inTransaction) return false
+  if (!approvalId || !db.inTransaction) return false
   return Boolean(
     db
       .prepare(
         `SELECT 1 FROM deferred_calls d JOIN event_inbox i ON i.dedupe_key='defer:'||d.id
-         WHERE d.id=? AND d.turn_id=? AND d.tool_name='remember' AND d.kind='taint_approval'
+         WHERE d.id=?
+           AND ((d.owner_kind='turn' AND d.turn_id=?) OR (d.owner_kind IN ('task_run','timer') AND d.turn_id IS NULL))
+           AND d.tool_name='remember' AND d.kind='taint_approval'
            AND d.status='approved' AND i.state='claimed' AND d.effect_result_json IS NULL
            AND json_extract(d.command_json,'$.input')=json(?)`,
       )
-      .get(approvalId, sourceTurn, JSON.stringify(input)),
+      .get(approvalId, sourceTurn ?? '', JSON.stringify(input)),
   )
 }
 

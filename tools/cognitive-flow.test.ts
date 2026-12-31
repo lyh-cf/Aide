@@ -29,7 +29,13 @@ test('同批次引用失效后跳过剩余引用动作，允许观察且下一�
   const pool = openBrowserPool(fx.db, fx.home, { allowLoopbackTest: true })
   const executed: string[] = []
   const chat = openChat(fx.db, fx.account.model, fx.delegations, undefined, undefined, {
-    home: fx.home, browser: { overview: pool.overview, async executeAction(input) {
+    home: fx.home,
+    permissions: {
+      evaluateClassifier: async () => ({
+        verdict: 'allow', stage: 1, reason: 'test', stage1Flagged: false, stage1Ms: 0, stage2Ms: 0,
+      }),
+    },
+    browser: { overview: pool.overview, async executeAction(input) {
       executed.push(input.action + (input.ref ?? input.key ?? input.text ?? ''))
       return executed.length === 1 ? { staleRef: true, text: '编号已变更' } : { text: '成功' }
     } },
@@ -83,7 +89,15 @@ test('同轮首次点击成功后，后续编号仍指向弹窗出现前的元�
     return { answer: '完成' }
   })
   const browser = openBrowserPool(fx.db, fx.home, { allowLoopbackTest: true })
-  const chat = openChat(fx.db, fx.account.model, fx.delegations, undefined, undefined, { home: fx.home, browser })
+  const chat = openChat(fx.db, fx.account.model, fx.delegations, undefined, undefined, {
+    home: fx.home,
+    browser,
+    permissions: {
+      evaluateClassifier: async () => ({
+        verdict: 'allow', stage: 1, reason: 'test', stage1Flagged: false, stage1Ms: 0, stage2Ms: 0,
+      }),
+    },
+  })
   try {
     const { turn } = await chat.askAndWait({ id: randomUUID(), question: '筛选后查看更多结果' })
     const results = fx.gateway.requests.at(-1)!.toolOutputs

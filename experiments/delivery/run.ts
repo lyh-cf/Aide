@@ -37,7 +37,8 @@ const CORPUS: (SearchHit & { body: string; tags: string })[] = TOPICS.flatMap(([
     SUBJECTS.slice(0, t === 0 ? 8 : 6).map((subject, k) => {
       const date = (e + k) % 3 === 2 ? day(4 + ((e + k) % 5)) : day(1)
       const title = subject + event
-      const url = `https://news.example.com/${date}/${t + 1}-${e + 1}-${k + 1}`
+      const host = ['techbrief.cn', 'opensource-daily.org', 'infra-weekly.io', 'ai-wire.net'][(t + e + k) % 4]!
+      const url = `https://${host}/${date}/${t + 1}-${e + 1}-${k + 1}`
       const content = `${title}。这项进展发生在 ${date}，属于${topic}方向；文章介绍了背景、关键数字与业内看法，并给出了项目或公告的原始地址。`
       const body = Array.from({ length: 40 }, (_, n) => `${title}（第 ${n + 1} 段）：${content}相关团队表示后续会继续公开更多细节，社区反馈总体积极，也有人对成本与可复现性提出了疑问。`).join('\n')
       return { title, url, content, published: date, body, tags: topic + title }
@@ -103,15 +104,19 @@ async function once(scenario: Scenario): Promise<Outcome> {
       now - 60_000,
     )!.id
     await chat.runDelegation(id, now)
-    const run = db.prepare('SELECT state,turn,calls,inputTokens,created,finished FROM task_runs WHERE delegation=?').get(id) as {
+    const run = db.prepare('SELECT state,outcome,turn,calls,inputTokens,created,finished FROM task_runs WHERE delegation=?').get(id) as {
       state: string
-      turn: string
+      outcome: string | null
+      turn: string | null
       calls: number
       inputTokens: number
       created: number
       finished: number | null
     }
-    const turn = chat.get(run.turn)!
+    const turn = run.turn ? chat.get(run.turn) : undefined
+    if (!turn) {
+      throw Error(`首期交付意外静默结算: state=${run.state}, outcome=${run.outcome ?? 'null'}, calls=${run.calls}`)
+    }
     const tools = turn.activity.map((a) => a.tool)
     return {
       scenario,

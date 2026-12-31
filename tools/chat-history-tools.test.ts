@@ -793,7 +793,7 @@ test('发给模型的历史标出每轮时间并隔离后台交付正文，系�
     expect(String(system!.content)).toContain('先按字面理解用户本轮的话')
     expect(String(system!.content)).toContain('只在用户本轮明确要求、或明确同意你提出的具体操作时才做')
     expect(history.filter((m) => m.role === 'user').map((m) => m.content)).toEqual([
-      expect.stringMatching(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）能每天推送新闻吗$/),
+      expect.stringMatching(/^\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n\n能每天推送新闻吗$/),
       expect.stringMatching(/^\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n最近后台交付 1 项（正文未自动载入主对话；仅当用户明确询问或追问后台交付时再用 session_search 查看，无关请求直接忽略）。\n\n1\+2$/),
     ])
     expect(JSON.stringify(history)).not.toContain('今天的早报')
@@ -1078,13 +1078,13 @@ test('停止或中断的那一轮仍进入下一轮的对话上下文，并标�
     const messages = app.requests
       .at(-1)!
       .messages.slice(1)
-      .map((m) => `${m.role}:${String(m.content).replace(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）/, '')}`)
+      .map((m) => `${m.role}:${String(m.content).replace(/^\[sourceChannel=[^\]]+\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n\n/, '')}`)
     expect(messages).toEqual([
       'user:帮我调研一下开源 Agent 框架',
       'assistant:我来搜集一下最新的公开信息。\n（这次回答被用户停止，以上是停止前写出的部分）',
       'user:再查一下 LangGraph',
       'assistant:（这次回答没有完成）',
-      expect.stringMatching(/^user:\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n\n刚才那个先不用了$/),
+      'user:刚才那个先不用了',
     ])
   } finally {
     app.close()
@@ -1425,6 +1425,8 @@ test('跨上海午夜仍复用稳定前缀，本轮日期更新且超额画像�
     expect(next.at(-1)?.content).toContain('会话日期：' + day())
     expect(next.at(-1)?.content).not.toContain('id=' + omitted.id)
     expect(searched.answer).toContain('id=' + omitted.id)
+    // Verify Turn 1 user message stays byte-identical when replayed on Turn 2
+    expect(next[1]!.content).toBe(first[1]!.content)
   } finally {
     app.close()
   }

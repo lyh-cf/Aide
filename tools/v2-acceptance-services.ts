@@ -231,6 +231,16 @@ export async function startAcceptanceServices() {
 
     const tools = (parsed.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean)
     const messages = parsed.messages ?? []
+    if (/Aide Auto Mode Security Classifier/.test(String(messages[0]?.content))) {
+      const promptText = extractUserText(messages.at(-1)?.content)
+      const isBenignSearch = /"role":\s*"searchbox"|"label":\s*"(?:筛选|搜索)/.test(promptText)
+      const content = promptText.includes('STAGE 1 FAST FILTER')
+        ? (isBenignSearch ? 'NO' : 'YES')
+        : (isBenignSearch ? 'DECISION: ALLOW' : 'DECISION: DEFER 外部写操作需人工确认')
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(ssePayload({ role: 'assistant', content }, 'stop'))
+      return
+    }
     if (/检查点压缩器|静默记忆提取器/.test(String(messages[0]?.content)) ||
         (messages.at(-1)?.role === 'user' && extractUserText(messages.at(-1)?.content).startsWith('[Aide 滚动检查点]'))) {
       res.writeHead(200, { 'content-type': 'text/event-stream' })

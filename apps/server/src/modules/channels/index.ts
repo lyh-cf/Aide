@@ -2,7 +2,6 @@ import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { z } from 'zod'
 import { Ask, ArtifactRef, isRasterImage, MAIN_TOPIC_ID, MediaRef } from '@aide/contracts'
 import { drainWithin } from '../../drain.js'
 import { singleFlight } from '../../single-flight.js'
@@ -45,9 +44,10 @@ import { deliverTelegramContent, downloadTelegramFile } from './telegram.js'
 import { openPairing } from './pairing.js'
 import { openConnections } from './connections.js'
 import {
-  admitIm, InboxWriteError, openImInbox, pendingOwner, rejectInTx, requeueClaimedInTx, snapshotInTx,
+  admitIm, completeBatchInTx, InboxWriteError, openImInbox, pendingOwner, rejectInTx, requeueClaimedInTx,
   type ImBatch, type ImRow as ChannelInboxRow,
 } from '../inbox/index.js'
+import { enqueueDirectedInTx } from '../outbox/index.js'
 import { openOutbox } from './outbox.js'
 
 export { chunkOutboundText } from './markdown.js'
@@ -79,11 +79,9 @@ type InboxPayload = ChannelInboxPayload & {
   resolvedCount?: number
 }
 const blockedInbox: InboxPayload = { text: '[REDACTED_SECRET]', media: [], secretBlocked: true }
-const InboxReply = z.object({
-  text: z.string(), plainText: z.boolean().optional(), artifacts: ArtifactRef.array().optional(),
-})
+type OutboundReply = { text: string; plainText?: boolean; artifacts?: readonly ArtifactRef[] }
 
-function replyForTurn(turn: NonNullable<ReturnType<Chat['get']>>): z.infer<typeof InboxReply> {
+function replyForTurn(turn: NonNullable<ReturnType<Chat['get']>>): OutboundReply {
   if (turn.stopped) return { text: '本轮回答已在工作台手动停止。', artifacts: [] }
   if (turn.failure?.message === SECRET_TRIPWIRE) return { text: SECRET_TRIPWIRE, plainText: true }
   if (turn.state === 'done' && turn.clarification?.status === 'pending')
@@ -142,6 +140,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
   let cancelDebounce: (() => void) | undefined
   let wakeRequested = false
   let cancelRetry: (() => void) | undefined
+  let startingOutbox: Set<Promise<unknown>> | undefined
 
   const pairing = openPairing(db, home, nowFn, (channel, id) => {
     runtime[channel].lastMessageAt = nowFn()
@@ -344,6 +343,24 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     return pairing.recipients(row.channel)?.includes(recipient) ? 'allow' as const : 'deny' as const
   }
 
+  function commitImReplyInTx(owner: ChannelInboxRow, reply: OutboundReply, deliveryId: string) {
+    const now = nowFn()
+    if (reply.text.trim() || reply.artifacts?.length) {
+      const recipient = owner.channel === 'telegram' ? owner.chatId : owner.senderId
+      enqueueDirectedInTx(db, owner.channel, recipient, {
+        kind: 'im_reply', dedupeKey: deliveryId, body: reply.text,
+        plainText: reply.plainText, artifacts: reply.artifacts, onTime: true,
+      }, now)
+    }
+    completeBatchInTx(db, owner, now)
+  }
+
+  function wakeOutbox() {
+    if (!db.open || deadline.signal.aborted) return
+    const job = flushDeferred().catch(() => {})
+    startingOutbox?.add(job)
+  }
+
   chat.bindInbox({
     access,
     flushReadyImBeforeWeb() {
@@ -351,13 +368,18 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
       cancelDebounce?.()
     },
     rejectInTx(id) { rejectInTx(db, id, nowFn()) },
-    snapshotInTx(id) {
+    enqueueReplyInTx(id) {
       const row = pendingOwner(db, id)
       if (!row) return
       const turn = chat.get(id)
       if (!turn || turn.state === 'writing' || row.turnGeneration !== turn.generation) return
-      snapshotInTx(db, row, replyForTurn(turn))
+      commitImReplyInTx(row, replyForTurn(turn), `im_reply:${id}:${turn.generation}`)
+      if (inbox.active?.turnId !== id) queueMicrotask(wakeOutbox)
     },
+    enqueueBroadcastInTx(deliveryId, text, onTime, meta) {
+      return outbox.enqueueInTx(deliveryId, text, [], onTime, meta ?? { kind: 'system' })
+    },
+    wakeOutbox,
     recover(id) {
       if (access(id) !== 'allow' || chat.get(id)?.failure?.message === SECRET_TRIPWIRE) return
       void chat.retryAndWait(id).catch(() => console.error('通道对话恢复失败'))
@@ -371,7 +393,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     const next = inbox.next()
     if (!next || pairing.missingCredentials(next.channel)) return
     if (!next.turnId && next.arrival <= restoredThrough && !chat.modelConfigured()) return
-    if (next.turnId && !next.replyJson && chat.awaitingConfiguration(next.turnId)) return
+    if (next.turnId && chat.awaitingConfiguration(next.turnId)) return
     if ((shuttingDown || !chat.accepting()) && (!next.turnId || next.retryAt > 0)) return
     const now = nowFn()
     const readyAt = Math.max(next.retryAt, next.availableAt > next.createdAt ? next.availableAt : 0)
@@ -421,20 +443,6 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     }
   }
 
-  async function deliverInboxReply(row: ChannelInboxRow, recipient: string, reply: z.infer<typeof InboxReply>) {
-    await deliverReplyToChannel(row.channel, recipient, {
-      ...reply,
-      progress: {
-        receiptsJson: row.receiptsJson,
-        confirm: keys => {
-          deadline.signal.throwIfAborted()
-          inbox.confirm(row, keys)
-        },
-      },
-    })
-    await finishClaim(row, nowFn())
-  }
-
   // Retry only the local commit. Never return to the network after a successful send.
   async function finishClaim(...args: Parameters<typeof inbox.finish>) {
     for (let ms = 50; db.open && !deadline.signal.aborted; ms = Math.min(2000, ms * 2)) {
@@ -452,10 +460,6 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     const row = batch.owner
     const recipient = row.channel === 'telegram' ? row.chatId : row.senderId
     requireRecipient(row.channel, recipient)
-    if (row.replyJson) {
-      if (!row.turnId || !db.prepare('SELECT 1 FROM turns WHERE id=?').get(row.turnId)) throw Error('入站消息关联的对话已删除')
-      return deliverInboxReply(row, recipient, InboxReply.parse(JSON.parse(row.replyJson)))
-    }
     let settledTurn = row.turnId ? chat.get(row.turnId) : undefined
     if (row.turnId && !settledTurn) throw Error('入站消息关联的对话已删除')
     let payload = parsePayload(row.payload)
@@ -516,29 +520,32 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     // The chat deadline can expire first. A forced interruption has no committed reply
     // and must stay bound for startup recovery, even while the transport is still live.
     if (!chat.accepting() && settledTurn?.state === 'interrupted' && !settledTurn.stopped &&
-        !inbox.current(row)?.replyJson) {
+        inbox.current(row)) {
       await finishClaim(row, nowFn(), 'release')
       return 'deferred'
     }
 
     if (payload.secretBlocked || settledTurn?.failure?.message === SECRET_TRIPWIRE) {
-      inbox.savePayload(row, blockedInbox)
-      await deliverInboxReply(row, recipient, { text: SECRET_TRIPWIRE, plainText: true })
+      if (inbox.current(row)) inbox.savePayload(row, blockedInbox)
+      const key = settledTurn ? `im_reply:${settledTurn.id}:${settledTurn.generation}` : `im_reply:inbox:${row.id}`
+      db.transaction(() => {
+        const owner = inbox.current(row)
+        if (!owner) return
+        commitImReplyInTx(owner, { text: SECRET_TRIPWIRE, plainText: true }, key)
+      }).immediate()
+      await flushDeferred().catch(() => {})
       return
     }
     if (!settledTurn) throw Error('入站消息未完成')
     requireRecipient(row.channel, recipient)
     const turn = settledTurn
-    const snapshot = db.transaction(() => {
+    db.transaction(() => {
       const owner = inbox.current(row)
       if (!owner) return
-      if (owner.replyJson) return InboxReply.parse(JSON.parse(owner.replyJson))
       if (owner.turnId !== turn.id || owner.turnGeneration !== turn.generation) throw Error('入站消息关联的对话代次已改变')
-      const reply = replyForTurn(turn)
-      snapshotInTx(db, owner, reply)
-      return reply
+      commitImReplyInTx(owner, replyForTurn(turn), `im_reply:${turn.id}:${turn.generation}`)
     }).immediate()
-    if (snapshot) await deliverInboxReply(row, recipient, snapshot)
+    await flushDeferred().catch(() => {})
   }
 
   function wakeInbox(channel: ChannelInboxRow['channel']) {
@@ -640,7 +647,7 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
 
   const outbox = openOutbox(db, pairing, {
     clock: nowFn,
-    closed: () => shuttingDown,
+    closed: () => deadline.signal.aborted,
     notifications: options.notifications,
     deliver: deliverReplyToChannel,
     onError: (channel, message) => { runtime[channel].lastError = message },
@@ -686,10 +693,17 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     if (!started) restoredThrough = Number(lastAdmission.get())
     outbox.recover()
     db.transaction(() => requeueClaimedInTx(db, inbox.active?.id)).immediate()
-    chat.resumeQueued()
-    started = true
-    await Promise.all([startTelegramRuntimeIfEnabled(), startFeishuRuntimeIfEnabled()])
-    await Promise.all([drainInbox(), flushDeferred()])
+    const starting = new Set<Promise<unknown>>()
+    startingOutbox = starting
+    try {
+      chat.resumeQueued()
+      started = true
+      await Promise.all([startTelegramRuntimeIfEnabled(), startFeishuRuntimeIfEnabled()])
+      await Promise.all([drainInbox(), flushDeferred()])
+      if (starting.size) await Promise.all([...starting])
+    } finally {
+      if (startingOutbox === starting) startingOutbox = undefined
+    }
   })
 
   async function waitForIdle(): Promise<void> {
@@ -721,9 +735,12 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     testTelegram,
     async configureTelegram(input: Parameters<typeof saveTelegram>[0]) {
       const result = await saveTelegram(input)
-      if (result.status === 200 && input.allowedChatIds !== undefined)
-        outbox.revoke('telegram', pairing.secret.telegram.allowedChatIds)
-      if (result.status === 200 && started && !shuttingDown) chat.resumeQueued()
+      if (result.status === 200 && (input.allowedChatIds !== undefined || input.enabled === false))
+        outbox.revoke('telegram', pairing.recipients('telegram') ?? [])
+      if (result.status === 200 && started && !shuttingDown) {
+        chat.resumeQueued()
+        await flushDeferred().catch(() => {})
+      }
       return result
     },
     async removeTelegram() {
@@ -735,9 +752,12 @@ export function openChannels(db: Database.Database, home: string, chat: Chat, op
     testFeishu,
     async configureFeishu(input: Parameters<typeof saveFeishu>[0]) {
       const result = await saveFeishu(input)
-      if (result.status === 200 && input.allowedOpenIds !== undefined)
-        outbox.revoke('feishu', pairing.secret.feishu.allowedOpenIds)
-      if (result.status === 200 && started && !shuttingDown) chat.resumeQueued()
+      if (result.status === 200 && (input.allowedOpenIds !== undefined || input.enabled === false))
+        outbox.revoke('feishu', pairing.recipients('feishu') ?? [])
+      if (result.status === 200 && started && !shuttingDown) {
+        chat.resumeQueued()
+        await flushDeferred().catch(() => {})
+      }
       return result
     },
     async removeFeishu() {

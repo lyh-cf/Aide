@@ -689,7 +689,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
         inspectMediaTool(store, access, true),
       )
     } else if (options.artifacts || options.spillover) tools.push(fileReadTool(readArtifact, topic, artifactContext))
-    if (options.sandbox) tools.push(sandboxTool(options.sandbox, topic, inputFiles, artifactContext))
+    if (options.sandbox) tools.push(sandboxTool(options.sandbox, topic, inputFiles, artifactContext, turnTaint))
     if (options.artifacts) tools.push(...artifactTools(options.artifacts, readArtifact, topic, turnTaint, artifactContext))
     if (options.extraTools) {
       const reserved = new Set([...tools.map(tool=>tool.name), 'ask_user','remember','forget_memory','session_search',
@@ -704,10 +704,7 @@ export function openWorkTools(runtime: ChatRuntime, responder: Responder) {
             async execute(args, signal, progress) {
               turnTaint.mark(tool.name)
               observations?.attempt(tool.name)
-              const result=await tool.execute(args, signal, progress)
-              if(options.extraTools?.includes(tool) && typeof result==='object' && 'defer' in result)
-                throw Error('外部工具不能请求执行内部命令')
-              return result
+              return tool.execute(args, signal, progress)
             },
           }
         : tool,

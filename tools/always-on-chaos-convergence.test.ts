@@ -18,8 +18,9 @@ import { expireDeferred } from '../apps/server/src/modules/deferred/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { factGroundedInQuote, openLedgers, openMemory } from '../apps/server/src/modules/memory/index.js'
 import { openNotifications } from '../apps/server/src/modules/notifications/index.js'
+import { openCredentialVault } from '../apps/server/src/modules/permissions/index.js'
 import { admitIm, openImInbox } from '../apps/server/src/modules/inbox/index.js'
-import { openImDispatcher } from '../apps/server/src/modules/outbox/index.js'
+import { enqueueDirectedInTx, openImDispatcher } from '../apps/server/src/modules/outbox/index.js'
 import { openScheduler } from '../apps/server/src/modules/scheduler/index.js'
 import { channelRoutes } from '../apps/server/src/routes/channels.js'
 
@@ -468,24 +469,24 @@ test.each(['停止', '编辑', '过期'])('挂起 IM 确认消息投递失败后
     f.steps.push([page, timer('稍后')])
     channels.enqueueInbound('telegram', { externalMessageId: randomUUID(), senderId: 'owner', chatId: 'owner',
       payload: { text: '查看后安排', media: [] } })
-    const reply = () => f.scalar("SELECT reply_json FROM event_inbox WHERE source='telegram' AND batch_owner=1")
-    await vi.waitFor(() => expect(f.scalar("SELECT attempts FROM event_inbox WHERE source='telegram'")).toBe(1))
-    expect(reply()).toContain('需要确认 #')
+    const promptRow = () => f.db.prepare("SELECT state,attempts,text FROM outbox WHERE surface='telegram' AND delivery_id LIKE 'defer_prompt:%'").get() as { state: string; attempts: number; text: string } | undefined
+    await vi.waitFor(() => expect(promptRow()?.attempts).toBe(1))
+    expect(promptRow()?.text).toContain('需要确认 #')
     const turn = String(f.scalar('SELECT turn_id FROM deferred_calls'))
     if (action === '停止') expect(f.chat.stop(turn)).toBe(202)
     else if (action === '编辑') {
       f.steps.push('已按新问题回答')
       expect(f.chat.edit(turn, '新问题')).toBe(202)
-      expect(reply()).toBeNull()
+      expect(promptRow()?.state).toBe('cancelled')
       await f.chat.waitForTurn(turn)
     } else {
       f.db.prepare('UPDATE deferred_calls SET expires_at=?').run(f.now())
       expireDeferred(f.db, f.now())
     }
     const current = action === '停止' ? '手动停止' : action === '编辑' ? '已按新问题回答' : '待确认操作已过期并取消'
-    expect(reply()).toContain(current)
-    f.clock.now += minute
-    await channels.drainInbox()
+    expect(promptRow()?.state).toBe('cancelled')
+    await channels.flushDeferred()
+    await channels.waitForIdle()
     expect(sent).toHaveLength(2)
     expect(sent[1]).toContain(current)
     expect(sent[1]).not.toContain('需要确认')
@@ -536,7 +537,7 @@ test('v2 红线限制入站路由与代理能力，旧正则守卫保持删除',
     .toEqual({ ip: '8.8.8.8', port: 443, family: 4, hostHeader: 'example.invalid' })
 })
 
-test.each(['schema_meta', 'user_version'])('旧 v2 SQLite %s 拒绝打开，保留原库与 *.secret', header => {
+test.each(['schema_meta', 'user_version'])('旧 v2 SQLite %s 核验拒绝原位打开，常规启动保留 *.secret 并自动删库重建 v4', header => {
   const home = temp(), path = join(home, 'aide.sqlite')
   const db = openDatabase(home)
   db.exec(header === 'schema_meta' ? 'UPDATE schema_meta SET schema_version=2' : 'PRAGMA user_version=2')
@@ -544,8 +545,16 @@ test.each(['schema_meta', 'user_version'])('旧 v2 SQLite %s 拒绝打开，保�
   const before = hash('sha256', readFileSync(path))
   const files = ['model.secret', 'channels.secret'].map(p => join(home, p))
   for (const file of files) writeFileSync(file, 'synthetic')
-  expect(() => openDatabase(home)).toThrow(/保留 \*\.secret/)
+  // verifyExisting keeps fail-closed and leaves file untouched
+  expect(() => openDatabase(home, { verifyExisting: true })).toThrow(/不兼容/)
   expect(hash('sha256', readFileSync(path))).toBe(before)
+  // normal startup auto-deletes incompatible old DB and rebuilds clean v4 while preserving *.secret
+  const rebuilt = openDatabase(home)
+  try {
+    expect(rebuilt.prepare('SELECT schema_version FROM schema_meta WHERE id=1').pluck().get()).toBe(4)
+  } finally {
+    rebuilt.close()
+  }
   for (const file of files) expect(readFileSync(file, 'utf8')).toBe('synthetic')
 })
 
@@ -659,6 +668,7 @@ test('五原语联合中断，快照恢复后两次重启收敛，已确认分�
   const dispatch = dispatcher(copy.db, f.now, sent)
   dispatch.recover()
   await dispatch.flushIm()
+  dispatch.interrupt()
   expect(sent).toEqual(['owner/甲', 'owner/乙', 'owner/丙'])
   expect(copy.scalar("SELECT state FROM outbox WHERE delivery_id='joint'")).toBe('sent')
 
@@ -709,4 +719,190 @@ test('五原语联合中断，快照恢复后两次重启收敛，已确认分�
   expect(events(again.db)).toEqual(settled)
   expect(f.wire).toHaveLength(count)
   expect(verifyHome(f.restored)).toMatchObject({ pendingRuns: 0, pendingTimers: 0, queuedChannelInbox: 0, memories: 1 })
+})
+
+test('PR-6 Schema v4 跨原语混沌恢复：后台挂起审批、链式跟进级联取消、单一 outbox im_reply 与 CredentialVault 零外泄', async () => {
+  const f = fixture()
+  const live = f.open(f.home, true)
+  const vault = openCredentialVault(f.home)
+  const vaultToken = 'sk_live_chaos_vault_secret_987654321'
+  vault.set('mcp_demo', vaultToken, '混沌测试外部令牌')
+
+  // 1. Create a clean delegation that spawns a depth-1 check timer, then run depth-1 to spawn a depth-2 timer!
+  const originTurn = await live.ask('盯紧项目发布状态', ['已收到'])
+  const del = openDelegations(live.db).createScheduled(
+    originTurn.id,
+    { goal: '发布巡检', source: '网页', budget: 0, deliverable: '需要时安排后续复查', acceptance: '交付', stop: '取消' },
+    { kind: 'at', at: f.now(), timezone: 'Asia/Shanghai', purpose: 'agent' },
+    f.now() - 10_000,
+  )!
+  f.steps.push([timer('第一跳检查', 'check')], '已安排第一跳')
+  expect(await live.chat.runDelegation(del.id, f.now())).toBe(true)
+  const depth1 = live.chat.listTimers().find(t => t.title === '第一跳检查')!
+  expect(depth1).toMatchObject({ originKind: 'delegation', originDelegationId: del.id, chainDepth: 1, status: 'pending' })
+
+  // Run depth-1 timer: clean hop spawns depth-2 timer (stays pending across backup/restore!)
+  f.clock.now = depth1.fireAt
+  f.steps.push([timer('第二跳待执行', 'check')], 'NO_REPLY')
+  await live.scheduler.tick(f.now())
+  const depth2 = live.chat.listTimers().find(t => t.title === '第二跳待执行')!
+  expect(depth2).toMatchObject({ originKind: 'timer', parentTimerId: depth1.id, originDelegationId: del.id, chainDepth: 2, status: 'pending' })
+
+  // 2. Also create a second delegation that triggers a tainted background deferred call (stays pending across backup/restore!)
+  const originTurn2 = await live.ask('监控外站状态', ['好的'])
+  const del2 = openDelegations(live.db).createScheduled(
+    originTurn2.id,
+    { goal: '外站状态', source: '网页', budget: 0, deliverable: '需要时设跟进', acceptance: '交付', stop: '取消' },
+    { kind: 'at', at: f.now(), timezone: 'Asia/Shanghai', purpose: 'agent' },
+    f.now() - 10_000,
+  )!
+  f.steps.push([page, timer('受污第一跳', 'check')])
+  expect(await live.chat.runDelegation(del2.id, f.now())).toBe(true)
+  const bgPending = live.chat.listPendingDeferred(1)
+  expect(bgPending).toHaveLength(1)
+  expect(bgPending[0]).toMatchObject({ ownerKind: 'task_run', delegationId: del2.id, toolName: 'set_followup_timer', status: 'pending' })
+
+  // 3. Enqueue a pending single-outbox im_reply row (zero event_inbox.reply_json column)
+  expect(live.db.prepare("SELECT name FROM pragma_table_info('event_inbox') WHERE name='reply_json'").get()).toBeUndefined()
+  const imReplyDeliveryId = 'im_reply:' + originTurn.id
+  live.db.transaction(() => {
+    enqueueDirectedInTx(live.db, 'telegram', 'owner', {
+      kind: 'im_reply',
+      dedupeKey: imReplyDeliveryId,
+      body: '单发件箱前台回复',
+      plainText: true,
+      onTime: true,
+    }, f.now())
+  }).immediate()
+
+  // 4. Snapshot backup & restore to isolated directory
+  const manifest = createBackup(live.db, f.home, f.backup)
+  expect(manifest.version).toBe(4)
+  await live.chat.shutdown(0)
+  await live.close()
+
+  restoreBackup(f.backup, f.restored)
+  expect(verifyHome(f.restored)).toMatchObject({ missingAttachments: [], missingArtifacts: [] })
+  for (const dir of [f.backup, f.restored]) {
+    expect(readdirSync(dir, { recursive: true }).filter(file => String(file).endsWith('.secret'))).toEqual([])
+    expect(existsSync(join(dir, 'credentials.secret'))).toBe(false)
+  }
+
+  // 5. Reopen restored home, verify single-outbox im_reply sends once, approve bg defer, and verify cascade cancel!
+  const copy = f.open(f.restored, true)
+  const sent: string[] = []
+  const dispatch = dispatcher(copy.db, f.now, sent)
+  await dispatch.flushIm()
+  dispatch.interrupt()
+  expect(sent).toEqual(['owner/单发件箱前台回复'])
+  expect(copy.scalar('SELECT state FROM outbox WHERE delivery_id=?', imReplyDeliveryId)).toBe('sent')
+
+  // Approve background deferred call on restored instance -> creates depth-1 timer & finishes task_run!
+  f.steps.push('后台恢复完成')
+  expect(copy.chat.resolveDeferredCall(bgPending[0]!.id, { action: 'approve' })).toBe(204)
+  await vi.waitFor(() =>
+    expect(copy.scalar('SELECT status FROM deferred_calls WHERE id=?', bgPending[0]!.id)).toBe('resumed'),
+  )
+  const createdByApprove = copy.chat.listTimers().find(t => t.title === '受污第一跳')!
+  expect(createdByApprove).toMatchObject({ originKind: 'delegation', originDelegationId: del2.id, chainDepth: 1, status: 'pending' })
+
+  // Cancelling parent delegations cascades to BOTH depth-1 and depth-2 live chained timers!
+  expect(copy.chat.controlTask(del2.id, 'cancel')).toBe(202)
+  expect(copy.scalar('SELECT status FROM timers WHERE id=?', createdByApprove.id)).toBe('cancelled')
+  expect(copy.chat.controlTask(del.id, 'cancel')).toBe(202)
+  expect(copy.scalar('SELECT status FROM timers WHERE id=?', depth2.id)).toBe('cancelled')
+  await copy.close()
+})
+
+test('后台 deferred 遗忘核心记忆后不重放旧冻结前缀，且恢复中优雅关停保持 verifyHome 与断点续跑一致', async () => {
+  const f = fixture()
+  const live = f.open(f.home, true)
+  const secretCoreText = '主人极度敏感的核心偏好：绝不透露旧地址星河路88号'
+  const stored = live.memory.consider({
+    source: 'user',
+    scope: 'global',
+    tier: 'core',
+    text: secretCoreText,
+    quote: secretCoreText,
+  })
+  expect(stored.status).toBe('stored')
+  const coreId = stored.memory!.id
+
+  const originTurn = await live.ask('启动带核心记忆的后台监控', ['好的'])
+  const del = openDelegations(live.db).createScheduled(
+    originTurn.id,
+    { goal: '敏感外站巡检', source: '网页', budget: 0, deliverable: '查看外站并设跟进', acceptance: '交付结果', stop: '取消' },
+    { kind: 'at', at: f.now(), timezone: 'Asia/Shanghai', purpose: 'agent' },
+    f.now() - 10_000,
+  )!
+
+  // Suspend background task_run with core memory rendered in frozen_system
+  f.steps.push([page, timer('需确认后续核查', 'check')])
+  expect(await live.chat.runDelegation(del.id, f.now())).toBe(true)
+  const [card] = live.chat.listPendingDeferred(1)
+  expect(card).toMatchObject({ ownerKind: 'task_run', delegationId: del.id, status: 'pending' })
+  const sourcesJson = JSON.parse(String(live.scalar('SELECT sources_json FROM deferred_calls WHERE id=?', card!.id)))
+  expect(sourcesJson.renderedMemoryIds).toContain(coreId)
+
+  // Forget that core memory while suspended -> resume MUST evict frozen prefix and NEVER replay secretCoreText!
+  expect(live.memory.forget(coreId)).toBe(true)
+
+  // Hold the resume model fetch mid-flight so we can trigger graceful chat.shutdown() during in-flight background resume!
+  const releaseRef: { fn?: () => void } = {}
+  let hitResumeFetch = false
+  let resumedBodies: string[] = []
+  const origFetch = globalThis.fetch
+  const hangSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const body = typeof init?.body === 'string' ? init.body : ''
+    resumedBodies.push(body)
+    if (!hitResumeFetch) {
+      hitResumeFetch = true
+      await new Promise<void>((_, reject) => {
+        const onAbort = () => reject(Object.assign(Error('Aborted'), { name: 'AbortError' }))
+        init?.signal?.addEventListener('abort', onAbort, { once: true })
+        releaseRef.fn = () => {
+          init?.signal?.removeEventListener('abort', onAbort)
+          onAbort()
+        }
+      })
+    }
+    return origFetch(input, init)
+  })
+  onTestFinished(() => hangSpy.mockRestore())
+
+  expect(live.chat.resolveDeferredCall(card!.id, { action: 'approve' })).toBe(204)
+  await vi.waitFor(() => expect(hitResumeFetch).toBe(true))
+  // First resume call must NOT contain the forgotten core memory!
+  expect(resumedBodies.join('\n')).not.toContain(secretCoreText)
+
+  // Graceful shutdown while resumed background task_run is mid-flight!
+  await live.chat.shutdown(1_000)
+  releaseRef.fn?.()
+  hangSpy.mockRestore()
+
+  // DB invariants MUST remain 100% consistent after shutdown (verifyHome + createBackup pass!)
+  expect(live.scalar('SELECT status FROM deferred_calls WHERE id=?', card!.id)).toBe('approved')
+  expect(live.scalar('SELECT state FROM task_runs WHERE id=?', card!.taskRunId)).toBe('deferred')
+  expect(live.scalar('SELECT state FROM runs WHERE task_run_id=?', card!.taskRunId)).toBe('deferred')
+  expect(live.scalar("SELECT state FROM event_inbox WHERE dedupe_key=?", 'defer:' + card!.id)).toBe('pending')
+  expect(() => createBackup(live.db, f.home, f.backup)).not.toThrow()
+  await live.close()
+  expect(verifyHome(f.home)).toMatchObject({ missingAttachments: [], missingArtifacts: [] })
+
+  // Reopen and verify deferred_resume cleanly finishes without replaying the forgotten memory!
+  const reopened = f.open(f.home, true)
+  const sentOnRecovery: string[] = []
+  const origFetch2 = globalThis.fetch
+  const spy2 = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    if (typeof init?.body === 'string') sentOnRecovery.push(init.body)
+    return origFetch2(input, init)
+  })
+  onTestFinished(() => spy2.mockRestore())
+  f.steps.push('重启后安全完成')
+  reopened.chat.resumeQueued()
+  await vi.waitFor(() =>
+    expect(reopened.scalar('SELECT status FROM deferred_calls WHERE id=?', card!.id)).toBe('resumed'),
+  )
+  expect(sentOnRecovery.join('\n')).not.toContain(secretCoreText)
+  await reopened.close()
 })

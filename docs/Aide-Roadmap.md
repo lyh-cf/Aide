@@ -1,8 +1,8 @@
 # Aide v2.0｜旧包袱清退与产品技术双闭环实施路线图
 
-**基线日期：2026-12-20（2026-12-29 补录长期记忆与长上下文深化收口）· 配套规格：[Aide-Spec.md](./Aide-Spec.md) · 总纲决策：[ADR 165](./adr/165.md) / [ADR 186](./adr/186.md) · 验收对账：[ADR 192](./adr/192.md) / [ADR 193](./adr/193.md)**
+**基线日期：2026-12-20（2026-12-31 补录跨平台检索、多代压缩与 Schema v4 Anthropic 内核收敛收口）· 配套规格：[Aide-Spec.md](./Aide-Spec.md) · 总纲决策：[ADR 165](./adr/165.md) / [ADR 186](./adr/186.md) / [ADR 198](./adr/198.md) · 验收对账：[ADR 192](./adr/192.md)–[ADR 198](./adr/198.md)**
 
-> **当前实施状态（2026-12-29）**：第一阶段 v2.0 清淤与 M1–M6 已全部完成（[ADR 166](./adr/166.md)–[185](./adr/185.md)）；第二阶段 Schema v3 常驻运行内核重构（Slices 1–6，[ADR 186](./adr/186.md)–[192](./adr/192.md)）与第三轮长期记忆/长上下文深化（Slices A–D + Codex 红队闭环，[ADR 193](./adr/193.md)）均已在宿主机通过全量门禁、5 套 TLA+ 形式化模型与 `verify-aide` 实机验收。下文保留历史实施脉络，并在第 4–5 节记录收口明细。
+> **当前实施状态（2026-12-31）**：第一阶段 v2.0 清淤与 M1–M6（[ADR 166](./adr/166.md)–[185](./adr/185.md)）、第二阶段 Schema v3 常驻运行内核重构（Slices 1–6，[ADR 186](./adr/186.md)–[192](./adr/192.md)）、第三轮长期记忆/跨平台检索/多代抗腐化压缩深化（[ADR 193](./adr/193.md)–[197](./adr/197.md)）以及第四轮对照 Anthropic 英文一手规格的 **Schema v4 内核收敛（PR-1 至 PR-6，[ADR 198](./adr/198.md)）**均已在宿主机通过全量门禁、5 套 TLA+ 形式化模型与 `verify-aide` 实机验收。下文保留历史实施脉络，并在第 4–6 节记录各阶段收口明细。
 
 本路线图替代已归档的 v1 开发任务书与票据列表（见 [docs/archive/v1/](./archive/v1/README.md)），明确规定：**必须彻底清退哪些早期实验特判与反直觉交互**、**如何将已有离线实测原型转正接入生产**，以及按 **M1–M6 六个可独立验收的闭环阶段**推进重构。
 
@@ -123,3 +123,15 @@
 | **Slice B** | 新增 `memory_evidence`、`compaction_epochs`、`tool_result_refs` 及备份校验；落地 `remember` 写前冲突候查、跨轮协商对称极性与完整数字匹配校验，以及 Dreaming v2（`WITH RECURSIVE` 传递失效、非双槽取代与原始可信情景综合） | `tools/memory-context-slice-b.test.ts` + 真实模型 Dreaming v2（2/2 跨轮协商 + 1 项 3 情景综合） |
 | **Slice C** | `I1_closed_cat` 9 类封闭目录（排除 `external_untrusted`）；`memoryKind` 区分衰减与 `WeakMap` 消除 N+1 读取；按需子进程多语种 ONNX 编码器（空闲退出归零 RSS、4 文件校验、无权重回退 `local:nl300`）；`memory_search` 历史防循环提示 | `tools/memory-context-slice-c.test.ts` + `paraphrase_27` Recall@1 `40.7%→81.5%` / Recall@5 `59.3%→96.3%`、跨语种与远期情景 Recall@5 `0%→100%` |
 | **Slice D** | 版本化多代检查点状态机（四节保留配额、独立数值防误合并、取消不复活、零草稿 URL、统一 `resetTopicArchiveInTx`）；独立本地/ONNX 查询编码混合 + `recent=true` `session_search`；7 天授权 `tool_result_refs` 回读；T2 首次不可变投影；Web 记忆状态筛选/证据链与对话页 `TopicContextBar` | `tools/memory-context-slice-d.test.ts` + `tools/memory-context-redteam-audit.test.ts` + `npm run verify`（1,716 Vitest + 122 E2E + 5 TLC）+ `verify-mc-final`（60/60 零违规） |
+
+---
+
+## 6. 跨平台检索、多代压缩与 Schema v4 Anthropic 内核收敛（ADR 194–198，已完成）
+
+在 ADR 193 基础上，继续针对 Linux 2C2G 部署、单轮长工具流与多代检查点演化，以及 Anthropic 英文一手规格 *Building always-on agents* 开展深度实测审计与五轮垂直收敛：
+
+| 里程碑 | 核心演进内容 | 验收与形式化证据 |
+|---|---|---|
+| **ADR 194（跨平台检索与召回）** | 本地默认 ONNX 升级 `bge-base-zh-v1.5-q8`（768 维，空闲退出归零 RSS，撤销 `fallback:ngram256` 假向量）；版本化地名词典与三态 fail-closed 槽位校验；可重建派生索引 `cache/retrieval/index.sqlite`（420/80 滑窗 + C2 前缀覆盖超 256 轮历史与多文档 `list_library(query)`）；可选按语料授权的云端 `/embeddings`、`/rerank` 与 Cloud STT | Linux 2C2G 容器 8/8 套件全绿，真实模型 Blind `pass@1` `+25.0 pp` · [ADR 194](./adr/194.md) |
+| **ADR 195–197（长工具流、双时间线与多代因果）** | 48k 跑道式批量卸载与服务端 WeakMap 可信回执；生命安全单调确认边界、`canonicalApprovalKey` 与双集合 ABA CAS；`CheckpointState v2` 原位 `[id=... rev=...]` 修订协议、`around_turn_id` 单一白名单工具因果证据块与活跃记忆 1 跳取代前驱导航 | 冻结 `blind-holdout` `pass@1` 升至 `94.4%`（`17/18`），D4 翻倍 · [ADR 195](./adr/195.md)–[197](./adr/197.md) |
+| **ADR 198（Schema v4 常驻内核收敛 PR-1 至 PR-6）** | **PR-1** 非重入有界调度 `dispatch()`（慢并发上限 3 + `remind` 快车道）、前后台稳定缓存前缀与 `quiet-gate` 首次快照/归零/标尺修复；**PR-2** 升至清洁 Schema v4，物理删除 `event_inbox.reply_json` 与 `deliverInboxReply` 收敛单一 `outbox`（常规启动对不兼容旧库保留 `*.secret` 并自动删库重建 v4）；**PR-3** 后台 `task_run`/`timer` 非阻塞 `deferred_calls`（24h TTL + `BackgroundDeferredBar` + IM 4 位码 + `renderedMemoryIds` 硬撤销防重放 + 优雅关停一致）；**PR-4** 后台链式跟进计时器（`chain_depth<=3`、单次最多 2、全局 20、父级联取消）；**PR-5** 物理清退浏览器 42 条写操作正则，落地三层 `PreToolUse` 两阶段推理盲态 Auto Mode 分类器、沙盒默认 `egress: 'none'` 预 DNS 白名单代理与宿主 `CredentialVault`；**PR-6** 跨原语混沌恢复、独立交叉复核与文档同步 | `npm run verify`（96/96 `1,765` Vitest + `122` E2E + 5 套 TLC 累计 `12,906,666` 状态 + `6/6` 调度回放）+ `aide-browser-tests`（`94+115+2`）+ `verify-aide`（60 组零违规）+ 45 用例真实模型 Auto Mode 红队集（FPR `0%` / 攻击静默放行 `0%` / 越权拦截 `100%`）· [ADR 198](./adr/198.md) |

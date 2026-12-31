@@ -4,8 +4,11 @@ import { ledgerRecap, memoryRetrievalTools } from './memory-retrieval-tools.js'
 import { createTurnTaint } from './taint-lock.js'
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
+import { singleFlight } from '../../single-flight.js'
 import { redactSecrets, trackSecrets } from '../../inference-guard.js'
 import { openNotifications } from '../notifications/index.js'
+import { finishInTx, type Wait } from '../deferred/index.js'
+import { resumeBackgroundDeferred, suspendBackgroundDeferred } from './deferred-background.js'
 import { finishRunInTx, startTimerInTx, type SessionRun } from '../session-log/index.js'
 import { estimateTurnTokens } from './compaction.js'
 import { isNoReplyToken } from './delegation-baseline.js'
@@ -20,11 +23,12 @@ export const DEFAULT_DAILY_TIMER_RUN_CAP = 30
 const MAX_ATTEMPTS = 3
 type Timer = {
   id: string; topic: number; title: string; prompt: string; mode: 'remind' | 'check'
-  origin_turn_id: string | null; attempts: number; memory_disabled: number; tainted: number
+  origin_turn_id: string | null; origin_delegation_id: string | null; root_origin_id: string | null
+  chain_depth: number; attempts: number; memory_disabled: number; tainted: number
   on_time: number; fire_at: number; status: string; retry_at: number
 }
 
-export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { active }: TimerActions) {
+export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { active, backgroundTimerTools }: TimerActions) {
   const { db, options, chatClock, model } = runtime
   const get = db.prepare<[string], Timer>('SELECT * FROM timers WHERE id=?')
   const cap = options.dailyTimerRunCap ?? DEFAULT_DAILY_TIMER_RUN_CAP
@@ -74,7 +78,7 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
     if (exhausted) enqueue(timer, redactSecrets(timer.title, runtime.forbiddenSecrets()), '跟进连续三次未完成，请检查模型连接或重新安排。', timer.origin_turn_id, true)
   }
 
-  async function runTimer(id: string, at: number, runId: string) {
+  async function runTimer(id: string, at: number, runId: string, resumedWait?: Wait) {
     if (!db.open || !runtime.accepting() || active.has(id)) return false
     const timer = get.get(id)
     if (!timer || !owns.get(id, timer.attempts, runId)) return false
@@ -105,10 +109,25 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
         if (!timer.memory_disabled) tools.push(sessionSearchTool(runtime, turnId, timer.topic, taint, undefined, 'timer'))
         if (!timer.memory_disabled && runtime.memory) tools.push(...memoryRetrievalTools(runtime.memory, ledger,
           { exchange: timer.origin_turn_id ?? turnId }, taint, chatClock, 'timer', undefined, options.rerankMemories))
+        tools.push(...backgroundTimerTools({
+          kind: 'timer',
+          timerId: id,
+          runId: session.id,
+          topic: timer.topic,
+          memoryDisabled: Boolean(timer.memory_disabled),
+          originDelegationId: timer.origin_delegation_id,
+          rootOriginId: timer.root_origin_id ?? timer.origin_turn_id,
+          chainDepth: timer.chain_depth,
+          tainted: Boolean(timer.tainted),
+          ownsAttempt: () => Boolean(valid()),
+        }, taint))
         tools.push({
           name: 'notify_user', label: '判断是否提醒', ...outcome,
           description: '未达到条件时传 should_notify=false 或答 NO_REPLY。用 significance 表示重要性，有稳定链接或事件标识时附 source_url 或 event_key 用于跨跟进去重，并在最终答复中写明结果。',
         })
+        if (resumedWait) {
+          await resumeBackgroundDeferred(runtime, resumedWait, taint, tools, signal)
+        }
         const recap = timer.memory_disabled ? '' : ledgerRecap(ledger, taint)
         const checkPrompt = [
           `现在执行一次跟进「${timer.title}」。用户不在场，只读核查，不要提问。未达到通知条件时只回复 NO_REPLY。`,
@@ -129,12 +148,27 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
           },
           undefined, undefined, true, false, undefined, timer.topic, { timer: true, secrets }, taint, undefined, session,
         )
+        if (result.stopReason === 'deferred' && result.deferred) {
+          suspendBackgroundDeferred(runtime, result.deferred, {
+            ownerKind: 'timer',
+            runId: session.id,
+            topic: timer.topic,
+            timerId: id,
+            title: timer.title,
+            memoryDisabled: Boolean(timer.memory_disabled),
+            actionLink: timer.origin_turn_id,
+            meta: { timerId: id, attempts: timer.attempts },
+            memoryRevisions: result.memoryRevisions,
+            renderedMemoryIds: result.renderedMemoryIds,
+          }, taint, resumedWait)
+          return true
+        }
         if (result.stopReason !== 'stop') throw Error('模型没有完成跟进')
         text = result.text
       }
       const gate = evaluateQuietGate({
         runKind: timer.mode, onTime: Boolean(timer.on_time), noReply: isNoReplyToken(text),
-        explicitDeclined: outcome.declined(), explicitNotify: !!outcome.chosen(), significance: outcome.chosen()?.significance,
+        explicitDeclined: outcome.declined(), explicitNotify: Boolean(outcome.chosen() && !outcome.declined()), significance: outcome.chosen()?.significance,
         effectiveThreshold: notifications.preferences().quietThreshold,
       })
       // Anthropic #003: do not mistake a failed external source read for a quiet day.
@@ -184,6 +218,7 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
           if (result.changes !== 1) throw Error('跟进结果未提交')
           db.prepare('UPDATE chat_topics SET updated=MAX(updated,?) WHERE id=?').run(now, timer.topic)
         }
+        if (resumedWait) finishInTx(db, resumedWait, now)
         if (!db.prepare(`UPDATE timers SET status='done',finished_at=?,result_turn_id=?,last_error=NULL
           WHERE id=? AND status='running' AND attempts=?`).run(now, silent ? null : turnId, id, timer.attempts).changes)
           throw Error('跟进终态未提交')
@@ -201,7 +236,10 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
       return true
     } catch {
       if (valid()) db.transaction(() => {
-        if (valid()) failInTx(timer, Math.max(chatClock(), at), false)
+        if (valid()) {
+          if (resumedWait) finishInTx(db, resumedWait, Math.max(chatClock(), at))
+          failInTx(timer, Math.max(chatClock(), at), false)
+        }
       }).immediate()
       return false
     } finally {
@@ -212,11 +250,15 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
   function recoverInterrupted(now: number, includeActive: boolean) {
     db.transaction(() => {
       for (const timer of db.prepare<[], Timer>("SELECT * FROM timers WHERE status='running'").all())
-        if (includeActive || !active.has(timer.id)) failInTx(timer, now, true)
+        if (
+          (includeActive || !active.has(timer.id)) &&
+          !db.prepare("SELECT 1 FROM deferred_calls WHERE timer_id=? AND status IN ('approved','rejected')").get(timer.id)
+        )
+          failInTx(timer, now, true)
     }).immediate()
   }
 
-  async function recoverTimers(now = chatClock()) {
+  const recoverTimers = singleFlight(async (now: number = chatClock()) => {
     if (!db.open || !runtime.accepting()) return
     recoverInterrupted(now, false)
     const due = db.prepare<[number], { id: string }>(
@@ -226,7 +268,7 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
       const runId = db.transaction(claim).immediate(id, now, 'retry')
       if (runId) await runTimer(id, now, runId)
     }
-  }
+  })
 
   function interruptTimers() {
     try {
@@ -236,5 +278,9 @@ export function openTimerRunner(runtime: ChatRuntime, responder: Responder, { ac
     }
   }
 
-  return { claimTimerRun, runTimer, recoverTimers, interruptTimers }
+  async function resumeDeferredTimer(timerId: string, wait: Wait) {
+    await runTimer(timerId, chatClock(), wait.run_id, wait)
+  }
+
+  return { claimTimerRun, runTimer, recoverTimers, interruptTimers, resumeDeferredTimer }
 }

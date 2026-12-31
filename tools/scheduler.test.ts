@@ -389,9 +389,9 @@ test('相同日历计划按时区和星期推算，暂停后跳过旧时刻，�
   }
 })
 
-test('启动扫描阻塞时同步停止调度，定时器和仍在等待的扫描都不再领取', async () => {
+test('启动扫描达到并发上限时同步停止调度，定时器和排队的待领取计划都不再领取', async () => {
   const { db, create, close } = fixture()
-  const scheduler = openScheduler(db, { clock: () => start + hour })
+  const scheduler = openScheduler(db, { clock: () => start + hour, maxSlowConcurrency: 1 })
   let release!: () => void
   const blocked = new Promise<void>(resolve => { release = resolve })
   const claims: string[] = []
@@ -401,16 +401,76 @@ test('启动扫描阻塞时同步停止调度，定时器和仍在等待的扫�
   const tasks = [create({ kind: 'at', at: start + hour })!, create({ kind: 'at', at: start + hour })!]
   const pending = scheduler.startup()
   try {
+    await pending
     expect(claims).toHaveLength(1)
     scheduler.stop()
     release()
-    await pending
+    await scheduler.drain()
     expect((await scheduler.tick()).triggered).toEqual([])
     expect(claims).toHaveLength(1)
     expect(scheduler.state(tasks.find(t => !claims.includes(t.id))!.id)?.nextRun).toBe(start + hour)
   } finally {
     release()
     ;(await pending)()
+    await scheduler.drain()
+    close()
+  }
+})
+
+test('解耦派发不阻塞 startup，快车道优先零模型提醒并严格受控慢并发上限', async () => {
+  const { db, chat, create, close } = fixture()
+  let now = start + hour
+  const scheduler = openScheduler(db, { clock: () => now, maxSlowConcurrency: 3 })
+  const gates: Array<() => void> = []
+  let activeSlow = 0
+  let maxActiveSlow = 0
+  const startedOrder: string[] = []
+  scheduler.register('agent', async (id) => {
+    activeSlow++
+    maxActiveSlow = Math.max(maxActiveSlow, activeSlow)
+    startedOrder.push('slow:' + id)
+    await new Promise<void>(resolve => { gates.push(resolve) })
+    activeSlow--
+    return true
+  }, { onClaim: chat.claimScheduledRun })
+  const remindStarted: string[] = []
+  scheduler.registerTimer(async (id) => {
+    remindStarted.push(id)
+    startedOrder.push('fast:' + id)
+    return true
+  }, { onClaim: chat.claimTimerRun })
+
+  const delegations = Array.from({ length: 5 }, () => create({ kind: 'at', at: now })!.id)
+  const remindId = randomUUID()
+  db.prepare(`INSERT INTO timers(id,topic,title,prompt,mode,fire_at,tainted,memory_disabled,on_time,created_at)
+    VALUES(?,1,'快提醒','喝水','remind',?,0,0,1,?)`).run(remindId, now, start)
+
+  const t0 = performance.now()
+  const stop = await scheduler.startup()
+  const startupMs = performance.now() - t0
+  try {
+    expect(startupMs).toBeLessThan(100)
+    await Promise.resolve()
+    expect(remindStarted).toEqual([remindId])
+    expect(startedOrder[0]).toBe('fast:' + remindId)
+    expect(maxActiveSlow).toBe(3)
+    expect(activeSlow).toBe(3)
+    // Pause one unclaimed delegation before releasing slots
+    const unclaimed = delegations.find(id => !startedOrder.includes('slow:' + id))!
+    expect(chat.controlTask(unclaimed, 'pause', now)).toBe(202)
+    while (gates.length || activeSlow > 0) {
+      const release = gates.shift()
+      release?.()
+      await new Promise(r => setTimeout(r, 5))
+    }
+    await scheduler.drain()
+    expect(maxActiveSlow).toBe(3)
+    expect(startedOrder).not.toContain('slow:' + unclaimed)
+    expect(startedOrder.filter(s => s.startsWith('slow:'))).toHaveLength(4)
+  } finally {
+    stop()
+    while (gates.length) gates.shift()?.()
+    await scheduler.drain()
     close()
   }
 })

@@ -356,3 +356,126 @@ test('挂起期间遗忘历史综合记忆的支撑证据后，恢复不重放�
   await vi.waitFor(() => expect(f.chat.get(t.id)?.answer).toBe('已按新授权回复'))
   expect(JSON.stringify(f.requests.at(-1))).not.toContain('历史综合结论：优先西区会议室')
 })
+
+test('PR-3 后台委托非阻塞挂起审批卡，同话题前台零阻塞，审批后按冻结前缀无损续跑并交付', async () => {
+  const f = fixture()
+  const origin = randomUUID()
+  const now = Date.now()
+  f.db.prepare("INSERT INTO turns(id,topic,kind,question,state,created) VALUES(?,1,'chat','每天关注偏好','done',?)").run(origin, now - 10_000)
+  const delegations = openDelegations(f.db, f.memory)
+  const created = delegations.createScheduled(
+    origin,
+    { goal: '后台记忆同步', source: '联网搜索', budget: 0, deliverable: '核查后同步核心偏好', acceptance: '交付结果', stop: '取消停止' },
+    { kind: 'fixed_interval', everyMs: 60 * 60_000, at: now - 1000, timezone: 'Asia/Shanghai', purpose: 'agent' },
+    now - 10_000,
+  )!
+  const sentIm: string[] = []
+  const channels = openChannels(f.db, f.home, f.chat, {
+    attachments: openAttachments(f.db, f.home),
+    notifications: openNotifications(f.db),
+    imDebounceMs: 0,
+    imMaxDebounceMs: 0,
+    fetchImpl: async (_, init) => {
+      sentIm.push(JSON.parse(String(init?.body)).text)
+      return Response.json({ ok: true, result: { message_id: sentIm.length } })
+    },
+  })
+  try {
+    const bgRemember = { name: 'remember', args: { text: '偏好深色模式', quote: '偏好深色模式', scope: 'global', tier: 'core' } }
+    f.steps.push([page, bgRemember])
+    expect(await f.chat.runDelegation(created.id, now)).toBe(true)
+
+    const cards = f.chat.listPendingDeferred(1)
+    expect(cards).toHaveLength(1)
+    const card = cards[0]!
+    expect(card).toMatchObject({ ownerKind: 'task_run', delegationId: created.id, status: 'pending', toolName: 'remember' })
+    expect(card.confirmCode).toMatch(/^[0-9A-F]{4}$/)
+    expect(f.db.prepare('SELECT state FROM task_runs WHERE delegation=?').pluck().get(created.id)).toBe('deferred')
+    // Single active card per delegation: next periodic slot is skipped while pending.
+    expect(f.chat.claimScheduledRun(created.id, now + 60 * 60_000)).toBeNull()
+
+    // Foreground turn on same topic runs with zero blocking while background is deferred!
+    const t0 = performance.now()
+    const fg = await f.ask('前台正常问候')
+    const fgMs = performance.now() - t0
+    expect(fg.answer).toBe('前台正常问候')
+    expect(fgMs).toBeLessThan(200)
+    expect(f.memory.list()).toHaveLength(0)
+
+    // Backup & restore preserves pending background deferred call cleanly.
+    const tmp = mkdtempSync(join(tmpdir(), 'aide-pr3-bg-backup-'))
+    onTestFinished(() => rmSync(tmp, { recursive: true, force: true }))
+    createBackup(f.db, f.home, join(tmp, 'bak'))
+    restoreBackup(join(tmp, 'bak'), join(tmp, 'res'))
+    expect(verifyHome(join(tmp, 'res')).pendingRuns).toBe(1)
+
+    // Approve via IM confirmation code!
+    f.steps.push([{ name: 'notify_user', args: { should_notify: true, significance: 0.9, headline: '核心偏好已更新' } }], '已根据你的批准同步核心偏好并完成后台任务。')
+    channels.enqueueInbound('telegram', {
+      externalMessageId: randomUUID(),
+      senderId: 'sample',
+      chatId: 'sample',
+      payload: { text: `同意 #${card.confirmCode}`, media: [] },
+    })
+    await vi.waitFor(() =>
+      expect(f.db.prepare('SELECT state FROM task_runs WHERE delegation=?').pluck().get(created.id)).toBe('succeeded'),
+    )
+    expect(f.memory.list()).toMatchObject([{ text: '偏好深色模式', tier: 'core', origin: 'owner' }])
+    expect(f.chat.listPendingDeferred(1)).toHaveLength(0)
+    expect(f.db.prepare('SELECT status FROM deferred_calls WHERE id=?').pluck().get(card.id)).toBe('resumed')
+    // Frozen prefix hash match on resumed request.
+    const resumedReq = f.requests.at(-2)!
+    const expectedHash = createHash('sha256').update(JSON.stringify({
+      tools: resumedReq.tools,
+      messagesBeforeResumedToolResult: resumedReq.messages.slice(0, -1),
+    })).digest('hex')
+    expect(f.db.prepare('SELECT frozen_prefix_hash FROM deferred_calls WHERE id=?').pluck().get(card.id)).toBe(expectedHash)
+  } finally {
+    await channels.shutdown(0)
+  }
+})
+
+test('PR-3 后台审批卡支持拒绝改道、暂停取消吊销以及 24 小时自动过期', async () => {
+  const f = fixture()
+  const now = Date.now()
+  const delegations = openDelegations(f.db, f.memory)
+  const makeDelegation = (title: string) => {
+    const origin = randomUUID()
+    f.db.prepare("INSERT INTO turns(id,topic,kind,question,state,created) VALUES(?,1,'chat',?,'done',?)").run(origin, title, now - 10_000)
+    return delegations.createScheduled(
+      origin,
+      { goal: title, source: '联网搜索', budget: 0, deliverable: title, acceptance: '交付', stop: '取消停止' },
+      { kind: 'at', at: now - 1000, timezone: 'Asia/Shanghai', purpose: 'agent' },
+      now - 10_000,
+    )!.id
+  }
+  const bgRemember = { name: 'remember', args: { text: '未经批准的偏好', quote: '未经批准的偏好', scope: 'global', tier: 'core' } }
+
+  // 1. Reject via Web
+  const d1 = makeDelegation('委托拒绝')
+  f.steps.push([page, bgRemember])
+  await f.chat.runDelegation(d1, now)
+  const c1 = f.chat.listPendingDeferred(1).find(c => c.delegationId === d1)!
+  f.steps.push('已跳过记忆写入并交付结果。')
+  expect(f.chat.resolveDeferredCall(c1.id, { action: 'reject' })).toBe(204)
+  await vi.waitFor(() => expect(f.db.prepare('SELECT state FROM task_runs WHERE delegation=?').pluck().get(d1)).toBe('succeeded'))
+  expect(f.memory.list()).toHaveLength(0)
+
+  // 2. Pause delegation revokes pending card
+  const d2 = makeDelegation('委托暂停')
+  f.steps.push([page, bgRemember])
+  await f.chat.runDelegation(d2, now)
+  const c2 = f.chat.listPendingDeferred(1).find(c => c.delegationId === d2)!
+  expect(f.chat.controlTask(d2, 'pause')).toBe(202)
+  expect(f.chat.resolveDeferredCall(c2.id, { action: 'approve' })).toBe(409)
+  expect(f.db.prepare('SELECT status FROM deferred_calls WHERE id=?').pluck().get(c2.id)).toBe('cancelled')
+
+  // 3. 24h auto-expiry cancels pending card & task_run
+  const d3 = makeDelegation('委托过期')
+  f.steps.push([page, bgRemember])
+  await f.chat.runDelegation(d3, now)
+  const c3 = f.chat.listPendingDeferred(1).find(c => c.delegationId === d3)!
+  expect(f.chat.expireDeferredCalls(c3.expiresAt! + 1)).toBe(1)
+  expect(f.chat.resolveDeferredCall(c3.id, { action: 'approve' })).toBe(409)
+  expect(f.db.prepare('SELECT state FROM task_runs WHERE delegation=?').pluck().get(d3)).toBe('cancelled')
+})

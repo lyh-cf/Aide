@@ -593,7 +593,7 @@ test('完整 v3 库，多次重开保留原条款、执行次数和已写入基�
     db.prepare("UPDATE delegation_revisions SET initialObservation='样例',initialObservationTainted=1 WHERE delegation=?").run(id)
     db.close()
     db = openDatabase(home)
-    expect(db.prepare('SELECT schema_version FROM schema_meta').pluck().get()).toBe(3)
+    expect(db.prepare('SELECT schema_version FROM schema_meta').pluck().get()).toBe(4)
     expect(db.prepare('SELECT consecutiveReadFailures,readFailedAlertEpoch FROM delegations').get())
       .toEqual({ consecutiveReadFailures: 2, readFailedAlertEpoch: 1 })
     expect(db.prepare('SELECT * FROM delegation_revisions').get()).toEqual({

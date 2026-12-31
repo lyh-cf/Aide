@@ -4,8 +4,10 @@ import { z } from 'zod'
 import type { MediaRef } from '@aide/contracts'
 import { assertSafeModelText, isSecretFailure, trackSecrets } from '../../inference-guard.js'
 import { buildDownloadFilenames } from '../artifacts/index.js'
+import { resolveSandboxEgressPolicy } from '../permissions/index.js'
 import type { SandboxCompletedResult, SandboxService } from '../sandbox/index.js'
 import type { ConverseTool } from '../../adapters/pi/index.js'
+import type { TurnTaint } from './taint-lock.js'
 import {
   checkSandboxFiles, checkSandboxText, releaseSandboxOutputs, saveSandboxCompletion, submitSandboxCompletion, type SandboxCompletion,
 } from './sandbox-settlement.js'
@@ -29,6 +31,8 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
     code: z.string().min(1).max(65536),
     timeoutSeconds: z.number().int().min(1).max(300).nullish(),
     background: z.boolean().nullish(),
+    egress: z.enum(['none', 'allowlist', 'public']).nullish(),
+    allowed_hosts: z.array(z.string().trim().min(1).max(255)).max(16).nullish(),
   })
 
   function sandboxTool(
@@ -36,6 +40,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
     topic: number,
     inputFiles?: readonly MediaRef[],
     artifactContext?: ArtifactToolContext,
+    turnTaint?: TurnTaint,
   ): ConverseTool {
     async function formatSandboxCompletion(
       language: 'python' | 'sh',
@@ -243,6 +248,16 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
             type: 'boolean',
             description: '是否立即转为后台执行并在完成后将结果与产物投递回当前话题',
           },
+          egress: {
+            type: 'string',
+            enum: ['none', 'allowlist', 'public'],
+            description: '出网策略：默认在受污或挂载资料库时为 none（完全断网）；如需访问指定域名请填 allowlist 与 allowed_hosts，公网请求填 public（受污或挂载资料库时需人工确认）',
+          },
+          allowed_hosts: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '当 egress="allowlist" 时允许访问的域名列表',
+          },
         },
         required: ['language', 'code'],
       },
@@ -253,6 +268,18 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
           ?? trackSecrets(runtime.forbiddenSecrets)
         secrets.refresh()
         const effectiveTimeout = Math.max(1, Math.min(300, Math.floor(parsed.data.timeoutSeconds ?? 120)))
+        const hasLibraryFiles = Boolean(options.attachments?.listLibrary().some((file) => file.inLibrary))
+        const hasTopicFiles = Boolean(
+          inputFiles?.length ||
+          db.prepare("SELECT 1 FROM turns WHERE topic=? AND (files!='[]' OR image IS NOT NULL) LIMIT 1").get(topic),
+        )
+        const egressPolicy = resolveSandboxEgressPolicy({
+          requestedEgress: parsed.data.egress,
+          requestedHosts: parsed.data.allowed_hosts,
+          tainted: Boolean(turnTaint?.isPrivilegedLocked()),
+          hasInputs: hasLibraryFiles || hasTopicFiles,
+          trustedDomains: runtime.permissions.trustedDomains,
+        })
         const res = await sandbox.exec(
           {
             language: parsed.data.language,
@@ -260,6 +287,7 @@ export function openSandboxTool(runtime: ChatRuntime, responder: Responder) {
             timeoutSeconds: effectiveTimeout,
             includeLibrary: true,
             inputFiles,
+            egressPolicy,
             // Any staged input can contribute to the foreground tool result.
             onInput: id => { artifactContext?.sources?.media.add(id) },
             ...(artifactContext?.runId

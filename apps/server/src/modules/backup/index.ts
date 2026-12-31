@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { openDatabase, V3_SCHEMA_VERSION } from '../../database.js'
+import { openDatabase, V4_SCHEMA_VERSION } from '../../database.js'
 import { interruptRunsInTx, recoverForegroundInTx } from '../session-log/index.js'
 import { openNotifications } from '../notifications/index.js'
 import { requeueClaimedInTx } from '../inbox/index.js'
@@ -86,6 +86,8 @@ export const BACKUP_EXCLUDED_PATTERNS = [
   'channels.secret.*',
   'langfuse.secret',
   'langfuse.secret.*',
+  'credentials.secret',
+  'credentials.secret.*',
   '*.secret',
   '*.secret.*',
   '*.part',
@@ -280,7 +282,7 @@ export function createBackup(db: Database.Database, home: string, target: string
     if (digest(destination) !== file.digest) throw Error('备份文件校验失败：' + file.path)
   }
   const manifest = {
-    version: V3_SCHEMA_VERSION,
+    version: V4_SCHEMA_VERSION,
     createdAt: new Date().toISOString(),
     database: {
       path: 'aide.sqlite',
@@ -338,7 +340,11 @@ function verifyTimers(db: Database.Database) {
       t.status='running' OR t.attempts>3 OR (t.attempts=0)!=(t.fired_at IS NULL)
       OR (t.status IN ('done','cancelled','failed'))!=(t.finished_at IS NOT NULL)
       OR (t.status='pending' AND t.attempts!=0)
+      OR (t.status='deferred' AND t.attempts NOT BETWEEN 1 AND 3)
       OR (t.status='retry' AND t.attempts NOT BETWEEN 1 AND 2)
+      OR t.chain_depth NOT BETWEEN 0 AND 3
+      OR (t.origin_kind='delegation' AND (t.origin_delegation_id IS NULL OR t.chain_depth<1))
+      OR (t.origin_kind='timer' AND t.chain_depth<1)
       OR (t.status='failed' AND t.attempts!=3) OR (t.status='done' AND t.attempts=0)
       OR (t.status='done' AND t.mode='remind' AND t.result_turn_id IS NULL)
       OR (t.origin_turn_id IS NOT NULL AND (o.kind!='chat' OR o.topic!=t.topic OR o.memoryDisabled!=t.memory_disabled))
@@ -355,6 +361,7 @@ function verifyTimers(db: Database.Database) {
         OR r.turn_id IS NOT (CASE WHEN r.attempt=t.attempts THEN t.result_turn_id END)
         OR r.state!=CASE
           WHEN r.attempt<t.attempts OR t.status IN ('failed','retry') THEN 'failed'
+          WHEN t.status='deferred' THEN 'deferred'
           -- Cancelling a future retry leaves the already closed attempt intact.
           WHEN t.status='cancelled' AND r.error='retry' AND t.attempts<3 THEN 'failed'
           WHEN t.status='cancelled' THEN 'cancelled'
@@ -387,12 +394,10 @@ function verifyJournal(db: Database.Database,home:string) {
         LEFT JOIN turns t ON t.id=i.turn_id
         WHERE i.state='claimed' OR (i.batch_id IS NULL AND (i.batch_owner=1 OR (i.source IN ('feishu','telegram') AND i.turn_id IS NOT NULL)))
           OR (i.source IN ('feishu','telegram') AND i.source_class!='human')
-          OR NOT json_valid(i.receipts_json) OR json_type(i.receipts_json)!='array'
-          OR (i.reply_json IS NOT NULL AND (i.turn_id IS NULL OR NOT json_valid(i.reply_json)))
-          OR (i.batch_owner=0 AND (i.reply_json IS NOT NULL OR i.receipts_json!='[]' OR i.attempts!=0 OR i.retry_at!=0))
+          OR (i.batch_owner=0 AND (i.attempts!=0 OR i.retry_at!=0))
           OR i.topic!=t.topic OR (i.source IN ('feishu','telegram') AND i.turn_id IS NOT NULL AND
             (i.turn_generation>COALESCE(o.generation,0) OR (i.batch_owner=1 AND i.state IN ('pending','claimed')
-              AND i.reply_json IS NULL AND i.turn_generation!=COALESCE(o.generation,0))))`).get())
+              AND i.turn_generation!=COALESCE(o.generation,0))))`).get())
     throw Error('收件箱批次所有者、绑定或代次不完整')
   if (db.prepare(`SELECT 1 FROM session_events e LEFT JOIN runs r ON r.id=e.run_id
       LEFT JOIN turns t ON t.id=e.turn_id WHERE e.topic!=r.topic
@@ -457,7 +462,7 @@ export function verifyHome(home: string) {
       missingAttachments: missingAttachments.map((item) => item.id),
       missingArtifacts: missingArtifacts.map((item) => item.id),
       pendingRuns: count(
-        "SELECT COUNT(*) FROM task_runs WHERE state IN ('queued','running','paused','retry')",
+        "SELECT COUNT(*) FROM task_runs WHERE state IN ('queued','running','paused','deferred','retry')",
       ),
       memorySuppressions: count('SELECT COUNT(*) FROM memory_suppressions'),
       outbox: count('SELECT COUNT(*) FROM outbox'),
@@ -472,7 +477,7 @@ export function verifyHome(home: string) {
       delegations: count('SELECT COUNT(*) FROM delegations'),
       schedules: count('SELECT COUNT(*) FROM schedules'),
       timers: count('SELECT COUNT(*) FROM timers'),
-      pendingTimers: count("SELECT COUNT(*) FROM timers WHERE status IN ('pending','running','retry')"),
+      pendingTimers: count("SELECT COUNT(*) FROM timers WHERE status IN ('pending','running','deferred','retry')"),
       eventInbox: count('SELECT COUNT(*) FROM event_inbox'),
       runs: count('SELECT COUNT(*) FROM runs'),
       sessionEvents: count('SELECT COUNT(*) FROM session_events'),
@@ -495,7 +500,7 @@ function stageBackup(source: string, stage: string) {
     throw Error('无法读取备份清单或清单格式无效')
   }
   const validDigest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
-  if (manifest?.version !== V3_SCHEMA_VERSION || manifest.database?.path !== 'aide.sqlite' ||
+  if (manifest?.version !== V4_SCHEMA_VERSION || manifest.database?.path !== 'aide.sqlite' ||
       !validDigest(manifest.database.digest) || !Array.isArray(manifest.files))
     throw Error('备份清单无效')
 

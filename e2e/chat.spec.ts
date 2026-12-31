@@ -423,7 +423,7 @@ test('侧栏提供「新话题」按钮，第一轮上方写日期与时刻，�
     await app.ask('请继续')
     await expect(page.getByText('回答2')).toBeVisible()
     expect(app.calls[1]?.map((m) => m.content)).toEqual([
-      expect.stringMatching(/^（\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}）老话题的松鼠$/),
+      expect.stringMatching(/^\[sourceChannel=web\]\n会话日期：\d{4}-\d{2}-\d{2}（Asia\/Shanghai）。\n\n老话题的松鼠$/),
       '回答1',
       '请继续',
     ])

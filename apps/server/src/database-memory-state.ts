@@ -35,9 +35,6 @@ CREATE TRIGGER forget_topic_state AFTER DELETE ON chat_topics BEGIN
  DELETE FROM task_progress WHERE scope='topic' AND scope_ref=CAST(OLD.id AS TEXT);
  DELETE FROM reported_items WHERE scope='topic' AND scope_ref=CAST(OLD.id AS TEXT);
 END;
-CREATE TRIGGER forget_timer_state AFTER DELETE ON timers BEGIN
- DELETE FROM reported_items WHERE scope='timer' AND scope_ref=OLD.id;
-END;
 CREATE TABLE dream_runs(
  id TEXT PRIMARY KEY, status TEXT NOT NULL CHECK(status IN ('running','completed','failed','skipped')),
  trigger TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER, stats_json TEXT NOT NULL DEFAULT '{}',

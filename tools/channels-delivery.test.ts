@@ -205,28 +205,29 @@ test('发件箱传输包装和混合聚合错误保留深层认证与协议拒�
   expect(rows().at(-1)).toMatchObject({ state: 'retry', attempts: 1 })
 })
 
-test('收件箱传输层识别嵌套在网络异常里的永久拒绝，首次即停止', async () => {
+test('前台回信传输层经单一发件箱识别嵌套在网络异常里的永久拒绝，首次即停止', async () => {
   const { db, clock, channels, send } = deliveryFixture()
   const turnId = randomUUID()
   db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'提问','done','答复')").run(turnId)
-  db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,reply_json,created_at,
+  db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,created_at,
       source_class,dedupe_key,available_at,batch_id,batch_owner)
-    VALUES(?,'telegram','message','owner','owner','{}',?,?,?,'human','telegram:message',0,'telegram:message',1)`)
-    .run(randomUUID(), turnId, JSON.stringify({ text: '答复' }), clock.now)
+    VALUES(?,'telegram','message','owner','owner','{}',?,?,'human','telegram:message',0,'telegram:message',1)`)
+    .run(randomUUID(), turnId, clock.now)
   send.mockRejectedValueOnce(new TypeError('fetch failed', { cause: new AggregateError([{ statusCode: 403 }]) }))
   await channels.drainInbox()
-  expect(db.prepare(`SELECT state,attempts,last_error AS lastError FROM event_inbox WHERE source IN ('telegram','feishu')`).get())
-    .toEqual({ state: 'failed', attempts: 1, lastError: '通道请求失败（HTTP 403）' })
+  expect(db.prepare(`SELECT state FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe('done')
+  expect(db.prepare(`SELECT kind,state,attempts,last_error AS lastError FROM outbox WHERE surface!='web'`).get())
+    .toEqual({ kind: 'im_reply', state: 'failed', attempts: 1, lastError: '通道请求失败（HTTP 403）' })
   expect(send).toHaveBeenCalledOnce()
 })
 
-test.each(['发件箱', '收件箱'] as const)('%s附件读取中断后只重试未确认的文件，原始异常不进诊断', async queue => {
+test.each(['后台交付', '前台回信'] as const)('%s经单一发件箱附件读取中断后只重试未确认的文件，原始异常不进诊断', async queue => {
   const app = deliveryFixture()
   const { db, artifacts, send, clock } = app
   const { ref } = artifacts.createText({ title: '速递', content: '摘要', kind: 'markdown' })
   const failure = Object.assign(Error('private-detail'), { code: 'UND_ERR_SOCKET' })
   vi.spyOn(artifacts, 'download').mockRejectedValueOnce(Error('读取失败', { cause: failure }))
-  if (queue === '发件箱') {
+  if (queue === '后台交付') {
     await app.deliver({ artifacts: [ref] })
     expect(app.rows()).toMatchObject([{ state: 'retry', attempts: 1, deliverAt: clock.now + 30_000 }])
     expect(JSON.stringify(app.rows())).not.toContain('private-detail')
@@ -235,24 +236,19 @@ test.each(['发件箱', '收件箱'] as const)('%s附件读取中断后只重试
     expect(app.rows()).toMatchObject([{ state: 'sent', attempts: 1 }])
   } else {
     const turnId = randomUUID()
-    db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'提问','done','已答复')").run(turnId)
-    db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,reply_json,created_at,
+    db.prepare("INSERT INTO turns(id,question,state,answer,artifacts) VALUES(?,'提问','done','已答复',?)")
+      .run(turnId, JSON.stringify([ref]))
+    db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,created_at,
       source_class,dedupe_key,available_at,batch_id,batch_owner)
-    VALUES(?,'telegram','message','owner','owner','{}',?,?,?,'human','telegram:message',0,'telegram:message',1)`)
-      .run(randomUUID(), turnId, JSON.stringify({ text: '已答复', artifacts: [ref] }), clock.now)
-    const state = () => db.prepare(`SELECT state,attempts,receipts_json AS receiptsJson,last_error AS lastError FROM event_inbox WHERE source IN ('telegram','feishu')`).get()
-    vi.useFakeTimers()
-    try {
-      const drain = app.channels.drainInbox()
-      await vi.advanceTimersByTimeAsync(0)
-      expect(state()).toMatchObject({ state: 'pending', attempts: 1, receiptsJson: '["text:0"]' })
-      expect(JSON.stringify(state())).not.toContain('private-detail')
-      await vi.advanceTimersByTimeAsync(150)
-      await drain
-      expect(state()).toMatchObject({ state: 'done', attempts: 1 })
-    } finally {
-      vi.useRealTimers()
-    }
+    VALUES(?,'telegram','message','owner','owner','{}',?,?,'human','telegram:message',0,'telegram:message',1)`)
+      .run(randomUUID(), turnId, clock.now)
+    const state = () => db.prepare(`SELECT kind,state,attempts,receipts_json AS receiptsJson,last_error AS lastError FROM outbox WHERE surface!='web'`).get()
+    await app.channels.drainInbox()
+    expect(state()).toMatchObject({ kind: 'im_reply', state: 'retry', attempts: 1, receiptsJson: '["text:0"]' })
+    expect(JSON.stringify(state())).not.toContain('private-detail')
+    clock.now += 30_000
+    await app.channels.flushDeferred()
+    expect(state()).toMatchObject({ kind: 'im_reply', state: 'sent', attempts: 1 })
   }
   expect(send.mock.calls.map(([url]) => String(url).split('/').pop())).toEqual(['sendMessage', 'sendDocument'])
 })
@@ -605,29 +601,24 @@ test('发件箱重启接着发未确认附件，解除配对后不再向旧收�
   expect(app.rows()).toMatchObject([{ state: 'sent' }, { state: 'failed' }])
 })
 
-test('收件箱飞书按发送者核对授权，解除配对后不再补发', async () => {
-  vi.useFakeTimers()
-  try {
-    const app = deliveryFixture([], ['ou_owner'])
-    const turn = randomUUID()
-    app.db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'请求','done','回复')").run(turn)
-    app.db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,created_at,
-      source_class,dedupe_key,available_at,batch_id,batch_owner)
-    VALUES(?,'feishu','message','ou_owner','oc_private',?,?,?,'human','feishu:message',0,'feishu:message',1)`)
-      .run(randomUUID(), JSON.stringify({ text: '请求', media: [] }), turn, app.clock.now)
-    app.send.mockResolvedValueOnce(Response.json({ code: 230020 }, { status: 400 }))
-    const pending = app.channels.drainInbox()
-    await vi.advanceTimersByTimeAsync(0)
-    expect(JSON.parse(String(app.send.mock.calls[0]![1]?.body)).receive_id).toBe('ou_owner')
-    expect(app.db.prepare(`SELECT state FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe('pending')
-    await app.channels.removeFeishu()
-    await vi.advanceTimersByTimeAsync(150)
-    await pending
-    expect(app.send).toHaveBeenCalledOnce()
-    expect(app.db.prepare(`SELECT state FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe('failed')
-  } finally {
-    vi.useRealTimers()
-  }
+test('收件箱飞书按发送者核对授权，解除配对后发件箱不再补发', async () => {
+  const app = deliveryFixture([], ['ou_owner'])
+  const turn = randomUUID()
+  app.db.prepare("INSERT INTO turns(id,question,state,answer) VALUES(?,'请求','done','回复')").run(turn)
+  app.db.prepare(`INSERT INTO event_inbox(id,source,external_id,sender_id,chat_id,payload_json,turn_id,created_at,
+    source_class,dedupe_key,available_at,batch_id,batch_owner)
+  VALUES(?,'feishu','message','ou_owner','oc_private',?,?,?,'human','feishu:message',0,'feishu:message',1)`)
+    .run(randomUUID(), JSON.stringify({ text: '请求', media: [] }), turn, app.clock.now)
+  app.send.mockResolvedValueOnce(Response.json({ code: 230020 }, { status: 400 }))
+  await app.channels.drainInbox()
+  expect(JSON.parse(String(app.send.mock.calls[0]![1]?.body)).receive_id).toBe('ou_owner')
+  expect(app.db.prepare(`SELECT state FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe('done')
+  expect(app.db.prepare(`SELECT state FROM outbox WHERE surface='feishu'`).pluck().get()).toBe('retry')
+  await app.channels.removeFeishu()
+  app.clock.now += 30_000
+  await app.channels.flushDeferred()
+  expect(app.send).toHaveBeenCalledOnce()
+  expect(app.db.prepare(`SELECT state FROM outbox WHERE surface='feishu'`).pluck().get()).toBe('failed')
 })
 
 test('发件箱飞书只接受 HTTP 200 成功回执，网络和上游故障可恢复', async () => {

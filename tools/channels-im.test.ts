@@ -78,12 +78,13 @@ function inboxFixture() {
     },
   })
   const rows = () => db.prepare(`SELECT state,attempts,retry_at AS retryAt,last_error AS lastError,turn_id AS turnId FROM event_inbox WHERE source IN ('telegram','feishu') ORDER BY seq`).all()
+  const outboxRows = () => db.prepare(`SELECT kind,state,attempts,deliver_at AS deliverAt,receipts_json AS receiptsJson,last_error AS lastError FROM outbox WHERE surface!='web' ORDER BY rowid`).all()
   async function restart() {
     await channels.shutdown()
     channels = open()
     await channels.startup()
   }
-  return { home, db, clock, ask, retry, download, send, enqueue, rows, restart, get channels() { return channels } }
+  return { home, db, clock, ask, retry, download, send, enqueue, rows, outboxRows, restart, get channels() { return channels } }
 }
 
 test.each([false, true])('收件箱照片下载 503 后复用附件服务读取图片，显式 picture 优先=%s', async override => {
@@ -135,7 +136,7 @@ test.each([false, true])('收件箱照片下载 503 后复用附件服务读取�
   }
 })
 
-test('收件箱下载 503 与回信网络中断各重试一次，复用已落库的对话并维持 FIFO', async () => {
+test('收件箱下载 503 与发件箱回信网络中断各重试一次，复用已落库的对话并维持 FIFO', async () => {
   const app = inboxFixture()
   app.download.mockResolvedValueOnce(new Response('', { status: 503 }))
   app.send.mockRejectedValueOnce(new TypeError('connection lost'))
@@ -143,14 +144,21 @@ test('收件箱下载 503 与回信网络中断各重试一次，复用已落库
   expect(app.enqueue('文件', 1)).toBe(false)
   app.enqueue('下一条')
   await app.channels.waitForIdle()
+  expect(app.send.mock.calls.flat()).toEqual(['回信 文件'])
+  app.clock.now += 30_000
+  await app.channels.flushDeferred()
   expect(app.download).toHaveBeenCalledTimes(2)
   expect(app.ask.mock.calls.map(([input]) => input.question)).toEqual(['文件', '下一条'])
   expect(app.ask.mock.calls[0]![0].files).toMatchObject([{ name: 'a.txt' }])
   expect(app.retry).not.toHaveBeenCalled()
   expect(app.send.mock.calls.flat()).toEqual(['回信 文件', '回信 文件', '回信 下一条'])
   expect(app.rows()).toMatchObject([
-    { state: 'done', attempts: 2, retryAt: 0, lastError: null, turnId: app.ask.mock.calls[0]![0].id },
+    { state: 'done', attempts: 1, retryAt: 0, lastError: null, turnId: app.ask.mock.calls[0]![0].id },
     { state: 'done', attempts: 0 },
+  ])
+  expect(app.outboxRows()).toMatchObject([
+    { kind: 'im_reply', state: 'sent', attempts: 1 },
+    { kind: 'im_reply', state: 'sent', attempts: 0 },
   ])
 })
 
@@ -166,96 +174,88 @@ test('收件箱仅重取尚未保存的媒体，重试不复制已下载附件',
   expect(app.rows()).toMatchObject([{ state: 'done', attempts: 1 }])
 })
 
-test('收件箱回信退避 150 和 300 毫秒，第三次失败终止，永久拒绝不重试', async () => {
-  vi.useFakeTimers()
+test('发件箱前台回信按指数退避重试至上限终止，收件箱永久媒体拒绝不重试', async () => {
   const app = inboxFixture()
   app.send.mockImplementation(async () => new Response('sample-inbox-token', { status: 502 }))
   app.enqueue('消息')
-  const done = app.channels.waitForIdle()
-  await vi.advanceTimersByTimeAsync(149)
-  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 1, retryAt: 1150 }])
-  app.clock.now += 150
-  await vi.advanceTimersByTimeAsync(1)
-  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 2, retryAt: 1450 }])
-  await vi.advanceTimersByTimeAsync(299)
-  expect(app.send).toHaveBeenCalledTimes(2)
-  app.clock.now += 300
-  await vi.advanceTimersByTimeAsync(1)
-  await done
-  expect(app.send).toHaveBeenCalledTimes(3)
+  await app.channels.waitForIdle()
+  expect(app.outboxRows()).toMatchObject([{ kind: 'im_reply', state: 'retry', attempts: 1, deliverAt: 31_000 }])
+  for (const [step, delay] of [30_000, 60_000, 120_000, 240_000, 300_000].entries()) {
+    app.clock.now += delay
+    await app.channels.flushDeferred()
+    expect(app.outboxRows()).toMatchObject([{ state: step === 4 ? 'failed' : 'retry', attempts: step + 2 }])
+  }
+  expect(app.send).toHaveBeenCalledTimes(6)
   expect(app.ask).toHaveBeenCalledOnce()
   app.download.mockResolvedValueOnce(new Response('', { status: 400 }))
   app.enqueue('无效文件', 1)
   await app.channels.waitForIdle()
   expect(app.download).toHaveBeenCalledOnce()
   expect(app.rows()).toMatchObject([
-    { state: 'failed', attempts: 3, lastError: expect.any(String) },
+    { state: 'done', attempts: 0 },
     { state: 'failed', attempts: 1, lastError: expect.any(String) },
   ])
-  expect(JSON.stringify(app.rows())).not.toContain('sample-inbox-token')
+  expect(JSON.stringify([app.rows(), app.outboxRows()])).not.toContain('sample-inbox-token')
 })
 
-test('收件箱关停取消退避，重启恢复回信不再执行原问题', async () => {
-  vi.useFakeTimers()
+test('关停停止重试，重启后单一发件箱恢复回信不再执行原问题', async () => {
   const app = inboxFixture()
   app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
   app.enqueue('重要的指令')
-  await vi.advanceTimersByTimeAsync(0)
-  const waiting = app.channels.waitForIdle()
+  await app.channels.waitForIdle()
   await app.channels.shutdown()
-  await waiting
-  await vi.advanceTimersByTimeAsync(1000)
   expect(app.send).toHaveBeenCalledOnce()
-  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 1, turnId: expect.any(String) }])
-  app.clock.now += 1000
+  expect(app.rows()).toMatchObject([{ state: 'done', turnId: expect.any(String) }])
+  expect(app.outboxRows()).toMatchObject([{ kind: 'im_reply', state: 'retry', attempts: 1 }])
+  app.clock.now += 30_000
   await app.restart()
   expect(app.ask).toHaveBeenCalledOnce()
   expect(app.retry).not.toHaveBeenCalled()
   expect(app.send.mock.calls.flat()).toEqual(['回信 重要的指令', '回信 重要的指令'])
-  expect(app.rows()).toMatchObject([{ state: 'done', lastError: null }])
+  expect(app.outboxRows()).toMatchObject([{ state: 'sent', lastError: null }])
 })
 
-test('收件箱回信第二段失败后重启，只补未确认分片并清除回复快照', async () => {
-  vi.useFakeTimers()
+test('发件箱回信第二段失败后重启，只补未确认分片', async () => {
   const app = inboxFixture()
   app.send.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 1 } }))
     .mockResolvedValueOnce(new Response('', { status: 503 }))
   const question = '内容'.repeat(2500)
   app.enqueue(question)
-  await vi.advanceTimersByTimeAsync(0)
-  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 1 }])
-  app.clock.now += 150
+  await app.channels.waitForIdle()
+  expect(app.outboxRows()).toMatchObject([{ kind: 'im_reply', state: 'retry', attempts: 1, receiptsJson: '["text:0"]' }])
+  app.clock.now += 30_000
   await app.restart()
   const parts = app.send.mock.calls.flat()
   expect(parts).toHaveLength(3)
   expect(parts[0]! + parts[1]!).toBe('回信 ' + question)
   expect(parts[2]).toBe(parts[1])
   expect(app.ask).toHaveBeenCalledOnce()
-  expect(app.db.prepare(`SELECT state,reply_json AS replyJson FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ state: 'done', replyJson: null })
+  expect(app.rows()).toMatchObject([{ state: 'done' }])
+  expect(app.outboxRows()).toMatchObject([{ state: 'sent' }])
 })
 
-test.each(['停用', '换绑', '重启后撤销'])('收件箱回信退避期间%s不再投递或重跑对话', async mode => {
-  vi.useFakeTimers()
+test.each(['停用', '换绑', '重启后撤销'])('发件箱回信退避期间%s不再投递或重跑对话', async mode => {
   const app = inboxFixture()
   app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
   app.enqueue('原收件人')
-  await vi.advanceTimersByTimeAsync(0)
-  expect(app.rows()).toMatchObject([{ state: 'pending', attempts: 1 }])
+  await app.channels.waitForIdle()
+  expect(app.outboxRows()).toMatchObject([{ kind: 'im_reply', state: 'retry', attempts: 1 }])
   if (mode === '重启后撤销') {
     await app.channels.shutdown()
     app.db.prepare("INSERT OR REPLACE INTO channel_cursors VALUES('telegram:paired',?,?)").run('["owner"]', app.clock.now)
     writeFileSync(join(app.home, 'channels.secret'), JSON.stringify({
       telegram: { enabled: true, botToken: 'sample-inbox-token', allowedChatIds: [] },
     }))
-    app.clock.now += 1000
+    app.clock.now += 30_000
     await app.restart()
   } else {
     const enabled = mode === '换绑'
     expect((await app.channels.configureTelegram({ enabled, allowedChatIds: [enabled ? 'other' : 'owner'] })).status).toBe(200)
-    await vi.advanceTimersByTimeAsync(150)
+    app.clock.now += 30_000
+    await app.channels.flushDeferred()
   }
   await app.channels.waitForIdle()
-  expect(app.rows()).toMatchObject([{ state: 'failed', retryAt: 0 }])
+  expect(app.outboxRows()).toMatchObject([{ state: 'failed' }])
   expect(app.send).toHaveBeenCalledOnce()
   expect(app.ask).toHaveBeenCalledOnce()
   expect(app.retry).not.toHaveBeenCalled()
@@ -276,23 +276,22 @@ test('收件箱生成答案期间停用渠道，首次回信也要重查授权',
   expect(app.rows()).toMatchObject([{ state: 'failed', retryAt: 0 }])
 })
 
-test.each(['writing', 'done'])('收件箱重启补发固定使用原回信，Web 重新生成至 %s 不改变回信', async state => {
-  vi.useFakeTimers()
+test.each(['writing', 'done'])('发件箱重启补发固定使用原回信，Web 重新生成至 %s 不改变回信', async state => {
   const app = inboxFixture()
   app.send.mockResolvedValueOnce(new Response('', { status: 503 }))
   app.enqueue('原问题')
-  await vi.advanceTimersByTimeAsync(0)
+  await app.channels.waitForIdle()
   await app.channels.shutdown()
   app.db.prepare("UPDATE turns SET state=?,answer='网页重新生成'").run(state)
-  app.clock.now += 1000
+  app.clock.now += 30_000
   await app.restart()
   expect(app.send.mock.calls.flat()).toEqual(['回信 原问题', '回信 原问题'])
   expect(app.ask).toHaveBeenCalledOnce()
   expect(app.retry).not.toHaveBeenCalled()
-  expect(app.rows()).toMatchObject([{ state: 'done', attempts: 1 }])
+  expect(app.outboxRows()).toMatchObject([{ state: 'sent', attempts: 1 }])
 })
 
-test('收件箱 v3 多次重开保留去重键、历史回信和到期时间', () => {
+test('收件箱 v4 多次重开保留去重键、代次和发件箱状态', () => {
   const home = mkdtempSync(join(tmpdir(), 'aide-inbox-migration-'))
   let db = openDatabase(home)
   try {
@@ -304,7 +303,6 @@ test('收件箱 v3 多次重开保留去重键、历史回信和到期时间', (
     VALUES('old','telegram','m1','owner','owner','{}','pending','turn',1,3,'human','telegram:m1',0,'telegram:m1',1)`)
     db.close()
     db = openDatabase(home)
-    expect(db.prepare(`SELECT reply_json AS replyJson,receipts_json AS receiptsJson FROM event_inbox WHERE source IN ('telegram','feishu')`).get()).toEqual({ replyJson: null, receiptsJson: '[]' })
     expect(db.prepare(`SELECT turn_generation AS turnGeneration FROM event_inbox WHERE source IN ('telegram','feishu')`).pluck().get()).toBe(3)
     expect(db.prepare("SELECT on_time AS onTime,receipts_json AS receiptsJson FROM outbox WHERE surface!='web'").all()).toEqual([])
     expect(db.prepare(`SELECT attempts,retry_at AS retryAt,last_error AS lastError,turn_id AS turnId FROM event_inbox WHERE source IN ('telegram','feishu')`).get())

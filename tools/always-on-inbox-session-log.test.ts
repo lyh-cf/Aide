@@ -59,7 +59,13 @@ function fixture(debounce = 25, max = 1400) {
     const delegations = openDelegations(db)
     const attachments = openAttachments(db, home)
     const options = {
-      home, attachments, extraTools: [{
+      home, attachments,
+      permissions: {
+        evaluateClassifier: async () => ({
+          verdict: 'allow' as const, stage: 1 as const, reason: 'test', stage1Flagged: false, stage1Ms: 0, stage2Ms: 0,
+        }),
+      },
+      extraTools: [{
         name: 'example', label: '示例', description: '读取合成数据',
         parameters: { type: 'object', properties: { query: { type: 'string' }, password: { type: 'string' } } },
         execute: tool,
@@ -96,7 +102,7 @@ function fixture(debounce = 25, max = 1400) {
       }] : [] },
     })
   const rows = () => app.db.prepare(`SELECT external_id,state,batch_owner,batch_id,turn_id,turn_generation,
-    attempts,receipts_json,reply_json,payload_json FROM event_inbox WHERE source='telegram' ORDER BY seq`).all()
+    attempts,payload_json FROM event_inbox WHERE source='telegram' ORDER BY seq`).all()
   const events = () => app.db.prepare<[], { kind: string; payload_json: string; tainted: number }>(
     'SELECT kind,payload_json,tainted FROM session_events ORDER BY seq').all()
     .map(e => ({ kind: e.kind, dbTainted: e.tainted, ...JSON.parse(e.payload_json) }))
@@ -144,7 +150,7 @@ test('三条 IM 同批中间成员换代被 IGNORE，整批回滚且原队位拦
   expect(f.send).toHaveBeenCalledOnce()
 })
 
-test('同批回信第二段失败，重启只补未确认分片，所有投递元数据归批首', async () => {
+test('同批回信第二段失败，重启只补未确认分片，投递元数据统一在发件箱', async () => {
   const f = fixture()
   const body = '甲'.repeat(4000) + '乙'.repeat(4000) + '丙'.repeat(500)
   f.fetchModel.mockResolvedValueOnce(response(body))
@@ -153,10 +159,13 @@ test('同批回信第二段失败，重启只补未确认分片，所有投递�
   await expect.poll(() => f.send.mock.calls.length, { interval: 5 }).toBe(2)
   await f.channels.shutdown()
   expect(f.rows()).toMatchObject([
-    { batch_owner: 1, attempts: 1, receipts_json: '["text:0"]', reply_json: expect.stringContaining('丙') },
-    ...[0, 0].map(batch_owner => ({ batch_owner, attempts: 0, receipts_json: '[]', reply_json: null })),
+    { batch_owner: 1, state: 'done', attempts: 0 },
+    ...[0, 0].map(batch_owner => ({ batch_owner, state: 'done', attempts: 0 })),
   ])
-  f.clock.now += 150
+  expect(f.db.prepare("SELECT kind,state,attempts,receipts_json,text FROM outbox WHERE surface='telegram'").get()).toMatchObject({
+    kind: 'im_reply', state: 'retry', attempts: 1, receipts_json: '["text:0"]', text: expect.stringContaining('丙'),
+  })
+  f.clock.now += 30_000
   const { db, channels } = await f.restart()
   await channels.startup()
   const parts = f.send.mock.calls.flat()
@@ -165,6 +174,7 @@ test('同批回信第二段失败，重启只补未确认分片，所有投递�
   expect(parts[1]).toBe(parts[2])
   expect(f.fetchModel).toHaveBeenCalledOnce()
   expect(f.rows()).toMatchObject([1, 0, 0].map(batch_owner => ({ batch_owner, state: 'done' })))
+  expect(db.prepare("SELECT state FROM outbox WHERE surface='telegram'").pluck().get()).toBe('sent')
   expect(() => db.exec("UPDATE event_inbox SET sender_id='other' WHERE batch_owner=0")).toThrow(/sealed/)
 })
 
@@ -212,7 +222,9 @@ test('已提交 ask_user 后进程中断，开放 Web 前同步固定 IM 快照�
   stageCard(f.db, parent)
   const { db, chat, channels } = await f.restart()
   expect(chat.get(parent)?.clarification?.status).toBe('pending')
-  expect(f.rows()).toMatchObject([{ reply_json: expect.stringContaining('交通方式') }])
+  expect(f.rows()).toMatchObject([{ state: 'done' }])
+  expect(db.prepare("SELECT kind,text,plain_text FROM outbox WHERE surface='telegram'").get())
+    .toMatchObject({ kind: 'im_reply', text: expect.stringContaining('交通方式'), plain_text: 1 })
   expect(db.prepare('SELECT state FROM runs').pluck().get()).toBe('delivered')
   expect(f.events().at(-1)).toMatchObject({ kind: 'assistant_final', text: expect.stringContaining('地铁') })
   const input = web('另一个问题')
@@ -343,6 +355,7 @@ test('超出 UTF-8 上限的正文截断并记录完整事件 SHA-256', async ()
 
 test.each([
   'DROP TABLE schema_meta', 'DELETE FROM schema_meta', 'UPDATE schema_meta SET schema_version=2',
+  'UPDATE schema_meta SET schema_version=3',
   'CREATE TABLE channel_inbound_dedup(id TEXT)', 'CREATE TABLE job_matches(id TEXT)', 'PRAGMA user_version=1',
   'DROP TABLE timers', 'DROP INDEX timers_turn_effect', 'DROP TRIGGER interrupt_timer_run',
   'DROP TABLE event_inbox', 'DROP TABLE runs', 'DROP TABLE session_events', 'DROP TABLE turns',
@@ -350,12 +363,12 @@ test.each([
   'ALTER TABLE turns DROP COLUMN secretBlocked', 'DROP INDEX event_inbox_batch_owner',
   'DROP TRIGGER immutable_session_events',
   'DROP TRIGGER attempt_started', 'DROP TRIGGER progress_event_inbox_UPDATE',
-])('启动与恢复在任何补表前拒绝 %s，文件原封不动', sql => {
+])('核验与恢复在任何补表前拒绝 %s 且文件原封不动，常规启动自动删旧库重建 v4', sql => {
   const f = fixture()
   const source = join(f.home, 'backup')
   const target = join(f.home, 'copy')
   const manifest = createBackup(f.db, f.home, source)
-  expect(manifest.version).toBe(3)
+  expect(manifest.version).toBe(4)
   const path = join(source, 'aide.sqlite')
   const snapshot = new Database(path)
   snapshot.exec('PRAGMA foreign_keys=OFF; ' + sql)
@@ -363,39 +376,52 @@ test.each([
   const bytes = readFileSync(path)
   manifest.database.digest = createHash('sha256').update(bytes).digest('hex')
   writeFileSync(join(source, 'manifest.json'), JSON.stringify(manifest))
-  expect(() => openDatabase(source)).toThrow(/\*\.secret.*AIDE_HOME/)
-  expect(() => verifyHome(source)).toThrow(/\*\.secret/)
-  expect(() => restoreBackup(source, target)).toThrow(/\*\.secret/)
+  expect(() => openDatabase(source, { verifyExisting: true })).toThrow(/aide\.sqlite/)
+  expect(() => verifyHome(source)).toThrow(/aide\.sqlite/)
+  expect(() => restoreBackup(source, target)).toThrow(/aide\.sqlite/)
   expect(bytes.equals(readFileSync(path))).toBe(true)
+  writeFileSync(join(source, 'model.secret'), 'keep-secret')
+  const rebuilt = openDatabase(source)
+  try {
+    expect(rebuilt.prepare('SELECT schema_version FROM schema_meta WHERE id=1').pluck().get()).toBe(4)
+  } finally {
+    rebuilt.close()
+  }
+  expect(readFileSync(join(source, 'model.secret'), 'utf8')).toBe('keep-secret')
 })
 
-test('旧版清单、非空旧库和空快照一律拒绝，完整 v3 可重开', () => {
+test('旧版清单、非空旧库和空快照一律被核验/恢复拒绝，常规启动自动重建完整 v4', () => {
   const f = fixture()
   const source = join(f.home, 'backup')
   const manifest = createBackup(f.db, f.home, source)
-  writeFileSync(join(source, 'manifest.json'), JSON.stringify({ ...manifest, version: 2 }))
+  writeFileSync(join(source, 'manifest.json'), JSON.stringify({ ...manifest, version: 3 }))
   expect(() => restoreBackup(source, join(f.home, 'copy'))).toThrow(/清单/)
   const path = join(source, 'aide.sqlite')
   rmSync(path)
   new Database(path).close()
   expect(() => openDatabase(source, { verifyExisting: true })).toThrow(/核心表/)
   const old = new Database(path)
-  old.exec('CREATE TABLE schema_meta(id INTEGER PRIMARY KEY,schema_version INTEGER); INSERT INTO schema_meta VALUES(1,2)')
+  old.exec('CREATE TABLE schema_meta(id INTEGER PRIMARY KEY,schema_version INTEGER); INSERT INTO schema_meta VALUES(1,3)')
   old.close()
-  expect(() => openDatabase(source)).toThrow(/AIDE_HOME/)
+  expect(() => openDatabase(source, { verifyExisting: true })).toThrow(/需要 v4/)
+  const rebuilt = openDatabase(source)
+  try {
+    expect(rebuilt.prepare('SELECT schema_version FROM schema_meta').pluck().get()).toBe(4)
+  } finally {
+    rebuilt.close()
+  }
   const copy = openDatabase(f.home, { verifyExisting: true })
-  expect(copy.prepare('SELECT schema_version FROM schema_meta').pluck().get()).toBe(3)
+  expect(copy.prepare('SELECT schema_version FROM schema_meta').pluck().get()).toBe(4)
   copy.close()
 })
 
-test('在线备份只在副本回收运行与已领取批次，保留代次、队位、快照和回执，拒绝破裂批次', async () => {
+test('在线备份只在副本回收运行与已领取批次，保留代次、队位和发件箱回执，拒绝破裂批次', async () => {
   const f = fixture()
   const release = f.hold()
   for (const part of ['甲','乙','丙']) f.im(part)
   await expect.poll(() => f.fetchModel.mock.calls.length).toBe(1)
   const t = f.db.prepare('SELECT id,admissionSeq FROM turns').get()
-  f.db.exec(`UPDATE event_inbox SET receipts_json='["text:0"]',reply_json='{"text":"分片"}' WHERE batch_owner=1`)
-  const facts = `SELECT seq,batch_id,batch_owner,turn_id,turn_generation,reply_json,receipts_json FROM event_inbox ORDER BY seq`
+  const facts = `SELECT seq,batch_id,batch_owner,turn_id,turn_generation FROM event_inbox ORDER BY seq`
   const source = join(f.home, 'backup')
   const target = join(f.home, 'copy')
   createBackup(f.db, f.home, source)
@@ -583,7 +609,6 @@ test('Telegram 仅在收件箱提交后写游标，游标写入失败不会推�
 
 test.each([
   ['绑定', 'turn_id', 'NEW.turn_id IS NOT NULL'],
-  ['快照', 'reply_json', "NEW.state='claimed'"],
   ['完成', 'state', "NEW.state='done'"],
   ['失败', 'state', "NEW.state='failed'"],
 ])('整批%s时中间行被 IGNORE，原地重试不重复推理或投递', async (stage, column, when) => {
@@ -592,18 +617,34 @@ test.each([
   f.db.function('ignore_once', () => Number(++refused === 1))
   f.db.exec(`CREATE TEMP TRIGGER skip_middle BEFORE UPDATE OF ${column} ON event_inbox
     WHEN OLD.external_id='b' AND ${when} AND ignore_once() BEGIN SELECT RAISE(IGNORE); END`)
-  if (stage === '失败') f.send.mockResolvedValueOnce(new Response('', { status: 400 }))
-  for (const id of ['a', 'b', 'c']) f.im(id, id)
+  if (stage === '失败') {
+    const staleTurn = randomUUID()
+    f.db.prepare("INSERT INTO turns(id,question,state,answer,sourceChannel) VALUES(?,'旧题','done','旧答','telegram')").run(staleTurn)
+    f.db.prepare('INSERT INTO turn_output(turn_id,generation) VALUES(?,1)').run(staleTurn)
+    for (const id of ['a', 'b', 'c']) {
+      f.db.prepare(`INSERT INTO event_inbox(id,source,source_class,external_id,dedupe_key,sender_id,chat_id,payload_json,
+        state,available_at,created_at,batch_id,batch_owner,turn_id,turn_generation)
+        VALUES(?,'telegram','human',?,?,?,?,?,'pending',0,0,'fail-batch',?,?,0)`)
+        .run(id === 'a' ? 'fail-batch' : randomUUID(), id, 'telegram:' + id, 'owner', 'owner',
+          JSON.stringify({ text: id, media: [] }), Number(id === 'a'), staleTurn)
+    }
+    await f.channels.drainInbox()
+  }
+  if (stage !== '失败') for (const id of ['a', 'b', 'c']) f.im(id, id)
   await f.channels.waitForIdle()
   expect(refused).toBe(2)
-  expect(f.fetchModel).toHaveBeenCalledOnce()
-  expect(f.send).toHaveBeenCalledOnce()
-  const [one] = f.chat.timeline()
-  expect(one).toMatchObject({ question: 'a\nb\nc', state: 'done', answer: '完成' })
-  expect(f.rows()).toMatchObject([1, 0, 0].map(batch_owner => ({
-    batch_owner, turn_id: one!.id, state: stage === '失败' ? 'failed' : 'done',
-  })))
-  expect(f.events().map(e => e.kind)).toEqual(['user_message','assistant_final'])
+  if (stage !== '失败') {
+    expect(f.fetchModel).toHaveBeenCalledOnce()
+    expect(f.send).toHaveBeenCalledOnce()
+    const [one] = f.chat.timeline()
+    expect(one).toMatchObject({ question: 'a\nb\nc', state: 'done', answer: '完成' })
+    expect(f.rows()).toMatchObject([1, 0, 0].map(batch_owner => ({
+      batch_owner, turn_id: one!.id, state: 'done',
+    })))
+    expect(f.events().map(e => e.kind)).toEqual(['user_message','assistant_final'])
+  } else {
+    expect(f.rows()).toMatchObject([1, 0, 0].map(batch_owner => ({ batch_owner, state: 'failed' })))
+  }
 })
 
 test('澄清提交经过 Web 准入，先消费已经到达的手机简码，重复提交只记一笔', async () => {

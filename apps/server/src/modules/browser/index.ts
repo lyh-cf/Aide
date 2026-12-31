@@ -18,7 +18,13 @@ import { loginHandoff } from './handoff.js'
 import { browserControl } from './control.js'
 import { BrowserSession } from './session.js'
 import { viewport, type BrowserLivePeer } from './screencast.js'
-import { performAction, observationResult, type BrowserActionInput, type BrowserActionResult } from './actions.js'
+import {
+  normalizeRefId,
+  performAction,
+  observationResult,
+  type BrowserActionInput,
+  type BrowserActionResult,
+} from './actions.js'
 import { wrapUntrustedWebContent } from './snapshot.js'
 
 export type { BrowserActionName, BrowserActionInput, BrowserActionResult } from './actions.js'
@@ -26,7 +32,6 @@ export type { BrowserLivePeer } from './screencast.js'
 export { BrowserGuardError, resolveSystemChromePath }
 export { hasAuthenticatedSession } from './auth-detect.js'
 export {
-  detectIrreversibleAction,
   detectPageGate,
   extractPageSnapshot,
   formatSemanticSnapshot,
@@ -501,6 +506,44 @@ export function openBrowserPool(db: Database.Database, home: string, options: Br
       await runInPool(async () => (await ensureHeadlessContext()).addCookies(cookies))
     },
     executeAction,
+    async inspectActionTarget(
+      sessionKey: string | undefined,
+      input: Pick<BrowserActionInput, 'action' | 'ref' | 'key' | 'text' | 'pressEnter'>,
+    ) {
+      const tab = tabs.get(sessionKey ?? 'default')
+      if (!tab?.healthy || tab.page.url() === 'about:blank') return null
+      const key = input.key ?? input.text ?? ''
+      const focusedRef = input.action === 'press' && !input.ref
+        ? [...tab.references.values()].find((item) => item.focused)?.ref
+        : undefined
+      const refId = normalizeRefId(input.ref ?? focusedRef)
+      const entry = refId ? tab.references.get(refId) : undefined
+      let formSubmitLabel: string | null = null
+      if (entry?.handle && (input.pressEnter || (input.action === 'press' && key === 'Enter'))) {
+        formSubmitLabel = await entry.handle
+          .evaluate((el) => {
+            const form = el.closest('form')
+            const btn = form?.querySelector('button:not([type]), [type=submit]')
+            return btn?.textContent?.replace(/\s+/g, ' ').trim().slice(0, 120) ?? null
+          })
+          .catch(() => null)
+      }
+      return {
+        url: tab.info.url || tab.page.url(),
+        title: tab.info.title,
+        hasLoggedInIndicator: tab.hasLoggedInIndicator,
+        ...(entry
+          ? {
+              role: entry.role,
+              tagName: entry.tagName,
+              label: entry.label,
+              inputType: entry.inputType,
+              href: entry.href,
+            }
+          : {}),
+        ...(formSubmitLabel ? { formSubmitLabel } : {}),
+      }
+    },
     endBatch(key: string) {
       for (const tab of tabs.values()) tab.endBatch(key)
     },

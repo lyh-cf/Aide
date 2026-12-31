@@ -3,7 +3,7 @@ import { memoryStateSchema } from './database-memory-state.js'
 import { contextMemorySchema } from './database-context-memory.js'
 import { awaitingImReply, isHumanIm } from './modules/inbox/index.js'
 import Database from 'better-sqlite3'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { MAIN_TOPIC_ID, ProgressSnapshot, type ProgressDomain } from '@aide/contracts'
 import { cjkBigrams } from './keywords.js'
@@ -61,7 +61,7 @@ function projectionProgress(table: string, event: string) {
         THEN ${row}.turn_id END`
       const before = event === 'INSERT' ? 'NULL' : projected('OLD')
       const after = event === 'DELETE' ? 'NULL' : projected('NEW')
-      return bump('chat', `(${changed('state','turn_id','turn_generation','reply_json','batch_owner','source','source_class')})
+      return bump('chat', `(${changed('state','turn_id','turn_generation','batch_owner','source','source_class')})
         AND (${before} IS NOT ${after})`)
     }
     case 'artifacts':
@@ -140,7 +140,7 @@ const delegationsTable = `CREATE TABLE delegations(
 const taskRunsTable = `CREATE TABLE task_runs(
   id TEXT PRIMARY KEY, delegation TEXT NOT NULL REFERENCES delegations(id) ON DELETE CASCADE,
   scheduledAt INTEGER NOT NULL, state TEXT NOT NULL
-  CHECK(state IN ('queued','running','paused','retry','cancelled','failed','succeeded')),
+  CHECK(state IN ('queued','running','paused','deferred','retry','cancelled','failed','succeeded')),
   attempts INTEGER NOT NULL DEFAULT 0, turn TEXT REFERENCES turns(id) ON DELETE SET NULL,
   retryAt INTEGER, lastError TEXT, created INTEGER NOT NULL, finished INTEGER,
   calls INTEGER NOT NULL DEFAULT 0, inputTokens INTEGER NOT NULL DEFAULT 0,
@@ -155,7 +155,7 @@ const taskRunsTable = `CREATE TABLE task_runs(
   UNIQUE(delegation,scheduledAt)
 );`
 
-export const V3_SCHEMA_VERSION = 3
+export const V4_SCHEMA_VERSION = 4
 
 function businessTriggers() {
   const triggers: string[] = []
@@ -173,7 +173,7 @@ function businessTriggers() {
   // A scheduled run can survive a restart and a plan edit before its first attempt.
   // Manual rows without a claim still bind on first execution.
   triggers.push(`CREATE TRIGGER attempt_started AFTER UPDATE OF state ON task_runs
-    WHEN NEW.state='running' AND OLD.state!='running' BEGIN
+    WHEN NEW.state='running' AND OLD.state NOT IN ('running','deferred') BEGIN
       INSERT INTO delegation_attempts(run,attempt,revision,state,started,schedule_version,schedule_plan)
       SELECT NEW.id,NEW.attempts,COALESCE(a.revision,NEW.claimed_revision,d.revision),
         'running',CAST(unixepoch('subsec')*1000 AS INTEGER),
@@ -182,6 +182,10 @@ function businessTriggers() {
       FROM delegations d LEFT JOIN schedules s ON s.delegation=d.id
         LEFT JOIN delegation_attempts a ON a.run=NEW.id AND a.attempt=1
       WHERE d.id=NEW.delegation;
+    END;`)
+  triggers.push(`CREATE TRIGGER attempt_resumed AFTER UPDATE OF state ON task_runs
+    WHEN OLD.state='deferred' AND NEW.state='running' BEGIN
+      UPDATE delegation_attempts SET state='running',finished=NULL WHERE run=NEW.id AND attempt=NEW.attempts;
     END;`)
   triggers.push(`CREATE TRIGGER attempt_usage AFTER UPDATE OF calls ON task_runs WHEN NEW.state='running' BEGIN
       UPDATE delegation_attempts SET calls=calls+NEW.calls-OLD.calls,
@@ -371,7 +375,13 @@ END;
 CREATE TABLE timers(
   id TEXT PRIMARY KEY,
   topic INTEGER NOT NULL REFERENCES chat_topics(id) ON DELETE CASCADE,
+  origin_kind TEXT NOT NULL DEFAULT 'chat' CHECK(origin_kind IN ('chat','delegation','timer')),
   origin_turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+  origin_delegation_id TEXT REFERENCES delegations(id) ON DELETE CASCADE,
+  parent_timer_id TEXT REFERENCES timers(id) ON DELETE SET NULL,
+  root_origin_id TEXT,
+  origin_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+  chain_depth INTEGER NOT NULL DEFAULT 0 CHECK(chain_depth BETWEEN 0 AND 3),
   origin_generation INTEGER NOT NULL DEFAULT 0,
   effect_index INTEGER NOT NULL DEFAULT 0 CHECK(effect_index>=0),
   title TEXT NOT NULL,
@@ -379,7 +389,7 @@ CREATE TABLE timers(
   mode TEXT NOT NULL DEFAULT 'check' CHECK(mode IN ('remind','check')),
   fire_at INTEGER NOT NULL,
   timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
-  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','running','retry','done','cancelled','failed')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','running','deferred','retry','done','cancelled','failed')),
   tainted INTEGER NOT NULL CHECK(tainted IN (0,1)),
   memory_disabled INTEGER NOT NULL CHECK(memory_disabled IN (0,1)),
   on_time INTEGER NOT NULL DEFAULT 0 CHECK(on_time IN (0,1)),
@@ -395,12 +405,17 @@ CREATE TABLE timers(
   cache_write_tokens INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   fired_at INTEGER,
-  finished_at INTEGER
+  finished_at INTEGER,
+  CHECK(origin_kind != 'delegation' OR (origin_delegation_id IS NOT NULL AND chain_depth >= 1)),
+  CHECK(origin_kind != 'timer' OR chain_depth >= 1)
 );
 CREATE INDEX timers_due ON timers(status,fire_at) WHERE status='pending';
 CREATE INDEX timers_retry ON timers(status,retry_at) WHERE status='retry';
 CREATE INDEX timers_topic ON timers(topic,status,fire_at);
 CREATE UNIQUE INDEX timers_turn_effect ON timers(origin_turn_id,origin_generation,effect_index) WHERE origin_turn_id IS NOT NULL AND status!='cancelled';
+CREATE UNIQUE INDEX timers_run_effect ON timers(origin_run_id,effect_index) WHERE origin_run_id IS NOT NULL AND status!='cancelled';
+CREATE INDEX timers_origin_delegation ON timers(origin_delegation_id,status) WHERE origin_delegation_id IS NOT NULL;
+CREATE INDEX timers_root_origin ON timers(root_origin_id,status) WHERE root_origin_id IS NOT NULL;
 CREATE UNIQUE INDEX timers_result_turn ON timers(result_turn_id) WHERE result_turn_id IS NOT NULL;
 
 CREATE TRIGGER timer_delivery_insert BEFORE INSERT ON timers
@@ -478,8 +493,7 @@ CREATE TABLE event_inbox(
   available_at INTEGER NOT NULL, created_at INTEGER NOT NULL, claimed_at INTEGER, finished_at INTEGER,
   batch_id TEXT, batch_owner INTEGER NOT NULL DEFAULT 0 CHECK(batch_owner IN (0,1)),
   turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL, turn_generation INTEGER NOT NULL DEFAULT 0,
-  attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, last_error TEXT,
-  reply_json TEXT, receipts_json TEXT NOT NULL DEFAULT '[]'
+  attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, last_error TEXT
 );
 CREATE UNIQUE INDEX event_inbox_batch_owner ON event_inbox(batch_id) WHERE batch_owner=1 AND batch_id IS NOT NULL;
 CREATE UNIQUE INDEX event_inbox_turn_owner ON event_inbox(turn_id) WHERE batch_owner=1 AND turn_id IS NOT NULL;
@@ -611,22 +625,51 @@ const RETIRED_V1_TABLES = new Set([
   'tracking_continues',
 ])
 
+class IncompatibleDatabaseError extends Error {
+  readonly resettable: boolean
+  constructor(message: string, resettable: boolean) {
+    super(message)
+    this.resettable = resettable
+  }
+}
+
+function removeIncompatibleDatabaseFiles(home: string) {
+  for (const rel of [
+    'aide.sqlite',
+    'aide.sqlite-wal',
+    'aide.sqlite-shm',
+    'aide.sqlite-journal',
+    join('cache', 'retrieval'),
+    'deferred-blobs',
+  ]) {
+    rmSync(join(home, rel), { recursive: true, force: true })
+  }
+}
+
 // Compare the canonical DDL before any CREATE. This includes column defaults, CHECKs,
 // foreign-key actions and partial-index predicates, not just the names of the tables.
 function assertCompatibleDatabase(db: Database.Database, home: string, verifyExisting: boolean) {
   const objects = db.prepare<[], { name: string; type: string; sql: string }>(
     "SELECT name,type,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").all()
   const tables = new Set(objects.filter(o => o.type === 'table').map(o => o.name))
-  const reject = (reason: string): never => {
-    throw Error(`${reason}（${join(home, 'aide.sqlite')}）。请保留 *.secret 并新建 AIDE_HOME 目录或重建 aide.sqlite。`)
+  const reject = (reason: string, resettable = true): never => {
+    throw new IncompatibleDatabaseError(
+      `${reason}（${join(home, 'aide.sqlite')}）。`,
+      resettable,
+    )
   }
-  if (db.pragma('user_version', { simple: true }) !== 0) reject('不兼容的旧版或未知数据库头版本')
+  if (db.pragma('user_version', { simple: true }) !== 0) reject('不兼容的旧版或未知数据库头版本', true)
   if (!tables.size && !verifyExisting && !objects.length) return true
   for (const name of tables) {
     if (RETIRED_V1_TABLES.has(name.toLowerCase()) || name.toLowerCase() === 'channel_inbound_dedup')
-      reject(`检测到遗留数据表「${name}」`)
+      reject(`检测到遗留数据表「${name}」`, true)
   }
-  if (!tables.has('schema_meta')) reject('数据库缺少核心表 schema_meta')
+  if (!tables.has('schema_meta')) reject('数据库缺少核心表 schema_meta', true)
+  const version = db.prepare('SELECT schema_version FROM schema_meta WHERE id=1').pluck().get()
+  if (typeof version === 'number' && version > V4_SCHEMA_VERSION)
+    reject('数据库版本高于当前 Aide v4 支持的版本', false)
+  if (version !== V4_SCHEMA_VERSION)
+    reject('不兼容的旧版数据库或元数据损坏，需要 v4', true)
   const definitions = new Map(objects.map(o => [o.name, o.sql]))
   const normalize = (sql: string) => sql.replace(/\s+/g, ' ').trim()
   // Each top-level statement starts at column zero. Trigger bodies stay in their CREATE block.
@@ -635,12 +678,9 @@ function assertCompatibleDatabase(db: Database.Database, home: string, verifyExi
     if (!name) continue
     const actual = definitions.get(name)
     if (!actual || normalize(actual) !== normalize(statement.trim().slice(0, -1)))
-      reject(`数据库缺少核心表、字段或约束，或结构损坏「${name}」`)
+      reject(`数据库缺少核心表、字段或约束，或结构损坏「${name}」`, true)
   }
-  const version = db.prepare('SELECT schema_version FROM schema_meta WHERE id=1').pluck().get()
-  if (version !== V3_SCHEMA_VERSION) reject(Number(version) > V3_SCHEMA_VERSION
-    ? '数据库版本高于当前 Aide v3 支持的版本' : '不兼容的旧版数据库或元数据损坏，需要 v3')
-  if (verifyExisting && db.pragma('foreign_key_check', { simple: true }) !== undefined) reject('数据库外键检查失败')
+  if (verifyExisting && db.pragma('foreign_key_check', { simple: true }) !== undefined) reject('数据库外键检查失败', false)
   return false
 }
 
@@ -657,39 +697,55 @@ class AideDatabase extends Database {
   }
 }
 
+function initializeDatabase(db: Database.Database, fresh: boolean) {
+  db.pragma('journal_mode = WAL')
+  db.pragma('synchronous = NORMAL')
+  db.pragma('busy_timeout = 5000')
+  db.transaction(() => {
+    if (fresh) {
+      db.exec(schema)
+      db.prepare('INSERT INTO schema_meta(id,schema_version) VALUES(1,?)').run(V4_SCHEMA_VERSION)
+      const now = Date.now()
+      db.prepare("INSERT INTO chat_topics(id,kind,title,created,updated) VALUES(?,'main','主对话',?,?)")
+        .run(MAIN_TOPIC_ID, now, now)
+      const seed = db.prepare(
+        'INSERT INTO browser_sites(siteKey,label,domain,url,preset,updatedAt) VALUES(?,?,?,?,1,?)',
+      )
+      for (const [key, label, domain, url] of [
+        ['xiaohongshu', '小红书', 'xiaohongshu.com', 'https://www.xiaohongshu.com'],
+        ['bilibili', 'Bilibili', 'bilibili.com', 'https://www.bilibili.com'],
+        ['zhihu', '知乎', 'zhihu.com', 'https://www.zhihu.com'],
+        ['github', 'GitHub', 'github.com', 'https://github.com'],
+      ]) seed.run(key, label, domain, url, now)
+      db.exec(progressSchema)
+    }
+    installTurnSearchIndex(db)
+    reconcileMemorySearchIndex(db)
+  }).immediate()
+}
+
 export function openDatabase(home: string, { verifyExisting = false } = {}): Database.Database {
   if (!verifyExisting) mkdirSync(home, { recursive: true, mode: 0o700 })
-  const db = new AideDatabase(join(home, 'aide.sqlite'), { fileMustExist: verifyExisting })
+  const path = join(home, 'aide.sqlite')
+  let db = new AideDatabase(path, { fileMustExist: verifyExisting })
   try {
     db.function('cjk_bigrams', { deterministic: true }, cjkBigrams)
-    const fresh = assertCompatibleDatabase(db, home, verifyExisting)
-    db.pragma('journal_mode = WAL')
-    db.pragma('synchronous = NORMAL')
-    db.pragma('busy_timeout = 5000')
-    db.transaction(() => {
-      if (fresh) {
-        db.exec(schema)
-        db.prepare('INSERT INTO schema_meta(id,schema_version) VALUES(1,?)').run(V3_SCHEMA_VERSION)
-        const now = Date.now()
-        db.prepare("INSERT INTO chat_topics(id,kind,title,created,updated) VALUES(?,'main','主对话',?,?)")
-          .run(MAIN_TOPIC_ID, now, now)
-        const seed = db.prepare(
-          'INSERT INTO browser_sites(siteKey,label,domain,url,preset,updatedAt) VALUES(?,?,?,?,1,?)',
-        )
-        for (const [key, label, domain, url] of [
-          ['xiaohongshu', '小红书', 'xiaohongshu.com', 'https://www.xiaohongshu.com'],
-          ['bilibili', 'Bilibili', 'bilibili.com', 'https://www.bilibili.com'],
-          ['zhihu', '知乎', 'zhihu.com', 'https://www.zhihu.com'],
-          ['github', 'GitHub', 'github.com', 'https://github.com'],
-        ]) seed.run(key, label, domain, url, now)
-        db.exec(progressSchema)
-      }
-      installTurnSearchIndex(db)
-      reconcileMemorySearchIndex(db)
-    }).immediate()
+    let fresh: boolean
+    try {
+      fresh = assertCompatibleDatabase(db, home, verifyExisting)
+    } catch (error) {
+      if (verifyExisting || !(error instanceof IncompatibleDatabaseError) || !error.resettable) throw error
+      db.close()
+      console.warn(`[aide] ${error.message}已保留 *.secret，自动删除不兼容旧库并按 Schema v4 重建。`)
+      removeIncompatibleDatabaseFiles(home)
+      db = new AideDatabase(path)
+      db.function('cjk_bigrams', { deterministic: true }, cjkBigrams)
+      fresh = assertCompatibleDatabase(db, home, false)
+    }
+    initializeDatabase(db, fresh)
     return db
   } catch (error) {
-    db.close()
+    if (db.open) db.close()
     throw error
   }
 }

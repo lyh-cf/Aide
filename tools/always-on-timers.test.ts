@@ -224,7 +224,7 @@ test.each(['NO_REPLY', 'notify_user'])('只读检查 %s：静默结算，没有�
   else f.steps.push('NO_REPLY')
   await f.tick()
   expect(f.timer(id)).toMatchObject({ status: 'done', resultTurnId: null })
-  expect(f.requests[0]!.tools.map(t => t.function.name).sort()).toEqual(['fetch_page', 'memory_search', 'notify_user', 'reported_check', 'session_search', 'task_progress_read', 'web_search'])
+  expect(f.requests[0]!.tools.map(t => t.function.name).sort()).toEqual(['cancel_timer', 'fetch_page', 'list_timers', 'memory_search', 'notify_user', 'reported_check', 'session_search', 'set_followup_timer', 'task_progress_read', 'web_search'])
   expect(f.scalar('SELECT state FROM runs')).toBe('silent')
   expect(f.scalar('SELECT kind FROM session_events ORDER BY seq DESC')).toBe('system_notice')
   for (const table of ['turns', 'outbox']) expect(f.scalar('SELECT COUNT(*) FROM ' + table)).toBe(0)
@@ -252,7 +252,7 @@ test('自动检查交付保留网页污点，诊断只统计一次成功轮并�
   await f.chat.recoverTimers()
   expect(f.timer(retried).status).toBe('done')
   const diagnostics = openDiagnostics(f.db).overview()
-  expect(diagnostics.timers).toEqual({ pending: 0, running: 0, retry: 0, done: 3, cancelled: 0, failed: 0 })
+  expect(diagnostics.timers).toEqual({ pending: 0, running: 0, deferred: 0, retry: 0, done: 3, cancelled: 0, failed: 0 })
   expect(diagnostics.promptCache.inputTokens).toBe(5 * 42)
   expect(diagnostics.promptCache.outputTokens).toBe(5 * 7)
 })
@@ -267,7 +267,7 @@ test.each([false, true])('无痕跟进不读记忆或历史，独立话题=%s，
   await f.tick()
   const request = f.requests.at(-1)!
   expect(JSON.stringify(request.messages)).not.toContain('偏好合成样本')
-  expect(request.tools.map(t => t.function.name).sort()).toEqual(['fetch_page', 'notify_user', 'web_search'])
+  expect(request.tools.map(t => t.function.name).sort()).toEqual(['cancel_timer', 'fetch_page', 'list_timers', 'notify_user', 'set_followup_timer', 'web_search'])
   expect(f.timer(id)).toMatchObject({ topic, memoryDisabled: true, status: 'done' })
   expect(f.db.prepare("SELECT topic,memoryDisabled FROM turns WHERE kind='task'").all()).toEqual([{ topic, memoryDisabled: 1 }])
   expect(f.notifications.dispatch(due)).toBe(1)
@@ -664,7 +664,7 @@ test('快照只在副本转移运行状态，未配置模型不燃烧重试，�
   f.chat.controlTask(paused, 'pause', due)
   const backup = join(f.home, 'snapshot')
   const restored = join(f.home, 'restored')
-  expect(createBackup(f.db, f.home, backup).version).toBe(3)
+  expect(createBackup(f.db, f.home, backup).version).toBe(4)
   expect(f.timer(id).status).toBe('running')
   expect(f.inbox(paused)).toBe('pending')
   expect(restoreBackup(backup, restored)).toMatchObject({ timers: 2, pendingTimers: 2, runs: 1, eventInbox: 4 })
@@ -777,4 +777,80 @@ test('默认一分钟最短延时与一年边界，精确复用通知设置', as
   const f = fixture()
   await f.ask([set('过早', 'remind', due - 1), set('一年', 'check', start + 365 * day)])
   expect(f.chat.listTimers()).toMatchObject([{ title: '一年', fireAt: start + 365 * day, onTime: false }])
+})
+
+test('PR-4 后台委托与 check 跟进支持链式安排（深度 1->2->3，第 4 跳拒绝）、单次最多 2 项、无痕继承与父取消级联', async () => {
+  const f = fixture()
+  const origin = randomUUID()
+  f.db.prepare("INSERT INTO turns(id,topic,kind,question,state,created,memoryDisabled) VALUES(?,1,'chat','盯紧结果','done',?,0)").run(origin, start - 10_000)
+  const del = openDelegations(f.db).createScheduled(
+    origin,
+    { goal: '发布监控', source: '联网', budget: 0, deliverable: '需要稍后复查时设跟进', acceptance: '交付', stop: '取消停止' },
+    { kind: 'at', at: start, timezone: 'Asia/Shanghai', purpose: 'agent' },
+    start - 10_000,
+  )!
+  // Hop 1 from clean delegation: tries 3 timers in one run -> max 2 succeed!
+  f.steps.push([
+    set('第一跳A', 'check', start + 2 * minute),
+    set('第一跳B', 'remind', start + 20 * minute),
+    set('超限第三项', 'check', start + 25 * minute),
+  ], '已安排两项跟进')
+  expect(await f.chat.runDelegation(del.id, start)).toBe(true)
+  const hop1Timers = f.chat.listTimers()
+  expect(hop1Timers).toHaveLength(2)
+  const hop1Check = hop1Timers.find(t => t.title === '第一跳A')!
+  expect(hop1Check).toMatchObject({ originKind: 'delegation', originDelegationId: del.id, rootOriginId: origin, chainDepth: 1, memoryDisabled: false })
+
+  // Hop 2 from check timer (depth 1 -> 2)
+  f.clock.now = start + 2 * minute
+  f.steps.push([set('第二跳', 'check', f.clock.now + 2 * minute)], 'NO_REPLY')
+  await f.tick(f.clock.now)
+  const hop2 = f.chat.listTimers().find(t => t.title === '第二跳')!
+  expect(hop2).toMatchObject({ originKind: 'timer', parentTimerId: hop1Check.id, originDelegationId: del.id, rootOriginId: origin, chainDepth: 2 })
+
+  // Hop 3 from check timer (depth 2 -> 3)
+  f.clock.now += 2 * minute
+  f.steps.push([set('第三跳', 'check', f.clock.now + 2 * minute)], 'NO_REPLY')
+  await f.tick(f.clock.now)
+  const hop3 = f.chat.listTimers().find(t => t.title === '第三跳')!
+  expect(hop3).toMatchObject({ originKind: 'timer', parentTimerId: hop2.id, originDelegationId: del.id, rootOriginId: origin, chainDepth: 3 })
+
+  // Hop 4 attempted from depth 3 -> REJECTED!
+  f.clock.now += 2 * minute
+  f.steps.push([set('第四跳应拒绝', 'check', f.clock.now + 2 * minute)], '已达链深上限')
+  await f.tick(f.clock.now)
+  expect(f.chat.listTimers().find(t => t.title === '第四跳应拒绝')).toBeUndefined()
+  expect(f.toolText()).toContain('最大深度（3 层）')
+
+  // Parent delegation cancel cascades to remaining live child timers!
+  const pendingChild = f.chat.listTimers().find(t => t.title === '第一跳B')!
+  expect(pendingChild.status).toBe('pending')
+  expect(f.chat.controlTask(del.id, 'cancel')).toBe(202)
+  expect(f.timer(pendingChild.id).status).toBe('cancelled')
+
+  // Tainted check timer scheduling next hop triggers PR-3 deferred approval & inherits sticky taint + incognito!
+  const incogOrigin = randomUUID()
+  f.db.prepare("INSERT INTO turns(id,topic,kind,question,state,created,memoryDisabled) VALUES(?,1,'chat','无痕盯紧','done',?,1)").run(incogOrigin, f.clock.now)
+  const incogTimerId = randomUUID()
+  f.db.prepare(`INSERT INTO timers(id,topic,origin_kind,origin_turn_id,root_origin_id,chain_depth,title,prompt,mode,fire_at,timezone,tainted,memory_disabled,on_time,created_at)
+    VALUES(?,1,'chat',?,?,0,'无痕核查','先读网页再决定','check',?,'Asia/Shanghai',0,1,0,?)`).run(incogTimerId, incogOrigin, incogOrigin, f.clock.now, f.clock.now - minute)
+  f.steps.push([
+    { name: 'fetch_page', args: { url: 'https://example.invalid/later' } },
+    set('无痕下一跳', 'check', f.clock.now + 5 * minute),
+  ])
+  await f.tick(f.clock.now)
+  expect(f.timer(incogTimerId).status).toBe('deferred')
+  const bgCard = f.chat.listPendingDeferred(1).find(c => c.timerId === incogTimerId)!
+  expect(bgCard).toMatchObject({ ownerKind: 'timer', toolName: 'set_followup_timer', status: 'pending' })
+  f.steps.push('已批准并安排无痕下一跳')
+  expect(f.chat.resolveDeferredCall(bgCard.id, { action: 'approve' })).toBe(204)
+  await vi.waitFor(() => expect(f.timer(incogTimerId).status).toBe('done'))
+  const incogNext = f.chat.listTimers().find(t => t.title === '无痕下一跳')!
+  expect(incogNext).toMatchObject({ originKind: 'timer', parentTimerId: incogTimerId, rootOriginId: incogOrigin, chainDepth: 1, memoryDisabled: true })
+  expect(f.scalar('SELECT tainted FROM timers WHERE id=?', incogNext.id)).toBe(1)
+
+  // Editing root foreground turn cascades cancel to descendant timer!
+  f.steps.push('已改写')
+  expect(f.chat.edit(incogOrigin, '取消盯紧')).toBe(202)
+  expect(f.timer(incogNext.id).status).toBe('cancelled')
 })

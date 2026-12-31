@@ -117,11 +117,22 @@ export const DeferredCallKind = z.enum(['taint_approval','clarification','browse
 export type DeferredCallKind = z.infer<typeof DeferredCallKind>
 export const DeferredCallStatus = z.enum(['pending','approved','rejected','cancelled','resumed'])
 export type DeferredCallStatus = z.infer<typeof DeferredCallStatus>
+export const DeferredOwnerKind = z.enum(['turn', 'task_run', 'timer'])
+export type DeferredOwnerKind = z.infer<typeof DeferredOwnerKind>
 export const DeferredCallCard = z.object({
   id: z.uuid(), kind: DeferredCallKind, status: DeferredCallStatus, toolName: z.string(),
   summary: z.string(), uiPayload: z.record(z.string(),z.unknown()),
+  ownerKind: DeferredOwnerKind.optional(),
+  delegationId: z.string().nullable().optional(),
+  taskRunId: z.string().nullable().optional(),
+  timerId: z.string().nullable().optional(),
+  topic: z.number().int().positive().optional(),
+  confirmCode: z.string().nullable().optional(),
+  expiresAt: z.number().int().nullable().optional(),
+  createdAt: z.number().int().optional(),
 })
 export type DeferredCallCard = z.infer<typeof DeferredCallCard>
+export const PendingDeferredCalls = z.array(DeferredCallCard)
 export const ResolveDeferredCall = z.strictObject({
   action: z.enum(['approve','reject']), answer: z.string().trim().min(1).max(4000).optional(),
 })

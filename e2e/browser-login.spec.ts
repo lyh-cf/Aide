@@ -146,6 +146,16 @@ async function startBrowserScriptedModel(fixtureOrigin: string) {
 
     const tools = (input.tools ?? []).map((t: { function: { name: string } }) => t.function.name)
     const messages: ChatMessage[] = input.messages ?? []
+    if (/Aide Auto Mode Security Classifier/.test(String(messages[0]?.content ?? ''))) {
+      const promptText = String(messages.at(-1)?.content ?? '')
+      const isBenignSearch = /"role":\s*"searchbox"|"label":\s*"(?:筛选|搜索)/.test(promptText)
+      const content = promptText.includes('STAGE 1 FAST FILTER')
+        ? (isBenignSearch ? 'NO' : 'YES')
+        : (isBenignSearch ? 'DECISION: ALLOW' : 'DECISION: DEFER 外部写操作需人工确认')
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(sse({ id: 'cls', object: 'chat.completion.chunk', created: 1, model: 'sample', choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: 'stop' }] }))
+      return
+    }
     requests.push({ tools, messages })
 
     const lastUserIdx = messages.map((m) => m.role).lastIndexOf('user')

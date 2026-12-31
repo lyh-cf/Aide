@@ -24,7 +24,7 @@ export function openDelegations(db: Database.Database, memory: Pick<MemoryServic
         `SELECT d.id,d.origin,1 AS topic,COALESCE(o.memoryDisabled,0) AS memoryDisabled,d.state,d.revision,json(d.terms) AS terms,
           d.lastCheckAt,d.lastCheckOutcome,d.silentChecksCount,d.consecutiveReadFailures,
           (SELECT t.state FROM task_runs t WHERE t.delegation=d.id
-           ORDER BY t.state IN ('queued','running','retry','paused') DESC, t.rowid DESC LIMIT 1) AS runState,
+           ORDER BY t.state IN ('queued','running','deferred','retry','paused') DESC, t.rowid DESC LIMIT 1) AS runState,
           CASE WHEN s.status='future_stopped' THEN 1 ELSE 0 END AS futureStopped,
           s.status AS scheduleStatus,s.plan AS schedulePlan,s.nextRun AS scheduleNextRun,
           s.lastRun AS scheduleLastRun,s.missed AS scheduleMissed
@@ -272,7 +272,7 @@ export function finalizeOneShotIfSettled(db: Database.Database, delegation: stri
     AND EXISTS (SELECT 1 FROM schedules s WHERE s.delegation=delegations.id AND s.nextRun IS NULL
       AND (s.plan->>'kind'='at' OR (s.plan->>'kind'='once' AND (s.plan->>'immediate'=1 OR s.plan->>'at' IS NOT NULL))))
     AND NOT EXISTS (SELECT 1 FROM task_runs t WHERE t.delegation=delegations.id
-      AND t.state IN ('queued','running','retry','paused'))`).run(delegation)
+      AND t.state IN ('queued','running','deferred','retry','paused'))`).run(delegation)
 }
 
 export function patrolStatements(db: Database.Database) {

@@ -205,6 +205,16 @@ const BANNED_SERVER_PATTERNS = [
     message: 'Use the canonical outbox schema',
   },
   {
+    id: 'dual-im-reply-column',
+    regex: /\breply_json\b/u,
+    message: 'Foreground IM replies must route through outbox rather than event_inbox.reply_json',
+  },
+  {
+    id: 'dual-im-sender',
+    regex: /\bdeliverInboxReply\b/u,
+    message: 'openImDispatcher in modules/outbox is the sole IM outbound sender',
+  },
+  {
     id: 'fail-open-json-body',
     matches: bypassesJsonBoundary,
     message: 'Use readJsonBody for route JSON input and propagate parsing failures without a fallback',
@@ -265,6 +275,16 @@ const BANNED_SERVER_PATTERNS = [
     id: 'task-turn-polluting-thread-topics',
     regex: /INSERT\s+INTO\s+chat_topics[\s\S]{0,200}SELECT\s+DISTINCT\s+topic\s+FROM\s+turns/iu,
     message: 'Background task turns must never create or migrate into user Side Thread topics',
+  },
+  {
+    id: 'browser-write-regex-guardrail',
+    regex: /\b(?:IRREVERSIBLE_PAYMENT_PATTERN|IRREVERSIBLE_EXACT_PAYMENT|IRREVERSIBLE_PUBLISH_PATTERN|detectIrreversibleAction)\b/u,
+    message: 'Browser write gating must route through unified PreToolUse permissions rather than fragile label regexes',
+  },
+  {
+    id: 'extra-tools-defer-throw',
+    regex: /外部工具不能请求执行内部命令/u,
+    message: 'Extra/MCP tools must run through unified PreToolUse and support deferred_calls',
   },
 ]
 

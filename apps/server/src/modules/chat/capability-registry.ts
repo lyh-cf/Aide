@@ -96,7 +96,8 @@ export function resolveActiveTools(snapshot: RuntimeCapabilitySnapshot, context:
   if (context.timer) {
     const allowed = [
       ...(snapshot.search ? ['web_search'] : []), ...(snapshot.fetchPage ? ['fetch_page'] : []),
-      ...(context.memoryDisabled ? [] : ['session_search', 'memory_search', 'task_progress_read', 'reported_check']), 'notify_user',
+      ...(context.memoryDisabled ? [] : ['session_search', 'memory_search', 'task_progress_read', 'reported_check']),
+      'set_followup_timer', 'list_timers', 'cancel_timer', 'notify_user',
     ]
     return context.toolNames ? context.toolNames.filter(name => allowed.includes(name)) : allowed
   }
@@ -111,7 +112,7 @@ export function resolveActiveTools(snapshot: RuntimeCapabilitySnapshot, context:
     ...(snapshot.artifacts.enabled ? ['create_artifact', 'update_artifact'] : []),
     ...snapshot.extraTools.filter((name) => name !== 'ask_user'),
     ...(context.background
-      ? ['notify_user']
+      ? ['set_followup_timer', 'list_timers', 'cancel_timer', 'notify_user']
       : ['list_delegations', 'control_delegation', 'update_delegation', 'create_delegation',
           'set_followup_timer', 'list_timers', 'cancel_timer']),
     ...(!context.memoryDisabled && !context.background ? ['session_search'] : []),
@@ -192,13 +193,22 @@ function liveChanges(snapshot: RuntimeCapabilitySnapshot, frozen?: RuntimeCapabi
   return changes.length ? '本轮状态更新（以此为准）：' + changes.join('；') : ''
 }
 
+export function formatStableUserTurnHeader(sourceChannel: TurnSourceChannel, day?: string) {
+  return [
+    '[sourceChannel=' + sourceChannel + ']',
+    sourceChannel !== 'web' &&
+      `用户正在${sourceChannel === 'feishu' ? '飞书' : 'Telegram'}即时通讯窗口阅读。回复简练自然，报告文档会随消息自动发出，不要说“已在右侧打开”或给出网页端操作指引。`,
+    day && '会话日期：' + day + '（Asia/Shanghai）。',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
 export function buildTurnContext(snapshot: RuntimeCapabilitySnapshot, context: Context = {}) {
   const source = context.sourceChannel ?? snapshot.sourceChannel
   return [
-    context.background ? '' : '[sourceChannel=' + source + ']',
-    !context.background && source !== 'web' &&
-      `用户正在${source === 'feishu' ? '飞书' : 'Telegram'}即时通讯窗口阅读。回复简练自然，报告文档会随消息自动发出，不要说“已在右侧打开”或给出网页端操作指引。`,
-    context.day && '会话日期：' + context.day + '（Asia/Shanghai）。',
+    context.background ? (context.day ? '会话日期：' + context.day + '（Asia/Shanghai）。' : '') : formatStableUserTurnHeader(source, context.day),
+    context.background ? context.directory : '',
     liveChanges(snapshot, context.frozen),
     context.episodic,
     ...(context.mediaPointers ?? []),
@@ -241,7 +251,9 @@ export function buildSystemPrompt(snapshot: RuntimeCapabilitySnapshot, context: 
       ? '- 联网搜索（web_search）：可以查询最新的公开网页与公开动态。搜索条件明确且用户要求查找、搜索、了解最新情况时，先调用它再回答，不要说自己无法联网。'
       : '- 本轮没有联网搜索工具。',
     has('set_followup_timer')
-      ? '- 一次性提醒与跟进（set_followup_timer、list_timers、cancel_timer）。仅在用户明确要求时安排。指定时刻原文提醒用 remind，需要届时核查再决定是否通知用 check。在读取外部内容前安排，受阻后不得改用委托绕过。跟进结果回到原话题，只有非无痕主对话结果同步到手机。'
+      ? input.background || input.timer
+        ? '- 一次性提醒与跟进（set_followup_timer、list_timers、cancel_timer）。当本轮后台委托或跟进核查发现尚无最终结果且需要在指定时间后复查或提醒时，可直接调用 set_followup_timer 安排下一次跟进（单次运行最多 2 项，链式最大深度 3 层）；若本轮已读取外部网页内容，调用后会自动进入非阻塞待确认审批，无需自行放弃调用。'
+        : '- 一次性提醒与跟进（set_followup_timer、list_timers、cancel_timer）。仅在用户明确要求时安排。指定时刻原文提醒用 remind，需要届时核查再决定是否通知用 check。在读取外部内容前安排，受阻后不得改用委托绕过。跟进结果回到原话题，只有非无痕主对话结果同步到手机。'
       : '',
     has('create_delegation')
       ? '- 后台委托（create_delegation）：把需要离开后继续做、深度调研与源码分析、或需要定期/定时做的事交给 Aide 服务在后台执行，用户离开后仍会执行并交付结果。用户要你接手时直接创建（例如“睡前交给你明早看”“帮我系统研究某个项目并出报告”“每天早上给我推送……”“到某个时间做深度调研”“帮我盯着”），并告诉用户执行时间和如何取消，不要说自己无法在后台工作或定时推送。用户只是说起自己在做的事或遇到的麻烦、没有要你接手时，先在回答里提议一项具体的委托（做什么、什么时候），用户同意后再创建。只建立用户同意的那一项，不要附加用户没要的委托。几轮内能答完的问题直接回答（需要长文报告时直接配合 create_artifact 交付），不要建委托。'

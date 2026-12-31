@@ -510,7 +510,7 @@ test('工具超长结果在裁剪和写入溢出文件之前检查，中部命�
   const write = vi.fn(async () => '完成')
   const chat = openChat(db, openAccount(home, db).model, openDelegations(db), undefined, undefined, {
     home, spillover, extraTools: [
-      { name: 'read_sample', label: '读取', description: '读取', parameters: { type: 'object', properties: {} },
+      { name: 'read_sample', label: '读取', description: '读取', permissionTier: 1, parameters: { type: 'object', properties: {} },
         execute: async () => 'a'.repeat(20_000) + config.key + 'z'.repeat(20_000) },
       { name: 'save_sample', label: '保存', description: '保存', parameters: { type: 'object', properties: {} }, execute: write },
     ],

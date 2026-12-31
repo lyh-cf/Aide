@@ -4,7 +4,7 @@ import { settlePage } from './chromium.js'
 import { BrowserGuardError } from './ssrf.js'
 import type { BrowserSession } from './session.js'
 import {
-  detectIrreversibleAction, wrapUntrustedWebContent,
+  wrapUntrustedWebContent,
   type ExtractedPageSnapshot, type SnapshotRefEntry,
 } from './snapshot.js'
 
@@ -50,7 +50,7 @@ export type BrowserActionResult = {
   handoffActive?: boolean
 }
 
-function normalizeRefId(rawRef?: string): string {
+export function normalizeRefId(rawRef?: string): string {
   if (!rawRef) return ''
   return rawRef
     .trim()
@@ -80,14 +80,6 @@ async function actOnElement(entry: SnapshotRefEntry, input: BrowserActionInput, 
   let filled = false
   if (!element) return { staleRef: true, filled } as const
   try {
-    if (input.pressEnter || (input.action === 'press' && key === 'Enter')) {
-      const submit = await element.evaluate((el) => {
-        const form = el.closest('form')
-        return form?.querySelector('button:not([type]), [type=submit]')?.textContent ?? ''
-      })
-      if (detectIrreversibleAction({ role: 'button', label: submit, tagName: 'button' }))
-        return { blockedIrreversible: true, text: '已拦截不可逆外部写操作。' }
-    }
     const timeout = 6000
     if (input.action === 'click') {
       await element.evaluate((el) => {
@@ -196,13 +188,12 @@ export async function performAction(
       ) {
         return staleReference(before, refId)
       } else {
-        const irreversible = entry.irreversibleReason ?? detectIrreversibleAction(entry)
-        if (irreversible || entry.inputType === 'password')
+        if (entry.inputType === 'password')
           return {
             blockedIrreversible: true,
             text: wrapUntrustedWebContent(
               page.url(),
-              `已拦截不可逆外部写操作或密码输入（${irreversible ?? '密码'}）`,
+              '已拦截不可逆外部写操作或密码输入（密码）',
             ),
           }
         const result = await tab.navigate(page, async () => {
@@ -211,7 +202,6 @@ export async function performAction(
           return result
         })
         if (result?.staleRef) return staleReference(await tab.snapshot(page, true), refId, result.filled)
-        if (result) return result
       }
       summary = '动作后最新页面快照'
     }

@@ -1,6 +1,6 @@
 import { safeSessionText } from '../../modules/session-log/index.js'
 import type { LiveDraft } from '@aide/contracts'
-import { runAgentLoop, runAgentLoopContinue, type AgentEvent, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
+import { runAgentLoop, runAgentLoopContinue, type AgentMessage, type AgentTool } from '@earendil-works/pi-agent-core'
 import { validateToolArguments, type ToolCall } from '@earendil-works/pi-ai'
 import type { Schema } from '@earendil-works/pi-schema'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
@@ -10,32 +10,12 @@ import { providerRound } from './provider-retry.js'
 import { isVisionUnsupportedError } from './failure.js'
 import { markHistoryBoundary, requestUsage, type ConverseUsage } from './prompt-cache.js'
 import { MAX_OUTPUT_TOKENS, piModel, PiCacheFork } from './text-completion.js'
-import type { AssistantMessage, Context, ImageContent } from '@earendil-works/pi-ai'
+import { chatMessages, denied, replyOf, textOf, traceEvents, type ConverseTrace, type ModelResult } from './trace.js'
+import type { Context, ImageContent } from '@earendil-works/pi-ai'
 
 export { completeTextViaPi, completeForkedTextViaPi, type PiCacheFork } from './text-completion.js'
+export { chatMessages, replyOf, traceEvents, type ConverseTrace, type ModelResult }
 export type { ConverseUsage }
-
-/** 一次模型请求的结果，usage 中 input 不含缓存读取和写入。 */
-export type ModelResult = {
-  output: ReturnType<typeof replyOf>
-  usage?: { input: number; output: number; cacheRead: number; cacheWrite: number }
-  stopReason: string
-  error?: string
-  firstTokenAt?: number
-}
-
-/** 观测一次回答：每次模型请求、每次工具执行各开一条记录，返回结束该记录的函数；实现方不得抛错。 */
-export type ConverseTrace = {
-  call: (request: { model: string; messages: () => ReturnType<typeof chatMessages> }) => (result: ModelResult) => void
-  tool: (call: { id: string; name: string; args: unknown }) => (result: { output: string; error: boolean }) => void
-}
-
-function textOf(content: unknown) {
-  if (typeof content === 'string') return content
-  return Array.isArray(content) ? content.map((c) => (c?.type === 'text' ? c.text : '')).join('') : ''
-}
-
-const denied = (text: string) => /^已拦截[：:]/u.test(text)
 
 function checkToolCall(id: string, name: string, secrets: readonly string[], args?: unknown) {
   assertSafeModelText(id, secrets)
@@ -43,80 +23,6 @@ function checkToolCall(id: string, name: string, secrets: readonly string[], arg
   if (args === undefined) return
   const serialized = JSON.stringify(args)
   assertSafeModelText(serialized, secrets.filter(s => s.length >= 8).map(s => JSON.stringify(s).slice(1, -1)))
-}
-
-/** 把发给模型的上下文转成 OpenAI 格式的聊天消息，工具调用与结果用同一个 id 对应。 */
-export function chatMessages(context: Context) {
-  const out: Record<string, unknown>[] = context.systemPrompt ? [{ role: 'system', content: context.systemPrompt }] : []
-  for (const message of context.messages) {
-    if (message.role === 'assistant') out.push(replyOf(message))
-    else if (message.role === 'toolResult')
-      out.push({ role: 'tool', tool_call_id: message.toolCallId, content: textOf(message.content) })
-    // Pi 用空正文的系统消息声明工具变化，不是给模型的文字
-    else if (message.role !== 'system' || textOf(message.content))
-      out.push({ role: message.role, content: textOf(message.content) })
-  }
-  return out
-}
-
-/** 模型的一次回复：正文、思考与请求的工具调用。 */
-export function replyOf(message: AssistantMessage) {
-  const thinking = message.content.map((c) => (c.type === 'thinking' ? c.thinking : '')).join('')
-  const calls = message.content.flatMap((c) =>
-    c.type === 'toolCall'
-      ? [{ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.arguments) } }]
-      : [],
-  )
-  return {
-    role: 'assistant',
-    content: textOf(message.content),
-    ...(thinking ? { thinking } : {}),
-    ...(calls.length ? { tool_calls: calls } : {}),
-  }
-}
-
-/** 把 Pi 的事件接到观测记录上：请求开始时调用 begin，回复结束、工具开始与结束时各记一笔。 */
-export function traceEvents(trace: ConverseTrace | undefined) {
-  let call: ((result: ModelResult) => void) | null = null
-  let firstTokenAt: number | undefined
-  const tools = new Map<string, (result: { output: string; error: boolean }) => void>()
-  return {
-    begin(model: string, context: Context) {
-      if (!trace) return
-      call?.({ output: { role: 'assistant', content: '' }, stopReason: 'aborted', error: '请求被新的请求取代' })
-      call = trace.call({ model, messages: () => chatMessages(context) })
-      firstTokenAt = undefined
-    },
-    on(event: AgentEvent, usage?: ConverseUsage) {
-      if (!trace) return
-      if (event.type === 'message_update' && event.message.role === 'assistant') firstTokenAt ??= Date.now()
-      if (event.type === 'message_end' && event.message.role === 'assistant' && call) {
-        const message = event.message
-        call({
-          output: replyOf(message),
-          ...(message.stopReason === 'error' ? {} : { usage: usage ?? message.usage }),
-          stopReason: message.stopReason,
-          ...(message.errorMessage ? { error: message.errorMessage } : {}),
-          ...(firstTokenAt ? { firstTokenAt } : {}),
-        })
-        call = null
-      }
-      if (event.type === 'tool_execution_start')
-        tools.set(event.toolCallId, trace.tool({ id: event.toolCallId, name: event.toolName, args: event.args }))
-      if (event.type === 'tool_execution_end') {
-        const output = textOf(event.result?.content)
-        tools.get(event.toolCallId)?.({ output, error: event.isError || denied(output) })
-        tools.delete(event.toolCallId)
-      }
-    },
-    /** 循环结束时仍未结束的请求与工具记为中止。 */
-    close() {
-      call?.({ output: { role: 'assistant', content: '' }, stopReason: 'aborted', error: '请求未完成' })
-      call = null
-      for (const end of tools.values()) end({ output: '', error: true })
-      tools.clear()
-    },
-  }
 }
 
 export type ConverseImage = {
@@ -148,6 +54,12 @@ export type ToolAuthorization = {
   phase: 'work' | 'delivery' | 'final'
 }
 
+export type ToolAuthDecision =
+  | undefined
+  | 'allow'
+  | { block: true; reason: string }
+  | { defer: ConverseDeferRequest; text?: string }
+
 type DeliveryDecision = boolean | 'fallback'
 
 export type ConverseTool = {
@@ -156,6 +68,9 @@ export type ConverseTool = {
   description: string
   parameters: Record<string, unknown>
   invalidArgsHint?: string
+  permissionTier?: 1 | 2 | 3
+  irreversible?: boolean
+  externalComm?: boolean
   acceptsDelivery?: (args: Record<string, unknown>, signal?: AbortSignal) => DeliveryDecision | Promise<DeliveryDecision>
   execute: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string | FitResult | ConverseToolResult>
 }
@@ -217,7 +132,8 @@ export type ConverseTask = {
   onDraft?: (draft: ConverseDraft | null) => void
   onRoundStep?: (step: ConverseRoundStep) => void
   onRoundEnd?: () => void
-  authorizeToolCall?: (info: ToolAuthorization) => { block: true; reason: string } | undefined
+  planToolCall?: (info: ToolAuthorization) => { block: true; reason: string } | undefined
+  authorizeToolCall?: (info: ToolAuthorization) => ToolAuthDecision | Promise<ToolAuthDecision>
   onTool: (event: { id: string; tool: string; args: unknown; status: 'running' | 'done' | 'error' }) => void
   onUsage?: (usage: ConverseUsage) => void
   trace?: ConverseTrace
@@ -455,7 +371,13 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
         continue
       }
       const info = { toolName: call.name, toolCallId: call.id, args, batchToolNames, round, phase }
-      const denial = task.authorizeToolCall?.(info)
+      const denial = task.planToolCall
+        ? task.planToolCall(info)
+        : (() => {
+            const raw = task.authorizeToolCall?.(info)
+            if (raw && typeof raw === 'object' && !('then' in raw) && 'block' in raw) return raw
+            return undefined
+          })()
       if (denial) blocked.set(call.id, denial.reason)
       else permits.set(call.id, info)
     }
@@ -546,12 +468,41 @@ export async function converseResult(task: ConverseTask): Promise<ConverseResult
           if (phase === 'delivery') await (deliverySelection ??= selectDelivery())
           const info = permits.get(toolCall.id)
           if (!info) return { block: true, reason: blocked.get(toolCall.id) ?? budgetDenied }
-          const denial = task.authorizeToolCall?.({ ...info, args: args as Record<string, unknown> })
-          if (denial) {
+          const syncDenial = task.planToolCall?.({ ...info, args: args as Record<string, unknown> })
+          if (syncDenial) {
             permits.delete(toolCall.id)
-            blocked.set(toolCall.id, denial.reason)
+            blocked.set(toolCall.id, syncDenial.reason)
+            return syncDenial
           }
-          return denial
+          const decision = await task.authorizeToolCall?.({ ...info, args: args as Record<string, unknown> })
+          if (!decision || decision === 'allow') return undefined
+          if ('defer' in decision) {
+            const index = batch.findIndex((c) => c.id === toolCall.id)
+            suspended = {
+              ordinal,
+              toolCallId: toolCall.id,
+              toolName: toolCall.name,
+              defer: decision.defer,
+              cancelledSiblings: batch.slice(index + 1).map((c) => ({ toolCallId: c.id, toolName: c.name })),
+              frozenSystem: resume?.frozenSystem ?? task.system,
+              frozenMessages: [],
+              frozenTools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+              sessionId: resume?.sessionId ?? task.sessionId,
+              round,
+              phase,
+              pendingSteer,
+              workRounds,
+              deniedRounds,
+              requests,
+              remainingSoftMs: Math.max(0, softMs - (Date.now() - started)),
+            }
+            recordCall(toolCall.id, toolCall.name, args, true)
+            permits.delete(toolCall.id)
+            return { block: true, reason: 'DEFER_SKIP_SENTINEL' }
+          }
+          permits.delete(toolCall.id)
+          blocked.set(toolCall.id, decision.reason)
+          return { block: true, reason: decision.reason }
         },
         getSteeringMessages: async () => {
           if (!pendingSteer) return []

@@ -17,7 +17,6 @@ export type SnapshotRefEntry = {
   checked: boolean | null
   selected: boolean | null
   disabled: boolean
-  irreversibleReason: string | null
 }
 
 export type PageGateDetection =
@@ -54,41 +53,7 @@ type RawDomSnapshot = {
   loginModalHint: string | null
   hasPasswordInput: boolean
   hasLoggedInIndicator: boolean
-  rawRefs: Omit<SnapshotRefEntry, 'irreversibleReason'>[]
-}
-
-const IRREVERSIBLE_PAYMENT_PATTERN =
-  /(立即付款|确认付款|确认支付|立即支付|去付款|提交订单|确认下单|立即下单|立即购买|去结算|开通会员|确认转账|马上支付|pay\s+now|place\s+order|complete\s+purchase|confirm\s+payment|submit\s+order|checkout\s+now)/i
-
-const IRREVERSIBLE_EXACT_PAYMENT = /^(支付|付款|下单|结算|pay|checkout)$/i
-
-const IRREVERSIBLE_PUBLISH_PATTERN =
-  /(发布笔记|发表评论|发送评论|提交评论|立即发布|发布动态|发布视频|发布文章|发布回答|发送私信|确认删除|注销账号|publish\s+post|post\s+comment|submit\s+comment|submit\s+review|delete\s+account)/i
-
-const SAFE_NAVIGATION_PATTERN = /(搜索|查询|筛选|查找|展开|收起|下一页|上一页|查看更多|search|filter|next|prev)/i
-
-export function detectIrreversibleAction(entry: {
-  role: SnapshotRefRole
-  label: string
-  tagName: string
-  inputType?: string | null
-}): string | null {
-  const label = entry.label.replace(/\s+/g, ' ').trim()
-  if (!label) return null
-  if (SAFE_NAVIGATION_PATTERN.test(label) && label.length <= 16) return null
-  const isControl =
-    entry.role === 'button' ||
-    entry.tagName === 'button' ||
-    entry.tagName === 'input' ||
-    (entry.role === 'link' && label.length <= 24)
-  if (!isControl) return null
-  if (IRREVERSIBLE_PAYMENT_PATTERN.test(label) || IRREVERSIBLE_EXACT_PAYMENT.test(label)) {
-    return '下单或支付操作'
-  }
-  if (IRREVERSIBLE_PUBLISH_PATTERN.test(label)) {
-    return '公开发布、评论或账号变更操作'
-  }
-  return null
+  rawRefs: SnapshotRefEntry[]
 }
 
 const VERIFICATION_URL_PATTERN = /^\/(?:sec\/verify|cdn-cgi\/challenge-platform)(?:\/|$)/i
@@ -543,7 +508,6 @@ export function formatSemanticSnapshot(snapshot: Omit<ExtractedPageSnapshot, 'fo
       if (item.selected) attrs.push('selected')
       if (item.checked !== null) attrs.push(item.checked ? 'checked' : 'unchecked')
       if (item.disabled) attrs.push('disabled')
-      if (item.irreversibleReason) attrs.push('不可逆写操作已受保护')
       const valPart = item.value !== null && item.value !== '' ? ` (value="${item.value}")` : ''
       const hrefPart = item.href ? ` -> ${item.href.slice(0, 220)}` : ''
       lines.push(`[ref=${item.ref}] [${attrs.join(', ')}] ${item.label}${valPart}${hrefPart}`)
@@ -622,7 +586,6 @@ export async function extractPageSnapshot(
       : raw.rawRefs.map((entry) => ({
           ...entry,
           value: options.redactAllValues && entry.value && /^(input|textarea)$/i.test(entry.tagName) ? '******' : entry.value,
-          irreversibleReason: detectIrreversibleAction(entry),
         }))
   const base = {
     url: raw.url,

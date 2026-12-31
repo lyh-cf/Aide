@@ -2,7 +2,7 @@ function ownership(owner: string) {
   return `CHECK(NOT (${owner} IS NOT NULL AND timer_id IS NOT NULL)),
   CHECK(kind != 'timer' OR timer_id IS NOT NULL),
   CHECK(kind NOT IN ('task','tracking-impact') OR ${owner} IS NOT NULL),
-  CHECK(kind NOT IN ('sandbox','deferred','system') OR (${owner} IS NULL AND timer_id IS NULL)),
+  CHECK(kind NOT IN ('im_reply','sandbox','deferred','system') OR (${owner} IS NULL AND timer_id IS NULL)),
   FOREIGN KEY(timer_id,topic) REFERENCES timers(id,topic) ON DELETE CASCADE`
 }
 
@@ -21,8 +21,9 @@ CREATE TABLE outbox(
   topic INTEGER NOT NULL DEFAULT 1 REFERENCES chat_topics(id) ON DELETE CASCADE CHECK(surface='web' OR topic=1),
   delegation_id TEXT REFERENCES delegations(id) ON DELETE CASCADE,
   timer_id TEXT REFERENCES timers(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK(kind IN ('task','timer','sandbox','deferred','alert','summary','system','tracking-impact')),
+  kind TEXT NOT NULL CHECK(kind IN ('im_reply','task','timer','sandbox','deferred','alert','summary','system','tracking-impact')),
   title TEXT NOT NULL DEFAULT '', text TEXT NOT NULL,
+  plain_text INTEGER NOT NULL DEFAULT 0 CHECK(plain_text IN (0,1)),
   artifacts_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(artifacts_json) AND json_type(artifacts_json)='array'),
   action TEXT, digest_group TEXT, on_time INTEGER NOT NULL DEFAULT 0 CHECK(on_time IN (0,1)),
   significance REAL CHECK(significance BETWEEN 0 AND 1),
@@ -31,6 +32,7 @@ CREATE TABLE outbox(
   receipts_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(receipts_json) AND json_type(receipts_json)='array'),
   claim_token TEXT, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, sent_at INTEGER,
   UNIQUE(delivery_id,surface,recipient_id),
+  CHECK(kind != 'im_reply' OR surface != 'web'),
   ${ownership('delegation_id')}
 );
 CREATE INDEX outbox_due ON outbox(surface,state,deliver_at);

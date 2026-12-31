@@ -269,8 +269,16 @@ test('显式运行类型、别名冲突、黏性拒绝与等价分遵循同一�
     expect(evaluateQuietGate({ ...strict, explicitNotify: true })).toMatchObject({ deliver: false, significance: 0.72 })
     expect(evaluateQuietGate({ ...strict, significance: 0.8 }).deliver).toBe(true)
     expect(evaluateQuietGate({ ...strict, significance: 0, onTime: true }).reason).toBe('on_time_bypass')
-    expect(evaluateQuietGate({ ...strict, explicitDeclined: true, onTime: true }).reason).toBe('model_declined')
-    expect(evaluateQuietGate({ ...strict, noReply: true, onTime: true }).reason).toBe('no_reply')
+    expect(evaluateQuietGate({ ...strict, explicitDeclined: true, onTime: true })).toMatchObject({ reason: 'model_declined', significance: 0 })
+    expect(evaluateQuietGate({ ...strict, explicitDeclined: true, explicitNotify: true })).toMatchObject({ reason: 'model_declined', significance: 0 })
+    expect(evaluateQuietGate({ ...strict, noReply: true, onTime: true })).toMatchObject({ reason: 'no_reply', significance: 0 })
+    expect(evaluateQuietGate({ ...strict, isInitialBaseline: true })).toMatchObject({ reason: 'initial_baseline', significance: 0 })
+    if (runKind === 'patrol') {
+      expect(evaluateQuietGate({ ...strict, initialSnapshot: true, explicitNotify: true, significance: 0.35 }))
+        .toMatchObject({ deliver: true, reason: 'initial_snapshot', significance: 0.35 })
+      expect(evaluateQuietGate({ ...strict, initialSnapshot: true, explicitDeclined: true, significance: 0.35 }))
+        .toMatchObject({ deliver: false, reason: 'model_declined' })
+    }
   }
 })
 
@@ -390,6 +398,9 @@ test('无痕委托遮盖且不触达 IM，独立话题跟进留在原话题且�
 test('低分不发布草稿或登记，过门后才认领，重复的 fallback 键只写单条静默原因', async () => {
   const f = modelFixture()
   const id = f.task()
+  // Seed a baseline so patrol threshold gating (not initial snapshot delivery) is under test.
+  f.db.prepare(`INSERT INTO task_runs(id,delegation,scheduledAt,state,outcome,created,finished,snapshot,claimed_revision)
+    VALUES(?,?,?,'succeeded','no_change',?,?,?,1)`).run(randomUUID(), id, f.clock.now - 1000, f.clock.now - 1000, f.clock.now - 500, '历史基线')
   const notify = (significance: number) => ({ name: 'notify_user', args: { should_notify: true, headline: '同一标题', significance } })
   const answer = '新动态 https://example.invalid/item'
   await f.run(id, { name: 'create_artifact', args: { title: '草稿', content: '内部内容' } }, notify(0.2), answer)
@@ -479,4 +490,46 @@ test.each(['model_declined', 'below_quiet_threshold'])('自动跟进在真实结
   const notices = f.db.prepare("SELECT payload_json FROM session_events WHERE kind='system_notice'").pluck().all()
   expect(notices.map(row => JSON.parse(String(row)))).toMatchObject([{ reason, threshold: 0.8, origin: 'external_untrusted' }])
   expect(f.delivered).toEqual([])
+})
+
+test('PR-2 单一发件箱：前后台同收件人多段并发零分片交错，Web 批准取消重试中的首次审批卡', async () => {
+  const f = fixture()
+  const parts: string[] = []
+  let activeOwnerSends = 0
+  let maxConcurrentOwnerSends = 0
+  const im = openImDispatcher(f.db, {
+    clock: () => f.clock.now,
+    closed: () => false,
+    recipients: c => f.recipients[c],
+    failure: () => ({ message: 'transient', retryable: true }),
+    onError: () => {},
+    async deliver(_channel, recipientId, reply) {
+      if (recipientId === 'owner') {
+        activeOwnerSends++
+        maxConcurrentOwnerSends = Math.max(maxConcurrentOwnerSends, activeOwnerSends)
+      }
+      try {
+        const chunks = reply.text.split('|')
+        const receipts = new Set<string>(JSON.parse(reply.progress.receiptsJson))
+        for (const [i, chunk] of chunks.entries()) {
+          const key = 'text:' + i
+          if (receipts.has(key)) continue
+          reply.progress.beforePart?.()
+          await new Promise(r => setTimeout(r, 5))
+          parts.push(`${reply.proactive ? 'bg' : 'fg'}:${chunk}`)
+          receipts.add(key)
+          reply.progress.confirm(JSON.stringify([...receipts]))
+        }
+      } finally {
+        if (recipientId === 'owner') activeOwnerSends--
+      }
+    },
+  })
+  f.db.transaction(() => {
+    enqueueDirectedInTx(f.db, 'telegram', 'owner', { kind: 'im_reply', dedupeKey: 'im_reply:t1:0', body: 'fg1|fg2', onTime: true, plainText: true }, noon)
+    im.enqueueInTx('bg:1', 'bg1|bg2', [], true, { kind: 'system' })
+  })()
+  await Promise.all([im.flushIm(noon), im.flushIm(noon)])
+  expect(maxConcurrentOwnerSends).toBe(1)
+  expect(parts).toEqual(['fg:fg1', 'fg:fg2', 'bg:bg1', 'bg:bg2'])
 })

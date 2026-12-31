@@ -90,7 +90,11 @@ test('每天执行的委托：到点触发一次，结果写入时间线并只�
     for (const absent of ['list_delegations', 'control_delegation', 'draft_delegation', '临时交流', '理解用户的话'])
       expect(system).not.toContain(absent)
     expect(system).toContain('后台执行')
-    expect(app.model.requests[0]!.tools).toEqual(['web_search', 'list_library', 'file_read', 'inspect_media', 'view_media', 'remember', 'memory_search', 'task_progress_read', 'reported_check', 'memory_read', 'task_progress_update', 'mark_reported', 'notify_user'])
+    expect(app.model.requests[0]!.tools).toEqual([
+      'web_search', 'list_library', 'file_read', 'inspect_media', 'view_media',
+      'remember', 'memory_search', 'task_progress_read', 'reported_check', 'memory_read',
+      'task_progress_update', 'mark_reported', 'set_followup_timer', 'list_timers', 'cancel_timer', 'notify_user',
+    ])
     expect(app.db.prepare("SELECT title,action FROM outbox WHERE surface='web' AND kind='task'").all()).toEqual([
       { title: 'AI 圈早报 已完成', action: turn.id },
     ])

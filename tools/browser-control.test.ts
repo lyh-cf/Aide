@@ -39,7 +39,7 @@ function fixture(options: BrowserPoolOptions = {}) {
   const pool = openBrowserPool(db, home, { allowLoopbackTest: true, maxConcurrent: 1, ...options })
   const site = pool.addSite({ domainOrUrl: address })
   const cookies: string[] = []
-  const pageState = { ...challenge, rawRefs: [] as Omit<SnapshotRefEntry, 'irreversibleReason'>[] }
+  const pageState = { ...challenge, rawRefs: [] as SnapshotRefEntry[] }
   const calls: string[] = []
   const sources: ReturnType<typeof session>[] = []
   function session(page: Page) {

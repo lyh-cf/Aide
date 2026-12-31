@@ -209,6 +209,7 @@ test(
         'create_artifact',
         'update_artifact',
         'remember', 'memory_search', 'task_progress_read', 'reported_check', 'memory_read', 'task_progress_update', 'mark_reported',
+        'set_followup_timer', 'list_timers', 'cancel_timer',
         'notify_user',
       ])
 

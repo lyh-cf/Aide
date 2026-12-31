@@ -1,6 +1,6 @@
 # Aide v2.0｜通用私人助手产品交互与技术内核规格书
 
-**设计基线 v2.0（常驻运行内核 Schema v3）· 2026-12-30 修订 · 现行唯一产品与架构权威基线（替代 [v1 归档基线](./archive/v1/README.md)，依据 [ADR 165](./adr/165.md) 与 [ADR 186](./adr/186.md)–[ADR 197](./adr/197.md)）**
+**设计基线 v2.0（常驻运行内核 Schema v4）· 2026-12-31 修订 · 现行唯一产品与架构权威基线（替代 [v1 归档基线](./archive/v1/README.md)，依据 [ADR 165](./adr/165.md) 与 [ADR 186](./adr/186.md)–[ADR 198](./adr/198.md)）**
 
 [产品定位与原则](#1-产品定位与核心设计原则) · [能力边界](#2-能力边界对比-hermes--openclaw-的精确切口) · [产品信息架构与交互规范](#3-产品信息架构与交互规范ui--ux-闭环) · [五大核心技术架构](#4-五大核心技术架构technical-kernel-闭环) · [统一领域模型](#5-统一领域模型与持久化边界) · [质量与验收标准](#6-端到端闭环验收标准)
 
@@ -31,10 +31,10 @@ Aide 运行在用户自己的设备上，连接用户自己配置的模型凭证
 | 维度 | Aide 必须做穿的闭环范围（In-Scope） | 明确不做的防膨胀与安全红线（Out-of-Scope） |
 |---|---|---|
 | **多模态与资料输入** | 支持图片、视频（MP4/WebM）、音频、PDF、Office（DOCX/XLSX/PPTX）、CSV/JSON、Markdown 与代码大文件（单文件上限 256 MiB，上传与拆解内存平稳） | 不做音视频生成/剪辑工作站；不做多用户共享网盘体系 |
-| **外部世界感知（浏览器）** | 内置受控持久化浏览器 + 免配置默认搜索引擎；支持动态网页与小红书、Bilibili 等个人站点扫码登录态采集与远程降级 | **严禁自动执行外部不可逆写操作**（不自动下单付款、发帖评论、代发邮件）；**严禁破解或绕过任何验证码/人机校验** |
-| **执行环境（Sandbox）** | 内置受控 Linux 容器沙盒（Docker / OrbStack），处理大文件、表格、文档与音视频并产出图表与报告 | **严禁开放宿主机裸 Shell 与 `$HOME` 读写**；**`sandbox/proxy.ts` 保持纯 SSRF 防火墙，严禁向容器出网注入用户凭据**；缺容器运行时优雅降级，绝不回退宿主机裸跑脚本；不做 IDE 插件 |
+| **外部世界感知（浏览器）** | 内置受控持久化浏览器 + 免配置默认搜索引擎；支持动态网页与小红书、Bilibili 等个人站点扫码登录态采集与远程降级 | **严禁未经用户明确授权自动执行外部不可逆写操作**（通过统一 `PreToolUse` 权限引擎与两阶段 Auto Mode 分类器裁决，物理清退 42 条写操作正则护栏，仅保留结构化密码框守卫）；**严禁破解或绕过任何验证码/人机校验** |
+| **执行环境（Sandbox）** | 内置受控 Linux 容器沙盒（Docker / OrbStack），默认零出网（`egress: 'none'`），按需走受控域名白名单或人工审批，处理大文件、表格、文档与音视频并产出图表与报告 | **严禁开放宿主机裸 Shell 与 `$HOME` 读写**；**`sandbox/proxy.ts` 保持纯 SSRF 与域名白名单防火墙，严禁向容器出网注入用户凭据**（宿主侧外部凭据统一隔离在 `<home>/credentials.secret` `CredentialVault`）；缺容器运行时优雅降级，绝不回退宿主机裸跑脚本；不做 IDE 插件 |
 | **上下文与长期记忆** | 网关无关的多代抗腐化无感压缩（`compact` / `compaction_epochs`）+ 跨 256 轮/长尾切片混合 `session_search` 与多文档 `list_library(query)` 片段定位；分层索引优先记忆（800 字置顶核心 + 封闭类目冻结目录 `I1_closed_cat` + 跨平台 `bge-base-zh-v1.5-q8` 门控 RRF + 跨平台三态 fail-closed 槽位校验）+ 证据链 `memory_evidence` + Dreaming v2 + `task_progress`/`reported_items` 账本 + 结构化只读污点锁 + 可选云端 `/embeddings` 与 `/rerank`（分语料显式同意、超时 fail-open） | 不依赖单厂商有状态 Thread 接口；不做聊天流记忆审问弹窗；禁止外部网页或模型推断静默篡改 `owner` 核心画像；禁止再引入正则护栏特判；绝不伪造哈希向量参与语义投票 |
-| **主动性、轻跟进与委托** | 支持独立轻量跟进提醒（零模型 `remind` / 只读 `check`）、一次性异步委托、周期主动巡检（`NO_REPLY` + 默认安静门槛校准 + 跨运行 `reported_items` 去重）与非阻塞 `deferred_calls` 人工确认 | **不做无订阅依据的 24×7 无目标自主游荡心跳**；不开放外部 Webhook 入站端点 |
+| **主动性、轻跟进与委托** | 支持独立轻量跟进提醒（零模型 `remind` / 只读 `check`，支持后台链式跟进 `chain_depth <= 3`）、一次性异步委托、周期主动巡检（`NO_REPLY` + 默认安静门槛校准 + 首次快照豁免 + 跨运行 `reported_items` 去重）与前后台统一非阻塞 `deferred_calls` 人工确认 | **不做无订阅依据的 24×7 无目标自主游荡心跳**；不开放外部 Webhook 入站端点 |
 | **触达与交互入口** | 响应式 Web 主工作台 + 免公网 IP 的**飞书机器人（官方长连接）**与 **Telegram Bot（长轮询）**双向互通，经统一 `event_inbox` 与 `outbox` 协同 | 不堆砌 20+ 聊天平台矩阵、不做多 Bot 群聊/人格市场、不做插件商店、不做多 Agent 看板与多租户 |
 
 ---
@@ -101,41 +101,42 @@ Web 端采用**左侧可折叠导航栏 + 单层统一顶栏 + 中央工作区 +
 3. **跨运行状态账本**：
    - **`task_progress`**：按 `delegation`/`topic`/`global` 作用域持久化跨运行任务进度，支持乐观锁 `expected_revision`、粘性污点传播与防污染轮次覆盖 `owner` 进度锁。
    - **`reported_items`**：30 天滚动已告知账本（支持 `delegation`/`topic`/`global` 作用域，跟进检查与前台 `reported_check` 共享 `topic` 作用域，优先显式 `source_url`/`event_key` 去重，`remind`/`on_time` 旁路，去重后复核外部读取失败防误计静默），`claim()` 校验过期清理成功与写入 `.changes === 1` 失败关闭。
-4. **结构化只读污点锁与非阻塞 `deferred_calls`（[ADR 189](./adr/189.md) / [192](./adr/192.md) / [193](./adr/193.md)）**：
-   - 物理删除 5 份旧正则护栏文件（1,661 行）并纳入 `check-architecture.mjs` 禁单，以单调污点账本（`taint-lock.ts`）按实际投影上下文精确计算污点（修复后台任务误传染与编辑已归档轮次漏检）。
-   - 挂起冻结 `(frozen_system, frozen_tools, frozen_messages)` 并持久化 `renderedMemoryIds`、`memoryRevisions` 与 `parentSources`，若冻结前缀内任一核心记忆在挂起期间被遗忘、删除或过期，则恢复前强制撤销冻结前缀、绝不重放旧文本（已由 `DeferredCalls.tla` `NoReplayOfRevokedFrozenMemory` 形式化证明）。
+4. **结构化只读污点锁、统一 `PreToolUse` 两阶段 Auto Mode 权限引擎与非阻塞 `deferred_calls`（[ADR 189](./adr/189.md) / [192](./adr/192.md) / [193](./adr/193.md) / [198](./adr/198.md)）**：
+   - 物理删除全部旧正则护栏（含 5 份早期污点正则与浏览器 42 条写操作正则）并纳入 `check-architecture.mjs` 禁单，以单调污点账本（`taint-lock.ts`）与三层统一 `PreToolUse` 权限引擎（`modules/permissions/`）替代：Tier 1 只读工具与 Tier 2 本地受控写入/离线沙盒 0 ms 直通；Tier 3 外部写/联网沙盒/浏览器交互动作先经确定性单调硬锁（污点公网、非白名单域名、密码框），再经推理盲态两阶段 Auto Mode 分类器（剥离助手思考与工具输出，Stage 1 单 token 初筛 + Stage 2 同前缀 CoT 复审，异常 fail-closed，连续 3 次或单轮 20 次拒绝自动升级人工确认）。
+   - `deferred_calls` 统一覆盖前台轮次（`owner_kind='turn'`）与后台委托/跟进（`owner_kind IN ('task_run','timer')`，24 小时 TTL，Web 顶栏 `BackgroundDeferredBar` 与 IM 4 位确认码双向审批）；挂起冻结 `(frozen_system, frozen_tools, frozen_messages)` 并持久化 `renderedMemoryIds`、`memoryRevisions` 与 `parentSources`，若冻结前缀内任一核心记忆在挂起期间被遗忘、删除或过期，则恢复前强制撤销冻结前缀、绝不重放旧文本（已由 `DeferredCalls.tla` `2,277,678` 状态形式化验证）。
 
 ### 4.4 内核四：受控浏览器与容器 Sandbox 执行环境
-1. **受控持久化浏览器（`~/.aide/browser-profile`）**：单实例 `--headless=new` 持久化 Chromium 上下文（`1280×800` 视口、并发上限 2、空闲 5 分钟休眠、CDP Fetch 请求与响应双阶段阻断私网与元数据 3xx 重定向、崩溃标签页自动恢复）。单一 `browser` 工具返回紧凑 ARIA 语义快照与 `[ref=eN]` 引用，桌面接管纳入非阻塞 `deferred_calls(kind='browser_takeover')` 并支持 `:alt:<uuid>` 并发标签隔离，远程无人值守自动降级免登录公开搜索。
-2. **Linux 容器 Sandbox（Docker / OrbStack）**：按会话懒启动（`--cap-drop=ALL`、`no-new-privileges`、只读根文件系统、非特权 UID、1 CPU / 1 GiB RAM / `pids.max=64`、空闲 15 分钟休眠及孤儿清理）；仅挂载 `/inputs:ro` 与 `/outputs:rw`，严禁挂载 `$HOME` 或 `*.secret`；出网走宿主机纯 SSRF 代理（零凭据注入）；无 Docker 时优雅提示且其余全部能力可用。
+1. **受控持久化浏览器（`~/.aide/browser-profile`）**：单实例 `--headless=new` 持久化 Chromium 上下文（`1280×800` 视口、并发上限 2、空闲 5 分钟休眠、CDP Fetch 请求与响应双阶段阻断私网与元数据 3xx 重定向、崩溃标签页自动恢复）。单一 `browser` 工具返回紧凑 ARIA 语义快照与 `[ref=eN]` 引用，浏览器交互动作（点击/填表/上传）经 `inspectActionTarget` 提取 DOM 事实交由统一 `PreToolUse` 与两阶段 Auto Mode 裁决（仅保留非正则结构化 `inputType === 'password'` 守卫）；桌面接管纳入非阻塞 `deferred_calls(kind='browser_takeover')` 并支持 `:alt:<uuid>` 并发标签隔离，远程无人值守自动降级免登录公开搜索。
+2. **Linux 容器 Sandbox（Docker / OrbStack）**：按会话懒启动（`--cap-drop=ALL`、`no-new-privileges`、只读根文件系统、非特权 UID、1 CPU / 1 GiB RAM / `pids.max=64`、空闲 15 分钟休眠及孤儿清理）；仅挂载 `/inputs:ro` 与 `/outputs:rw`，严禁挂载 `$HOME` 或 `*.secret`；每运行实行最小权限出网策略（默认 `egress: 'none'`，按需申请 `allowlist` / `public`），由宿主机纯 SSRF 与域名白名单代理在 DNS 解析前拦截（零凭据注入，外部凭据严格留在宿主 `CredentialVault` `<home>/credentials.secret`）；无 Docker 时优雅提示且其余全部能力可用。
 
-### 4.5 内核五：统一事件入箱、轻量跟进、统一多端发件箱与默认安静校准
-1. **统一 `event_inbox` 与只追加 `runs`/`session_events`（[ADR 187](./adr/187.md)）**：Web、飞书、Telegram、到期定时指针与沙盒完成事件统一持久化入箱。Web 单轮零等待直接执行；IM 突发短文本按 700 ms 滑窗（上限 1,400 ms）合批并严格按 `source_class` 隔离人类输入与定时器；挂起轮次在 IM 端先于合批匹配 4 位确认码，停止/编辑/过期同步清理或替换未送出的 `reply_json`。每次运行写入 `runs` 与只追加 `session_events`。
-2. **指针解耦调度与独立轻量 `timers`（[ADR 188](./adr/188.md) / [192](./adr/192.md)）**：调度器通过零 `await` 的 `emitDue()` 发射到期指针至 `event_inbox`，消费时复核版本并原子领取。独立 `timers` 承载 `remind`（零模型准时提醒）与 `check`（只读核查），按 `(origin_turn_id, origin_generation, effect_index)` 代次隔离，编辑原提问取消全部活跃旧跟进并中止在途执行，原问题崩溃重放沿用已提交跟进；无痕与独立话题严格隐私隔离。
-3. **统一 `outbox`、运行三终态与默认安静校准（[ADR 191](./adr/191.md) / [192](./adr/192.md)）**：物理清退 `notification_queue` 与 `channel_outbox`，收敛为单一 `outbox` 表（`surface IN ('web','feishu','telegram')`，表面不可变、单库所有权与 `claim_token` 围栏、分段回执与最终结算双重 `unsettled` 本地重放、按 `(channel, recipientId)` 独立并发通道互不阻塞、DST 安全非滑动免打扰重算、通知标题与正文密钥脱敏、无痕内容绝不外发 IM）。后台运行统一结算为 `delivered` / `silent` / `deferred`，受 `evaluateQuietGate`（默认 `0.65` + 同修订评价有界校准，`onTime` 准时提醒与三连败健康告警旁路）与 3 次尝试硬上限约束；无模型恢复副本自动等待配置，不白烧重试次数。
+### 4.5 内核五：统一事件入箱、非重入有界调度、链式跟进、单一发件箱与默认安静校准
+1. **统一 `event_inbox` 与只追加 `runs`/`session_events`（[ADR 187](./adr/187.md) / [198](./adr/198.md)）**：Web、飞书、Telegram、到期定时指针与沙盒完成事件统一持久化入箱。Web 单轮零等待直接执行；IM 突发短文本按 700 ms 滑窗（上限 1,400 ms）合批并严格按 `source_class` 隔离人类输入与定时器；挂起轮次在 IM 端先于合批匹配 4 位确认码，前台 IM 回复与确认提示统一转入单一 `outbox`（已物理删除 `event_inbox.reply_json`）。每次运行写入 `runs` 与只追加 `session_events`。
+2. **非重入有界调度与支持后台链式的独立轻量 `timers`（[ADR 188](./adr/188.md) / [192](./adr/192.md) / [198](./adr/198.md)）**：调度器通过零 `await` 的 `emitDue()` 发射到期指针至 `event_inbox`，由非重入 `dispatch()` 结合 `maxSlowConcurrency = 3` 与零模型 `remind` 快车道消费并原子领取。独立 `timers` 承载 `remind`（零模型准时提醒）与 `check`（只读核查），支持前台建单与后台运行链式自设下一跳跟进（血缘追踪、`chain_depth <= 3`、单次最多 2 个、全局上限 20、粘性污点/无痕继承），编辑原提问或暂停/取消父委托级联取消全部活跃子跟进并中止在途执行。
+3. **单一 `outbox`、运行三终态与默认安静校准（[ADR 191](./adr/191.md) / [192](./adr/192.md) / [198](./adr/198.md)）**：物理清退 `notification_queue`、`channel_outbox` 与 `event_inbox.reply_json`/`deliverInboxReply`，全部 Web 通知、前台 IM 回复（`kind='im_reply'`）、延迟审批提示与后台跨端交付收敛为单一 `outbox` 表（`surface IN ('web','feishu','telegram')`，表面不可变、单库所有权与 `claim_token` 围栏、同收件人严格串行防分段交错、分段回执与最终结算双重 `unsettled` 本地重放、按 `(channel, recipientId)` 独立并发通道互不阻塞、禁用通道即时撤回与关停排空、DST 安全非滑动免打扰重算、通知标题与正文密钥脱敏、无痕内容绝不外发 IM）。后台运行统一结算为 `delivered` / `silent` / `deferred`，受 `evaluateQuietGate`（默认 `0.65` + 首次基线快照 `initialSnapshot` 豁免 + `notify=false` 归零 + 同修订评价有界校准，`onTime` 准时提醒与三连败健康告警旁路）与 3 次尝试硬上限约束；无模型恢复副本自动等待配置，不白烧重试次数。
 
 ---
 
-## 5. 统一领域模型与持久化边界（Schema v3）
+## 5. 统一领域模型与持久化边界（Schema v4）
 
-当前架构运行在清洁重建的 **SQLite Schema v3**（`V3_SCHEMA_VERSION = 3`，单库 WAL + `~/.aide/` 受控目录）之上；启动时对缺失新表/字段或含已退役表的旧 v1/v2 库严格 **fail-closed** 拒绝原位打开（保留 `*.secret` 并在新目录初始化或通过 v3 备份恢复）：
+当前架构运行在清洁重建的 **SQLite Schema v4**（`V4_SCHEMA_VERSION = 4`，单库 WAL + `~/.aide/` 受控目录）之上；常规启动遇到不兼容的旧版 v1/v2/v3 库（含已退役表/列或旧 `reply_json`）时自动保留全部 `*.secret`，删除旧 `aide.sqlite*`、`cache/retrieval` 与 `deferred-blobs` 并重建干净的 Schema v4 数据库；对高于 v4 的未知未来版本及 `verifyHome` / `restoreBackup` 核验（`verifyExisting: true`）仍严格 **fail-closed** 拒绝且不修改原文件：
 
 | 持久化表 / 目录 | 核心职责与单一事实来源 |
 |---|---|
 | **`chat_topics`、`turns`（+ `turns_fts`）、`compaction_epochs` & `tool_result_refs`** | 主对话（`id=1`）与独立话题容器、多代结构化压缩检查点代次与成员绑定、可见消息时间线、无痕与污点标记、同事务 FTS5 全文索引、懒回填语义向量及 7 天授权工具输出回读索引 |
-| **`event_inbox`** | Web、飞书、Telegram、到期定时指针、沙盒完成与待确认恢复的统一持久准入队列（合批、`source_class` 隔离、回执与退避） |
+| **`event_inbox`** | Web、飞书、Telegram、到期定时指针、沙盒完成与待确认恢复的统一持久准入队列（合批与 `source_class` 隔离，不含旧 `reply_json` 出站列） |
 | **`runs` & `session_events`** | 前台轮次、后台委托与跟进运行的统一执行记录及只追加过程日志（触发器禁改删、512 KiB 安全截断与摘要） |
-| **`timers`** | 独立轻量跟进提醒（`remind`/`check`、`origin_generation` 代次隔离、3 次重试上限与话题级联清理） |
-| **`deferred_calls` & `deferred-blobs/`** | 非阻塞人工确认、中途澄清与浏览器接管的冻结快照（含 `renderedMemoryIds` 硬撤销复核）、单消费者 `claim_attempt`、副作用幂等回执与 `0600` 外置图像块 |
+| **`timers`** | 独立轻量跟进提醒（`remind`/`check`、`origin_generation` 代次隔离、后台链式血缘与 `chain_depth <= 3` 约束、`deferred` 挂起状态、3 次重试上限与父级联清理） |
+| **`deferred_calls` & `deferred-blobs/`** | 前台轮次与后台委托/跟进（`owner_kind IN ('turn','task_run','timer')`，后台 24h TTL）统一的非阻塞人工确认、中途澄清与浏览器接管冻结快照（含 `renderedMemoryIds` 硬撤销复核）、单消费者 `claim_attempt`、副作用幂等回执与 `0600` 外置图像块 |
 | **`attachments` & `artifacts`（+ versions/followups）** | 磁盘内容寻址媒体与统一资料库（`in_library`）及版本化正式交付物与追问历史 |
 | **`memories`（+ `memories_fts`）、`memory_evidence`、`task_progress`、`reported_items`、`dream_runs`** | 分层核心/情景记忆与取代链、来源证据溯源、跨运行进度账本、30 天已告知去重账本（含 `topic` 作用域）及 Dreaming v2 运行与处理水位 |
-| **`delegations`、`schedules`、`task_runs`** | 异步委托定义、版本化修订、计划版本与 3 次上限执行尝试（`attempts < 3` 硬守卫） |
-| **`outbox` & `inbox_notifications`** | Web / 飞书 / Telegram 统一可靠出站队列与站内通知视图（含免打扰与默认安静门槛偏好） |
+| **`delegations`、`schedules`、`task_runs`** | 异步委托定义、版本化修订、计划版本与 3 次上限执行尝试（含 `'deferred'` 挂起态与 `attempts < 3` 硬守卫） |
+| **`outbox` & `inbox_notifications`** | Web 通知、前台 IM 回复（`kind='im_reply'`）、延迟确认提示与后台跨端交付的唯一可靠出站队列与站内通知视图（含免打扰与默认安静门槛偏好） |
+| **`credentials.secret`（`CredentialVault`）** | 宿主侧受保护凭据库（`0600`、`O_NOFOLLOW`、全局 `SECRET_TRIPWIRE` 监控、严禁挂载容器或进入备份） |
 
 **工程、形式化与备份约束**：
-- 保持 TypeScript Strict、Node.js 模块化单体、`packages/contracts` Zod 共享契约、`/api/private/progress` 七域增量 SSE、`dependency-cruiser` 与 `check-architecture.mjs` 零违规校验（永久封禁已退役正则文件与旧队列路径）。
+- 保持 TypeScript Strict、Node.js 模块化单体、`packages/contracts` Zod 共享契约、`/api/private/progress` 七域增量 SSE、`dependency-cruiser` 与 `check-architecture.mjs` 零违规校验（永久封禁已退役正则护栏、浏览器写操作正则、`reply_json`/`deliverInboxReply`、`extraTools` 抛出限制与旧队列路径）。
 - 五套 TLA+ 形式化模型（`scheduler-control`、`inbox-batch`、`timer-inbox`、`deferred-calls`、`outbox-dispatch`）纳入 `npm run verify` 与 [formal/manifest.json](../formal/manifest.json) 指纹锁定。
-- 一致性备份（`npm run backup` / `restore`）原子覆盖上述全部 v3 表、磁盘附件、产物与 `deferred-blobs/`（逐文件 SHA-256 校验），硬性排除所有 `*.secret*`、`browser-profile/`、`cache/` 并清除快照中的 `pairing:code` 与 `pairing:failures:*`，恢复前零模型配置时不消耗委托重试次数。
+- 一致性备份（`npm run backup` / `restore`）原子覆盖上述全部 v4 表、磁盘附件、产物与 `deferred-blobs/`（逐文件 SHA-256 校验），硬性排除所有 `*.secret*`（含 `credentials.secret`）、`browser-profile/`、`cache/` 并清除快照中的 `pairing:code` 与 `pairing:failures:*`，恢复前零模型配置时不消耗委托重试次数。
 
 ---
 

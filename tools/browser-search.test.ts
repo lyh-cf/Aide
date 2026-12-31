@@ -9,6 +9,7 @@ import { openDatabase } from '../apps/server/src/database.js'
 import { openAccount } from '../apps/server/src/modules/account/index.js'
 import { createBackup } from '../apps/server/src/modules/backup/index.js'
 import { openBrowserPool, openBrowser, hasAuthenticatedSession } from '../apps/server/src/modules/browser/index.js'
+import { openPermissionEngine } from '../apps/server/src/modules/permissions/index.js'
 import { openChat } from '../apps/server/src/modules/chat/index.js'
 import { openDelegations } from '../apps/server/src/modules/delegation/index.js'
 import { openMemory } from '../apps/server/src/modules/memory/index.js'
@@ -419,14 +420,38 @@ test(
       expect(orderRef).toBeTruthy()
       expect(pubRef).toBeTruthy()
 
-      for (const dangerousRef of [payRef!, orderRef!, pubRef!]) {
-        const blocked = await testPool.executeAction({
-          action: 'click',
-          ref: dangerousRef,
-          sessionKey: 'topic:1',
+      const permEngine = openPermissionEngine({
+        evaluateClassifier: async (req) => ({
+          verdict: /立即付款|提交订单|发布笔记/.test(req.transcript) ? 'defer' : 'allow',
+          stage: 2,
+          reason: '浏览器外部写操作需人工确认',
+          stage1Flagged: true,
+          stage1Ms: 1,
+          stage2Ms: 1,
+        }),
+      })
+      const runGuard = permEngine.createRunGuard()
+      for (const [dangerousRef, expectedLabel] of [
+        [payRef!, '立即付款'],
+        [orderRef!, '提交订单'],
+        [pubRef!, '发布笔记'],
+      ] as const) {
+        const target = await testPool.inspectActionTarget('topic:1', { action: 'click', ref: dangerousRef })
+        expect(target).toMatchObject({ role: 'button', label: expectedLabel })
+        const perm = await runGuard.evaluate({
+          toolName: 'browser',
+          args: { action: 'click', ref: dangerousRef },
+          background: false,
+          tainted: true,
+          sessionId: 'topic-1',
+          history: [],
+          prompt: '帮我查一下周末户外路线',
+          priorToolCalls: [],
+          approvedCanonicalKeys: new Set(),
+          rejectedCanonicalKeys: new Set(),
+          browserTarget: target,
         })
-        expect(blocked.blockedIrreversible).toBe(true)
-        expect(blocked.text).toContain('已拦截不可逆外部写操作')
+        expect(perm.decision).toBe('defer')
       }
       expect(paidRequests).toBe(0)
       expect(publishedRequests).toBe(0)

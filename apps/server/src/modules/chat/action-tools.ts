@@ -16,7 +16,7 @@ import {
 } from '../memory/index.js'
 import { directUserSentences } from '../../external-source.js'
 import { stripInvisibleUnicode } from '../../untrusted-content.js'
-import { approval, canonicalApprovalKey, createTurnTaint, type TurnTaint, backgroundBlocked } from './taint-lock.js'
+import { approval, canonicalApprovalKey, createTurnTaint, type TurnTaint } from './taint-lock.js'
 import { type ChatRuntime, controlLabels } from './runtime.js'
 import { isRecurringPlan, type ObservationLog } from './delegation-baseline.js'
 import type { WorkTools } from './tools.js'
@@ -109,6 +109,9 @@ const BackgroundRememberArgs = z.object({
   importance: z.number().int().min(1).max(10).nullish(),
   ttl_days: z.number().int().min(1).max(365).nullish(),
   scope: z.enum(['global', 'delegation']).default('global'),
+  tier: z.enum(['core', 'episodic']).nullish(),
+  topic_key: z.string().trim().min(1).max(120).nullish(),
+  replaces: z.uuid().nullish(),
 })
 
 const ForgetArgs = z.object({ id: z.string().uuid() })
@@ -321,9 +324,11 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
       parameters: {
         type: 'object',
         properties: {
-          tier: {type:'string',enum:['episodic']},
+          tier: { type: 'string', enum: ['core', 'episodic'], description: '情景线索填 episodic；更新用户核心画像填 core（将发起人工审批）' },
           text: { type: 'string', description: '要沉淀的情景事实或线索，简洁一句话' },
           quote: { type: 'string', description: '来源摘要或原始线索依据' },
+          topic_key: { type: 'string', description: '可选主题键（核心记忆更新将发起人工审批）' },
+          replaces: { type: 'string', description: '可选要取代的已有记忆 id（将发起人工审批）' },
           scope: {
             type: 'string',
             enum: ['global', 'delegation'],
@@ -354,7 +359,39 @@ export function openActionTools(runtime: ChatRuntime, workTools: WorkTools) {
         if (!parsed.success) {
           return invalidArgs(parsed.error, '请用 text 简述线索，scope 选 global 或 delegation。')
         }
-        if (turnTaint.isPrivilegedLocked() && ((args.tier && args.tier !== 'episodic') || args.replaces || args.topic_key)) return backgroundBlocked
+        const wantsCoreOrReplace = Boolean((parsed.data.tier && parsed.data.tier !== 'episodic') || parsed.data.replaces || parsed.data.topic_key)
+        if (wantsCoreOrReplace) {
+          if (turnTaint.rejectedCanonicalKeys.has(canonicalApprovalKey('remember', parsed.data))) {
+            return '已拦截：用户已拒绝该操作，请勿重试。'
+          }
+          await store.prepareTextEmbedding(parsed.data.text, parsed.data.triggers)
+          signal.throwIfAborted()
+          const candidate: MemoryInputValue = {
+            text: parsed.data.text,
+            quote: parsed.data.quote?.trim() || parsed.data.text,
+            source: 'user',
+            sourceTurn: turn,
+            scope: parsed.data.scope,
+            ...(parsed.data.scope === 'delegation' ? { delegation: delegationId } : {}),
+            tier: parsed.data.tier ?? 'core',
+            topicKey: parsed.data.topic_key ?? undefined,
+            supersedes: parsed.data.replaces ?? undefined,
+            importance: parsed.data.importance ?? 5,
+            triggers: parsed.data.triggers ?? undefined,
+          }
+          const superseding = store.previewSupersession(candidate)
+          const targetRevisions = store.snapshotMemoryRevisions(superseding.map((m) => m.id))
+          const safetyConflicts = store.findSafetyConflicts(candidate.text, {
+            excludeIds: new Set(superseding.map((m) => m.id)),
+            topicKey: candidate.topicKey ?? null,
+          })
+          return approval(
+            turnTaint,
+            { name: 'remember', input: candidate, targets: superseding, targetRevisions, safetyConflicts },
+            '后台更新核心记忆：' + candidate.text,
+            parsed.data,
+          )
+        }
         if (capped()) return limit
         await store.prepareTextEmbedding(parsed.data.text, parsed.data.triggers)
         signal.throwIfAborted()

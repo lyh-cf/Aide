@@ -227,6 +227,7 @@ test('超过 30000 字符的工具输出自动溢出落盘返回首尾预览，�
           name: 'emit_huge_log',
           label: '生成长日志',
           description: '返回超长日志用于测试溢出',
+          permissionTier: 1,
           parameters: { type: 'object', properties: {} },
           async execute() {
             return fullPayload

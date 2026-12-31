@@ -6,6 +6,7 @@ export {
   type ConverseDraft,
   type ConverseRoundStep,
   type ToolAuthorization,
+  type ToolAuthDecision,
   completeTextViaPi,
   completeForkedTextViaPi,
   type PiCacheFork,

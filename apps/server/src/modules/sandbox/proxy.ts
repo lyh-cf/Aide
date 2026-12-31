@@ -194,17 +194,46 @@ function sanitizeForwardHeaders(headers: IncomingHttpHeaders, hostHeader: string
   return clean
 }
 
+export type SandboxEgressMode = 'none' | 'allowlist' | 'public'
+
+export type SandboxEgressPolicy = {
+  mode: SandboxEgressMode
+  allowedHosts?: readonly string[]
+}
+
+export function isAllowedEgressHost(rawHost: string, allowedHosts?: readonly string[]): boolean {
+  if (!allowedHosts?.length) return false
+  const host = rawHost.replace(/^\[|\]$/g, '').replace(/\.$/, '').trim().toLowerCase()
+  if (!host) return false
+  return allowedHosts.some((raw) => {
+    const allowed = raw.replace(/^\[|\]$/g, '').replace(/\.$/, '').trim().toLowerCase()
+    return Boolean(allowed) && (host === allowed || host.endsWith('.' + allowed))
+  })
+}
+
+function checkEgressPolicy(rawHost: string, policy: SandboxEgressPolicy): string | null {
+  if (policy.mode === 'none') {
+    return 'Blocked by Aide sandbox egress policy: network disabled for this run'
+  }
+  if (policy.mode === 'allowlist' && !isAllowedEgressHost(rawHost, policy.allowedHosts)) {
+    return `Blocked by Aide sandbox egress allowlist: host ${rawHost} is not permitted`
+  }
+  return null
+}
+
 export type SandboxProxyOptions = {
   lookup?: ProxyLookup
   connect?: (target: { ip: string; port: number; family: 4 | 6 }) => Socket
   transportEndpoint?: (target: { ip: string; port: number; family: 4 | 6 }) => { host: string; port: number }
   unixSocketPath?: string
+  egressPolicy?: SandboxEgressPolicy
 }
 
 function createFirewallHttpServer(
   lookup: ProxyLookup,
   sockets: Set<Socket>,
   options: SandboxProxyOptions,
+  getPolicy: () => SandboxEgressPolicy,
 ): Server {
   const server = createServer(async (req, res) => {
     const rawUrl = req.url ?? ''
@@ -224,6 +253,12 @@ function createFirewallHttpServer(
     if (parsed.username || parsed.password) {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
       res.end('Blocked by Aide sandbox SSRF firewall: URL credentials forbidden')
+      return
+    }
+    const egressBlocked = checkEgressPolicy(parsed.hostname, getPolicy())
+    if (egressBlocked) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end(egressBlocked)
       return
     }
     const targetPort = parsed.port ? Number(parsed.port) : 80
@@ -278,6 +313,14 @@ function createFirewallHttpServer(
       clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
+    const egressBlocked = checkEgressPolicy(authority.host, getPolicy())
+    if (egressBlocked) {
+      const msg = `${egressBlocked}\n`
+      clientSocket.end(
+        `HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(msg)}\r\nConnection: close\r\n\r\n${msg}`,
+      )
+      return
+    }
     let target: Awaited<ReturnType<typeof resolvePublicProxyTarget>>
     try {
       target = await resolvePublicProxyTarget(authority.host, authority.port, lookup)
@@ -324,8 +367,13 @@ export async function startSandboxProxy(options: SandboxProxyOptions = {}) {
   const lookup = options.lookup ?? defaultLookup
   const sockets = new Set<Socket>()
   const unixListeners = new Map<string, Server>()
+  let currentPolicy: SandboxEgressPolicy = options.egressPolicy ?? { mode: 'public' }
+  const getPolicy = () => currentPolicy
+  const setPolicy = (next: SandboxEgressPolicy) => {
+    currentPolicy = next
+  }
 
-  const server = createFirewallHttpServer(lookup, sockets, options)
+  const server = createFirewallHttpServer(lookup, sockets, options, getPolicy)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   server.unref()
@@ -339,7 +387,7 @@ export async function startSandboxProxy(options: SandboxProxyOptions = {}) {
     const existing = unixListeners.get(socketPath)
     if (existing) return socketPath
     rmSync(socketPath, { force: true })
-    const unixServer = createFirewallHttpServer(lookup, sockets, options)
+    const unixServer = createFirewallHttpServer(lookup, sockets, options, getPolicy)
     if (Buffer.byteLength(socketPath, 'utf8') >= 96) {
       const prevCwd = process.cwd()
       process.chdir(dirname(socketPath))
@@ -388,6 +436,8 @@ export async function startSandboxProxy(options: SandboxProxyOptions = {}) {
     port: address.port,
     hostUrl: `http://127.0.0.1:${address.port}`,
     unixSocketPath: options.unixSocketPath ?? null,
+    getPolicy,
+    setPolicy,
     bindUnixSocket,
     unbindUnixSocket,
     async close(): Promise<void> {

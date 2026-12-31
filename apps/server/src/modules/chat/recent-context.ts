@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3'
-import { isRasterImage, Turn, type MediaRef } from '@aide/contracts'
+import { isRasterImage, Turn, type MediaRef, type TurnSourceChannel } from '@aide/contracts'
+import { formatStableUserTurnHeader } from './capability-registry.js'
 import { replayAssistantText, replayTurns } from '../history/index.js'
 import { redactSecrets, SECRET_TRIPWIRE } from '../../inference-guard.js'
 import { redactReplay, redactTopic, type StoredReplay } from './history-secrets.js'
@@ -58,17 +59,6 @@ export function projectionTaint(messages: readonly RecentMessage[]) {
   }
   return { locked, external }
 }
-
-const clock = (ms: number) =>
-  new Date(ms).toLocaleString('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
 
 export function archivedImageMarker(id: string, name = id, mime = 'image/jpeg') {
   return (
@@ -220,16 +210,17 @@ export function projectRecentContext(
   // The current checkpoint can contain answers from the future of an archived edit.
   const replay = cutoff <= meta.compacted_through_rowid || selfRow?.compacted === 1
   let remaining = ARCHIVED_REPLAY_MAX_BYTES
+  const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' })
   const rows = db
     .prepare(
       `SELECT t.id,t.generation,t.question,t.kind,t.topic,t.created,t.state,t.stopped,t.image,t.files,t.artifacts,t.answer,t.failure,
-          t.tainted,t.history_tainted,t.partial,t.replayQuestion,t.replayAnswer FROM ${replayTurns} t
+          t.tainted,t.history_tainted,t.sourceChannel,t.partial,t.replayQuestion,t.replayAnswer FROM ${replayTurns} t
         WHERE t.topic=? AND t.rowid>? AND t.rowid<? AND (?=0 OR t.compacted=0)
           AND t.kind='chat' AND t.state!='writing' ORDER BY t.rowid` +
         (replay ? ' DESC LIMIT 20' : ''),
     )
     .all(topic, floor, cutoff, floor) as (StoredReplay & {
-      generation: number | null; image: string | null; tainted: number; history_tainted: number
+      generation: number | null; image: string | null; tainted: number; history_tainted: number; sourceChannel: string | null
     })[]
   const recentTaskCount = Number(
     db.prepare(
@@ -244,9 +235,11 @@ export function projectRecentContext(
     const hasRowMedia = Boolean(row.image) || t.files.length > 0
     const rowLocked = Boolean(row.tainted || row.history_tainted || hasRowMedia)
     const rowExternal = Boolean(row.tainted || (row.history_tainted && !hasRowMedia))
+    const src: TurnSourceChannel = row.sourceChannel === 'telegram' || row.sourceChannel === 'feishu' ? row.sourceChannel : 'web'
+    const replayHeader = t.created > 0 ? formatStableUserTurnHeader(src, shanghaiDay.format(t.created)) : ''
     const user: RecentMessage = {
       turnId: t.id, generation: row.generation, role: 'user',
-      content: '（' + clock(t.created) + '）' + row.replayQuestion,
+      content: replayHeader ? `${replayHeader}\n\n${row.replayQuestion}` : row.replayQuestion,
       ...(rowLocked ? { taintedSource: true } : {}),
       ...(rowExternal ? { externalTainted: true } : {}),
     }

@@ -1,4 +1,11 @@
 import { logModelEvents, type SessionRun } from '../session-log/index.js'
+import {
+  classifyToolTier,
+  resolveSandboxEgressPolicy,
+  type ClassifierToolCallRecord,
+  type SandboxActionTarget,
+  type SandboxEgressMode,
+} from '../permissions/index.js'
 import { randomUUID } from 'node:crypto'
 import { MAIN_TOPIC_ID } from '@aide/contracts'
 import { assertSafeModelText, SECRET_TRIPWIRE, SECRET_UNAVAILABLE, trackSecrets } from '../../inference-guard.js'
@@ -239,10 +246,14 @@ export function openResponder(runtime: ChatRuntime) {
     turnId?: string
     now: number
   }) {
-    const sourceChannel =
+    const turnRow =
       input.turnId && !input.background
-        ? db.prepare('SELECT sourceChannel FROM turns WHERE id=?').pluck().get(input.turnId)
-        : 'web'
+        ? (db.prepare('SELECT sourceChannel,created FROM turns WHERE id=?').get(input.turnId) as
+            | { sourceChannel: string; created: number }
+            | undefined)
+        : undefined
+    const sourceChannel = turnRow?.sourceChannel ?? 'web'
+    const turnCreatedAt = turnRow && turnRow.created > 0 ? turnRow.created : input.now
     const snapshot = await collectRuntimeCapabilities({
       ...(input.timer ? { search: options.search, fetchPage: options.fetchPage } : options),
       memory: Boolean(memory),
@@ -276,7 +287,7 @@ export function openResponder(runtime: ChatRuntime) {
       topicPrefixCache.delete(key)
       topicPrefixCache.set(key, previous)
       const { system, recalled, renderedCoreIds, snapshotCoreRevisions, frozen } = previous
-      return { system, recalled, renderedCoreIds, snapshotCoreRevisions, frozen, snapshot, names, reused: true }
+      return { system, recalled, renderedCoreIds, snapshotCoreRevisions, frozen, snapshot, names, reused: true, bgDirectory: '', turnCreatedAt }
     }
 
     const items = memory && input.memoryScope ? [...memory.modelCandidates({ ...input.memoryScope, at: input.now })] : []
@@ -289,13 +300,14 @@ export function openResponder(runtime: ChatRuntime) {
     const renderedCoreIds = new Set(recalled.entries.map((entry) => entry.id))
     const reportScope = input.memoryScope && 'delegation' in input.memoryScope ? 'delegation' : 'topic'
     const reportRef = input.memoryScope && 'delegation' in input.memoryScope ? input.memoryScope.delegation : String(input.topic)
+    const directoryText = input.memoryScope && memory ? buildMemoryDirectory(items, renderedCoreIds,
+      Number(db.prepare("SELECT count(*) FROM task_progress WHERE status IN ('active','blocked') AND (scope='global' OR (scope=? AND scope_ref=?))")
+        .pluck().get(reportScope, reportRef)),
+      Number(db.prepare("SELECT count(*) FROM reported_items WHERE (scope='global' OR (scope=? AND scope_ref=?)) AND reported_at>=? AND (expires_at IS NULL OR expires_at>?)")
+        .pluck().get(reportScope, reportRef, input.now - 30 * 86400000, input.now))) : ''
     const system = buildSystemPrompt(snapshot, {
       ...context,
-      directory: input.memoryScope && memory ? buildMemoryDirectory(items, renderedCoreIds,
-        Number(db.prepare("SELECT count(*) FROM task_progress WHERE status IN ('active','blocked') AND (scope='global' OR (scope=? AND scope_ref=?))")
-          .pluck().get(reportScope, reportRef)),
-        Number(db.prepare("SELECT count(*) FROM reported_items WHERE (scope='global' OR (scope=? AND scope_ref=?)) AND reported_at>=? AND (expires_at IS NULL OR expires_at>?)")
-          .pluck().get(reportScope, reportRef, input.now - 30 * 86400000, input.now))) : '',
+      directory: input.background ? '' : directoryText,
       memories: recalled,
     })
     if (cacheable) {
@@ -307,7 +319,7 @@ export function openResponder(runtime: ChatRuntime) {
         topicPrefixCache.delete(oldestKey)
       }
     }
-    return { system, recalled, snapshot, names, renderedCoreIds, snapshotCoreRevisions, frozen: snapshot, reused: false }
+    return { system, recalled, snapshot, names, renderedCoreIds, snapshotCoreRevisions, frozen: snapshot, reused: false, bgDirectory: input.background ? directoryText : '', turnCreatedAt }
   }
 
   async function respond(
@@ -349,7 +361,7 @@ export function openResponder(runtime: ChatRuntime) {
     const evidence = new Map<string, number>()
     const now = chatClock()
     const activity: ActivityItem[] = JSON.parse(turnTaint?.priorActivityJson || '[]')
-    const { system, recalled, snapshot, names, renderedCoreIds, snapshotCoreRevisions, frozen, reused } = await resolveStableSystemPrefix({
+    const { system, recalled, snapshot, names, renderedCoreIds, snapshotCoreRevisions, frozen, reused, bgDirectory, turnCreatedAt } = await resolveStableSystemPrefix({
       topic,
       turnId: id,
       prompt,
@@ -404,9 +416,10 @@ export function openResponder(runtime: ChatRuntime) {
             .join('\n')
         : ''
     const turnContext = buildTurnContext(snapshot, {
-      day: shanghaiDay.format(now),
+      day: shanghaiDay.format(turnCreatedAt),
       sourceChannel: snapshot.sourceChannel,
       background,
+      directory: bgDirectory,
       frozen,
       episodic: [updates, recentTaskNote].filter(Boolean).join('\n'),
     })
@@ -458,6 +471,31 @@ export function openResponder(runtime: ChatRuntime) {
     // Pi executes calls sequentially. Keep the checked result only until the matching end event.
     let sessionText: string | undefined
     let externalResult = false
+    const permissionGuard = runtime.permissions.createRunGuard()
+    const priorToolCalls: ClassifierToolCallRecord[] = []
+    const browserSessionKey = background && memoryScope && 'delegation' in memoryScope
+      ? `delegation:${memoryScope.delegation}` : `topic:${topic}`
+    const extraToolSpecs = new Map(
+      (options.extraTools ?? []).map((tool) => [
+        tool.name,
+        { permissionTier: tool.permissionTier, irreversible: tool.irreversible, externalComm: tool.externalComm },
+      ]),
+    )
+    const emptyKeys = new Set<string>()
+    const resolvedSessionId = background
+      ? (memoryScope && 'delegation' in memoryScope ? `delegation-${memoryScope.delegation}` : `bg-topic-${topic}`)
+      : `topic-${topic}`
+    const syncAuthorize = (info: Parameters<NonNullable<Parameters<typeof converseResult>[0]['planToolCall']>>[0]) => {
+      if (info.toolName === 'browser') {
+        if (browserBatch.round !== info.round) browserBatch = { round: info.round, key: randomUUID(), stale: false }
+        const { action, ref, key, text } = info.args ?? {}
+        const targetsElement = action === 'press' && (Boolean(ref) || String(key ?? text ?? '') === 'Enter')
+        if (browserBatch.stale && (action === 'click' || action === 'type' || action === 'select' || targetsElement)) {
+          return { block: true as const, reason: '同批次前序浏览器引用已失效并刷新了快照，本动作未执行；请按最新快照编号在下一轮操作。' }
+        }
+      }
+      return foreground?.authorizeToolCall(info)
+    }
     return converseResult({
       resumeFrom: turnTaint?.resumeFrom, priorLoop:turnTaint?.priorLoop,
       system,
@@ -473,7 +511,7 @@ export function openResponder(runtime: ChatRuntime) {
         activeTools.map(({ name, description, parameters }) => ({ name, description, parameters }))),
       reportTools: streamSink?.timer ? ['notify_user']
         : background ? ['notify_user', 'create_artifact', 'update_artifact'] : undefined,
-      ...(background ? {} : { sessionId: `topic-${topic}` }),
+      sessionId: resolvedSessionId,
       clock: chatClock,
       onCacheFork: foreground ? request => {
         // A raw external tool result belongs only to this turn, even if its source is still readable.
@@ -539,18 +577,92 @@ export function openResponder(runtime: ChatRuntime) {
         releaseBrowserBatch()
         output?.onRoundEnd()
       },
-      authorizeToolCall(info) {
-        if (info.toolName === 'browser') {
-          // Round numbers restart on every response, including retries on the same tab.
-          if (browserBatch.round !== info.round) browserBatch = { round: info.round, key: randomUUID(), stale: false }
-          const { action, ref, key, text } = info.args ?? {}
-          // Enter without a ref still acts on the focused element, which a failed type never changed.
-          const targetsElement = action === 'press' && (Boolean(ref) || String(key ?? text ?? '') === 'Enter')
-          if (browserBatch.stale && (action === 'click' || action === 'type' || action === 'select' || targetsElement)) {
-            return { block: true, reason: '同批次前序浏览器引用已失效并刷新了快照，本动作未执行；请按最新快照编号在下一轮操作。' }
+      planToolCall: syncAuthorize,
+      async authorizeToolCall(info) {
+        const syncBlock = syncAuthorize(info)
+        if (syncBlock) return syncBlock
+        const args = info.args ?? {}
+        const currentTainted = Boolean(externalResult || turnTaint?.isPrivilegedLocked() || hasRecalledExternal)
+        let sandboxTarget: SandboxActionTarget | null = null
+        if (info.toolName === 'sandbox_exec') {
+          const hasLibraryFiles = Boolean(options.attachments?.listLibrary().some((file) => file.inLibrary))
+          const hasTopicFiles = Boolean(
+            turnTaint?.hasAttachment ||
+            db.prepare("SELECT 1 FROM turns WHERE topic=? AND (files!='[]' OR image IS NOT NULL) LIMIT 1").get(topic),
+          )
+          const rawEgress = typeof args.egress === 'string' && ['none', 'allowlist', 'public'].includes(args.egress)
+            ? (args.egress as SandboxEgressMode)
+            : null
+          const rawHosts = Array.isArray(args.allowed_hosts)
+            ? args.allowed_hosts.filter((h): h is string => typeof h === 'string')
+            : null
+          const policy = resolveSandboxEgressPolicy({
+            requestedEgress: rawEgress,
+            requestedHosts: rawHosts,
+            tainted: currentTainted,
+            hasInputs: hasLibraryFiles || hasTopicFiles,
+            trustedDomains: runtime.permissions.trustedDomains,
+          })
+          sandboxTarget = {
+            language: args.language === 'sh' ? 'sh' : 'python',
+            egressMode: policy.mode,
+            allowedHosts: policy.allowedHosts ?? [],
+            hasInputs: hasLibraryFiles || hasTopicFiles,
+            background: Boolean(args.background),
           }
         }
-        return foreground?.authorizeToolCall(info)
+        const extraToolSpec = extraToolSpecs.get(info.toolName)
+        const tier = classifyToolTier({
+          toolName: info.toolName,
+          args,
+          tainted: currentTainted,
+          extraToolSpec,
+          sandboxTarget,
+        })
+        const browserTarget =
+          tier === 3 && info.toolName === 'browser' && options.browser?.inspectActionTarget
+            ? await options.browser.inspectActionTarget(browserSessionKey, {
+                action: String(args.action ?? 'snapshot') as Parameters<NonNullable<typeof options.browser.inspectActionTarget>>[1]['action'],
+                ref: typeof args.ref === 'string' ? args.ref : undefined,
+                key: typeof args.key === 'string' ? args.key : undefined,
+                text: typeof args.text === 'string' ? args.text : undefined,
+                pressEnter: typeof args.pressEnter === 'boolean' ? args.pressEnter : undefined,
+              })
+            : null
+        const outcome = await permissionGuard.evaluate({
+          toolName: info.toolName,
+          args,
+          background,
+          tainted: currentTainted,
+          sessionId: resolvedSessionId,
+          history,
+          prompt,
+          priorToolCalls,
+          approvedCanonicalKeys: turnTaint?.approvedCanonicalKeys ?? emptyKeys,
+          rejectedCanonicalKeys: turnTaint?.rejectedCanonicalKeys ?? emptyKeys,
+          extraToolSpec,
+          browserTarget,
+          sandboxTarget,
+          modelConfig: config,
+          forbiddenSecrets: secrets.refresh(),
+          signal: budget.signal,
+        })
+        if (outcome.decision === 'allow') {
+          priorToolCalls.push({ toolName: info.toolName, args })
+          return 'allow'
+        }
+        if (outcome.decision === 'deny') {
+          return { block: true, reason: outcome.reason }
+        }
+        return {
+          defer: {
+            kind: 'taint_approval',
+            canonicalKey: outcome.canonicalKey,
+            summary: outcome.summary,
+            command: outcome.command,
+            uiPayload: outcome.uiPayload,
+          },
+        }
       },
       onTool: (event) => {
         const existing = event.status !== 'running' && activity.findLast((item) => item.id === event.id)

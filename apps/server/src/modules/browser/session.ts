@@ -31,6 +31,7 @@ export class BrowserSession {
   requestedUrl?: string
   onNavigation?: (url: string) => void
   humanInputTouched = false
+  hasLoggedInIndicator = false
   private readonly handles = new Set<ElementHandle<Element>>()
   private refs = new Map<string, SnapshotRefEntry>()
   private batchRefs?: { key: string; refs: Map<string, SnapshotRefEntry> }
@@ -193,6 +194,7 @@ export class BrowserSession {
     this.clearReferences()
     this.page = page
     this.pageGeneration++
+    this.hasLoggedInIndicator = false
     Object.assign(this.info, { url: 'about:blank', title: '', domain: '', siteLabel: '' })
     this.broadcast()
     this.stream.migrate()
@@ -281,6 +283,7 @@ export class BrowserSession {
 
   update(snap: ExtractedPageSnapshot, site?: BrowserSite | null) {
     const domain = new URL(snap.url).host
+    this.hasLoggedInIndicator = snap.hasLoggedInIndicator
     this.info = {
       siteKey: site?.siteKey ?? domain, siteLabel: site?.label ?? domain, domain,
       url: snap.url, title: snap.title,

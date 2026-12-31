@@ -1,6 +1,7 @@
 import { RATEABLE, pendingReply, pendingRecovery, TURNS, type TurnRow, parseTurn } from './turn-projection.js'
 import { advanceGenerationInTx, InboxWriteError, recordWebInTx } from '../inbox/index.js'
 import { finishCurrentTurnInTx, recoverForegroundInTx } from '../session-log/index.js'
+import { recoverDeferred } from '../deferred/index.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fetchPublicPage } from '../search/index.js'
@@ -141,10 +142,18 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
   const workTools = openWorkTools(runtime, responder)
   const { chatTools, backgroundMemoryTool, timers } = openActionTools(runtime, workTools)
   const timerRunner = openTimerRunner(runtime, responder, timers)
-  const { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, interruptDelegations, notifyExpired, controlTask } =
-    openDelegationRunner(runtime, responder, workTools, backgroundMemoryTool)
+  const { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, interruptDelegations, notifyExpired, controlTask, resumeDeferredRun } =
+    openDelegationRunner(runtime, responder, workTools, backgroundMemoryTool, timers)
   const { deferred, produce, wakeClaims, compactingTopics, triggerTopicCompaction, updateTurnEstimate } =
     openTurnRunner(runtime, responder, chatTools, timers, controlTask)
+  deferred.bindBackgroundHandlers({
+    resumeTaskRun: resumeDeferredRun,
+    resumeTimer: timerRunner.resumeDeferredTimer,
+  })
+  const expireTimer = setInterval(() => {
+    if (db.open && runtime.accepting()) deferred.expire(chatClock())
+  }, 60_000)
+  expireTimer.unref?.()
   const recoverRunning = db.transaction(() => {
     for (const id of recoverForegroundInTx(db, chatClock())) updateTurnEstimate(id)
   })
@@ -609,7 +618,7 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
           supersedeParentCard(db, id, chatClock())
           updateTurnEstimate(id)
           finishCurrentTurnInTx(db, id, 'cancelled', chatClock())
-          runtime.inbox?.snapshotInTx(id)
+          runtime.inbox?.enqueueReplyInTx(id)
         }
         return count
       })
@@ -648,6 +657,8 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     ask,
     waitForTurn,
     resolveDeferredCall:deferred.resolve, correlateDeferred:deferred.correlate,
+    listPendingDeferred: deferred.listPending,
+    expireDeferredCalls: deferred.expire,
     resumeQueued,
     bindInbox: runtime.bindInbox,
     modelConfigured: () => Boolean(model.info().model),
@@ -655,10 +666,13 @@ function assembleChat(runtime: ReturnType<typeof createChatRuntime>) {
     accepting: runtime.accepting,
     beginShutdown: runtime.beginShutdown,
     async shutdown(timeoutMs?: number) {
+      clearInterval(expireTimer)
       runtime.beginShutdown()
       timerRunner.interruptTimers()
       if (db.open) interruptDelegations()
+      await deferred.drainBackground(timeoutMs)
       await runtime.shutdown(timeoutMs, () => { if (db.open) recoverRunning.immediate() })
+      if (db.open) db.transaction(() => recoverDeferred(db)).immediate()
     },
     waitForOutput: responder.waitForOutput,
     submitClarification(parentId: string, payload: SubmitClarification) {

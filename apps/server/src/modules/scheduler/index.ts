@@ -137,12 +137,16 @@ type Pending = { id: string; source: 'timer' | 'delegation'; target: string; key
 
 export function openScheduler(
   db: Database.Database,
-  options: { clock?: () => number } = {},
+  options: { clock?: () => number; maxSlowConcurrency?: number } = {},
 ) {
   const clock = options.clock ?? Date.now
+  const maxSlowConcurrency = Math.max(1, options.maxSlowConcurrency ?? 3)
   const handlers = new Map<Purpose, ClaimOptions & { handler: Handler }>()
   const inFlight = new Set<string>()
   const inFlightTimers = new Set<string>()
+  const activeRuns = new Set<Promise<void>>()
+  let activeSlow = 0
+  let dispatching = false
   let timerRegistration: TimerRegistration | undefined
   function registerTimer(handler: TimerRegistration['handler'], { onClaim }: Pick<TimerRegistration, 'onClaim'>) {
     timerRegistration = { handler, onClaim }
@@ -151,6 +155,8 @@ export function openScheduler(
   let stopped = false
   // 计划到了结束时间、刚变为已到期时调用一次
   let expired: (delegation: string) => void = () => {}
+  const timerMode = db.prepare<[string], string>('SELECT mode FROM timers WHERE id=?').pluck()
+  const isFastTimer = (ptr: Pending) => ptr.source === 'timer' && timerMode.get(ptr.target) === 'remind'
 
   function register(purpose: Purpose, handler: Handler, { onClaim }: ClaimOptions = {}) {
     handlers.set(purpose, { handler, onClaim })
@@ -349,6 +355,105 @@ export function openScheduler(
     return runId
   })
 
+  function orderDue(due: Pending[]) {
+    const fast: Pending[] = []
+    const slow: Pending[] = []
+    for (const ptr of due) (isFastTimer(ptr) ? fast : slow).push(ptr)
+    return { fast, slow, ordered: [...fast, ...slow] }
+  }
+
+  function trackBackground(work: Promise<void>) {
+    activeRuns.add(work)
+    void work.finally(() => { activeRuns.delete(work) })
+  }
+
+  function dispatch(at = clock()) {
+    if (stopped || dispatching) return { at, launched: 0 }
+    dispatching = true
+    let launched = 0
+    const claimErrors: unknown[] = []
+    try {
+      emitDue(at)
+      if (stopped) return { at, launched }
+      const rawDue = db.prepare<[number], Pending>(`SELECT id,source,external_id AS target,dedupe_key AS key,
+        payload_json AS payload,topic FROM event_inbox WHERE state='pending' AND source_class='timer'
+        AND source IN ('delegation','timer') AND available_at<=? ORDER BY seq`).all(at)
+      const { fast, slow } = orderDue(rawDue)
+      for (const ptr of fast) {
+        if (stopped) break
+        const id = ptr.target
+        if (!timerRegistration || inFlightTimers.has(id)) continue
+        let runId
+        try {
+          runId = claimTimer.immediate(ptr, at, timerRegistration.onClaim)
+        } catch (error) {
+          claimErrors.push(error)
+          continue
+        }
+        if (!runId) continue
+        inFlightTimers.add(id)
+        launched++
+        const reg = timerRegistration
+        trackBackground(Promise.resolve().then(() => reg.handler(id, at, runId)).then(() => {}, () => {}).finally(() => {
+          inFlightTimers.delete(id)
+        }))
+      }
+      for (const ptr of slow) {
+        if (stopped || activeSlow >= maxSlowConcurrency) break
+        const id = ptr.target
+        if (ptr.source === 'timer') {
+          if (!timerRegistration || inFlightTimers.has(id)) continue
+          let runId
+          try {
+            runId = claimTimer.immediate(ptr, at, timerRegistration.onClaim)
+          } catch (error) {
+            claimErrors.push(error)
+            continue
+          }
+          if (!runId) continue
+          inFlightTimers.add(id)
+          activeSlow++
+          launched++
+          const reg = timerRegistration
+          trackBackground(Promise.resolve().then(() => reg.handler(id, at, runId)).then(() => {}, () => {}).finally(() => {
+            inFlightTimers.delete(id)
+            activeSlow--
+            if (!stopped && db.open) queueMicrotask(() => { try { dispatch() } catch {} })
+          }))
+          continue
+        }
+        if (inFlight.has(id)) continue
+        const row: SchedulePointer = JSON.parse(ptr.payload)
+        const plan = SchedulePlan.parse(JSON.parse(row.plan))
+        const registration = handlers.get(plan.purpose)
+        if (!registration) continue
+        const { handler, onClaim } = registration
+        let claimed
+        try {
+          const next = advance(plan, row.nextRun, at)
+          claimed = claimSlot.immediate(ptr, row, at, plan.kind, next, onClaim)
+        } catch (error) {
+          claimErrors.push(error)
+          continue
+        }
+        if (!claimed) continue
+        inFlight.add(id)
+        activeSlow++
+        launched++
+        const runId = claimed.runId
+        trackBackground(Promise.resolve().then(() => (runId === undefined ? handler(id, at) : handler(id, at, runId))).then(() => {}, () => {}).finally(() => {
+          inFlight.delete(id)
+          activeSlow--
+          if (!stopped && db.open) queueMicrotask(() => { try { dispatch() } catch {} })
+        }))
+      }
+    } finally {
+      dispatching = false
+    }
+    if (claimErrors.length) throw claimErrors[0]
+    return { at, launched }
+  }
+
   async function tick(at = clock()) {
     const triggered: { delegation: string; kind: Purpose }[] = []
     emitDue(at)
@@ -415,11 +520,15 @@ export function openScheduler(
     timer = undefined
   }
 
+  async function drain() {
+    while (activeRuns.size) await Promise.allSettled([...activeRuns])
+  }
+
   async function startup() {
     if (stopped || timer) return stop
-    timer = setInterval(() => void tick().catch(() => {}), 1000)
+    timer = setInterval(() => { try { dispatch() } catch {} }, 1000)
     timer.unref()
-    await tick()
+    try { dispatch() } catch {}
     return stop
   }
 
@@ -435,6 +544,6 @@ export function openScheduler(
     })
   }
 
-  return { configure, register, registerTimer, emitDue, onExpire, tick, startup, stop, state }
+  return { configure, register, registerTimer, emitDue, onExpire, dispatch, drain, tick, startup, stop, state }
 }
 export type SchedulerService = ReturnType<typeof openScheduler>

@@ -10,11 +10,14 @@ import type { AttachmentService } from '../attachments/index.js'
 import { assertSafeExtraReadPaths, assertSafeSandboxMounts, assertSafeStagingRoot, type SandboxMountSpec } from './mounts.js'
 import {
   attachStdioProxyBridge,
+  isAllowedEgressHost,
   isForbiddenSandboxHostname,
   isPublicSandboxAddress,
   resolvePublicProxyTarget,
   startSandboxProxy,
   type ProxyLookup,
+  type SandboxEgressMode,
+  type SandboxEgressPolicy,
   type SandboxProxy,
   type SandboxProxyOptions,
   type StdioProxyBridgeHandle,
@@ -45,11 +48,14 @@ import {
 export {
   assertSafeSandboxMounts,
   attachStdioProxyBridge,
+  isAllowedEgressHost,
   isForbiddenSandboxHostname,
   isPublicSandboxAddress,
   resolvePublicProxyTarget,
   startSandboxProxy,
   type ProxyLookup,
+  type SandboxEgressMode,
+  type SandboxEgressPolicy,
   type SandboxMountSpec,
   type SandboxProxy,
   type SandboxProxyOptions,
@@ -97,6 +103,7 @@ type SessionState = {
   stagingDir: string
   inputsDir: string
   outputsDir: string
+  proxy: SandboxProxy
   proxyBridge: ProxyBridgeSession
   stagedFiles: Map<string, string>
   lastUsed: number
@@ -130,6 +137,7 @@ type Execution = InputScope &
     timeoutSeconds?: number | null
     background?: boolean
     foregroundWaitMs?: number
+    egressPolicy?: SandboxEgressPolicy
   }
 
 const localRuns = new Set<string>()
@@ -175,7 +183,7 @@ export function openSandbox(
       image: current.image,
       imageReady: current.imageReady,
       activeContainers: sessions.size,
-      proxyRunning: proxy !== null,
+      proxyRunning: proxy !== null || sessions.size > 0,
       message: current.message,
     })
   }
@@ -239,6 +247,7 @@ export function openSandbox(
     sessions.delete(scope)
     localRuns.delete(existing.runId)
     await existing.proxyBridge.close().catch(() => {})
+    await existing.proxy.close().catch(() => {})
     await removeContainerSafe(existing.containerId)
     removeStagingSafe(existing.stagingDir)
     if (db.open) {
@@ -355,6 +364,7 @@ export function openSandbox(
     }
 
     let proxyBridge: ProxyBridgeSession | null = null
+    let sessionProxy: SandboxProxy | null = null
     try {
       const inspected = await runDocker(['inspect', '--format', '{{json .HostConfig}}', containerId], {
         timeoutMs: 5000,
@@ -403,13 +413,18 @@ export function openSandbox(
       if (started.code !== 0) {
         throw Error(`启动沙盒容器失败：${started.stderr.trim() || '未知错误'}`)
       }
+      sessionProxy = await startSandboxProxy({
+        ...options.proxyOptions,
+        egressPolicy: { mode: 'none' },
+      })
       proxyBridge = await spawnProxyBridge({
         containerId,
-        hostProxyPort: proxy.port,
+        hostProxyPort: sessionProxy.port,
         signal,
       })
     } catch (error) {
       await proxyBridge?.close().catch(() => {})
+      await sessionProxy?.close().catch(() => {})
       await removeContainerSafe(containerId)
       removeStagingSafe(stagingDir)
       localRuns.delete(runId)
@@ -429,6 +444,7 @@ export function openSandbox(
       stagingDir,
       inputsDir,
       outputsDir,
+      proxy: sessionProxy!,
       proxyBridge,
       stagedFiles: new Map(),
       lastUsed: activeAt,
@@ -493,9 +509,13 @@ export function openSandbox(
     try {
       if (shuttingDown) throw Error('沙盒已关闭')
       const session = await ensureSession(scope, runtime.image, runtime.imageReady, signal)
-      await stageInputFiles(session, inputPlan(db, home, attachments, input))
+      const plannedInputs = inputPlan(db, home, attachments, input)
+      await stageInputFiles(session, plannedInputs)
       if (shuttingDown) throw Error('沙盒已关闭')
       secrets.refresh()
+      const effectiveEgress: SandboxEgressPolicy =
+        input.egressPolicy ?? (plannedInputs.size > 0 ? { mode: 'none' } : { mode: 'public' })
+      session.proxy.setPolicy(effectiveEgress)
       let beforeOutputs
       try {
         beforeOutputs = snapshotOutputs(session.outputsDir, signal)
@@ -565,6 +585,7 @@ export function openSandbox(
           if (cause instanceof SandboxOutputLimit || execController.signal.aborted) await destroySession(scope)
           throw cause
         } finally {
+          session.proxy.setPolicy({ mode: 'none' })
           signal?.removeEventListener('abort', onCallerAbort)
           activeControllers.delete(execController)
           releaseScopeLock()

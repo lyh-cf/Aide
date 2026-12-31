@@ -14,13 +14,29 @@ export type DeferredCommand =
   | { name: 'create_delegation'; terms: TaskTerms; plan: Plan; initialObservation?: ReturnType<ObservationLog['snapshot']> }
   | ({ name: 'update_delegation'; terms: TaskTerms; plan: Plan | null } & Target)
   | ({ name: 'control_delegation'; action: 'pause' | 'resume' | 'cancel' | 'stop_future' } & Target)
-  | { name: 'set_followup_timer'; fireAt: number; title: string; prompt: string; mode: string; timezone: string; index: number }
+  | {
+      name: 'set_followup_timer'
+      fireAt: number
+      title: string
+      prompt: string
+      mode: string
+      timezone: string
+      index: number
+      originKind?: 'chat' | 'delegation' | 'timer'
+      originDelegationId?: string | null
+      parentTimerId?: string | null
+      rootOriginId?: string | null
+      originRunId?: string | null
+      chainDepth?: number
+    }
   | { name: 'cancel_timer'; id: string; target: unknown }
+  | { name: 'tool_approval'; toolName: string; args: Record<string, unknown> }
 
 export function createTurnTaint(historyTainted = false, persist?: () => void) {
   return {
     historyTainted, externalHistoryTainted: false, hasAttachment: false, sources: new Set<string>(),
     get taintedByExternal() { return this.sources.size > 0 },
+    approvedCanonicalKeys: new Set<string>(),
     rejectedCanonicalKeys: new Set<string>(), savedMemoryKeys: new Set<string>(), timerEffectIndex: 0,
     freshReceipt: '', priorActivityJson: '', priorLoop: undefined as ConverseTask['priorLoop'],
     repetitions: new Map<string, number>(),

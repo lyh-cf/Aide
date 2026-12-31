@@ -7,8 +7,8 @@ const base = '/api/private/delegations'
 type ProgressStream = { events: EventSource; refs: number; last: ProgressSnapshot | null }
 const progressStreams = new WeakMap<QueryClient, ProgressStream>()
 const queries = {
-  chat: ['chat', 'chat-topics', 'topic-epochs', 'timeline-search', 'memory-turn-times'],
-  delegations: ['delegations', 'timers'],
+  chat: ['chat', 'chat-topics', 'topic-epochs', 'timeline-search', 'memory-turn-times', 'deferred'],
+  delegations: ['delegations', 'timers', 'deferred'],
   artifacts: ['artifacts', 'artifact', 'attachments'],
   memories: ['memories-all', 'memories', 'memory-turn-times'],
   notifications: ['notifications'],

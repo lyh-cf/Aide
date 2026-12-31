@@ -361,23 +361,32 @@ test('openDatabase 启用 WAL，新增和修改附件时允许合法文件名并
   }
 })
 
-test('openDatabase 明确拒绝不兼容的旧版 v1 数据库与未知高版本数据库，并给出独立目录启动指引', () => {
+test('openDatabase 对不兼容旧版 v1 自动删库重建 v4（保留 *.secret），对核验与未知高版本仍严格拒绝', () => {
   const v1Home = mkdtempSync(join(tmpdir(), 'aide-v1-incompatible-'))
   const futureHome = mkdtempSync(join(tmpdir(), 'aide-future-incompatible-'))
   try {
     const legacyDb = new Database(join(v1Home, 'aide.sqlite'))
     legacyDb.exec('CREATE TABLE attachments(id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT NULL, created INTEGER NOT NULL)')
     legacyDb.close()
+    writeFileSync(join(v1Home, 'model.secret'), 'synthetic-secret')
     const legacyBytes = readFileSync(join(v1Home, 'aide.sqlite'))
-    expect(() => openDatabase(v1Home)).toThrow(/AIDE_HOME/)
+    expect(() => openDatabase(v1Home, { verifyExisting: true })).toThrow(/schema_meta/)
     expect(readFileSync(join(v1Home, 'aide.sqlite')).equals(legacyBytes)).toBe(true)
 
-    const validV3 = openDatabase(futureHome)
-    validV3.prepare('UPDATE schema_meta SET schema_version = 99 WHERE id = 1').run()
-    validV3.pragma('journal_mode = DELETE')
-    validV3.close()
+    const rebuilt = openDatabase(v1Home)
+    try {
+      expect(rebuilt.prepare('SELECT schema_version FROM schema_meta WHERE id = 1').pluck().get()).toBe(4)
+    } finally {
+      rebuilt.close()
+    }
+    expect(readFileSync(join(v1Home, 'model.secret'), 'utf8')).toBe('synthetic-secret')
+
+    const validV4 = openDatabase(futureHome)
+    validV4.prepare('UPDATE schema_meta SET schema_version = 99 WHERE id = 1').run()
+    validV4.pragma('journal_mode = DELETE')
+    validV4.close()
     const futureBytes = readFileSync(join(futureHome, 'aide.sqlite'))
-    expect(() => openDatabase(futureHome)).toThrow(/高于当前 Aide v3 支持的版本/)
+    expect(() => openDatabase(futureHome)).toThrow(/高于当前 Aide v4 支持的版本/)
     expect(readFileSync(join(futureHome, 'aide.sqlite')).equals(futureBytes)).toBe(true)
   } finally {
     rmSync(v1Home, { recursive: true, force: true })

@@ -18,6 +18,7 @@
 EXTENDS Naturals
 
 MaxAttempts == 3
+MaxChainDepth == 3
 InitSlot == <<1, 1, 1>>
 
 VARIABLES
@@ -31,7 +32,7 @@ VARIABLES
   sStaleClaim,     \* bug flag: claimed after stop/reconfigure/revise/manualDone
   sClaimAfterStop, \* bug flag: claimed while paused/cancelled/stopped
 
-  \* Follow-up timer T state
+  \* Follow-up timer T state & chained follow-up state (PR-4)
   tStatus,         \* "pending", "running", "retry", "done", "cancelled", "failed"
   tAttempts,       \* 0..MaxAttempts
   tPtrState,       \* "none", "pending", "done", "cancelled"
@@ -39,6 +40,8 @@ VARIABLES
   tDeliveredCount, \* number of times T settled as done
   tLateSettleBug,  \* bug flag: late handler settled T after cancel
   tDoubleClaimBug, \* bug flag: same attempt claimed twice or >MaxAttempts
+  chainDepth,      \* 0..MaxChainDepth: depth of chained child timer spawned from parent delegation/timer
+  childStatus,     \* "none", "pending", "cancelled": descendant chained timer bound to parent delegation S
 
   \* Global lifecycle
   shutdown,
@@ -47,7 +50,7 @@ VARIABLES
 vars == <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
           sStaleClaim, sClaimAfterStop,
           tStatus, tAttempts, tPtrState, tRunningAttempt, tDeliveredCount,
-          tLateSettleBug, tDoubleClaimBug, shutdown, claimAfterShutdown>>
+          tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown, claimAfterShutdown>>
 
 Init ==
   /\ sStatus = "active"
@@ -65,6 +68,8 @@ Init ==
   /\ tDeliveredCount = 0
   /\ tLateSettleBug = FALSE
   /\ tDoubleClaimBug = FALSE
+  /\ chainDepth = 0
+  /\ childStatus = "none"
   /\ shutdown = FALSE
   /\ claimAfterShutdown = FALSE
 
@@ -79,7 +84,7 @@ EmitSchedulePointer ==
   /\ sPtrSlot' = sSlot
   /\ UNCHANGED <<sStatus, sSlot, sManualDone, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 EmitTimerPointer ==
@@ -89,17 +94,19 @@ EmitTimerPointer ==
   /\ tPtrState' = "pending"
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tStatus, tAttempts, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 \* --- Concurrent user / control actions between Emit and Consume ---
 
+\* Pausing/cancelling parent delegation atomically cascades cancel to descendant chained timers.
 SchedulePause ==
   /\ sStatus = "active"
   /\ sStatus' = "paused"
+  /\ childStatus' = IF childStatus = "pending" THEN "cancelled" ELSE childStatus
   /\ UNCHANGED <<sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, shutdown,
                  claimAfterShutdown>>
 
 ScheduleResume ==
@@ -107,15 +114,16 @@ ScheduleResume ==
   /\ sStatus' = "active"
   /\ UNCHANGED <<sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 ScheduleCancel ==
   /\ sStatus \in {"active", "paused"}
   /\ sStatus' = "cancelled"
+  /\ childStatus' = IF childStatus = "pending" THEN "cancelled" ELSE childStatus
   /\ UNCHANGED <<sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, shutdown,
                  claimAfterShutdown>>
 
 ScheduleStopFuture ==
@@ -123,7 +131,7 @@ ScheduleStopFuture ==
   /\ sStatus' = "future_stopped"
   /\ UNCHANGED <<sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 ScheduleReconfigureFuture ==
@@ -132,7 +140,7 @@ ScheduleReconfigureFuture ==
   /\ sSlot' = <<2, 1, 2>>
   /\ UNCHANGED <<sStatus, sPtrState, sPtrSlot, sManualDone, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 ScheduleReviseSameSlot ==
@@ -141,7 +149,7 @@ ScheduleReviseSameSlot ==
   /\ sSlot' = <<1, 2, 1>>
   /\ UNCHANGED <<sStatus, sPtrState, sPtrSlot, sManualDone, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 ScheduleManualFinishes ==
@@ -151,7 +159,7 @@ ScheduleManualFinishes ==
   /\ sManualDone' = TRUE
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 \* --- Consumer atomic claim for Schedule S ---
@@ -174,7 +182,7 @@ ConsumeScheduleClaim ==
   /\ claimAfterShutdown' = (claimAfterShutdown \/ shutdown)
   /\ UNCHANGED <<sStatus, sPtrSlot, sManualDone, tStatus, tAttempts, tPtrState,
                  tRunningAttempt, tDeliveredCount, tLateSettleBug, tDoubleClaimBug,
-                 shutdown>>
+                 chainDepth, childStatus, shutdown>>
 
 ConsumeScheduleDiscard ==
   /\ ~shutdown
@@ -185,8 +193,22 @@ ConsumeScheduleDiscard ==
               THEN <<2, sSlot[2], sSlot[3]>> ELSE sSlot
   /\ UNCHANGED <<sStatus, sPtrSlot, sManualDone, sClaimCount, sStaleClaim,
                  sClaimAfterStop, tStatus, tAttempts, tPtrState, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
+
+\* --- Chained follow-up timer spawned by active delegation/check run (hard depth <= 3) ---
+
+SpawnChainedTimer ==
+  /\ ~shutdown
+  /\ sStatus = "active"
+  /\ sClaimCount = 1
+  /\ chainDepth < MaxChainDepth
+  /\ chainDepth' = chainDepth + 1
+  /\ childStatus' = "pending"
+  /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
+                 sStaleClaim, sClaimAfterStop, tStatus, tAttempts, tPtrState,
+                 tRunningAttempt, tDeliveredCount, tLateSettleBug, tDoubleClaimBug,
+                 shutdown, claimAfterShutdown>>
 
 \* --- Consumer atomic claim, execution, retry, cancel & recovery for Timer T ---
 
@@ -204,7 +226,7 @@ ConsumeTimerClaim ==
   /\ claimAfterShutdown' = (claimAfterShutdown \/ shutdown)
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tDeliveredCount, tLateSettleBug,
-                 shutdown>>
+                 chainDepth, childStatus, shutdown>>
 
 ConsumeTimerDiscard ==
   /\ ~shutdown
@@ -213,7 +235,7 @@ ConsumeTimerDiscard ==
   /\ tPtrState' = "cancelled"
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tStatus, tAttempts, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 \* cancelTimer(id): commits cancelled status & cancels pending pointer; in-flight
@@ -224,7 +246,7 @@ CancelTimer ==
   /\ tPtrState' = IF tPtrState = "pending" THEN "cancelled" ELSE tPtrState
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tAttempts, tRunningAttempt,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 \* Handler settles legitimately (ownership check: status='running' AND attempts=tRunningAttempt).
@@ -237,7 +259,7 @@ TimerSettleDone ==
   /\ tDeliveredCount' = tDeliveredCount + 1
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tAttempts, tPtrState,
-                 tLateSettleBug, tDoubleClaimBug, shutdown, claimAfterShutdown>>
+                 tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown, claimAfterShutdown>>
 
 \* Late handler returns after cancel or crash recovery: ownership guard rejects settlement.
 TimerLateHandlerRejected ==
@@ -246,7 +268,7 @@ TimerLateHandlerRejected ==
   /\ tRunningAttempt' = 0
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tStatus, tAttempts, tPtrState,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 \* Handler fails or process crashes mid-attempt: retry if attempts < MaxAttempts, else failed.
@@ -257,7 +279,7 @@ TimerFailOrCrash ==
   /\ tRunningAttempt' = 0
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tAttempts, tPtrState,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, shutdown,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus, shutdown,
                  claimAfterShutdown>>
 
 \* recoverTimers() claims a due retry attempt (strictly bounded by MaxAttempts).
@@ -273,7 +295,7 @@ TimerClaimRetry ==
   /\ claimAfterShutdown' = (claimAfterShutdown \/ shutdown)
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tPtrState, tDeliveredCount,
-                 tLateSettleBug, shutdown>>
+                 tLateSettleBug, chainDepth, childStatus, shutdown>>
 
 Shutdown ==
   /\ ~shutdown
@@ -284,7 +306,7 @@ Shutdown ==
   /\ tRunningAttempt' = 0
   /\ UNCHANGED <<sStatus, sSlot, sPtrState, sPtrSlot, sManualDone, sClaimCount,
                  sStaleClaim, sClaimAfterStop, tAttempts, tPtrState,
-                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug,
+                 tDeliveredCount, tLateSettleBug, tDoubleClaimBug, chainDepth, childStatus,
                  claimAfterShutdown>>
 
 Done == UNCHANGED vars
@@ -301,6 +323,7 @@ Next ==
   \/ ScheduleManualFinishes
   \/ ConsumeScheduleClaim
   \/ ConsumeScheduleDiscard
+  \/ SpawnChainedTimer
   \/ ConsumeTimerClaim
   \/ ConsumeTimerDiscard
   \/ CancelTimer
@@ -337,5 +360,11 @@ NoLateSettlementAfterCancel ==
 
 NoClaimAfterShutdown ==
   ~claimAfterShutdown
+
+ChainDepthBounded ==
+  chainDepth <= MaxChainDepth
+
+NoLiveChildAfterParentCancel ==
+  (sStatus \in {"paused", "cancelled"}) => childStatus # "pending"
 
 =============================================================================

@@ -12,10 +12,10 @@ type Channel = typeof channels[number]
 type Surface = Channel | 'web'
 type Owner = {
   delegation?: string | null; timerId?: string | null; topic?: number; kind: string
-  significance?: number | null; memoryDisabled?: boolean
+  significance?: number | null; memoryDisabled?: boolean; plainText?: boolean
 }
 type Message = Owner & {
-  title?: string; dedupeKey: string; body: string; action?: string | null; digestGroup?: string | null
+  title?: string; dedupeKey: string; body: string; plainText?: boolean; action?: string | null; digestGroup?: string | null
   onTime?: boolean; artifacts?: readonly ArtifactRef[]; important?: boolean
 }
 
@@ -32,15 +32,16 @@ export function maskedPreview(kind: string) {
 function insert(db: Db, surface: Surface, recipient: string, input: Message, at: number, prefs: Preferences) {
   const topic = input.topic ?? MAIN_TOPIC_ID
   if (surface !== 'web' && (topic !== MAIN_TOPIC_ID || input.memoryDisabled)) return null
+  if (surface === 'web' && input.kind === 'im_reply') throw Error('前台回信不能投递到站内')
   if ((input.delegation && input.timerId) || (input.kind === 'timer' && !input.timerId) ||
     (input.kind === 'task' && !input.delegation)) throw Error('通知归属不正确')
   const id = randomUUID()
   const preview = input.memoryDisabled ? maskedPreview(input.kind) : input
   const saved = db.prepare(`INSERT INTO outbox(id,delivery_id,surface,recipient_id,topic,delegation_id,timer_id,
-    kind,title,text,artifacts_json,action,digest_group,on_time,significance,deliver_at,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(delivery_id,surface,recipient_id) DO NOTHING`)
+    kind,title,text,plain_text,artifacts_json,action,digest_group,on_time,significance,deliver_at,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(delivery_id,surface,recipient_id) DO NOTHING`)
     .run(id, input.dedupeKey, surface, recipient, topic, input.delegation ?? null, input.timerId ?? null, input.kind,
-      preview.title ?? '', preview.body, JSON.stringify(preview.artifacts ?? []), input.action ?? null,
+      preview.title ?? '', preview.body, Number(!!input.plainText), JSON.stringify(preview.artifacts ?? []), input.action ?? null,
       input.memoryDisabled ? null : input.digestGroup ?? null, Number(!!input.onTime), preview.significance ?? null,
       computeDeliverAt(at, surface, !!input.onTime, prefs), at, at)
   if (!saved.changes && !db.prepare('SELECT 1 FROM outbox WHERE delivery_id=? AND surface=? AND recipient_id=?')
@@ -67,6 +68,14 @@ export function cancelByDeliveryPrefix(db: Db, prefix: string, now: number) {
 export function cancelPendingByDelivery(db: Db, delivery: string, now: number) {
   return db.prepare(`UPDATE outbox SET state='cancelled',claim_token=NULL,updated_at=?
     WHERE delivery_id=? AND state IN ('pending','retry','sending')`).run(now, delivery).changes
+}
+
+export function cancelUnsentPromptInTx(db: Db, delivery: string, now: number) {
+  const rows = db.prepare<[number, string], { receipts_json: string }>(
+    `UPDATE outbox SET state='cancelled',claim_token=NULL,updated_at=?
+     WHERE delivery_id=? AND state IN ('pending','retry','sending') RETURNING receipts_json`,
+  ).all(now, delivery)
+  return { cancelled: rows.length, unsent: rows.some(r => r.receipts_json === '[]') }
 }
 
 export function reschedulePending(db: Db, web: boolean, prefs: Preferences, now: number) {
@@ -130,6 +139,7 @@ export function dispatchWeb(db: Db, now: number, immediate = false) {
 
 export function verifyOutboxInBackup(db: Db) {
   if (db.prepare(`SELECT 1 FROM outbox WHERE state='sending' OR claim_token IS NOT NULL
+    OR plain_text NOT IN (0,1) OR (kind='im_reply' AND surface='web')
     OR NOT json_valid(artifacts_json) OR json_type(artifacts_json)!='array'
     OR NOT json_valid(receipts_json) OR json_type(receipts_json)!='array'
     OR (state='sent' AND (sent_at IS NULL OR (surface!='web' AND json_array_length(receipts_json)=0)))`).get())
@@ -140,7 +150,7 @@ export function verifyOutboxInBackup(db: Db) {
       OR (n.${owner} IS NOT NULL AND n.timer_id IS NOT NULL)
       OR (n.kind IN ('task','tracking-impact') AND n.${owner} IS NULL)
       OR (n.kind='timer' AND n.timer_id IS NULL)
-      OR (n.kind IN ('sandbox','system','deferred') AND (n.${owner} IS NOT NULL OR n.timer_id IS NOT NULL))
+      OR (n.kind IN ('im_reply','sandbox','system','deferred') AND (n.${owner} IS NOT NULL OR n.timer_id IS NOT NULL))
       OR (n.timer_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM timers WHERE id=n.timer_id AND topic=n.topic))
       OR (n.${owner} IS NOT NULL AND NOT EXISTS(SELECT 1 FROM delegations WHERE id=n.${owner}))`).get())
       throw Error('备份通知归属或话题不一致')
@@ -150,6 +160,7 @@ export function verifyOutboxInBackup(db: Db) {
 export type DeliveryProgress = { receiptsJson: string; confirm: (keys: string) => void; beforePart?: () => void }
 type Claim = {
   id: string; channel: Channel; recipientId: string; token: string; deliveryId: string
+  kind: string; plainText: number
   text: string; artifactsJson: string; receiptsJson: string; attempts: number
 }
 type Settlement = {
@@ -167,7 +178,7 @@ export function openImDispatcher(db: Db, options: {
   recipients: (channel: Channel) => readonly string[] | undefined
   failure: (error: unknown) => { message: string; retryable: boolean }
   deliver: (channel: Channel, recipientId: string, reply: {
-    text: string; artifacts: ArtifactRef[]; proactive: true; progress: DeliveryProgress
+    text: string; plainText?: boolean; artifacts: ArtifactRef[]; proactive: boolean; progress: DeliveryProgress
   }) => Promise<void>
   onError: (channel: Channel, message: string) => void
 }) {
@@ -197,7 +208,8 @@ export function openImDispatcher(db: Db, options: {
 
   const claim = db.prepare(`UPDATE outbox SET state='sending',claim_token=@token,updated_at=@at
     WHERE id=(SELECT o.id FROM outbox o
-      WHERE o.surface=@channel AND o.state IN ('pending','retry') AND o.deliver_at<=@at
+      WHERE o.surface=@channel AND o.state IN ('pending','retry')
+        AND (o.deliver_at<=@at OR (o.kind='im_reply' AND o.state='pending' AND o.attempts=0))
         AND (o.on_time=1 OR @regular)
         AND o.recipient_id NOT IN (SELECT value FROM json_each(@busy))
         AND NOT EXISTS (
@@ -206,7 +218,7 @@ export function openImDispatcher(db: Db, options: {
             AND (p.state='sending' OR (p.rowid<o.rowid AND (@regular OR p.on_time=1)))
         )
       ORDER BY o.deliver_at,o.rowid LIMIT 1)
-    RETURNING id,delivery_id AS deliveryId,surface AS channel,recipient_id AS recipientId,text,
+    RETURNING id,delivery_id AS deliveryId,surface AS channel,recipient_id AS recipientId,kind,plain_text AS plainText,text,
       artifacts_json AS artifactsJson,attempts,receipts_json AS receiptsJson,claim_token AS token`)
   const fence = " WHERE id=? AND state='sending' AND claim_token=?"
   const sending = db.prepare('SELECT 1 FROM outbox' + fence)
@@ -285,7 +297,9 @@ export function openImDispatcher(db: Db, options: {
     try {
       beforePart()
       await options.deliver(channel, recipientId, {
-        text: row.text, artifacts: ArtifactRef.array().parse(JSON.parse(row.artifactsJson)), proactive: true,
+        text: row.text, plainText: Boolean(row.plainText),
+        artifacts: ArtifactRef.array().parse(JSON.parse(row.artifactsJson)),
+        proactive: row.kind !== 'im_reply',
         progress: { receiptsJson: row.receiptsJson, beforePart, confirm: keys => {
           if (!owns() || unsettled.has(token) || !commit({ mode: 'confirm', row, keys }, delivered))
             throw Error('投递回执未提交')

@@ -2,12 +2,13 @@
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
 CONSTANT Lanes
-\* Detailed run: two ordinary rows and a timed row in one lane.
+\* Detailed run: two background rows (1,2) and one on-time foreground im_reply/defer_prompt row (3) in one lane.
 \* Capacity run: five distinct Telegram recipients and an independent Feishu lane.
 IM == IF Lanes THEN 1..6 ELSE 1..3
 Surface(i) == IF i = 6 THEN "feishu" ELSE "telegram"
 Lane(i) == <<Surface(i), IF Lanes THEN i ELSE 1>>
 Timed(i) == ~Lanes /\ i = 3
+Prompt(i) == ~Lanes /\ i = 3
 \* A confirmed prefix of two text chunks and an attachment (or its warning).
 Parts(i) == IF ~Lanes /\ i = 1 THEN 3 ELSE 1
 Busy == {"claimed","wire","accepted","confirm","finish","retryWrite"}
@@ -174,6 +175,13 @@ LateCallback(i) ==
   /\ violations' = Check(rows' = rows,"fence")
   /\ UNCHANGED <<web,control>>
 
+CancelPendingPrompt(i) ==
+  /\ ~Lanes /\ ~down /\ created /\ Prompt(i)
+  /\ rows[i].phase \in {"pending","retry","claimed"} /\ rows[i].ack = 0
+  /\ stale' = IF i \in Active THEN stale \cup {i} ELSE stale
+  /\ rows' = [rows EXCEPT ![i].phase = "cancelled", ![i].token = 0]
+  /\ UNCHANGED <<web,paired,epoch,down,uncertain,violations>>
+
 \* Lanes configuration abstracts a successful remote call into a single
 \* transition after claim. It retains every possible busy recipient subset.
 LaneDone(i) ==
@@ -184,7 +192,7 @@ Detail(i) ==
   \/ \E p \in 1..Parts(i) : BeginPart(i,p)
   \/ RemoteAccept(i) \/ ConfirmPart(i) \/ Finish(i)
   \/ ConfirmWriteFail(i) \/ FinishWriteFail(i) \/ ReplayLocal(i)
-  \/ NetworkFailure(i) \/ LateCallback(i)
+  \/ NetworkFailure(i) \/ LateCallback(i) \/ CancelPendingPrompt(i)
 Next ==
   \/ EnqueueInTx \/ Configure \/ Tick \/ DispatchWeb(FALSE) \/ DispatchWeb(TRUE)
   \/ \E i \in IM : Claim(i) \/ (IF Lanes THEN LaneDone(i) ELSE Detail(i))
@@ -214,6 +222,7 @@ RevocationFence ==
   /\ \A i \in Active : paired /\ rows[i].token = epoch
   /\ \A i \in IM : epoch = 2 => rows[i].phase \notin Live
 RecoveryPreservesProgress == "recovery" \notin violations
+NoStalePromptAfterCancel == \A i \in IM : rows[i].phase = "cancelled" => rows[i].ack = 0
 WebNeverBlockedByIm == (~down /\ Due # {}) => ENABLED DispatchWeb(FALSE)
 WebEventuallyProjected == (created /\ elapsed = 1) ~> (webSent = W)
 =============================================================================

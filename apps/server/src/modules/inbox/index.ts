@@ -6,7 +6,7 @@ type Db = Database.Database
 export type ImSource = 'feishu' | 'telegram'
 export type ImRow = {
   id: string; arrival: number; channel: ImSource; senderId: string; chatId: string
-  payload: string; replyJson: string | null; receiptsJson: string; state: 'pending' | 'claimed'
+  payload: string; state: 'pending' | 'claimed'
   turnId: string | null; turnGeneration: number; createdAt: number; attempts: number
   retryAt: number; availableAt: number; batchId: string | null; topic: number; sourceClass: string
 }
@@ -15,11 +15,11 @@ export const isHumanIm = (row: string) =>
   `${row}.source IN ('feishu','telegram') AND ${row}.source_class='human'`
 export const imOwner = (row: string) => `${isHumanIm(row)} AND ${row}.batch_owner=1`
 export const awaitingImReply = (row: string) => `${imOwner(row)}
-  AND ${row}.state IN ('pending','claimed') AND ${row}.reply_json IS NULL
+  AND ${row}.state IN ('pending','claimed')
   AND ${row}.turn_generation=COALESCE((SELECT generation FROM turn_output WHERE turn_id=${row}.turn_id),0)`
 
 const imColumns = `id,seq AS arrival,topic,source AS channel,source_class AS sourceClass,sender_id AS senderId,chat_id AS chatId,
-  payload_json AS payload,reply_json AS replyJson,receipts_json AS receiptsJson,state,turn_id AS turnId,
+  payload_json AS payload,state,turn_id AS turnId,
   turn_generation AS turnGeneration,created_at AS createdAt,attempts,retry_at AS retryAt,
   available_at AS availableAt,batch_id AS batchId`
 
@@ -107,20 +107,23 @@ export function advanceGenerationInTx(db: Db, turnId: string) {
   return true
 }
 
-export function snapshotInTx(db: Db, owner: ImRow, reply: unknown) {
-  updateBatch(db, owner, 'reply_json=CASE WHEN batch_owner=1 THEN ? END', JSON.stringify(reply))
+export function completeBatchInTx(db: Db, owner: ImRow, now: number) {
+  updateBatch(db, owner, "state='done',finished_at=?,retry_at=0,last_error=NULL", now)
 }
 
-export function replacePendingReplyInTx(db: Db, turnId: string, reply: { text: string; plainText: boolean } | null) {
-  const filter = `turn_id=? AND ${imOwner('i')} AND state IN ('pending','claimed')
-    AND receipts_json='[]' AND reply_json IS NOT NULL`
-  const ids = db.prepare(`SELECT id FROM event_inbox i WHERE ${filter}`).pluck().all(turnId) as string[]
-  if (ids.length) checked(db, ids, `UPDATE event_inbox AS i SET reply_json=? WHERE ${filter}`,
-    reply === null ? null : JSON.stringify(reply), turnId)
-}
-
-export function clearPendingReplyInTx(db: Db, turnId: string) {
-  replacePendingReplyInTx(db, turnId, null)
+export function reopenBatchInTx(db: Db, turnId: string, expectedGeneration: number) {
+  const owner = db.prepare<[string, number], Omit<ImRow, 'state'> & { state: 'done' }>(
+    `SELECT ${imColumns} FROM event_inbox i WHERE turn_id=? AND turn_generation=? AND ${imOwner('i')} AND state='done'`,
+  ).get(turnId, expectedGeneration)
+  if (!owner || !owner.batchId) return false
+  const expected = memberIds(db, owner.batchId)
+  if (expected[0] !== owner.id) throw Error('收件箱批首不匹配')
+  checked(db, expected, `UPDATE event_inbox SET state='pending',claimed_at=NULL,finished_at=NULL
+    WHERE batch_id=? AND state='done' AND turn_id IS ? AND turn_generation=? AND batch_owner=(id=?)
+      AND source=? AND topic=? AND sender_id=? AND chat_id=? AND source_class=?`,
+    owner.batchId, owner.turnId, owner.turnGeneration, owner.id,
+    owner.channel, owner.topic, owner.senderId, owner.chatId, owner.sourceClass)
+  return true
 }
 
 export function rejectInTx(db: Db, turnId: string, now: number) {
@@ -221,11 +224,6 @@ export function openImInbox(db: Db, { debounce, max, inspect }: Window) {
     return db.prepare<[string, string | null], ImRow>(`SELECT ${imColumns} FROM event_inbox i
       WHERE id=? AND batch_id=? AND state='claimed' AND ${imOwner('i')}`).get(row.id, row.batchId)
   }
-  function confirm(row: ImRow, receipts: string) {
-    if (active !== row || !db.open || !db.prepare(`UPDATE event_inbox SET receipts_json=?
-      WHERE id=? AND batch_id=? AND batch_owner=1 AND state='claimed'`).run(receipts, row.id, row.batchId).changes)
-      throw Error('回执未能提交')
-  }
   function savePayload(row: ImRow, payload: unknown) {
     if (!current(row)) throw Error('领取已失效')
     db.transaction(() => checked(db, [row.id], `UPDATE event_inbox SET payload_json=?
@@ -236,15 +234,14 @@ export function openImInbox(db: Db, { debounce, max, inspect }: Window) {
     const owner = current(row)
     if (!owner) return
     if (failure === 'release') updateBatch(db, owner, "state='pending',claimed_at=NULL")
-    else if (!failure) updateBatch(db, owner, "state='done',finished_at=?,retry_at=0,last_error=NULL,reply_json=NULL", now)
+    else if (!failure) updateBatch(db, owner, "state='done',finished_at=?,retry_at=0,last_error=NULL", now)
     else updateBatch(db, owner, `state=?,attempts=attempts+batch_owner,retry_at=?*batch_owner,
-      last_error=CASE WHEN batch_owner=1 THEN ? END,claimed_at=NULL,finished_at=?,
-      reply_json=CASE WHEN ? THEN reply_json END`, failure.retryAt ? 'pending' : 'failed',
-      failure.retryAt, failure.message, failure.retryAt ? null : now, failure.retryAt)
+      last_error=CASE WHEN batch_owner=1 THEN ? END,claimed_at=NULL,finished_at=?`,
+      failure.retryAt ? 'pending' : 'failed', failure.retryAt, failure.message, failure.retryAt ? null : now)
   })
   return {
     next: () => next.get(), unbound: () => unbound.get(), select, claimInTx, bind,
-    current, confirm, savePayload, finish: finish.immediate,
+    current, savePayload, finish: finish.immediate,
     activate(row?: ImRow) { active = row },
     get active() { return active },
   }

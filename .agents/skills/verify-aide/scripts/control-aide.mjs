@@ -382,6 +382,16 @@ const server = createServer(async (req, res) => {
   const anyMessageHasImage = messages.some((m) => hasImagePart(m?.content))
   const lastUserHasImage = hasImagePart(lastUserMsg?.content)
 
+  if (textOf(messages[0]?.content).includes('Aide Auto Mode Security Classifier')) {
+    const promptText = textOf(messages.at(-1)?.content)
+    const isBenignSearch = /"role":\s*"searchbox"|"label":\s*"(?:筛选|搜索)/.test(promptText)
+    const reply = promptText.includes('STAGE 1 FAST FILTER')
+      ? (isBenignSearch ? 'NO' : 'YES')
+      : (isBenignSearch ? 'DECISION: ALLOW' : 'DECISION: DEFER 外部写操作需人工确认')
+    sseReply(res, reply)
+    return
+  }
+
   if (textOf(messages[0]?.content).includes('只整理资料')) {
     sseReply(res, JSON.stringify({ episodicMerges: [], coreUpdates: [] }))
     return

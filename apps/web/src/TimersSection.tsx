@@ -4,14 +4,14 @@ import { useQueryClient } from '@tanstack/react-query'
 import { formatTime } from './time.js'
 
 const status = {
-  pending: '等待中', running: '执行中', retry: '等待重试', done: '已完成', cancelled: '已取消', failed: '跟进失败',
+  pending: '等待中', running: '执行中', deferred: '待确认', retry: '等待重试', done: '已完成', cancelled: '已取消', failed: '跟进失败',
 } satisfies Record<FollowupTimer['status'], string>
 
 function TimerRow({ timer }: { timer: FollowupTimer }) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const live = ['pending', 'running', 'retry'].includes(timer.status)
+  const live = ['pending', 'running', 'deferred', 'retry'].includes(timer.status)
   const tone = timer.status === 'failed' || timer.status === 'retry' ? 'badge-warn' : live ? 'badge-ok' : 'badge-muted'
 
   async function cancel() {

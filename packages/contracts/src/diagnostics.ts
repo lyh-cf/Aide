@@ -3,7 +3,7 @@ import { DelegationCheckOutcome, ScheduleState } from './delegation.js'
 
 const count = z.number().int().nonnegative()
 const timestamp = z.number().int()
-const runState = z.enum(['queued', 'running', 'paused', 'retry', 'cancelled', 'failed', 'succeeded'])
+const runState = z.enum(['queued', 'running', 'paused', 'deferred', 'retry', 'cancelled', 'failed', 'succeeded'])
 const states = z.record(z.string(), count)
 
 export const DreamSummary = z.object({
@@ -32,8 +32,8 @@ export const DiagnosticsOverview = z.object({
     lastRun: timestamp.nullable(), missed: count,
   })),
   timers: z.object({
-    pending: count, running: count, retry: count, done: count, cancelled: count, failed: count,
-  }).default({ pending: 0, running: 0, retry: 0, done: 0, cancelled: 0, failed: 0 }),
+    pending: count, running: count, deferred: count.default(0), retry: count, done: count, cancelled: count, failed: count,
+  }).default({ pending: 0, running: 0, deferred: 0, retry: 0, done: 0, cancelled: 0, failed: 0 }),
   promptCache: z.object({
     inputTokens: count, outputTokens: count, cacheReadTokens: count, cacheWriteTokens: count,
     hitRate: z.number().min(0).max(1),

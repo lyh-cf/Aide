@@ -31,7 +31,7 @@ test('委托页无跟进时保留空态，仅有跟进时显示本地时刻和�
   expect(empty).not.toContain('提醒与跟进')
   expect(empty).toContain('还没有委托')
   for (const status of FollowupTimer.shape.status.options) {
-    const live = ['pending', 'running', 'retry'].includes(status)
+    const live = ['pending', 'running', 'deferred', 'retry'].includes(status)
     const html = render(page, [timer('测试标题', { status, mode: live ? 'remind' : 'check' })])
     expect(html).not.toContain('还没有委托')
     for (const text of ['测试标题', '10:00', 'Asia/Shanghai', live ? '准时提醒' : '自动跟进'])

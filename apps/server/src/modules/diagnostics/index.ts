@@ -65,6 +65,7 @@ export function openDiagnostics(db: Database.Database) {
     `).get()!
     const timers = db.prepare(`SELECT
       COUNT(*) FILTER (WHERE status='pending') AS pending, COUNT(*) FILTER (WHERE status='running') AS running,
+      COUNT(*) FILTER (WHERE status='deferred') AS deferred,
       COUNT(*) FILTER (WHERE status='retry') AS retry, COUNT(*) FILTER (WHERE status='done') AS done,
       COUNT(*) FILTER (WHERE status='cancelled') AS cancelled, COUNT(*) FILTER (WHERE status='failed') AS failed
       FROM timers`).get()

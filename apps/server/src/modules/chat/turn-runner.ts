@@ -280,7 +280,7 @@ export function openTurnRunner(
     }
     updateTurnEstimate(id)
     if (denied) runtime.inbox?.rejectInTx(id)
-    else runtime.inbox?.snapshotInTx(id)
+    else runtime.inbox?.enqueueReplyInTx(id)
   })
 
   const interrupt = db.transaction((id: string, generation: number, failure: ModelFailure) => {
@@ -292,7 +292,7 @@ export function openTurnRunner(
     finishCurrentTurnInTx(db, id, 'failed', chatClock())
     supersedeParentCard(db, id, chatClock())
     updateTurnEstimate(id)
-    runtime.inbox?.snapshotInTx(id)
+    runtime.inbox?.enqueueReplyInTx(id)
     return true
   })
 
@@ -409,13 +409,6 @@ export function openTurnRunner(
       })
       turnTaint.hasAttachment = hasAttachmentInput
       turnTaint.externalHistoryTainted = Boolean(history.taint.external)
-      if(wait) {
-        await deferred.resume(wait,turnTaint,stop.signal)
-        if(turnTaint.freshReceipt) responder.evictTopicPrefix(current.topic)
-        const prior=JSON.parse(wait.loop_state_json)
-        turnTaint.priorActivityJson=JSON.stringify(JSON.parse(prior.priorActivityJson)
-          .map((a:{status:string})=>a.status==='running'?{...a,status:turnTaint.resumeFrom?.isError?'error':'done'}:a))
-      }
       const turnUnattended = Boolean(
         current.unattended ||
         current.sourceChannel !== 'web' ||
@@ -433,6 +426,13 @@ export function openTurnRunner(
         openLedgers(db, { topic: current.topic, sourceRun: run.id }, secrets.refresh, chatClock), memoryScope,
         turnTaint, chatClock, 'foreground', item => { if (!retrieved.has(item.id)) retrieved.set(item.id, item) },
         options.rerankMemories))
+      if(wait) {
+        await deferred.resume(wait,turnTaint,stop.signal,activeTools)
+        if(turnTaint.freshReceipt) responder.evictTopicPrefix(current.topic)
+        const prior=JSON.parse(wait.loop_state_json)
+        turnTaint.priorActivityJson=JSON.stringify(JSON.parse(prior.priorActivityJson)
+          .map((a:{status:string})=>a.status==='running'?{...a,status:turnTaint.resumeFrom?.isError?'error':'done'}:a))
+      }
       const { system: stableSystem } = await resolveStableSystemPrefix({
         topic: current.topic,
         prompt: expandedPrompt,
@@ -616,7 +616,7 @@ export function openTurnRunner(
             reason: nextState === 'done' ? undefined : result.stopReason, secrets: secrets.forSettlement(),
           })
           if(wait) deferred.settle(wait,answerText||'本次操作未完成。')
-          else runtime.inbox?.snapshotInTx(input.id)
+          else runtime.inbox?.enqueueReplyInTx(input.id)
           if (invalidatedArchive) {
             resetTopicArchiveInTx(db, current.topic, chatClock())
           }

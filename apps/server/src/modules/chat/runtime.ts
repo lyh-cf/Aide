@@ -10,6 +10,13 @@ import type { BrowserService } from '../browser/index.js'
 import type { RetrievalService } from '../retrieval/index.js'
 import type { SandboxService } from '../sandbox/index.js'
 import type { SearchService } from '../search/index.js'
+import {
+  openCredentialVault,
+  openPermissionEngine,
+  type CredentialVault,
+  type PermissionConfig,
+  type PermissionEngine,
+} from '../permissions/index.js'
 import { type ConverseTool } from '../../adapters/pi/index.js'
 import type { Observer } from '../../adapters/langfuse/index.js'
 import type { trackSecrets } from '../../inference-guard.js'
@@ -58,7 +65,9 @@ export type InboundPolicy = {
   flushReadyImBeforeWeb: () => void
   access: (id: string) => 'allow' | 'defer' | 'deny'
   rejectInTx: (id: string) => void
-  snapshotInTx: (id: string) => void
+  enqueueReplyInTx: (id: string) => void
+  enqueueBroadcastInTx?: (deliveryId: string, text: string, onTime: boolean, meta?: { kind: string; plainText?: boolean }) => boolean
+  wakeOutbox?: () => void
   recover: (id: string) => void
   wake: () => void
 }
@@ -77,7 +86,8 @@ export type ChatOptions = {
   retrieval?: RetrievalService
   rerankMemories?: MemoryRerankFn
   sandbox?: SandboxService
-  browser?: Pick<BrowserService, 'overview' | 'executeAction'> & Partial<Pick<BrowserService, 'endBatch'>>
+  browser?: Pick<BrowserService, 'overview' | 'executeAction'> & Partial<Pick<BrowserService, 'endBatch' | 'inspectActionTarget'>>
+  permissions?: PermissionConfig
   unattended?: boolean
   channel?: string
   artifacts?: ArtifactService
@@ -131,6 +141,8 @@ export function createChatRuntime(
     ? { ...options, picture: options.attachments.picture } : options
   const { home } = options
   if (home) ensureCanarySecret(home)
+  const permissions: PermissionEngine = openPermissionEngine(options.permissions)
+  const credentials: CredentialVault | null = home ? openCredentialVault(home) : null
   const chatClock = options.clock ?? Date.now
   const transactionalListeners = new Set<(delivery: MainDeliveryEvent) => void>()
   const healthAlertListeners = new Set<(alert: HealthAlert) => () => void>()
@@ -268,6 +280,8 @@ export function createChatRuntime(
       return options.notify ? options.notify(safe) : enqueueWeb(db, safe, chatClock())
     } },
     chatClock,
+    permissions,
+    credentials,
     onMainDeliveryInTx,
     emitMainDeliveryInTx,
     onHealthAlertInTx,

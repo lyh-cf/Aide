@@ -43,16 +43,16 @@ npm run formal:scheduler-control:repro
 ```
 
 - 退出码 `0`：真实代码复现了 `pause`、`cancel`、`stop_future` 或 `reconfigure_future` 任一旧快照误派发缺陷，属于回归状态。
-- 退出码 `1`：四个场景均未误派发、`lastRun` 保持为空，属于通过状态。
+- 退出码 `1`：六个场景均未误派发、`lastRun` 保持为空，属于通过状态。
 
 ## 覆盖映射
 
 | 模型动作 / 不变量 | 对应代码或文档 |
 |---|---|
-| `BeginTick` | `openScheduler.tick`（`scheduler/index.ts:251-297`）同步执行 `syncCompleted(at)`、到期 `SELECT`、第一项立即事务认领和第一次 `await handler` |
-| `Claimable` | `openScheduler.tick` 立即认领事务（`scheduler/index.ts:274-286`）复查 `current.status === 'active' && current.nextRun === row.nextRun` |
-| `AgentPause`、`AgentCancel`、`AgentStopFuture` | `openDelegationRunner.controlTask`（`chat/delegation-runner.ts:570-662`）立即事务将 `schedules.status` 改为 `paused`、`cancelled` 或 `future_stopped` |
-| `ReconfigureFuture` | `openScheduler.configure`（`scheduler/index.ts:163-203`）在等待期间更新 `schedules.nextRun` 至未来时刻并递增 `schedule_version` |
+| `BeginTick` | `openScheduler.tick`（`scheduler/index.ts:370-467`）同步执行 `syncCompleted(at)`、到期 `SELECT`、第一项立即事务认领和第一次 `await handler` |
+| `Claimable` | `openScheduler.tick` 立即认领事务（`scheduler/index.ts:310-355`）复查 `current.status === 'active' && current.nextRun === row.nextRun` |
+| `AgentPause`、`AgentCancel`、`AgentStopFuture` | `openDelegationRunner.controlTask`（`chat/delegation-runner.ts:595-692`）立即事务将 `schedules.status` 改为 `paused`、`cancelled` 或 `future_stopped` |
+| `ReconfigureFuture` | `openScheduler.configure`（`scheduler/index.ts:190-232`）在等待期间更新 `schedules.nextRun` 至未来时刻并递增 `schedule_version` |
 | `FinishFirstClaimsSecond` | 第一个 `await handler` 返回后继续旧到期数组；认领复查通过时才推进 `nextRun/lastRun` 并调用第二个处理器 |
 | `FinishFirstSkipsSecond` | 认领复查发现状态已非 `active` 或 `nextRun` 已变化，事务返回 `null`，跳过旧快照项 |
 | `FinishSecond`、`Done` | 第二个处理器返回与本轮 `tick` 结束 |
@@ -63,7 +63,7 @@ npm run formal:scheduler-control:repro
 
 ## 边界
 
-- 覆盖两个同时到期的 `agent` 计划 A、B 在单实例单次 `tick()` 中与异步处理器等待期间的 `pause`、`cancel`、`stop_future`、`configure`（改期至未来）全交错（339 个生成状态、137 个不同状态、深度 6）。
+- 覆盖两个同时到期的 `agent` 计划 A、B 在单实例单次 `tick()` 中与异步处理器等待期间的 `pause`、`cancel`、`stop_future`、`configure`（改期至未来）全交错（691 个生成状态、273 个不同状态、深度 7）。
 - 不覆盖：多实例或多并发 `tick()`、崩溃重启恢复、日历时区与 `nextRun/missed` 算术、`syncCompleted` 到期分支、`resume` 后用户主动允许的恢复派发，以及 `delegation-runner.ts` 处理器内部的 `(revision, schedule_version)` 认领与结算事务（处理器内部竞态由 `tools/delegation-boundaries.test.ts` 与 `tools/scheduler.test.ts` 覆盖）。
 
 ## 修改后怎么维护
@@ -74,6 +74,7 @@ npm run formal:scheduler-control:repro
 
 ## 覆盖同步记录
 
+- `2026-12-31` 核对 Anthropic 常驻代理内核收敛（ADR 198，Schema v4）工作区。`scheduler/index.ts` 重构为非重入有界 `dispatch()`（`maxSlowConcurrency=3` + `remind` 快车道），保留认领事务条件与 `controlTask` 状态转移等价，`formal:scheduler-control`（`691` 生成状态、`273` 不同状态）与 `6/6` 回放（`REPRO_EXIT=1`）全绿；`InboxBatch.tla`（`47,764` 生成状态、`12,080` 不同状态）与 `OutboxDispatch.tla`（`10,530,397` 生成状态 + `31,101` 活性状态）升级覆盖 Schema v4 单一 `outbox(kind='im_reply')`（物理删除 `reply_json` 与 `deliverInboxReply`）及禁用撤权；`DeferredCalls.tla`（`2,277,678` 生成状态、`350,592` 不同状态）扩展覆盖后台 `task_run`/`timer` 挂起、24h TTL 过期与槽位跳过；`TimerInbox.tla`（`19,035` 生成状态、`4,480` 不同状态）扩展覆盖后台链式跟进（`chain_depth <= 3`）与父级联取消。全部 5 套 TLC 模型（累计 `12,906,666` 状态、0 错）通过，已同步 `formal/manifest.json` 全部 47 项指纹（含 `deferred-background.ts`）与下方 24 项核心指纹。
 - `2026-12-29` 核对长期记忆与长上下文深化（ADR 193）工作区。`deferred-runner.ts` 在挂起快照中持久化 `renderedMemoryIds` 并在恢复前拦截已遗忘/删除/过期的核心记忆重放；`DeferredCalls.tla` 新增 `RevokeFrozenMemory`、`AbortReplayOnRevokedMemory` 与安全不变量 `NoReplayOfRevokedFrozenMemory`（`184,195` 个生成状态、`31,216` 个不同状态、深度 `21`，`/tmp` 破坏守卫变异以退出码 `12` 精确检出）；`timer-runner.ts` / `outbox/quiet-gate.ts` / `state-ledgers.ts` 增加 `topic` 作用域跨计时器去重、读取失败不计静默与普通 `INSERT` 失败关闭，未改变定时器与发件箱状态转移；全部 5 套 TLC 模型与 `6/6` 调度回放全绿，已同步 `formal/manifest.json` 全部 46 项指纹。
 - `2026-12-28` 核对 `refactor/always-on-core` Slice 3（ADR 189）工作区。物理删除 5 个正则守卫文件（1,661 行）并引入结构化只读污点锁 `taint-lock.ts` 与通用非阻塞 `deferred_calls` 挂起/恢复机制（`modules/deferred/index.ts`、`deferred-runner.ts`、`adapters/pi/deferred-replay.ts`）；`delegation-runner.ts` / `timer-runner.ts` / `timer-actions.ts` 仅同步 `TurnTaint` 接口与受污染前景挂起审批，未改变 `openScheduler.tick` 认领条件、`controlTask` 状态转移或定时器 3 次尝试上界。原有 3 套 TLA+ 规约（`scheduler-control` 691 状态 + 6/6 回放、`inbox-batch` 45,025 状态、`timer-inbox` 14,417 状态）全部通过。同次新增 `formal/deferred-calls/`（`DeferredCalls.tla` / `DeferredCalls.cfg` / `tools/formal-deferred-calls.mjs`，95,739 个生成状态、16,660 个不同状态）验证批次挂起锁存禁跑尾调用、无静默污点变更、挂起不阻塞话题队列、`effect_result_json` 崩溃幂等零重放、目标版本/代次/关停围栏与多轮挂起前缀不可变，8/8 项 `/tmp` 破坏守卫变异均以退出码 `12` 精确检出目标不变量并纳入 `formal/manifest.json`（23 项）与 `npm run verify`。
 - `2026-12-28` 核对 `refactor/always-on-core` Slice 2（ADR 188）工作区。`openScheduler` 拆分为同步零 `await` 的 `emitDue()`（将到期计划与独立跟进计时器指针幂等写入 `event_inbox`）和消费时原子领取的 `tick()`，并接入 `timer-runner.ts` / `timer-actions.ts`；原有 `formal/scheduler-control/` 模型（691 状态）与 6/6 回放（退出码 `1`）全过。同次新增 `formal/timer-inbox/`（`TimerInbox.tla` / `TimerInbox.cfg` / `tools/formal-timer-inbox.mjs`，14,417 个生成状态、3,328 个不同状态、深度 15）验证双轨指针发射、暂停/取消/停止未来/改期/改约/手动完成交错、跟进 3 次尝试上界、取消后迟到结算拒绝及关停禁止领取，6 项 `/tmp` 破坏守卫变异均以退出码 `12` 精确检出目标不变量并纳入 `formal/manifest.json` 与 `npm run verify`。
@@ -88,30 +89,31 @@ npm run formal:scheduler-control:repro
   - ADR 169：网页管理卡将「取消委托 / 只停未来」按钮合并为「结束委托」（调用 `cancel`），底层 `controlTask` 完整保留 `pause | resume | cancel | stop_future` 四种动作；新增 `ReconfigureFuture` 与 `NoStaleDispatchAfterReconfigure` 覆盖异步等待期间改期到未来的认领复查，并在 `repro.ts` 增加 `reconfigure_future` 真实代码回放。
 - 在临时副本分别移除 `Claimable` 的状态复查和时刻复查，TLC 依次报告 `NoDispatchAfterAgentStop` 和 `NoStaleDispatchAfterReconfigure` 违反，检查脚本均退出 `1`。
 - 单机沙盒禁止 RMI 监听。临时禁用 RMI 网络传输后，`npm run formal:scheduler-control` 退出 `0`（339 个生成状态、137 个不同状态、深度 6）。原版 TLC 的 `-dfid 10` 也检查了 137 个不同状态。TypeScript 回放四个场景均未误派发，按约定退出 `1`。
-- 下列二十三项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
+- 下列二十四项与 `formal/manifest.json` 同步。指纹只检测文件变化，模型覆盖范围仍需对照上表核实。
 
 ```text
-03ce7ad51cd31d29bb4625c0837be492b9c9f8d5f6518f6af74a5717b943d3c5  apps/server/src/modules/scheduler/index.ts
-4e11a2f59d4a0fb51da04f10d9ace3de96c18509c62bb99f766622beb85594a4  apps/server/src/modules/chat/delegation-runner.ts
+f27c90066a2ad0f9178ad2153756675b143ab27091c27bee0d7fcdb41451faeb  apps/server/src/modules/scheduler/index.ts
+3c3ed77cd7af69ac4ae8d1df69d2bba0100a87ea37ff87cab7386b0493bb4073  apps/server/src/modules/chat/delegation-runner.ts
 1eb992dba0efc54ed8844d810808d489ece1f024553318ebedcb6d2743543dbf  formal/scheduler-control/SchedulerControl.tla
 e03ee9b6e6f4cb9508402164c0424da7a9453a8116c72084afda82452afcc91f  formal/scheduler-control/SchedulerControl.cfg
 f16d2defe37c0ef9d3a2b97add4d5abd4ec673e5cdc17c7e741a27f976b3ebf4  formal/scheduler-control/SchedulerControl.view.mjs
 f19b7ef968802729e70a635de72b7155d9272b1753cc07d30d776c94388ef514  formal/scheduler-control/repro.ts
 6a24a271aa9576de86be768746e4f44566335a055549ada4a0ef7934f9ea2a14  tools/formal-scheduler-control.mjs
-3455ebf5868a81d2421ba67848ca39b1d003fe8f30faeabc54e48f5b41e3b884  apps/server/src/modules/inbox/index.ts
-a1d47387902c44b6745112b839e6a22a8c28f179439051eae5d947eceb2c020b  formal/inbox-batch/InboxBatch.tla
-d9b639b67b353da96108eecd1d73347e7f8e637d118761f6ea13480bc0c1af2a  formal/inbox-batch/InboxBatch.cfg
+adbac418fc1725e2c8897d3e2e9c0df2f97a965da3608bdbb8835d900297b7c3  apps/server/src/modules/inbox/index.ts
+dc5d63bd8dbd84f25aab14119c184afd2e2e28da0f1ff21edf23f285893a7d24  formal/inbox-batch/InboxBatch.tla
+8c0830304b5b2a0e07dab7e3b5d0bcc4659eb0c0f522c9a0427db58386bf277c  formal/inbox-batch/InboxBatch.cfg
 9c5aa81263f23e0c43c40aac48704971bfd504df836c0261aeb220520fd40248  tools/formal-inbox-batch.mjs
-ae590ee80596727550b03c550565c4bdd3647a25dc32b7f27fea73e6baf6478a  apps/server/src/modules/chat/timer-runner.ts
-475a6e588d2abb96650e25dc5c3c4d652fe94da51376bf16490510c124d16792  apps/server/src/modules/chat/timer-actions.ts
-ffd9afb3971f166017ad53e09d87ebbb41a170ac1cbb640ff8f266cb4d4bd168  formal/timer-inbox/TimerInbox.tla
-a21ad68a22b45920a8816452480b9d9d280ca6b1bb22a4dc0f5b1b487776e95e  formal/timer-inbox/TimerInbox.cfg
+7291e33b5835c53b9f06e688387f95c33d8efd44d6067837e42711a4aa93ecf5  apps/server/src/modules/chat/timer-runner.ts
+f1a2dc85dea2bb09025cdee43d619fb4ae083e840465d0b9733e2c863b5bb102  apps/server/src/modules/chat/timer-actions.ts
+52f574f5c00acadaf071952be445dfca1a8991f46f05246273602e25713a2df8  formal/timer-inbox/TimerInbox.tla
+6a7cd0d42701203b0b6276d8881999b0bffbeb9e3fd02b26ab37a34b3986097f  formal/timer-inbox/TimerInbox.cfg
 5e5e33150489b67fe08940f2c546f4f6aec97ffbca1b3787cbedc20e6789090c  tools/formal-timer-inbox.mjs
-2f1fa4817fac1f859dc4518175a0f80125bd4e5550f989bb7ef9d0b6f2bb30fa  apps/server/src/modules/deferred/index.ts
-76dedb28bc4f07760ef9ac78ccaaf3a84028e33289091e9817e6a15c29bf717c  apps/server/src/modules/chat/deferred-runner.ts
-26b388cd5010566284030f26d4e944366a5a23d1910c0f90dfd5fe469d1332d8  apps/server/src/modules/chat/taint-lock.ts
-242033fd8240a7a48c365a984ff7a791b1f50ef218882eb5ec880ca6026302f9  apps/server/src/adapters/pi/deferred-replay.ts
-cfd4043aa16159f9d7628c9a86c708c55cbea9e5f814df4674f86a129de9d391  formal/deferred-calls/DeferredCalls.tla
-b5edde3514de8c9ef15b691191d000aa43bd12e68a120e09e7ba504a4694c68d  formal/deferred-calls/DeferredCalls.cfg
+35538ecfd5cd4d0ee5a4f0b3faa27bb4c88a6dfb6283bc8861916b735dffc56d  apps/server/src/modules/deferred/index.ts
+58eb24624794d43fd7c0fce67efe13cebbfd895b83d4afb6e729ec88ea5dc1aa  apps/server/src/modules/chat/deferred-runner.ts
+04871aedac7f9087bd98908ff25445a8eb1b20949ca3afbd601f858428fdd047  apps/server/src/modules/chat/deferred-background.ts
+f460a766612b3444d2e8fb6487226724bbfe8680317eeb40c78a541876bb267a  apps/server/src/modules/chat/taint-lock.ts
+01a259dcaa94e18d139ae3125a6679ef83063c6e27a8fd149917bc10441b0750  apps/server/src/adapters/pi/deferred-replay.ts
+1ec625b347a49134198a25573dc7d0ff8b38a2f046a961d4f6426faab224629e  formal/deferred-calls/DeferredCalls.tla
+eb44de17efa6fbf5c885973d7d58958db27bf5a5e8ba4dd10c0b227f82768869  formal/deferred-calls/DeferredCalls.cfg
 d94d8a4bb2e6d76aaf8518149a1b04512e7bf6bc76a3b6e864e666976af4892a  tools/formal-deferred-calls.mjs
 ```

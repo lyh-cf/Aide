@@ -15,6 +15,7 @@ import { useTimeline } from './useTimeline.js'
 import { GetToKnow } from './GetToKnow.js'
 import type { Activity } from './agreementStatus.js'
 import { AwayBrief } from './AwayBrief.js'
+import { BackgroundDeferredBar } from './BackgroundDeferredBar.js'
 import { BrowserHandoffBanner } from './BrowserProfiles.js'
 import { TopicContextBar } from './TopicContextBar.js'
 function focusElement(id: string) {
@@ -336,6 +337,7 @@ export function Chat({
           </div>
         )}
         {topic === MAIN_TOPIC_ID && <AwayBrief {...activity} />}
+        <BackgroundDeferredBar topic={topic} />
         <BrowserHandoffBanner />
 
         <div className="conversation-scroll" ref={thread} onScroll={measureAway}>

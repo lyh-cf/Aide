@@ -58,6 +58,7 @@ type Completion = {
   config: Config
   forbiddenSecrets?: readonly string[]
   prompt: string
+  sessionId?: string
   signal?: AbortSignal
   canSend?: () => boolean
   onReportedUsage?: (usage: Partial<ConverseUsage>) => void
@@ -114,10 +115,14 @@ async function complete(input: Completion & { system?: string; maxTokens?: numbe
       maxRetries: 0,
       signal,
       onProviderStreamEvent: meter.observe,
-      ...(cacheFork && {
-        sessionId: cacheFork.sessionId,
-        onPayload: () => cacheFork.payload(input.answer ?? '', prompt),
-      }),
+      ...(cacheFork
+        ? {
+            sessionId: cacheFork.sessionId,
+            onPayload: () => cacheFork.payload(input.answer ?? '', prompt),
+          }
+        : input.sessionId
+          ? { sessionId: input.sessionId }
+          : {}),
       fetch: (url, init) => {
         signal.throwIfAborted()
         // Recheck the final body, including tool schemas, OCR, call arguments and newly rotated

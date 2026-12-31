@@ -120,12 +120,17 @@ export const FollowupTimer = z.object({
   mode: z.enum(['remind', 'check']),
   fireAt: z.number().int(),
   timezone: z.string().refine(validTimeZone),
-  status: z.enum(['pending', 'running', 'retry', 'done', 'cancelled', 'failed']),
+  status: z.enum(['pending', 'running', 'deferred', 'retry', 'done', 'cancelled', 'failed']),
   memoryDisabled: z.coerce.boolean(),
   onTime: z.coerce.boolean(),
   attempts: z.number().int().nonnegative(),
   retryAt: z.number().int().nonnegative(),
   resultTurnId: z.uuid().nullable(),
+  originKind: z.enum(['chat', 'delegation', 'timer']).optional(),
+  originDelegationId: z.string().nullable().optional(),
+  parentTimerId: z.string().nullable().optional(),
+  rootOriginId: z.string().nullable().optional(),
+  chainDepth: z.number().int().min(0).max(3).optional(),
 })
 export type FollowupTimer = z.infer<typeof FollowupTimer>
 export const FollowupTimers = z.array(FollowupTimer)

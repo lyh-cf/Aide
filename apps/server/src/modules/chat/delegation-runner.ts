@@ -1,14 +1,16 @@
 import { finalizeOneShotIfSettled, patrolStatements } from '../delegation/index.js'
 import { computeEffectiveThreshold, evaluateQuietGate, notificationDecision, preferencesFor, recentFeedback } from '../outbox/index.js'
-import { openLedgers } from '../memory/index.js'
+import { canonicalKey, openLedgers } from '../memory/index.js'
 import { ledgerRecap, memoryRetrievalTools } from './memory-retrieval-tools.js'
-import { claimAttempt } from './delegation-helpers.js'
+import { claimAttempt, notifyExpiredDelegation, pauseDelegationForDailyCap } from './delegation-helpers.js'
+import { cancelByDelegationInTx, finishInTx, type Wait } from '../deferred/index.js'
+import { resumeBackgroundDeferred, suspendBackgroundDeferred } from './deferred-background.js'
 import { finishRunInTx } from '../session-log/index.js'
 import { beginArtifactAttempt } from './artifact-attempt.js'
 import { checkSandboxFiles } from './sandbox-settlement.js'
 import { redactSecrets, trackSecrets } from '../../inference-guard.js'
 import { randomUUID } from 'node:crypto'
-import { ArtifactRef, MAIN_TOPIC_ID, SchedulePlan, Terms, shortDateTime } from '@aide/contracts'
+import { ArtifactRef, MAIN_TOPIC_ID, SchedulePlan, Terms } from '@aide/contracts'
 import { singleFlight } from '../../single-flight.js'
 import { describeModelFailure, type ConverseTool } from '../../adapters/pi/index.js'
 import { estimateTurnTokens } from './compaction.js'
@@ -41,6 +43,7 @@ export function openDelegationRunner(
   responder: Responder,
   workTools: WorkTools,
   backgroundMemoryTool: ActionTools['backgroundMemoryTool'],
+  timers?: ActionTools['timers'],
 ) {
   const { db, model, memory, options, chatClock, emitMainDeliveryInTx, emitMainDelivery } = runtime
   function privacy(delegation: string) {
@@ -53,64 +56,14 @@ export function openDelegationRunner(
   const RECOVERY_CONCURRENCY = 3
   const activeAttempts = new Map<string, { delegation: string; controller: AbortController }>()
 
-  function pauseForDailyCap(delegation: string, refAt: number) {
-    return db
-      .transaction(() => {
-        const row = db
-          .prepare(
-            `SELECT d.state, d.terms, d.origin, d.capResetAt,
-                  (SELECT t.turn FROM task_runs t WHERE t.delegation = d.id AND t.turn IS NOT NULL ORDER BY t.rowid DESC LIMIT 1) AS lastTurn
-           FROM delegations d
-           WHERE d.id = ?`,
-          )
-          .get(delegation) as
-          | {
-              state: string
-              terms: string
-              origin: string
-              capResetAt: number | null
-              lastTurn: string | null
-            }
-          | undefined
-        if (!row || row.state !== 'Active') return false
-        const goal = Terms.parse(JSON.parse(row.terms)).goal
-        const checkedAt = Math.max(chatClock(), refAt)
-        db.prepare(
-          `UPDATE delegations SET state='Paused',preCapCheckAt=lastCheckAt,preCapCheckOutcome=lastCheckOutcome,
-             lastCheckAt=?,lastCheckOutcome='cap_paused' WHERE id=? AND state='Active'`,
-        ).run(checkedAt, delegation)
-        db.prepare("UPDATE schedules SET status='paused' WHERE delegation=? AND status='active'").run(delegation)
-        // Preserve older automatic claims even if recovery has already started them.
-        const parked = db.prepare(`UPDATE task_runs SET state='paused',retryAt=NULL
-          WHERE delegation=? AND manual=0 AND state IN ('queued','running','retry') RETURNING id`)
-          .pluck().all(delegation) as string[]
-        for (const id of parked) {
-          const attempt = activeAttempts.get(id)
-          // The outer claim/settlement may still roll back. Never abort a replacement attempt.
-          if (attempt) queueMicrotask(() => {
-            if (db.open && activeAttempts.get(id) === attempt &&
-              !db.prepare("SELECT 1 FROM task_runs WHERE id=? AND state='running'").get(id)) attempt.controller.abort()
-          })
-        }
-        const notice = `周期委托「${goal}」今日后台调用已达安全上限，已自动暂停以防异常消耗`
-        options.notify?.({
-          delegation, ...privacy(delegation),
-          kind: 'task',
-          title: notice,
-          body: `${notice}。可在「委托与产物」中一键恢复或按需立即执行。`,
-          dedupeKey: `cap:${delegation}:${row.capResetAt ?? 0}`,
-          action: row.lastTurn ?? row.origin,
-        })
-        return true
-      })
-      .immediate()
-  }
+  const pauseForDailyCap = (delegation: string, refAt: number) =>
+    pauseDelegationForDailyCap(runtime, delegation, refAt, activeAttempts)
   // Manual requests exclude all live work. Automatic slots belong to a particular schedule and revision.
   const busy = db.prepare(
     `SELECT 1 FROM task_runs t JOIN delegations d ON d.id=t.delegation
      LEFT JOIN schedules s ON s.delegation=t.delegation
      LEFT JOIN delegation_attempts a ON a.run=t.id AND a.attempt=1
-     WHERE t.delegation=? AND t.state IN ('queued','running','retry')
+     WHERE t.delegation=? AND t.state IN ('queued','running','deferred','retry')
        AND (?=1 OR COALESCE(a.revision,t.claimed_revision) IS NULL OR
          (COALESCE(a.schedule_version,t.claimed_schedule_version)=COALESCE(s.schedule_version,1)
           AND (t.manual=1 OR COALESCE(a.revision,t.claimed_revision)=d.revision))) LIMIT 1`,
@@ -210,12 +163,21 @@ export function openDelegationRunner(
     manual?: boolean
     scheduled?: { delegation: string; at: number }
     recoveryAt?: number
+    resumedWait?: Wait
   } = {}) {
     if (!runtime.accepting()) return false
     const connection = model.connection()
     if (!connection) return false
     const now = chatClock()
-    const claimed = claimAttempt(db, runId, now, execOptions)
+    const resumedWait = execOptions.resumedWait
+    const claimed = resumedWait
+      ? (() => {
+          const run = db.prepare('SELECT * FROM task_runs WHERE id=? AND state=\'running\'').get(runId) as
+            { delegation: string; attempts: number; scheduledAt: number; manual: number } | undefined
+          if (!run) return undefined
+          return { run, session: { id: resumedWait.run_id, topic: resumedWait.topic, turnId: null as string | null, generation: null as number | null } }
+        })()
+      : claimAttempt(db, runId, now, execOptions)
     if (!claimed) return false
     const { run, session } = claimed
     if (run.manual) execOptions = { ...execOptions, manual: true }
@@ -284,13 +246,8 @@ export function openDelegationRunner(
         name: 'notify_user',
         ...decision,
         label: '判断是否提醒',
-        description: isInitialSilentBaseline
-          ? '本次是首次静默建基检查，请将 worth_notifying 设为 false，并用 headline 简述已记录的当前基准范围。'
-          : isRecurring
-            ? '交付前调用一次，说明这次结果是否值得主动提醒用户。出现上次巡检基准或交付之后的新变化、需要用户处理的事项' +
-              (!hasBaseline ? '，或首次需要交付快照' : '') +
-              '时值得提醒；与上次相比没有新内容时直接回复 NO_REPLY 即可（或填 worth_notifying=false）。headline 用一句话概括值得提醒的结果。'
-            : '本次是一次性委托，请交付结果或说明未完成的原因，用 headline 概括本次交付。',
+        description:
+          '交付前调用一次，按本轮任务说明与静默协议判断这次结果是否值得主动提醒用户。无需提醒时回复 NO_REPLY 或填 worth_notifying=false；值得提醒时用 significance（0.0-0.25 无变化，0.30-0.55 传闻或未达线，0.75-0.95 重大进展或命中阈值）、headline 及可选 source_url/event_key 概括结果。',
       }
       const turnQuestion = `委托「${terms.goal}」${run.attempts > 1 ? `（第 ${run.attempts} 次尝试）` : ''}`
       let bufferedActivity: ActivityItem[] = []
@@ -305,8 +262,8 @@ export function openDelegationRunner(
       })
       const taskUsage = turnUsage()
       const originMeta = db
-        .prepare('SELECT tainted, memoryDisabled FROM turns WHERE id=(SELECT origin FROM delegations WHERE id=?)')
-        .get(run.delegation) as { tainted: number; memoryDisabled: number } | undefined
+        .prepare('SELECT id, tainted, memoryDisabled FROM turns WHERE id=(SELECT origin FROM delegations WHERE id=?)')
+        .get(run.delegation) as { id: string; tainted: number; memoryDisabled: number } | undefined
       const originTainted = Boolean(originMeta?.tainted)
       let originMemoryDisabled = Boolean(originMeta?.memoryDisabled)
       const taskTaint = createTurnTaint()
@@ -339,8 +296,22 @@ export function openDelegationRunner(
         ...(memory && !originMemoryDisabled ? [backgroundMemoryTool(turn, run.delegation, taskTaint),
         ...memoryRetrievalTools(memory, ledger, { delegation: run.delegation }, taskTaint, chatClock, 'delegation',
           undefined, options.rerankMemories)] : []),
+        ...(timers ? timers.backgroundTimerTools({
+          kind: 'delegation',
+          delegationId: run.delegation,
+          runId: session.id,
+          topic,
+          memoryDisabled: originMemoryDisabled,
+          rootOriginId: originMeta?.id ?? null,
+          tainted: Boolean(originTainted || revRow?.tainted || previous?.tainted),
+          ownsAttempt: () => Boolean(ownsAttempt()),
+        }, taskTaint) : []),
         notifyTool,
       ]
+      if (resumedWait) {
+        await resumeBackgroundDeferred(runtime, resumedWait, taskTaint, backgroundTools, attempt.controller.signal)
+      }
+      let suspendedDefer = false
       try {
         const result = await respond(
           turn,
@@ -381,13 +352,33 @@ export function openDelegationRunner(
           undefined,
           session,
         )
-        if (result.stopReason === 'stop') {
+        if (result.stopReason === 'deferred' && result.deferred) {
+          const originTurn = db.prepare('SELECT origin FROM delegations WHERE id=?').pluck().get(run.delegation) as string | undefined
+          suspendBackgroundDeferred(runtime, result.deferred, {
+            ownerKind: 'task_run',
+            runId: session.id,
+            topic,
+            taskRunId: runId,
+            delegationId: run.delegation,
+            title: terms.goal,
+            memoryDisabled: originMemoryDisabled,
+            actionLink: originTurn ?? null,
+            meta: { runId, delegation: run.delegation, attempts: run.attempts, manual: Boolean(execOptions.manual) },
+            memoryRevisions: result.memoryRevisions,
+            renderedMemoryIds: result.renderedMemoryIds,
+          }, taskTaint, resumedWait)
+          suspendedDefer = true
+        } else if (result.stopReason === 'stop') {
           answer = result.text
         } else if (!observations.readFailed) {
           error = result.stopReason === 'length' ? '模型回复被截断' : '模型未完成回复'
         }
       } catch (cause) {
         error = describeModelFailure(cause, model.connection()?.model ?? '').message
+      }
+      if (suspendedDefer) {
+        trace?.end({ output: 'DEFERRED' })
+        return true
       }
       const settledArtifacts: ArtifactRef[] = []
       const hasArtifacts = Boolean(drafts?.size)
@@ -400,7 +391,7 @@ export function openDelegationRunner(
         runKind: isRecurring ? 'patrol' : execOptions.manual ? 'manual' : 'oneshot',
         manual: Boolean(execOptions.manual), onTime,
         isInitialBaseline: isInitialSilentBaseline, initialSnapshot: !hasBaseline && plan?.firstBehavior === 'notify',
-        noReply, explicitDeclined: declined, explicitNotify: !!chosen, significance: chosen?.significance,
+        noReply, explicitDeclined: declined, explicitNotify: Boolean(chosen && !declined), significance: chosen?.significance,
         effectiveThreshold: computeEffectiveThreshold(db, preferencesFor(db).quietThreshold, run.delegation, activeRevision),
       })
       const silent = !gate.deliver
@@ -412,6 +403,7 @@ export function openDelegationRunner(
           ...(error ? { error } : { warning: '执行期间委托被暂停、取消或重新开始，结果没有交付' }),
         })
         if (!stillOwned) {
+          if (!runtime.accepting() && resumedWait) return false
           db.prepare("UPDATE task_runs SET state='cancelled',finished=? WHERE id=? AND state='running' AND attempts=?").run(
             chatClock(),
             runId,
@@ -419,11 +411,13 @@ export function openDelegationRunner(
           )
           return false
         }
+        if (resumedWait) db.transaction(() => finishInTx(db, resumedWait, chatClock())).immediate()
         return settleFailure(runId, run, error!)
       }
       const snapshot = observations.snapshot(previous?.observation?.snapshot)
       const recordOutcome = (outcome: 'no_change' | 'delivered' | 'read_failed', observed: string | null, settledAt: number) => {
         originMemoryDisabled ||= privacy(run.delegation).memoryDisabled
+        if (resumedWait) finishInTx(db, resumedWait, settledAt)
         const settled = db.prepare(
           `UPDATE task_runs SET state='succeeded',outcome=?,turn=?,snapshot=?,snapshotTainted=?,finished=?,lastError=NULL
            WHERE id=?`,
@@ -498,9 +492,17 @@ export function openDelegationRunner(
         originMemoryDisabled ||= privacy(run.delegation).memoryDisabled
         if (!originMemoryDisabled && !execOptions.manual && (ledger.stagedCount || isRecurring)) {
           const headline = chosen?.headline?.trim()
-          const url = finalAnswer.match(/https?:\/\/[^\s)）]+/)?.[0]
-          const key = url || headline
-          const inserted = ledger.claim(settledAt, taskTaint.taintedByExternal, key ? { key, title: (headline || key).slice(0, 70) } : undefined)
+          const safeUrl = (u?: string) => {
+            if (!u) return undefined
+            try { return canonicalKey(u, true) } catch { return undefined }
+          }
+          const explicitUrl = safeUrl(chosen?.source_url)
+          const fallbackUrl = safeUrl(finalAnswer.match(/https?:\/\/[^\s)）>]+/)?.[0])
+          const explicitEventKey = chosen?.event_key?.trim() || undefined
+          const reportUrl = explicitUrl ?? fallbackUrl
+          const key = explicitUrl ?? explicitEventKey ?? fallbackUrl ?? headline
+          const inserted = ledger.claim(settledAt, taskTaint.taintedByExternal,
+            key ? { key, title: (headline || key).slice(0, 70), ...(reportUrl ? { source_url: reportUrl } : {}) } : undefined)
           if (isRecurring && (ledger.stagedCount || key) && !inserted) {
             gate.reason = 'duplicate_reported'
             memory?.settleSilentMemories(turn)
@@ -609,6 +611,7 @@ export function openDelegationRunner(
       if (db.prepare('SELECT 1 FROM task_runs WHERE delegation=? AND ' + filter).get(delegation))
         throw Error('委托运行状态未完整提交')
     }
+    let cancelledTimerIds: string[] = []
     const status = db
       .transaction((): 202 | 204 | 409 => {
         if (action === 'pause') {
@@ -616,10 +619,12 @@ export function openDelegationRunner(
           if (row.state !== 'Active') return 409
           checked(db.prepare("UPDATE delegations SET state='Paused' WHERE id=?").run(delegation))
           if (row.status === 'active') checked(db.prepare("UPDATE schedules SET status='paused' WHERE delegation=? AND status='active'").run(delegation))
+          cancelByDelegationInTx(db, delegation, now, false)
+          if (timers) cancelledTimerIds = timers.cancelDelegationTimersInTx(delegation, now)
           db.prepare(
-            "UPDATE task_runs SET state='paused',retryAt=NULL WHERE delegation=? AND state IN ('queued','running','retry')",
+            "UPDATE task_runs SET state='paused',retryAt=NULL WHERE delegation=? AND state IN ('queued','running','deferred','retry')",
           ).run(delegation)
-          assertNoRuns("state IN ('queued','running','retry')")
+          assertNoRuns("state IN ('queued','running','deferred','retry')")
           return 202
         }
         if (action === 'resume') {
@@ -669,10 +674,12 @@ export function openDelegationRunner(
         if (action === 'cancel') {
           checked(db.prepare("UPDATE delegations SET state='Cancelled' WHERE id=?").run(delegation))
           checked(db.prepare("UPDATE schedules SET status='cancelled' WHERE delegation=?").run(delegation))
+          cancelByDelegationInTx(db, delegation, now, false)
+          if (timers) cancelledTimerIds = timers.cancelDelegationTimersInTx(delegation, now)
           db.prepare(
-            "UPDATE task_runs SET state='cancelled',finished=? WHERE delegation=? AND state IN ('queued','running','retry','paused')",
+            "UPDATE task_runs SET state='cancelled',finished=? WHERE delegation=? AND state IN ('queued','running','deferred','retry','paused')",
           ).run(now, delegation)
-          assertNoRuns("state IN ('queued','running','retry','paused')")
+          assertNoRuns("state IN ('queued','running','deferred','retry','paused')")
           return 202
         }
         if (row.status === 'future_stopped') return 204
@@ -683,6 +690,7 @@ export function openDelegationRunner(
     if (status === 202 && (action === 'pause' || action === 'cancel')) {
       const abort=()=>{
         for (const attempt of activeAttempts.values()) if (attempt.delegation === delegation) attempt.controller.abort()
+        if (timers && cancelledTimerIds.length) timers.abortTimers(cancelledTimerIds)
       }
       if(after) after.push(abort)
       else abort()
@@ -691,6 +699,7 @@ export function openDelegationRunner(
   }
 
   function recoverAttempt(id: string, at: number) {
+    if (db.prepare("SELECT 1 FROM deferred_calls WHERE task_run_id=? AND status IN ('approved','rejected')").get(id)) return
     const run = db.prepare<[string], { delegation: string; attempts: number }>(
       "SELECT delegation,attempts FROM task_runs WHERE id=? AND state='running'").get(id)
     if (!run) return
@@ -724,26 +733,9 @@ export function openDelegationRunner(
     const failed = results.find(result => result.status === 'rejected')
     if (failed) throw failed.reason
   })
-  /** 后台委托到了结束时间：通知用户一次，「查看」跳到最后一次交付，没有交付时跳到建立它的那一轮。 */
-  function notifyExpired(delegation: string) {
-    const row = db
-      .prepare(
-        `SELECT d.terms,d.origin,s.plan,
-                (SELECT t.turn FROM task_runs t WHERE t.delegation=d.id AND t.turn IS NOT NULL ORDER BY t.rowid DESC LIMIT 1) AS lastTurn
-         FROM delegations d JOIN schedules s ON s.delegation=d.id WHERE d.id=?`,
-      )
-      .get(delegation) as { terms: string; origin: string; plan: string; lastTurn: string | null } | undefined
-    if (!row) return
-    const plan = SchedulePlan.parse(JSON.parse(row.plan))
-    if (!plan.expiresAt) return
-    options.notify?.({
-      delegation, ...privacy(delegation),
-      kind: 'task',
-      title: redactSecrets(`${Terms.parse(JSON.parse(row.terms)).goal} 已结束`, runtime.forbiddenSecrets()),
-      body: `已到结束时间 ${shortDateTime(plan.expiresAt, plan.timezone)}，之后不再执行。还需要的话，在对话里说一声，或在「委托与产物」里改计划。`,
-      dedupeKey: `expired:${delegation}:${plan.expiresAt}`,
-      action: row.lastTurn ?? row.origin,
-    })
+  const notifyExpired = (delegation: string) => notifyExpiredDelegation(runtime, delegation)
+  async function resumeDeferredRun(taskRunId: string, wait: Wait) {
+    await execute(taskRunId, { resumedWait: wait })
   }
-  return { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, interruptDelegations, notifyExpired, controlTask }
+  return { claimScheduledRun, runDelegation, triggerDelegationNow, runDelegationNow, recoverDelegations, interruptDelegations, notifyExpired, controlTask, resumeDeferredRun }
 }
